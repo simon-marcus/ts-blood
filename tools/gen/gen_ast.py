@@ -48,6 +48,7 @@ def kinds():
     for n in markers:
         if n.startswith("First") and "Last" + n[5:] in markers:
             a, b = markers[n], markers["Last" + n[5:]]
+            out.append("@inline")
             out.append(f"pub fn Kind.is_{snake(n[5:])}(k: Kind) -> bool {{ "
                        f"k.value() >= {KINDS.index(a)} && k.value() <= {KINDS.index(b)} }}")
     write("kind", out)
