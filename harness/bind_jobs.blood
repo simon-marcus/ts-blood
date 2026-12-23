@@ -1,0 +1,121 @@
+namespace harness
+
+priv struct BindJob {
+    input: Input
+    local: Option<Difference> = .None
+    frozen: Option<Difference> = .None
+}
+
+priv fn parse_input(data: [u8], item: Input) -> ast.File {
+    syntax.parse.parse_source_file(item.text.bytes(data), item.options, item.file_name, item.path_key)
+}
+
+priv fn compare_batch(data: [u8], mut jobs: [BindJob]) needs { std.tasks.Tasks } {
+    let files: Vec<ast.File> = Vec.with_capacity(jobs.len())
+    let b = bind.Binder.new()
+    for job in mut jobs {
+        let f = parse_input(data, job.input)
+        b.bind_file(mut f, bind.Options {})
+        syntax.parse.materialize_jsdoc(mut f)
+        let bytes = dump_bind(f.tree, f.atoms, f.symbols, f.flows, f.info, f.tree.nodes.len())
+        job.local = compare(job.input.expected.bytes(data), bytes.view_of())
+        files.push(move f)
+    }
+    let p = ast.Program.freeze(move files)
+    for i in 0..p.files.len() {
+        let info: view ast.FileRec = p.files[i]
+        let bytes = dump_bind(p.tree, p.atoms, p.symbols, p.flows, info, info.node_count.to_u64() + 1)
+        jobs[i].frozen = compare(jobs[i].input.expected.bytes(data), bytes.view_of())
+    }
+}
+
+priv fn bench_bind(data: [u8], jobs: [BindJob]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = bind.Binder.new()
+    let files: Vec<ast.File> = []
+    let nodes: u64 = 0
+    for j in jobs {
+        let f = parse_input(data, j.input)
+        nodes += f.info.node_count.to_u64()
+        files.push(move f)
+    }
+    let alloc = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    for f in mut files { b.bind_file(mut f, bind.Options {}) }
+    let dt = std.perf.now_ns() - start
+    let allocations = std.perf.heap_allocs() - alloc
+    let symbols: u64 = 0
+    for f in files { symbols += f.info.symbol_count.to_u64() }
+    std.sys.Stdio.write_out("files=${files.len()} nodes=$nodes symbols=$symbols ns=$dt nodes/s=${nodes * 1000000000 / dt} allocations=$allocations\n")?
+}
+
+priv fn compare_bind(data: [u8], mut jobs: Vec<BindJob>, whole_case: bool) needs { std.tasks.Tasks } {
+    if whole_case { compare_batch(data, mut jobs[0..jobs.len()]) }
+    else {
+        std.tasks.par_for_chunks_mut(mut jobs, 32) { _, mut chunk =>
+            compare_batch(data, mut chunk)
+        }
+    }
+}
+
+priv fn run_bind(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(args[1])?
+    let pack = read_pack(data) ?? { std.sys.Stdio.write_err_bytes("invalid oracle pack\n")?
+        return 2 }
+    if pack.stage != "bind" { std.sys.Stdio.write_err_bytes("expected bind pack\n")?
+        return 2 }
+    let jobs: Vec<BindJob> = []
+    let whole_case = args[0] == "bind-freeze"
+    let records: Map<str, Range> = []
+    let total: u64 = 0
+    for item in pack.entries {
+        if !item.key.starts_with("file ") { continue }
+        total += 1
+        if whole_case {
+            records.insert(item.key.clone(), item.record)
+            continue
+        }
+        let info = input(data, item.record) ?? { std.sys.Stdio.write_err_bytes("bad input ${item.key}\n")?
+            return 2 }
+        if args.len() >= 3 && !info.path.contains(args[2]) && !item.key.contains(args[2]) { continue }
+        jobs.push(BindJob { input: move info })
+    }
+    if whole_case {
+        if args.len() != 3 { std.sys.Stdio.write_err_bytes("bind-freeze requires an exact suite/case\n")?
+            return 2 }
+        for item in pack.entries {
+            if item.key != "case ${args[2]}" { continue }
+            let pos = item.record.at
+            while pos < item.record.end {
+                let part = read_field(data, mut pos) ?? { return 2 }
+                if !part.key.bytes(data).eq("file") { continue }
+                let hash = part.value.string(data)
+                let range = records.get("file $hash") ?? { return 2 }
+                let info = input(data, range) ?? { return 2 }
+                jobs.push(BindJob { input: move info })
+            }
+        }
+    }
+    if jobs.len() == 0 { std.sys.Stdio.write_err_bytes("no matching files\n")?
+        return 2 }
+    if args[0] == "bind-bench" { bench_bind(data, jobs)?
+        return 0 }
+    compare_bind(data, mut jobs, whole_case)
+    let local: u64 = 0
+    let frozen: u64 = 0
+    for job in jobs {
+        if job.local is .Some(diff) {
+            local += 1
+            std.sys.Stdio.write_out("local ${job.input.path} ${diff.category} ${diff.message}\n")?
+        }
+        if job.frozen is .Some(diff) {
+            frozen += 1
+            std.sys.Stdio.write_out("frozen ${job.input.path} ${diff.category} ${diff.message}\n")?
+        }
+    }
+    let n = jobs.len()
+    let skipped = if whole_case { 0u64 } else { total - n }
+    std.sys.Stdio.write_out("local compared=$n equal=${n - local} different=$local skipped=$skipped\n")?
+    std.sys.Stdio.write_out("frozen compared=$n equal=${n - frozen} different=$frozen skipped=$skipped\n")?
+    if local == 0 && frozen == 0 { 0 } else { 1 }
+}
+

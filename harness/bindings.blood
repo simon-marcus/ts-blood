@@ -1,0 +1,163 @@
+namespace harness
+
+priv struct Queue {
+    ids: Map<u32, u32>
+    items: Vec<u32>
+}
+
+priv fn Queue.new() -> Queue { Queue { ids: [], items: [] } }
+priv fn Queue.id(mut q: Queue, key: u32) -> u32 {
+    if key == 0 { return 0 }
+    if q.ids.lookup(key) is .Some(v) { return v }
+    let id = q.items.len().to_u32() + 1
+    q.items.push(key)
+    q.ids.insert(key, id)
+    id
+}
+
+priv struct BindDump {
+    dump: Dump
+    symbols: Queue
+    flows: Queue
+    nodes: Vec<ast.Node>
+    base_id: u32
+    numbered: Map<ast.Atom, ast.NumberedName>
+    buf: std.bytes.Bytes
+}
+
+priv fn BindDump.node(mut d: BindDump, n: ast.Node) -> u32 {
+    if n.id == 0 { return 0 }
+    let at = (n.id - d.base_id).to_u64()
+    if d.dump.ids[at] == 0 {
+        d.nodes.push(n)
+        d.dump.ids[at] = d.nodes.len().to_u32()
+    }
+    d.dump.ids[at]
+}
+
+priv fn BindDump.named(mut d: BindDump, atoms: ast.Atoms, key: str, head: str, name: ast.Atom) {
+    if d.numbered.lookup(name) is .Some(original) {
+        let n = original
+        n.class_symbol.id = d.symbols.id(original.class_symbol.id)
+        n.attributes.id = d.node(original.attributes)
+        n.write(atoms, mut d.buf)
+        d.dump.with_text(key, head, d.buf.view_of())
+    } else {
+        d.dump.with_text(key, head, atoms.text(name))
+    }
+}
+
+priv fn BindDump.table(mut d: BindDump, atoms: ast.Atoms, s: ast.Symbols, kind: str, owner: u32, table: ast.Table) {
+    if table.id == 0 { return }
+    d.dump.write("table", "$kind $owner ${s.table_len(table)}")
+    for entry in s.all(table) {
+        let id = d.symbols.id(entry.symbol.id)
+        d.named(atoms, "entry", "$id", entry.key)
+    }
+}
+
+priv fn BindDump.root(mut d: BindDump, id: u32, role: str, flow: ast.Flow) {
+    if flow.id == 0 { return }
+    let fid = d.flows.id(flow.id)
+    d.dump.write("flowRoot", "$id $role $fid")
+}
+
+priv fn BindDump.syntax(mut d: BindDump, t: ast.Tree, a: ast.Atoms, s: ast.Symbols, info: ast.FileRec) {
+    d.dump.walk_tree(t, info, a, info.root, 0)
+    d.dump.write("symbolCount", "${info.symbol_count}")
+    d.nodes = [ast.Node {} for _ in 0..d.dump.next]
+    for i in 1..d.dump.ids.len() {
+        let id = d.dump.ids[i]
+        if id != 0 { d.nodes[id.to_u64() - 1] = ast.Node { id: i.to_u32() + d.base_id } }
+    }
+    for i in 0..d.dump.next {
+        let n = d.nodes[i.to_u64()]
+        let id = i + 1
+        let sym = d.symbols.id(t.symbol(n).id)
+        let local = d.symbols.id(t.local_symbol(n).id)
+        if sym != 0 || local != 0 { d.dump.write("declaration", "$id $sym $local") }
+        if t.is_locals_container(n) {
+            let next = d.node(t.next_container(n))
+            d.dump.write("container", "$id $next")
+            d.table(a, s, "locals", id, t.locals(n))
+        }
+        d.root(id, "node", t.flow_node(n))
+        d.root(id, "end", t.end_flow_node(n))
+        if t.is_case_clause(n) { d.root(id, "fallthrough", t.case_clause_fallthrough_flow_node(n)) }
+        if t.is_default_clause(n) { d.root(id, "fallthrough", t.default_clause_fallthrough_flow_node(n)) }
+        d.root(id, "return", t.return_flow_node(n))
+    }
+    d.table(a, s, "globalExports", 1, info.global_exports)
+    for m in info.pattern_ambient_modules {
+        let id = d.symbols.id(m.symbol.id)
+        d.dump.with_text("pattern", "$id ${m.star_index}", a.text(m.text))
+    }
+}
+
+priv fn BindDump.symbol_rows(mut d: BindDump, a: ast.Atoms, s: ast.Symbols) {
+    let i: u64 = 0
+    while i < d.symbols.items.len() {
+        let sym = ast.Sym { id: d.symbols.items[i] }
+        i += 1
+        let r = s.record(sym)
+        let parent = d.symbols.id(r.parent.id)
+        let exported = d.symbols.id(r.export_symbol.id)
+        let value = d.node(r.value_declaration)
+        let const_enum = (r.flags & ast.SF_CONST_ENUM_ONLY_MODULE) != 0
+        let row = "$i ${r.flags} $parent $exported $value $const_enum"
+        for n in s.declarations(sym) {
+            let id = d.node(n)
+            row.push(" $id")
+        }
+        d.named(a, "symbol", row, r.name)
+        d.table(a, s, "exports", i.to_u32(), r.exports)
+        d.table(a, s, "members", i.to_u32(), r.members)
+    }
+}
+
+priv fn BindDump.flow_rows(mut d: BindDump, t: ast.Tree, flows: ast.Flows) {
+    let i: u64 = 0
+    while i < d.flows.items.len() {
+        let flow = ast.Flow { id: d.flows.items[i] }
+        i += 1
+        let r = flows.record(flow)
+        let pred = d.flows.id(r.antecedent.id)
+        let row = "$i ${r.flags} $pred"
+        let n = r.node
+        let list = r.extra
+        if (r.flags & ast.FF_SWITCH_CLAUSE) != 0 {
+            let id = d.node(t.flow_switch_clause_data_switch_statement(n))
+            row.push(" switch $id ${t.flow_switch_clause_data_clause_start(n)} ${t.flow_switch_clause_data_clause_end(n)}")
+        } else if (r.flags & ast.FF_REDUCE_LABEL) != 0 {
+            let target = d.flows.id(t.flow_reduce_label_data_target(n).id)
+            row.push(" reduce $target")
+            list = t.flow_reduce_label_data_antecedents(n)
+        } else {
+            let id = d.node(n)
+            row.push(" node $id")
+        }
+        for j in 0..flows.list_len(list) {
+            let id = d.flows.id(flows.list_at(list, j).id)
+            row.push(" $id")
+        }
+        d.dump.write("flow", row)
+    }
+    for j in d.dump.next.to_u64()..d.nodes.len() {
+        let n = d.nodes[j]
+        let span = t.span(n)
+        d.dump.write("extraNode", "${j + 1} ${kind_name(t.kind(n))} ${position(span.pos)} ${position(span.end)} ${t.flags(n)}")
+    }
+}
+
+priv fn dump_bind(t: ast.Tree, a: ast.Atoms, s: ast.Symbols, flows: ast.Flows, info: ast.FileRec, count: u64) -> std.bytes.Bytes {
+    let dump = Dump { bytes: std.bytes.Bytes.with_capacity(count * 72), ids: [0u32 for _ in 0..count] }
+    let d = BindDump { dump: move dump, symbols: Queue.new(), flows: Queue.new(), nodes: [], base_id: info.node_base,
+        numbered: [], buf: std.bytes.Bytes.new() }
+    for n in info.numbered_names { d.numbered.insert(n.atom, n) }
+    d.syntax(t, a, s, info)
+    d.symbol_rows(a, s)
+    d.flow_rows(t, flows)
+    d.dump.diagnostics("bindDiagnostic", info.bind_diagnostics)
+    move d.dump.bytes
+}
+
