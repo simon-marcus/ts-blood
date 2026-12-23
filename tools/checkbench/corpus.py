@@ -1,7 +1,7 @@
 """Runs `deep` over cases of TypeScript, each in a process of its own: how many have the same types as in Go, and in which
 todo the others stop. Called by `compare.sh corpus COUNT [SEED]`, with the two programs built.
-Only cases of one file; lib.es5.d.ts comes after the case, so that todos of the library don't matter. The number in a
-private name is the id of a symbol, which differs, and is left out."""
+Only cases of one file; lib.es5.d.ts comes after the case, so that todos of the library don't matter. The numbers in
+the names of private names and unique symbols are ids of symbols, which differ, and are left out."""
 import collections, concurrent.futures, os, random, re, subprocess, sys
 
 go, blood, count, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 1
@@ -21,7 +21,9 @@ files = files[:count]
 
 
 def lines(x):
-    return [l for l in re.sub(rb'\xfe#\d+@', b'\xfe@', x.stdout).split(b'\n') if l.startswith(b'0 ')]
+    out = re.sub(rb'\xfe#\d+@', b'\xfe@', x.stdout)
+    out = re.sub(rb'(\xfe@[^@\s]*)@\d+', rb'\1', out)
+    return [l for l in out.split(b'\n') if l.startswith(b'0 ')]
 
 
 def run(file):
