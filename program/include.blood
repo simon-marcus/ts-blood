@@ -1,0 +1,67 @@
+namespace program
+
+fn reference_error(path: str, name: str, span: ast.Span, cfg: Config) -> ast.FileDiagnostic {
+    if base.vfs.is_network_path(path) {
+        return ast.FileDiagnostic { span, message: diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, args: [name.clone()] }
+    }
+    let js = cfg.resolution.get_allow_js()
+    if !cfg.allow_non_ts_extensions && !js && base.path.has_js_file_extension(path) {
+        return ast.FileDiagnostic { span, message: diag.FILE_0_IS_A_JAVASCRIPT_FILE_DID_YOU_MEAN_TO_ENABLE_THE_ALLOWJS_OPTION, args: [name.clone()] }
+    }
+    let extensions = if js { "'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'" }
+        else { "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'" }
+    if !cfg.allow_non_ts_extensions && !base.path.has_extension(path) {
+        return ast.FileDiagnostic { span, message: diag.COULD_NOT_RESOLVE_THE_PATH_0_WITH_THE_EXTENSIONS_COLON_1, args: [name.clone(),move extensions] }
+    }
+    if !cfg.allow_non_ts_extensions && !base.path.has_ts_file_extension(path) && !base.path.has_js_file_extension(path) &&
+        !(cfg.resolution.get_resolve_json_module() && base.path.has_json_file_extension(path)) {
+        return ast.FileDiagnostic { span, message: diag.FILE_0_HAS_AN_UNSUPPORTED_EXTENSION_THE_ONLY_SUPPORTED_EXTENSIONS_ARE_1, args: [name.clone(),move extensions] }
+    }
+    ast.FileDiagnostic { span, message: diag.FILE_0_NOT_FOUND, args: [name.clone()] }
+}
+
+priv fn explain(mut ds: Diagnostics, d: diag.Diag, reason: diag.Diag) {
+    let why = ds.sink.new_diagnostic(0, std.u32.MAX, 0, diag.THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON)
+    ds.sink.add_chain(why, reason)
+    ds.sink.add_chain(d, why)
+}
+
+priv fn resolution_diagnostics(mut ds: Diagnostics, meta: Metadata) {
+    for entry in meta.modules {
+        for err in entry.result.resolution_diagnostics {
+            ds.program_errors.push(ds.sink.new_diagnostic_args(0, 0, 0, err.message, err.args))
+        }
+    }
+    for entry in meta.types {
+        for err in entry.result.resolution_diagnostics {
+            ds.program_errors.push(ds.sink.new_diagnostic_args(0, 0, 0, err.message, err.args))
+        }
+    }
+}
+
+fn include_diagnostics(mut ds: Diagnostics, p: ast.Program, g: Graph) {
+    for item in g.root_issues {
+        let d = ds.error(item.message, item.args)
+        let reason = ds.sink.new_diagnostic(0, std.u32.MAX, 0, diag.ROOT_FILE_SPECIFIED_FOR_COMPILATION)
+        explain(mut ds, d, reason)
+    }
+    for item in g.automatic.issues {
+        let d = ds.error(item.message, item.args)
+        let reason = ds.sink.new_diagnostic_args(0, std.u32.MAX, 0, diag.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILEROPTIONS, item.args)
+        explain(mut ds, d, reason)
+    }
+    resolution_diagnostics(mut ds, g.automatic)
+    for meta in g.replacements { resolution_diagnostics(mut ds, meta) }
+    for meta in g.files { resolution_diagnostics(mut ds, meta) }
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        let .Some(j) = g.by_path.lookup_str(f.path_key) else { continue }
+        let meta = g.files[j.to_u64()]
+        if meta.skip || meta.issues.is_empty() { continue }
+        let file = i.to_u32() + 1
+        let items: Vec<diag.Diag> = []
+        for item in meta.issues { items.push(add_file_diagnostic(mut ds.sink, file, item)) }
+        let filtered = preceding_directives(mut ds.sink, f, file, items, false)
+        ds.include.append_move(ds.sink.sort_and_deduplicate(Sources { p }, filtered))
+    }
+}

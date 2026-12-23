@@ -1,0 +1,148 @@
+namespace program
+
+fn Diagnostics.error(mut ds: Diagnostics, msg: diag.Message, args: [str]) -> diag.Diag {
+    let d = ds.sink.new_diagnostic_args(0, std.u32.MAX, 0, msg, args)
+    ds.program_errors.push(d)
+    d
+}
+
+priv fn Diagnostics.removed(mut ds: Diagnostics, option: str, value: str) {
+    if value == "" {
+        let _ = ds.error(diag.OPTION_0_HAS_BEEN_REMOVED_PLEASE_REMOVE_IT_FROM_YOUR_CONFIGURATION, [option.clone()])
+    } else {
+        let _ = ds.error(diag.OPTION_0_1_HAS_BEEN_REMOVED_PLEASE_REMOVE_IT_FROM_YOUR_CONFIGURATION, [option.clone(),value.clone()])
+    }
+}
+
+priv fn Diagnostics.conflict(mut ds: Diagnostics, a: str, b: str) {
+    let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WITH_OPTION_1, [a.clone(),b.clone()])
+}
+
+priv fn Diagnostics.requires_option(mut ds: Diagnostics, a: str, b: str) {
+    let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WITHOUT_SPECIFYING_OPTION_1, [a.clone(),b.clone()])
+}
+
+priv fn Diagnostics.requires_declaration(mut ds: Diagnostics, a: str) {
+    let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WITHOUT_SPECIFYING_OPTION_1_OR_OPTION_2, [a.clone(),"declaration","composite"])
+}
+
+priv fn verify_modules(mut ds: Diagnostics, cfg: Config) {
+    let r = cfg.resolution
+    let k = r.get_emit_module_kind()
+    let mr = r.get_module_resolution_kind()
+    if r.allow_importing_ts_extensions.is_true() && !(cfg.no_emit.is_true() || r.emit_declaration_only.is_true() || r.rewrite_relative_import_extensions.is_true()) {
+        let _ = ds.error(diag.OPTION_ALLOWIMPORTINGTSEXTENSIONS_CAN_ONLY_BE_USED_WHEN_ONE_OF_NOEMIT_EMITDECLARATIONONLY_OR_REWRITERELATIVEIMPORTEXTE_9486f7c82, [])
+    }
+    if mr is .Bundler && !k.is_non_node_esm() && !(k is .Preserve | .CommonJS) {
+        let _ = ds.error(diag.OPTION_0_CAN_ONLY_BE_USED_WHEN_MODULE_IS_SET_TO_PRESERVE_COMMONJS_OR_ES2015_OR_LATER, ["bundler"])
+    }
+    let node = k >= .Node16 && k <= .NodeNext
+    let node_resolution = mr is .Node16 | .NodeNext
+    if node && !node_resolution {
+        let name = match k { .NodeNext => "NodeNext", .Node20 => "Node20", .Node18 => "Node18", _ => "Node16" }
+        let _ = ds.error(diag.OPTION_MODULERESOLUTION_MUST_BE_SET_TO_0_OR_LEFT_UNSPECIFIED_WHEN_OPTION_MODULE_IS_SET_TO_1, [if k is .NodeNext { "NodeNext" } else { "Node16" }, move name])
+    } else if !node && node_resolution {
+        let _ = ds.error(diag.OPTION_MODULE_MUST_BE_SET_TO_0_WHEN_OPTION_MODULERESOLUTION_IS_SET_TO_1, [mr.as_str(), mr.as_str()])
+    }
+}
+
+priv fn verify_jsx(mut ds: Diagnostics, cfg: Config) {
+    let jsx = cfg.resolution.jsx
+    if cfg.jsx_factory != "" {
+        if cfg.react_namespace != "" { ds.conflict("reactNamespace", "jsxFactory") }
+        if syntax.parse.parse_isolated_entity_name(cfg.jsx_factory).info.root.id == 0 {
+            let _ = ds.error(diag.INVALID_VALUE_FOR_JSXFACTORY_0_IS_NOT_A_VALID_IDENTIFIER_OR_QUALIFIED_NAME, [cfg.jsx_factory.clone()])
+        }
+    } else if cfg.react_namespace != "" && !syntax.scan.is_identifier_text(cfg.react_namespace, .Standard) {
+        let _ = ds.error(diag.INVALID_VALUE_FOR_REACTNAMESPACE_0_IS_NOT_A_VALID_IDENTIFIER, [cfg.react_namespace.clone()])
+    }
+    if cfg.jsx_fragment_factory != "" {
+        if cfg.jsx_factory == "" { ds.requires_option("jsxFragmentFactory","jsxFactory") }
+        if syntax.parse.parse_isolated_entity_name(cfg.jsx_fragment_factory).info.root.id == 0 {
+            let _ = ds.error(diag.INVALID_VALUE_FOR_JSXFRAGMENTFACTORY_0_IS_NOT_A_VALID_IDENTIFIER_OR_QUALIFIED_NAME, [cfg.jsx_fragment_factory.clone()])
+        }
+    }
+    if jsx is .ReactJSX | .ReactJSXDev {
+        for (key, present) in [("jsxFactory",cfg.jsx_factory != ""),("jsxFragmentFactory",cfg.jsx_fragment_factory != ""),("reactNamespace",cfg.react_namespace != "")] {
+            if present { let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WHEN_OPTION_JSX_IS_1, [key.clone(), if jsx is .ReactJSX { "react-jsx" } else { "react-jsxdev" }]) }
+        }
+    }
+    if cfg.jsx_import_source != "" && jsx is .React {
+        let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WHEN_OPTION_JSX_IS_1, ["jsxImportSource","react"])
+    }
+}
+
+priv fn verify_paths(mut ds: Diagnostics, r: resolve.ResolveOptions) {
+    let .Some(paths) = r.paths else { return }
+    for (key, values) in paths.entries() {
+        if key.split("*").len() > 2 { let _ = ds.error(diag.PATTERN_0_CAN_HAVE_AT_MOST_ONE_ASTERISK_CHARACTER, [key.clone()]) }
+        if values.is_empty() { let _ = ds.error(diag.SUBSTITUTIONS_FOR_PATTERN_0_SHOULDN_T_BE_AN_EMPTY_ARRAY, [key.clone()]) }
+        for value in values {
+            if value.split("*").len() > 2 { let _ = ds.error(diag.SUBSTITUTION_0_IN_PATTERN_1_CAN_HAVE_AT_MOST_ONE_ASTERISK_CHARACTER, [value.clone(),key.clone()]) }
+            if !base.path.path_is_relative(value) && !base.path.path_is_absolute(value) {
+                let _ = ds.error(diag.NON_RELATIVE_PATHS_ARE_NOT_ALLOWED_DID_YOU_FORGET_A_LEADING_SLASH, [])
+            } else if base.vfs.is_network_path(value) {
+                let _ = ds.error(diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, [value.clone()])
+            }
+        }
+    }
+}
+
+fn verify_compiler_options(mut ds: Diagnostics, g: Graph, cfg: Config) {
+    let r = cfg.resolution
+    if r.base_url != "" { ds.removed("baseUrl","") }
+    if cfg.out_file != "" { ds.removed("outFile","") }
+    if r.target is .ES5 { ds.removed("target","ES5") }
+    if r.module is .AMD { ds.removed("module","AMD") }
+    if r.module is .System { ds.removed("module","System") }
+    if r.module is .UMD { ds.removed("module","UMD") }
+    if r.module_resolution is .Classic { ds.removed("moduleResolution","Classic") }
+    if r.module_resolution is .Node10 { ds.removed("moduleResolution","node10") }
+    if cfg.always_strict.is_false() { ds.removed("alwaysStrict","false") }
+    if cfg.es_module_interop.is_false() { ds.removed("esModuleInterop","false") }
+    if cfg.allow_synthetic_default_imports.is_false() { ds.removed("allowSyntheticDefaultImports","false") }
+    if !(cfg.downlevel_iteration is .Unknown) { ds.removed("downlevelIteration","") }
+    if !r.get_strict_option_value(cfg.strict_null_checks) {
+        if cfg.strict_property_initialization.is_true() { ds.requires_option("strictPropertyInitialization","strictNullChecks") }
+        if cfg.exact_optional_property_types.is_true() { ds.requires_option("exactOptionalPropertyTypes","strictNullChecks") }
+    }
+    if cfg.isolated_declarations.is_true() && r.get_allow_js() { ds.conflict("allowJs","isolatedDeclarations") }
+    if cfg.inline_source_map.is_true() {
+        if cfg.source_map.is_true() { ds.conflict("sourceMap","inlineSourceMap") }
+        if cfg.map_root != "" { ds.conflict("mapRoot","inlineSourceMap") }
+    } else if !cfg.source_map.is_true() {
+        if cfg.inline_sources.is_true() { let _ = ds.error(diag.OPTION_0_CAN_ONLY_BE_USED_WHEN_EITHER_OPTION_INLINESOURCEMAP_OR_OPTION_SOURCEMAP_IS_PROVIDED, ["inlineSources"]) }
+        if cfg.source_root != "" { let _ = ds.error(diag.OPTION_0_CAN_ONLY_BE_USED_WHEN_EITHER_OPTION_INLINESOURCEMAP_OR_OPTION_SOURCEMAP_IS_PROVIDED, ["sourceRoot"]) }
+    }
+    if cfg.map_root != "" && !cfg.source_map.is_true() && !r.declaration_map.is_true() {
+        let _ = ds.error(diag.OPTION_0_CANNOT_BE_SPECIFIED_WITHOUT_SPECIFYING_OPTION_1_OR_OPTION_2, ["mapRoot","sourceMap","declarationMap"])
+    }
+    if r.composite.is_true() {
+        if r.declaration.is_false() { let _ = ds.error(diag.COMPOSITE_PROJECTS_MAY_NOT_DISABLE_DECLARATION_EMIT, []) }
+        if cfg.incremental.is_false() { let _ = ds.error(diag.COMPOSITE_PROJECTS_MAY_NOT_DISABLE_INCREMENTAL_COMPILATION, []) }
+    }
+    if cfg.ts_build_info_file == "" && cfg.incremental.is_true() && r.config_file_path == "" {
+        let _ = ds.error(diag.OPTION_INCREMENTAL_IS_ONLY_VALID_WITH_A_KNOWN_CONFIGURATION_FILE_LIKE_TSCONFIG_JSON_OR_WHEN_TSBUILDINFOFILE_IS_EXPLICI_c3fac97ff, [])
+    }
+    if !r.get_emit_declarations() {
+        if cfg.isolated_declarations.is_true() { ds.requires_declaration("isolatedDeclarations") }
+        if r.declaration_dir != "" { ds.requires_declaration("declarationDir") }
+        if r.declaration_map.is_true() { ds.requires_declaration("declarationMap") }
+        if r.emit_declaration_only.is_true() { ds.requires_declaration("emitDeclarationOnly") }
+    }
+    if cfg.libs.is_some() && cfg.no_lib { ds.conflict("lib","noLib") }
+    if r.get_isolated_modules() && cfg.preserve_const_enums.is_false() {
+        let _ = ds.error(diag.OPTION_PRESERVECONSTENUMS_CANNOT_BE_DISABLED_WHEN_0_IS_ENABLED, [if r.verbatim_module_syntax.is_true() { "verbatimModuleSyntax" } else { "isolatedModules" }])
+    }
+    if r.check_js.is_true() && !r.get_allow_js() { ds.requires_option("checkJs","allowJs") }
+    if cfg.emit_decorator_metadata.is_true() && !cfg.experimental_decorators { ds.requires_option("emitDecoratorMetadata","experimentalDecorators") }
+    if r.out_dir != "" && g.common == "" {
+        for file in g.files {
+            if base.path.get_root_length(file.name) > 1 { let _ = ds.error(diag.CANNOT_FIND_THE_COMMON_SUBDIRECTORY_PATH_FOR_THE_INPUT_FILES, []); break }
+        }
+    }
+    verify_paths(mut ds, r)
+    verify_jsx(mut ds, cfg)
+    verify_modules(mut ds, cfg)
+    if !cfg.no_emit.is_true() && !cfg.suppress_output_path_check.is_true() { verify_outputs(mut ds, g, cfg) }
+}
