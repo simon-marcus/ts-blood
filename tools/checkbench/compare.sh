@@ -19,10 +19,18 @@ if [ "${1:-}" = bench ]; then
 fi
 blood build checkbench.main -o "$work/blood_types" --dev > /dev/null
 if [ "$#" -gt 1 ]; then
+    unit=globals
+    if [ "$1" = nodes ]; then unit="type nodes"; fi
     "$work/go_types" "$@" > "$work/go.txt"
-    "$work/blood_types" "$@" > "$work/blood.txt" || { echo "Blood stopped after $(wc -l < "$work/blood.txt") of $(wc -l < "$work/go.txt") globals" >&2; exit 1; }
+    if ! "$work/blood_types" "$@" > "$work/blood.txt"; then
+        count=$(wc -l < "$work/blood.txt")
+        echo "Blood stopped after $count of $(wc -l < "$work/go.txt") $unit" >&2
+        head -n "$((count))" "$work/go.txt" > "$work/prefix.txt"
+        diff -u "$work/prefix.txt" "$work/blood.txt"
+        exit 1
+    fi
     diff -u "$work/go.txt" "$work/blood.txt"
-    echo "$1: $(wc -l < "$work/go.txt") globals in $(($# - 1)) files, all the same"
+    echo "$1: $(wc -l < "$work/go.txt") $unit in $(($# - 1)) files, all the same"
     exit
 fi
 status=0

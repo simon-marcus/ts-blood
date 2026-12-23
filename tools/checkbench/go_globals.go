@@ -39,17 +39,35 @@ func DumpGlobals(mode string, paths []string) {
 		p.files = append(p.files, file)
 	}
 	c, _ := NewChecker(p, nil)
+	if mode == "nodes" {
+		for i, f := range p.files {
+			var visit ast.Visitor
+			visit = func(n *ast.Node) bool {
+				if ast.IsTypeNode(n) || n.Kind == ast.KindExpressionWithTypeArguments {
+					fmt.Printf("%d %d %d %d", i, n.Pos(), n.End(), n.Kind)
+					dumpCheckbenchType(c, c.getTypeFromTypeNode(n), true)
+					fmt.Println()
+				}
+				return n.ForEachChild(visit)
+			}
+			f.ForEachChild(visit)
+		}
+		return
+	}
 	for name, s := range c.globals.All() {
 		fmt.Printf("%s %d %d", name, s.Flags(), len(s.Declarations()))
 		if mode != "scope" {
-			t := c.getDeclaredTypeOfSymbol(s)
-			fmt.Printf(" %d %d %d", t.id, t.flags, t.objectFlags)
-			if mode == "members" {
-				for _, prop := range c.getPropertiesOfType(t) {
-					fmt.Printf(" %s:%d", prop.Name(), prop.Flags())
-				}
-			}
+			dumpCheckbenchType(c, c.getDeclaredTypeOfSymbol(s), mode == "members")
 		}
 		fmt.Println()
+	}
+}
+
+func dumpCheckbenchType(c *Checker, t *Type, members bool) {
+	fmt.Printf(" %d %d %d", t.id, t.flags, t.objectFlags)
+	if members {
+		for _, prop := range c.getPropertiesOfType(t) {
+			fmt.Printf(" %s:%d", prop.Name(), prop.Flags())
+		}
 	}
 }
