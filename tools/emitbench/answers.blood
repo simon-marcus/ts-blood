@@ -1,0 +1,127 @@
+//! Replay scalar resolver answers from a single-file Go program. Check the
+//! operation and source range of every query before comparing text and maps.
+namespace emitbench
+
+struct Answers {
+    calls: Vec<u8>
+    at: u64 = 0
+    bad: bool = false
+    resolver: bind.ReferenceResolver = bind.ReferenceResolver {}
+}
+priv fn Answers.byte(mut a: Answers) -> u8 {
+    if a.at >= a.calls.len() { a.bad = true; return 0 }
+    a.at += 1
+    a.calls[a.at - 1]
+}
+priv fn Answers.word(mut a: Answers) -> u32 {
+    let v = a.byte().to_u32()
+    v |= a.byte().to_u32() << 8
+    v |= a.byte().to_u32() << 16
+    v | (a.byte().to_u32() << 24)
+}
+priv fn Answers.query(mut a: Answers, p: ast.Program, node: ast.Node, op: u8) {
+    let actual = a.byte()
+    let pos = a.word()
+    let end = a.word()
+    if actual != op { a.bad = true }
+    if node.id == 0 { if pos != 0xffffffff || end != 0xffffffff { a.bad = true }; return }
+    let span = p.tree.span(node)
+    if pos != span.pos || end != span.end { a.bad = true }
+}
+priv fn Answers.atom(mut a: Answers, mut c: emit.EmitContext, p: ast.Program) -> ast.Atom {
+    let start = a.at + 4
+    let size = a.word().to_u64()
+    if start + size > a.calls.len() { a.bad = true; return ast.Atom {} }
+    a.at += size
+    c.overlay.intern(p, a.calls[start..a.at])
+}
+priv fn Answers.literal(mut a: Answers, mut c: emit.EmitContext, p: ast.Program) -> check.Value {
+    match a.byte() {
+        0 => .None,
+        1 => {
+            let low = a.word().to_u64()
+            .Num(std.f64.from_bits(low | (a.word().to_u64() << 32)))
+        },
+        2 => .Str(a.atom(mut c, p)),
+        3 => {
+            let negative = a.byte() != 0
+            .BigInt { negative, digits: a.atom(mut c, p) }
+        },
+        _ => { a.bad = true; .None },
+    }
+}
+impl transform.ts.AliasResolver for Answers {
+    fn mark_links(mut h: Answers, p: ast.Program, n: ast.Node) { h.query(p, n, 1) }
+    fn referenced_alias(mut h: Answers, p: ast.Program, n: ast.Node) -> bool { h.query(p, n, 2); h.byte() != 0 }
+    fn value_alias(mut h: Answers, p: ast.Program, n: ast.Node) -> bool { h.query(p, n, 3); h.byte() != 0 }
+    fn top_level_value_import(mut h: Answers, p: ast.Program, n: ast.Node) -> bool { h.query(p, n, 4); h.byte() != 0 }
+}
+impl transform.ts.MetadataResolver for Answers {
+    fn serialization_kind(mut h: Answers, p: ast.Program, name: ast.Node, scope: ast.Node) -> check.TypeReferenceSerializationKind {
+        h.query(p, name, 5)
+        h.query(p, scope, 6)
+        match h.byte() {
+            0 => .Unknown, 1 => .TypeWithConstructSignatureAndValue, 2 => .VoidNullableOrNeverType,
+            3 => .NumberLikeType, 4 => .BigIntLikeType, 5 => .StringLikeType, 6 => .BooleanType,
+            7 => .ArrayLikeType, 8 => .ESSymbolType, 9 => .Promise, 10 => .TypeWithCallSignature,
+            11 => .ObjectType, _ => { h.bad = true; .Unknown },
+        }
+    }
+}
+impl transform.ts.RuntimeResolver for Answers {
+    fn export_container(mut h: Answers, p: ast.Program, n: ast.Node) -> ast.Node {
+        let frozen = bind.Frozen {}
+        h.resolver.get_referenced_export_container(mut frozen, p, n, false)
+    }
+    fn enum_member(mut h: Answers, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> (check.Value, bool) {
+        h.query(p, n, 7)
+        let value = h.literal(mut c, p)
+        (value, h.byte() != 0)
+    }
+}
+impl transform.inline.ConstantResolver for Answers {
+    fn constant_value(mut h: Answers, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> check.Value {
+        h.query(p, n, 8)
+        h.literal(mut c, p)
+    }
+}
+
+fn checked_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant: str, mut a: Answers) -> ast.Node {
+    let format = a.byte().to_u32()
+    let chain = variant.starts_with("modules-chain-")
+    let target = syntax.scan.ScriptTarget.ESNext
+    let kind = transform.MODULE_ES_NEXT
+    if chain {
+        let parts = variant.split("-")
+        kind = (std.text.parse_u64(parts[3]) ?? 0).to_u32()
+        target = match parts[2] {
+            "1" => .ES5, "2" => .ES2015, "3" => .ES2016, "4" => .ES2017,
+            "5" => .ES2018, "6" => .ES2019, "7" => .ES2020, "8" => .ES2021,
+            "9" => .ES2022, "10" => .ES2023, "11" => .ES2024, "12" => .ES2025,
+            "13" => .ES2026, "99" => .ESNext, _ => base.todo("emitbench: invalid target"),
+        }
+    }
+    let options = transform.Options { target, module_kind: kind, module_format: format, experimental_decorators: chain,
+        emit_decorator_metadata: chain, use_define_for_class_fields: target.rank() >= 9 }
+    a.resolver.names.target = target.rank()
+    a.resolver.names.use_define_for_class_fields = options.use_define_for_class_fields
+    let root = file
+    if chain { root = transform.ts.transform_metadata(mut c, p, root, mut a, options, true) }
+    root = transform.ts.erase_types(mut c, p, root, options)
+    if variant == "modules-elision" || (chain && !c.reader(p).is_in_js_file(root)) {
+        root = transform.ts.elide_imports(mut c, p, root, mut a, options)
+    }
+    if variant == "modules-values" || chain { root = transform.ts.transform_runtime_syntax(mut c, p, root, mut a, options) }
+    if chain {
+        let h = bind.Frozen {}
+        root = transform.ts.transform_legacy_decorators(mut c, p, root, mut h, target.rank())
+        let opts = transform.module.Options { target: target.rank(), kind, format, raw_kind: kind }
+        root = match kind {
+            200 => transform.module.transform_es_module(mut c, p, root, opts),
+            2 | 3 | 4 => transform.module.transform_common_js_module(mut c, p, root, mut h, move opts),
+            _ => transform.module.transform_implied_module(mut c, p, root, mut h, move opts),
+        }
+    }
+    if variant == "modules-inline" || chain { root = transform.inline.inline_const_enums(mut c, p, root, mut a, false) }
+    root
+}

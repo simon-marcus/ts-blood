@@ -438,7 +438,9 @@ func (j *job) print(variant string) {
 	spec := parseVariant(variant)
 	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
 	ec := printer.NewEmitContext()
-	if strings.HasPrefix(variant, "modules-") {
+	if strings.HasPrefix(variant, "modules-chain-") || variant == "modules-values" || variant == "modules-elision" || variant == "modules-inline" {
+		file = j.checked(ec, file, variant)
+	} else if strings.HasPrefix(variant, "modules-") {
 		file = moduleFile(ec, file, variant)
 	}
 	switch spec.base {
