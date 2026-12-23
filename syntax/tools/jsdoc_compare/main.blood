@@ -1,0 +1,328 @@
+/// Compares the parser with Go on every file of out/ast.pack: the tree with all JSDoc comments, the three lists of
+/// diagnostics, and from out/jsdoc/lazy.pack (tools/jsdoc_oracle/run.sh) JSDoc on request, the reparsed clones in their
+/// order and the lookup of a clone. Counts the files with any difference, and prints the first difference of some.
+namespace jsdoc_compare
+
+@derive(Copy)
+struct Range { start: u64, end: u64 }
+
+priv fn Range.of(r: Range, data: [u8]) -> [u8] from { data } { data[r.start..r.end] }
+
+priv fn number(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+@derive(Copy)
+struct Entry { name: Range, value: Range, next: u64 }
+
+/// `@field NAME LENGTH`, a line break, the value and a line break.
+priv fn read_field(data: [u8], pos: u64) -> Entry {
+    let start = pos + 7
+    let space = std.bytes.find_byte(data, start, data.len(), ' ')
+    let line = std.bytes.find_byte(data, space, data.len(), '\n')
+    let end = line + 1 + number(data[space + 1..line])
+    assert data[end] == '\n'
+    Entry { name: Range { start, end: space }, value: Range { start: line + 1, end }, next: end + 1 }
+}
+
+struct Dump {
+    out: std.bytes.Bytes
+    line: std.bytes.Bytes
+    ids: Map<u32, u32>
+    /// With the number of the parent, as lazy.pack has it.
+    parents: bool
+    /// Nodes in the order of the walk that lazy.pack has more about.
+    noted: Vec<(ast.Node, u32)>
+}
+
+priv fn Dump.new(parents: bool) -> Dump {
+    Dump { out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), ids: Map.new(), parents, noted: [] }
+}
+
+priv fn Dump.end_field(mut d: Dump, name: str) {
+    d.out.push_str("@field ")
+    d.out.push_str(name)
+    d.out.push_byte(' ')
+    d.out.push_u64(d.line.len())
+    d.out.push_byte('\n')
+    d.out.push_bytes(d.line.view_of())
+    d.out.push_byte('\n')
+    d.line.clear()
+}
+
+priv fn push_position(mut b: std.bytes.Bytes, pos: u32) {
+    if pos >= 0xfffffffe { b.push_str(if pos == 0xffffffff { "-1" } else { "-2" }) } else { b.push_u64(pos.to_u64()) }
+}
+
+priv fn push_kind(mut b: std.bytes.Bytes, k: ast.Kind) {
+    let name = k.name()
+    b.push_bytes(if name.starts_with("Kind") { name[4..] } else { name })
+}
+
+priv fn push_described(mut b: std.bytes.Bytes, r: ast.Reader, n: ast.Node) {
+    push_kind(mut b, r.kind(n))
+    let s = r.span(n)
+    b.push_byte(' ')
+    push_position(mut b, s.pos)
+    b.push_byte(' ')
+    push_position(mut b, s.end)
+    b.push_byte(' ')
+    b.push_u64(r.flags(n).to_u64())
+}
+
+priv fn push_text(mut b: std.bytes.Bytes, r: ast.Reader, n: ast.Node) {
+    let parts = ast.AtomList {}
+    match r.kind(n) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .RegularExpressionLiteral |
+            .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle | .TemplateTail | .JsxText => {
+            b.push_bytes(r.atom_text(r.text(n)))
+        },
+        .JSDocText => { parts = r.jsdoc_text_text(n) },
+        .JSDocLink => { parts = r.jsdoc_link_text(n) },
+        .JSDocLinkCode => { parts = r.jsdoc_link_code_text(n) },
+        .JSDocLinkPlain => { parts = r.jsdoc_link_plain_text(n) },
+        _ => {},
+    }
+    for i in 0..r.atom_list_len(parts) { b.push_bytes(r.atom_text(r.atom_list_at(parts, i))) }
+}
+
+priv fn Dump.list(mut d: Dump, r: ast.Reader, name: str, l: ast.List, depth: u64) {
+    let span = r.list_span(l)
+    d.line.push_u64(depth)
+    d.line.push_byte(' ')
+    push_position(mut d.line, span.pos)
+    d.line.push_byte(' ')
+    push_position(mut d.line, span.end)
+    d.line.push_str(if r.has_trailing_comma(l) { " true " } else { " false " })
+    d.line.push_u64(r.list_len(l).to_u64())
+    d.end_field(name)
+}
+
+/// Go: walk in tools/oracle/dump.go.
+priv fn Dump.walk(mut d: Dump, p: ast.Program, mut o: ast.Overlay, mut l: syntax.parse.LazyJSDoc, n: ast.Node, depth: u64) {
+    let r = ast.Reader.new(p, o)
+    if d.ids.lookup(n.id) is .Some(id) {
+        d.line.push_u64(depth)
+        d.line.push_byte(' ')
+        d.line.push_u64(id.to_u64())
+        d.end_field("reuse")
+        return
+    }
+    let id = d.ids.len().to_u32() + 1
+    d.ids.insert(n.id, id)
+    if (r.flags(n) & (ast.NF_HAS_JSDOC | ast.NF_JSDOC)) != 0 { d.noted.push((n, id)) }
+    d.line.push_u64(id.to_u64())
+    d.line.push_byte(' ')
+    d.line.push_u64(depth)
+    d.line.push_byte(' ')
+    push_described(mut d.line, r, n)
+    if d.parents {
+        d.line.push_byte(' ')
+        d.line.push_u64((d.ids.lookup(r.parent(n).id) ?? 0).to_u64())
+    }
+    d.line.push_byte('\n')
+    push_text(mut d.line, r, n)
+    d.end_field("node")
+    let docs = l.get(p, mut o, n)
+    d.walk_list(p, mut o, mut l, docs, depth + 1)
+    let c = ast.Reader.new(p, o).children(n)
+    for index in 0..c.layout.syntax {
+        let i = if c.swap && (index == 1 || index == 3) { 4 - index } else { index }
+        let role = c.layout.visit_info(i).role
+        if role is .None { continue }
+        let r = ast.Reader.new(p, o)
+        let v = r.slot(n, i)
+        if v == 0 { continue }
+        if c.layout.slot(i).tag is .List {
+            let list = ast.List { id: v }
+            if !(role is .FixedNodes) { d.list(r, if role is .Modifiers { "modifiers" } else { "list" }, list, depth + 1) }
+            d.walk_list(p, mut o, mut l, list, depth + 1)
+        } else {
+            d.walk(p, mut o, mut l, ast.Node { id: v }, depth + 1)
+        }
+    }
+}
+
+priv fn Dump.walk_list(mut d: Dump, p: ast.Program, mut o: ast.Overlay, mut l: syntax.parse.LazyJSDoc, list: ast.List, depth: u64) {
+    for i in 0..ast.Reader.new(p, o).list_len(list) {
+        let child = ast.Reader.new(p, o).list_at(list, i)
+        d.walk(p, mut o, mut l, child, depth)
+    }
+}
+
+priv fn Dump.diagnostics(mut d: Dump, name: str, list: Vec<ast.FileDiagnostic>) {
+    for x in list {
+        d.line.push_u64(x.message.code().to_u64())
+        d.line.push_byte(' ')
+        push_position(mut d.line, x.span.pos)
+        d.line.push_byte(' ')
+        d.line.push_u64((x.span.end - x.span.pos).to_u64())
+        d.line.push_str(" 0\n")
+        d.line.push_str(x.message.format(x.args))
+        d.end_field(name)
+    }
+}
+
+/// What lazy.pack has for a file.
+priv fn dump_more(p: ast.Program, mut o: ast.Overlay, mut l: syntax.parse.LazyJSDoc, noted: Vec<(ast.Node, u32)>, js: bool) -> std.bytes.Bytes {
+    let d = Dump.new(true)
+    let file = p.files[0]
+    if js {
+        for n in file.reparsed_clones {
+            push_described(mut d.line, ast.Reader.new(p, o), n)
+            d.end_field("clone")
+        }
+    }
+    for (n, id) in noted {
+        let flags = ast.Reader.new(p, o).flags(n)
+        if js {
+            if (flags & (ast.NF_JSDOC | ast.NF_REPARSED)) != ast.NF_JSDOC { continue }
+            d.line.push_u64(id.to_u64())
+            d.line.push_byte(' ')
+            push_described(mut d.line, ast.Reader.new(p, o), p.get_reparsed_node_for_node(n))
+            d.end_field("reparsed")
+        } else if (flags & ast.NF_HAS_JSDOC) != 0 {
+            d.line.push_u64(id.to_u64())
+            d.end_field("lazy")
+            let docs = l.parse(p, mut o, n, file)
+            for i in 0..ast.Reader.new(p, o).list_len(docs) {
+                let doc = ast.Reader.new(p, o).list_at(docs, i)
+                assert ast.Reader.new(p, o).parent(doc) == n
+            }
+            d.ids = Map.new()
+            d.walk_list(p, mut o, mut l, docs, 0)
+        }
+    }
+    move d.out
+}
+
+priv fn shown(data: [u8]) -> str {
+    std.text.from_utf8_lossy(if data.len() > 300 { data[..300] } else { data }).replace("\n", "|")
+}
+
+/// The first field that differs, as text, or none.
+priv fn difference(want: [u8], got: [u8]) -> Option<str> {
+    if want == got { return .None }
+    let at: u64 = 0
+    let count: u64 = 0
+    let node: str = ""
+    loop {
+        if at >= want.len() { return .Some("field $count: more than Go: ${shown(got[at..])}") }
+        let w = read_field(want, at)
+        if at >= got.len() { return .Some("field $count: missing: ${shown(want[at..w.next])}") }
+        let g = read_field(got, at)
+        if w.next != g.next || want[at..w.next] != got[at..g.next] {
+            return .Some("field $count\n  want ${shown(want[at + 7..w.next])}\n  got  ${shown(got[at + 7..g.next])}\n  after $node")
+        }
+        node = shown(want[at + 7..w.next])
+        at = w.next
+        count += 1
+    }
+}
+
+@derive(Copy)
+struct Count { files: u64 = 0 }
+
+priv fn check_section(name: str, path: str, want: [u8], got: [u8], mut bad: Count, show: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if difference(want, got) is .Some(text) {
+        bad.files += 1
+        if bad.files <= show { std.sys.Stdio.write_out("$name differs in $path at $text\n")? }
+        return true
+    }
+    false
+}
+
+priv fn script_kind(name: [u8]) -> u32 {
+    if name.eq("ScriptKindJS") { return syntax.parse.JS }
+    if name.eq("ScriptKindJSX") { return syntax.parse.JSX }
+    if name.eq("ScriptKindTS") { return syntax.parse.TS }
+    if name.eq("ScriptKindTSX") { return syntax.parse.TSX }
+    assert name.eq("ScriptKindJSON")
+    syntax.parse.JSON
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let show: u64 = if args.len() > 0 { number(args[0]) } else { 3 }
+    let only: str = if args.len() > 1 { args[1].clone() } else { "" }
+    let data = std.sys.Fs.read("out/ast.pack")?
+    let more = std.sys.Fs.read("out/jsdoc/lazy.pack")?
+    let stage = read_field(data, 0)
+    let index = read_field(data, stage.next)
+    let at = index.value.start
+    let more_at: u64 = 0
+    let files: u64 = 0
+    let nodes: u64 = 0
+    let requests: u64 = 0
+    let any: u64 = 0
+    let bad: Vec<Count> = [Count {} for _ in 0..5]
+    let parse_ns: u64 = 0
+    while at < index.value.end {
+        let line = std.bytes.find_byte(data, at, data.len(), '\n')
+        let tab = std.bytes.find_byte(data, at, line, '\t')
+        let tab2 = std.bytes.find_byte(data, tab + 1, line, '\t')
+        let key = data[at..tab]
+        at = line + 1
+        if !(key.len() > 5 && key[0..5].eq("file ")) { continue }
+        let start = index.next + number(data[tab + 1..tab2])
+        let end = start + number(data[tab2 + 1..line])
+        let more_entry = read_field(more, more_at)
+        more_at = more_entry.next
+        assert more[more_entry.name.start + 5..more_entry.name.end] == key[5..]
+
+        let path_field = read_field(data, start)
+        let options = read_field(data, path_field.next)
+        let kind = read_field(data, options.next)
+        let text = read_field(data, kind.next)
+        let path = std.text.from_utf8_lossy(path_field.value.of(data))
+        if only.len() != 0 && !std.text.from_utf8_lossy(key).contains(only) && !path.contains(only) { continue }
+        let options_text = std.text.from_utf8_lossy(options.value.of(data))
+        let script = script_kind(kind.value.of(data))
+        let parse_options = ast.ParseOptions { script_kind: script, jsx: options_text.contains("\"JSX\":true"), force: options_text.contains("\"Force\":true") }
+        let before = std.perf.now_ns()
+        let file = syntax.parse.parse_source_file(text.value.of(data), parse_options, path, path)
+        parse_ns += std.perf.now_ns() - before
+        let p = provide { std.tasks.PoolTasks } { ast.Program.freeze([move file]) }
+        let o = ast.Overlay.new(p)
+        let l = syntax.parse.LazyJSDoc.new()
+        let d = Dump.new(false)
+        d.walk(p, mut o, mut l, p.files[0].root, 0)
+        files += 1
+        nodes += d.ids.len()
+
+        // The fields of the walk come first, then the diagnostics.
+        let i = text.next
+        let walk_end = i
+        let wanted: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in 0..3]
+        while i < end {
+            let f = read_field(data, i)
+            let name = f.name.of(data)
+            if name.eq("node") || name.eq("list") || name.eq("modifiers") || name.eq("reuse") { walk_end = f.next }
+            if name.eq("diagnostic") { wanted[0].push_bytes(data[i..f.next]) }
+            if name.eq("jsDiagnostic") { wanted[1].push_bytes(data[i..f.next]) }
+            if name.eq("jsdocDiagnostic") { wanted[2].push_bytes(data[i..f.next]) }
+            i = f.next
+        }
+        let failed = check_section("tree", path, data[text.next..walk_end], d.out.view_of(), mut bad[0], show)?
+        let info = p.files[0]
+        d.out.clear()
+        d.diagnostics("diagnostic", info.diagnostics)
+        if check_section("diagnostic", path, wanted[0].view_of(), d.out.view_of(), mut bad[1], show)? { failed = true }
+        d.out.clear()
+        d.diagnostics("jsDiagnostic", info.js_diagnostics)
+        if check_section("jsDiagnostic", path, wanted[1].view_of(), d.out.view_of(), mut bad[2], show)? { failed = true }
+        d.out.clear()
+        d.diagnostics("jsdocDiagnostic", info.jsdoc_diagnostics)
+        if check_section("jsdocDiagnostic", path, wanted[2].view_of(), d.out.view_of(), mut bad[3], show)? { failed = true }
+        let js = script == syntax.parse.JS || script == syntax.parse.JSX
+        if script != syntax.parse.JSON {
+            requests += d.noted.len()
+            let got = dump_more(p, mut o, mut l, d.noted, js)
+            if check_section(if js { "clones" } else { "lazy" }, path, more_entry.value.of(more), got.view_of(), mut bad[4], show)? { failed = true }
+        }
+        if failed { any += 1 }
+    }
+    std.sys.Stdio.write_out("files with any difference: $any of $files ($nodes nodes)\n  tree ${bad[0].files}, diagnostic ${bad[1].files}, jsDiagnostic ${bad[2].files}, jsdocDiagnostic ${bad[3].files}, clones or JSDoc on request ${bad[4].files} (of $requests nodes with or in JSDoc)\n  parsing took ${parse_ns / 1000000} ms\n")?
+}
