@@ -1,0 +1,228 @@
+//! Go: moduletransforms/externalmoduleinfo.go
+namespace transform.module
+
+const NONE: ast.Node = ast.Node {}
+const NO_LIST: ast.List = ast.List {}
+
+/// A local declaration may have several exported names, in source order.
+struct MultiMap {
+    index: Map<u32, u64> = Map.new()
+    values: Vec<Vec<ast.Node>> = [[]]
+}
+fn MultiMap.add(mut m: MultiMap, key: u32, n: ast.Node) {
+    if m.index.lookup(key) is .Some(i) { m.values[i].push(n) }
+    else {
+        m.index.insert(key, m.values.len())
+        m.values.push([n])
+    }
+}
+fn MultiMap.get(m: MultiMap, key: u32) -> [ast.Node] from { m } {
+    if m.index.lookup(key) is .Some(i) { return m.values[i].view_of() }
+    m.values[0].view_of()
+}
+
+struct ExternalModuleInfo {
+    external_imports: Vec<ast.Node> = []
+    export_specifiers: MultiMap = MultiMap {}
+    exported_bindings: MultiMap = MultiMap {}
+    exported_names: Vec<ast.Node> = []
+    exported_functions: Set<ast.Node> = Set.new()
+    export_equals: ast.Node = NONE
+    has_export_stars_to_export_values: bool = false
+}
+
+struct Collector {
+    unique_exports: Set<ast.Atom> = Set.new()
+    has_export_default: bool = false
+    output: ExternalModuleInfo = ExternalModuleInfo {}
+}
+
+fn collect_external_module_info<H: bind.Hooks>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H) -> ExternalModuleInfo {
+    let tx = Collector {}
+    let statements = c.reader(p).statements(file)
+    for i in 0..c.reader(p).list_len(statements) {
+        let r = c.reader(p)
+        let n = r.list_at(statements, i)
+        match r.kind(n) {
+            .NotEmittedStatement | .ExportAssignment => {
+                let a = if r.is_not_emitted_statement(n) { c.most_original(n) } else { n }
+                if r.is_export_assignment(a) && r.export_assignment_is_export_equals(a) && tx.output.export_equals.id == 0 { tx.output.export_equals = a }
+            },
+            .ImportDeclaration => tx.output.external_imports.push(n),
+            .ImportEqualsDeclaration => {
+                if r.is_external_module_import_equals_declaration(n) { tx.output.external_imports.push(n) }
+            },
+            .ExportDeclaration => {
+                let clause = r.export_declaration_export_clause(n)
+                if r.module_specifier(n).id != 0 {
+                    tx.output.external_imports.push(n)
+                    if clause.id == 0 { tx.output.has_export_stars_to_export_values = true; continue }
+                    if !r.is_named_exports(clause) {
+                        let name = r.name(clause)
+                        if tx.unique_exports.insert(r.text(name)) {
+                            tx.output.exported_bindings.add(c.most_original(n).id, name)
+                            tx.output.exported_names.push(name)
+                        }
+                        continue
+                    }
+                }
+                tx.add_exported_names_for_export_declaration(mut c, p, n, mut h)
+            },
+            .VariableStatement if r.has_syntactic_modifier(n, ast.MF_EXPORT) => {
+                let decls = r.variable_declaration_list_declarations(r.variable_statement_declaration_list(n))
+                for j in 0..r.list_len(decls) { tx.collect_exported_variable_info(c, p, r.list_at(decls, j)) }
+            },
+            .FunctionDeclaration if r.has_syntactic_modifier(n, ast.MF_EXPORT) => {
+                let default_export = r.has_syntactic_modifier(n, ast.MF_DEFAULT)
+                tx.add_exported_function_declaration(mut c, p, n, NONE, default_export)
+            },
+            .ClassDeclaration if r.has_syntactic_modifier(n, ast.MF_EXPORT) => {
+                let name = r.name(n)
+                if r.has_syntactic_modifier(n, ast.MF_DEFAULT) {
+                    if !tx.has_export_default {
+                        if name.id == 0 { name = c.new_generated_name_for_node(p, n) }
+                        tx.output.exported_bindings.add(c.most_original(n).id, name)
+                        tx.has_export_default = true
+                    }
+                } else if name.id != 0 && tx.unique_exports.insert(r.text(name)) {
+                    tx.output.exported_bindings.add(c.most_original(n).id, name)
+                    tx.output.exported_names.push(name)
+                }
+            },
+            _ => {},
+        }
+    }
+    move tx.output
+}
+
+priv fn Collector.add_exported_names_for_export_declaration<H: bind.Hooks>(mut tx: Collector, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, mut h: H) {
+    let resolver = bind.ReferenceResolver {}
+    let elements = c.reader(p).elements(c.reader(p).export_declaration_export_clause(n))
+    for i in 0..c.reader(p).list_len(elements) {
+        let r = c.reader(p)
+        let spec = r.list_at(elements, i)
+        let exported = r.name(spec)
+        let key = r.text(exported)
+        if !tx.unique_exports.insert(key) { continue }
+        let name = r.property_name_or_name(spec)
+        if !r.is_string_literal(name) {
+            if r.module_specifier(n).id == 0 { tx.output.export_specifiers.add(r.text(name).id, spec) }
+            let original = c.most_original(name)
+            let decl = NONE
+            if c.overlay.index_of(original) == 0 {
+                decl = resolver.get_referenced_import_declaration(mut h, p, original)
+                if decl.id == 0 { decl = resolver.get_referenced_value_declaration(mut h, p, original) }
+            }
+            if decl.id != 0 {
+                if r.is_function_declaration(decl) {
+                    let _ = tx.unique_exports.remove(key)
+                    let default_export = r.module_export_name_is_default(exported)
+                    tx.add_exported_function_declaration(mut c, p, decl, exported, default_export)
+                    continue
+                }
+                tx.output.exported_bindings.add(c.most_original(decl).id, exported)
+            }
+        }
+        tx.output.exported_names.push(exported)
+    }
+}
+
+priv fn Collector.add_exported_function_declaration(mut tx: Collector, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, alias: ast.Node, default_export: bool) {
+    let original = c.most_original(n)
+    let _ = tx.output.exported_functions.insert(original)
+    if default_export {
+        if !tx.has_export_default {
+            let name = if alias.id == 0 { c.new_generated_name_for_node(p, n) } else { alias }
+            tx.output.exported_bindings.add(original.id, name)
+            tx.has_export_default = true
+        }
+    } else {
+        let name = if alias.id == 0 { c.reader(p).name(n) } else { alias }
+        if tx.unique_exports.insert(c.reader(p).text(name)) { tx.output.exported_bindings.add(original.id, name) }
+    }
+}
+
+priv fn Collector.collect_exported_variable_info(mut tx: Collector, c: emit.EmitContext, p: ast.Program, decl: ast.Node) {
+    let r = c.reader(p)
+    let name = r.name(decl)
+    if r.is_binding_pattern(name) {
+        let elements = r.elements(name)
+        for i in 0..r.list_len(elements) {
+            let e = r.list_at(elements, i)
+            if r.name(e).id != 0 { tx.collect_exported_variable_info(c, p, e) }
+        }
+    } else if !c.has_auto_generate_info(name) && tx.unique_exports.insert(r.text(name)) {
+        tx.output.exported_names.push(name)
+        if c.emit_flags(name) & emit.EF_LOCAL_NAME != 0 { tx.output.exported_bindings.add(c.most_original(decl).id, name) }
+    }
+}
+
+fn create_external_helpers_import_declaration_if_needed(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, kind: u32, format: u32, import_helpers: bool) -> ast.Node {
+    if !import_helpers || !p.file_of(c.most_original(file)).is_effective_external_module(kind) { return NONE }
+    let helpers = [h for h in c.get_emit_helpers(file) if !h.scoped()]
+    let decl = NONE
+    if format == ast.MODULE_COMMON_JS || (format == 0 && kind == ast.MODULE_COMMON_JS) {
+        let name = c.get_external_helpers_module_name(p, file)
+        if name.id == 0 {
+            // Both callers pass false for export stars and star/default imports.
+            if helpers.len() == 0 { return NONE }
+            name = c.new_unique_name(p, "tslib")
+            c.set_external_helpers_module_name(p, file, name)
+        }
+        let reference = c.overlay.new_external_module_reference(c.new_string_literal(p, "tslib"))
+        decl = c.overlay.new_import_equals_declaration(NO_LIST, false, name, reference)
+    } else {
+        let names: Vec<str> = []
+        for h in helpers {
+            let name = h.import_name()
+            if name.len() > 0 && !names.contains(name) { names.push(move name) }
+        }
+        if names.len() == 0 { return NONE }
+        names.sort_by { a, b => std.bytes.cmp(a, b) }
+        let original = c.most_original(file)
+        let identifiers = p.tree.get_name_table(p.file_of(original), p.atoms)
+        let specs: Vec<ast.Node> = []
+        for name in names {
+            let id = c.new_identifier(p, name)
+            if identifiers.has_identifier(p.atoms.lookup(name)) {
+                let local = c.new_unscoped_helper_name(p, name)
+                specs.push(c.overlay.new_import_specifier(false, id, local))
+            } else { specs.push(c.overlay.new_import_specifier(false, NONE, id)) }
+        }
+        let bindings = c.overlay.new_named_imports(c.overlay.new_node_list(specs))
+        c.add_emit_flags(original, emit.EF_EXTERNAL_HELPERS)
+        let clause = c.overlay.new_import_clause(.Unknown, NONE, bindings)
+        decl = c.overlay.new_import_declaration(NO_LIST, clause, c.new_string_literal(p, "tslib"), NONE)
+    }
+    c.add_emit_flags(decl, emit.EF_CUSTOM_PROLOGUE)
+    decl
+}
+
+fn contains_default_reference(r: ast.Reader, bindings: ast.Node) -> bool {
+    if bindings.id == 0 || !(r.kind(bindings) is .NamedImports | .NamedExports) { return false }
+    let elements = r.elements(bindings)
+    for i in 0..r.list_len(elements) {
+        if r.module_export_name_is_default(r.property_name_or_name(r.list_at(elements, i))) { return true }
+    }
+    false
+}
+
+fn get_import_needs_import_star_helper(r: ast.Reader, n: ast.Node) -> bool {
+    if r.get_namespace_declaration_node(n).id != 0 { return true }
+    let clause = r.import_clause(n)
+    if clause.id == 0 { return false }
+    let bindings = r.import_clause_named_bindings(clause)
+    if bindings.id == 0 || !r.is_named_imports(bindings) { return false }
+    let elements = r.elements(bindings)
+    let count = r.list_len(elements)
+    let defaults = 0u32
+    for i in 0..count {
+        if r.module_export_name_is_default(r.property_name_or_name(r.list_at(elements, i))) { defaults += 1 }
+    }
+    defaults != count && (defaults > 0 || r.is_default_import(n))
+}
+
+fn get_import_needs_import_default_helper(r: ast.Reader, n: ast.Node) -> bool {
+    !get_import_needs_import_star_helper(r, n) && (r.is_default_import(n) ||
+        (r.import_clause(n).id != 0 && contains_default_reference(r, r.import_clause_named_bindings(r.import_clause(n)))))
+}
