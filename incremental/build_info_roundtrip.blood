@@ -1,0 +1,95 @@
+/// A program description reconstructed from a BuildInfo, for proving the
+/// BuildInfo -> snapshot -> BuildInfo round trip without a compiler load.
+namespace incremental
+
+priv fn synthetic_may_be_emitted(
+    opts: options.CompilerOptions,
+    path: str,
+    is_json: bool,
+    is_default_library: bool,
+    cs: base.path.CaseSensitivity,
+) -> bool {
+    if opts.no_emit_for_js_files.is_true() && base.path.has_js_file_extension(path) { return false }
+    if base.path.is_declaration_file_name(path) { return false }
+    if is_default_library { return true }
+    if !is_json { return true }
+    if opts.out_dir == "" { return false }
+    if opts.root_dir != "" || opts.config_file_path != "" {
+        let common = if opts.root_dir != "" { opts.root_dir.clone() }
+            else { base.path.rooted_file_path_directory(opts.config_file_path) }
+        let output = emit.sourcemap.get_source_file_name_in_new_dir(path, opts.out_dir, common, cs)
+        if cs.compare_file_paths(path, output) == 0 { return false }
+    }
+    true
+}
+
+/// Reconstructs the BuildInfoProgram surface from the build info itself:
+/// the first FileInfos.len() FileNames are the program files in order, the
+/// remaining names are root-file aliases recorded in ResolvedRoot.
+pub fn synthetic_program_from_build_info(
+    s: Snapshot,
+    b: BuildInfo,
+    build_info_file_name: str,
+    default_library_path: str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> BuildInfoProgram {
+    let build_info_directory = base.path.rooted_file_path_directory(build_info_file_name)
+    let prog = BuildInfoProgram {
+        case_sensitivity: case_sensitivity
+        content_mapper_identities: if (b.present & PRESENT_CONTENT_MAPPER_IDENTITIES) != 0 {
+            .Some(b.content_mapper_identities.clone())
+        } else { .None }
+    }
+    let file_count = b.file_infos.len()
+    for i in 0..file_count {
+        let name = b.file_names[i]
+        let path = s.file_order[i].clone()
+        let is_default = is_build_info_file_name_default_library(name)
+        let is_json = base.path.has_json_file_extension(name)
+        let may = synthetic_may_be_emitted(s.options, path, is_json, is_default, case_sensitivity)
+        prog.files.push(BuildInfoProgramFile {
+            path_key: path
+            default_lib_name: if is_default { name.clone() } else { "" }
+            is_default_library: is_default
+            default_lib_replaced: false
+            is_json: is_json
+            may_be_emitted: may
+        })
+    }
+    // BuildInfoRoot ranges name resolved file ids; ResolvedRoot maps resolved id to root id.
+    let resolved_to_root: Map<u64, u64> = Map.new<u64, u64>()
+    for item in b.resolved_root {
+        resolved_to_root.insert(item.resolved, item.root)
+    }
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    for root in b.root {
+        if root.non_incremental != "" {
+            let name = base.path.rooted_directory_path_resolve_file(build_info_directory, root.non_incremental)
+            prog.command_line_file_names.push(name)
+            continue
+        }
+        if root.end == 0 {
+            let resolved_id = root.start
+            if resolved_id >= 1 && resolved_id <= b.file_names.len() && !seen.contains(resolved_id) {
+                seen.insert(resolved_id, true)
+                let root_id = resolved_to_root.lookup(resolved_id) ?? resolved_id
+                if resolved_id <= s.file_order.len() && root_id <= s.file_order.len() {
+                    prog.root_files.push((s.file_order[resolved_id - 1].clone(), s.file_order[root_id - 1].clone()))
+                }
+            }
+        } else {
+            let id = root.start
+            while id <= root.end {
+                if id >= 1 && id <= b.file_names.len() && !seen.contains(id) {
+                    seen.insert(id, true)
+                    let root_id = resolved_to_root.lookup(id) ?? id
+                    if id <= s.file_order.len() && root_id <= s.file_order.len() {
+                        prog.root_files.push((s.file_order[id - 1].clone(), s.file_order[root_id - 1].clone()))
+                    }
+                }
+                id += 1
+            }
+        }
+    }
+    prog
+}

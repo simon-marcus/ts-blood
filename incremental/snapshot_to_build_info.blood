@@ -1,0 +1,454 @@
+/// Go: internal/execute/incremental/snapshottobuildinfo.go.
+/// The immutable inputs snapshotToBuildInfo reads from the loaded program.
+namespace incremental
+
+pub struct BuildInfoProgramFile {
+    pub path_key: str = ""
+    pub default_lib_name: str = ""
+    pub is_default_library: bool = false
+    pub default_lib_replaced: bool = false
+    pub is_json: bool = false
+    pub may_be_emitted: bool = false
+}
+
+pub struct BuildInfoProgram {
+    pub case_sensitivity: base.path.CaseSensitivity = .CaseSensitive
+    pub files: Vec<BuildInfoProgramFile> = []
+    /// (resolved file path key, command-line root path key)
+    pub root_files: Vec<(str, str)> = []
+    pub command_line_file_names: Vec<str> = []
+    /// Some(nil-equivalent empty) when the program has a content mapper project.
+    pub content_mapper_identities: Option<Vec<str>> = .None
+    pub content_mapper_failed: bool = false
+}
+
+struct ToBuildInfo {
+    build_info: BuildInfo
+    build_info_directory: str
+    case_sensitivity: base.path.CaseSensitivity
+    file_name_to_file_id: Map<str, u64>
+    file_names_to_file_id_list_id: Map<str, u64>
+    roots: Map<str, str>
+}
+
+fn ordering_i64(c: i64) -> Ordering {
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+fn find_program_file_index(prog: BuildInfoProgram, path_key: str) -> Option<u64> {
+    for i in 0..prog.files.len() {
+        if prog.files[i].path_key == path_key { return .Some(i) }
+    }
+    .None
+}
+
+fn relative_to_build_info(t: ToBuildInfo, path: str) -> str {
+    match t.case_sensitivity.relative_path_from_directory(t.build_info_directory, path) {
+        .Some(rel) => base.path.relative_path_as_module_specifier(rel),
+        .None => path.clone(),
+    }
+}
+
+fn file_name_relative_to_build_info(t: ToBuildInfo, path: str) -> str {
+    relative_to_build_info(t, path)
+}
+
+fn serialized_path_key_relative_to_build_info(t: ToBuildInfo, path_key: str) -> str {
+    let rel = base.path.get_relative_path_from_directory(t.build_info_directory, path_key, t.case_sensitivity)
+    base.path.ensure_path_is_non_module_name(rel)
+}
+
+fn ToBuildInfo.to_file_id(mut t: ToBuildInfo, prog: BuildInfoProgram, path: str) -> u64 {
+    let existing = t.file_name_to_file_id.lookup_str(path) ?? 0
+    if existing != 0 { return existing }
+    let lib_name = match find_program_file_index(prog, path) {
+        .Some(index) => {
+            let f = prog.files[index]
+            if f.is_default_library && !f.default_lib_replaced && f.default_lib_name != "" {
+                f.default_lib_name.clone()
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    if lib_name != "" {
+        t.build_info.file_names.push(lib_name)
+    } else {
+        t.build_info.file_names.push(serialized_path_key_relative_to_build_info(t, path))
+    }
+    t.build_info.present |= PRESENT_FILE_NAMES
+    let id = t.build_info.file_names.len()
+    t.file_name_to_file_id.insert(path.clone(), id)
+    id
+}
+
+fn ToBuildInfo.to_file_id_list_id(mut t: ToBuildInfo, prog: BuildInfoProgram, set: Set<str>) -> u64 {
+    let ids: Vec<u64> = []
+    for item in set.items_view() {
+        let id = t.to_file_id(prog, item)
+        ids.push(id)
+    }
+    ids.sort_by { a, b => a.cmp(b) }
+    let key_bytes = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for i in 0..ids.len() {
+        if i > 0 { key_bytes.push_byte(',') }
+        key_bytes.push_u64(ids[i])
+    }
+    let key = std.bytes.to_str(key_bytes.view_of()) ?? ""
+    let existing = t.file_names_to_file_id_list_id.lookup_str(key) ?? 0
+    if existing != 0 { return existing }
+    t.build_info.file_ids_list.push(ids)
+    t.build_info.present |= PRESENT_FILE_IDS_LIST
+    let id = t.build_info.file_ids_list.len()
+    t.file_names_to_file_id_list_id.insert(key, id)
+    id
+}
+
+fn ToBuildInfo.to_build_info_diagnostic(mut t: ToBuildInfo, prog: BuildInfoProgram, d: SnapshotDiagnostic) -> BuildInfoDiagnostic {
+    let file_id = if d.file != "" { t.to_file_id(prog, d.file) } else { 0u64 }
+    let out = BuildInfoDiagnostic {
+        file: file_id
+        no_file: d.no_file
+        pos: d.pos
+        end: d.end
+        code: d.code
+        category: d.category
+        source: d.source.clone()
+        message_text: d.message_text.clone()
+        message_key: d.message_key.clone()
+        message_args: d.message_args.clone()
+        reports_unnecessary: d.reports_unnecessary
+        reports_deprecated: d.reports_deprecated
+        skipped_on_no_emit: d.skipped_on_no_emit
+    }
+    for c in d.message_chain {
+        out.message_chain.push(t.to_build_info_diagnostic(prog, c))
+    }
+    for c in d.related_information {
+        out.related_information.push(t.to_build_info_diagnostic(prog, c))
+    }
+    if d.repopulate_info is .Some(info) {
+        out.repopulate_info = .Some(BuildInfoRepopulateInfo {
+            kind: info.kind
+            module_reference: info.module_reference.clone()
+            mode: info.mode
+            package_name: info.package_name.clone()
+        })
+    }
+    out
+}
+
+fn ToBuildInfo.to_build_info_diagnostics_of_file(
+    mut t: ToBuildInfo,
+    prog: BuildInfoProgram,
+    file_path: str,
+    diags: SnapshotDiagnostics,
+) -> Option<BuildInfoDiagnosticsOfFile> {
+    if diags.diagnostics.len() == 0 { return .None }
+    let out = BuildInfoDiagnosticsOfFile { file_id: t.to_file_id(prog, file_path) }
+    for d in diags.diagnostics {
+        out.diagnostics.push(t.to_build_info_diagnostic(prog, d))
+    }
+    .Some(out)
+}
+
+fn ToBuildInfo.set_file_info_and_emit_signatures(
+    mut t: ToBuildInfo,
+    s: Snapshot,
+    prog: BuildInfoProgram,
+) {
+    let is_composite = s.options.composite.is_true()
+    for i in 0..prog.files.len() {
+        let path_key = prog.files[i].path_key.clone()
+        let is_json = prog.files[i].is_json
+        let may_be_emitted = prog.files[i].may_be_emitted
+        let info = s.file_infos.lookup_str(path_key) ?? FileInfo {}
+        let file_id = t.to_file_id(prog, path_key)
+        let existing_name = t.build_info.file_names[file_id - 1]
+        if existing_name != serialized_path_key_relative_to_build_info(t, path_key) {
+            let ok = false
+            if prog.files[i].is_default_library && !prog.files[i].default_lib_replaced
+                && existing_name == prog.files[i].default_lib_name {
+                ok = true
+            }
+            if !ok {
+                assert false
+                let _ = base.todo<()>("incremental: File name does not match expected relative path or libName")
+            }
+        }
+        if is_composite {
+            if !is_json && may_be_emitted {
+                match s.emit_signatures.lookup_str(path_key) {
+                    .None => {
+                        t.build_info.emit_signatures.push(BuildInfoEmitSignature { file_id: file_id })
+                    },
+                    .Some(emit_signature) => {
+                        if emit_signature.signature != info.signature {
+                            let sig = BuildInfoEmitSignature { file_id: file_id }
+                            if emit_signature.signature != "" {
+                                sig.signature = emit_signature.signature.clone()
+                            } else {
+                                let list = emit_signature.signature_with_different_options ?? []
+                                let first = if list.len() > 0 { list[0].clone() } else { "" }
+                                if first == info.signature {
+                                    sig.differs_only_in_dts_map = true
+                                } else {
+                                    sig.signature = first
+                                    sig.differs_in_options = true
+                                }
+                            }
+                            t.build_info.emit_signatures.push(sig)
+                        }
+                    },
+                }
+            }
+        }
+        t.build_info.file_infos.push(new_build_info_file_info(info))
+    }
+    t.build_info.present |= PRESENT_FILE_INFOS
+    if t.build_info.emit_signatures.len() > 0 {
+        t.build_info.present |= PRESENT_EMIT_SIGNATURES
+    }
+}
+
+fn ToBuildInfo.set_root_of_incremental_program(mut t: ToBuildInfo, prog: BuildInfoProgram) {
+    // Every program file has its id by now; sort the root files by file id.
+    let entries: Vec<(u64, str, str)> = []
+    for key in t.roots.keys() {
+        let resolved_id = t.to_file_id(prog, key)
+        let root_key = t.roots.lookup_str(key) ?? key.clone()
+        entries.push((resolved_id, key.clone(), root_key))
+    }
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in entries {
+        let resolved = entry.0
+        let root_id = t.to_file_id(prog, entry.2)
+        if t.build_info.root.len() == 0 {
+            t.build_info.root.push(BuildInfoRoot { start: resolved })
+        } else {
+            let last_index = t.build_info.root.len() - 1
+            let last = t.build_info.root[last_index]
+            if last.end == resolved - 1 {
+                t.build_info.root[last_index].end = resolved
+            } else if last.end == 0 && last.start == resolved - 1 {
+                t.build_info.root[last_index].end = resolved
+            } else {
+                t.build_info.root.push(BuildInfoRoot { start: resolved })
+            }
+        }
+        if root_id != resolved {
+            t.build_info.resolved_root.push(BuildInfoResolvedRoot { resolved: resolved, root: root_id })
+        }
+    }
+    if t.build_info.root.len() > 0 { t.build_info.present |= PRESENT_ROOT }
+    if t.build_info.resolved_root.len() > 0 { t.build_info.present |= PRESENT_RESOLVED_ROOT }
+}
+
+fn convert_option_to_relative_path_value(t: ToBuildInfo, opt: options.CommandLineOption, value: base.json.Value) -> base.json.Value {
+    if opt.kind == .List {
+        let elements = opt.elements()
+        if elements is .Some(el_idx) {
+            if options.element_declaration(el_idx).path_kind.is_rooted() {
+                if value is .Array(items) {
+                    let out: Vec<base.json.Value> = []
+                    for item in items {
+                        if item is .Str(s) {
+                            out.push(.Str(relative_to_build_info(t, s)))
+                        } else {
+                            out.push(options.clone_value(item))
+                        }
+                    }
+                    return .Array(out)
+                }
+            }
+        }
+    } else if opt.path_kind.is_rooted() {
+        if value is .Str(s) {
+            if s != "" { return .Str(relative_to_build_info(t, s)) }
+        }
+    }
+    options.clone_value(value)
+}
+
+fn ToBuildInfo.set_compiler_options(mut t: ToBuildInfo, s: Snapshot) {
+    let pairs: Vec<(str, base.json.Value)> = []
+    options.for_each_compiler_option_affecting_build_info(s.options, |opt: options.CommandLineOption, value: base.json.Value| {
+        pairs.push((opt.name.clone(), options.clone_value(value)))
+    })
+    for pair in pairs {
+        let opt = options.compiler_option_map_get(pair.0) ?? { continue }
+        let converted = convert_option_to_relative_path_value(t, opt, pair.1)
+        let obj = match std.mem.take(mut t.build_info.options) {
+            .Some(o) => o,
+            .None => base.json.Object.new(),
+        }
+        obj.set(pair.0.clone(), converted)
+        t.build_info.options = .Some(obj)
+    }
+    let paths_base_path = s.options.get_paths_base_path("")
+    if paths_base_path != "" {
+        let obj = match std.mem.take(mut t.build_info.options) {
+            .Some(o) => o,
+            .None => base.json.Object.new(),
+        }
+        obj.set("pathsBasePath", .Str(relative_to_build_info(t, paths_base_path)))
+        t.build_info.options = .Some(obj)
+    }
+}
+
+fn ToBuildInfo.set_referenced_map(mut t: ToBuildInfo, s: Snapshot, prog: BuildInfoProgram) {
+    let keys = s.referenced_map.get_paths_with_references()
+    if keys.len() == 0 { return }
+    keys.sort_by { a, b => ordering_i64(base.path.compare_strings_case_sensitive(a, b)) }
+    for key in keys {
+        let refs = s.referenced_map.get_references(key) ?? Set.new<str>()
+        let list_id = t.to_file_id_list_id(prog, refs)
+        let file_id = t.to_file_id(prog, key)
+        t.build_info.referenced_map.push(BuildInfoReferenceMapEntry { file_id: file_id, file_id_list_id: list_id })
+    }
+    t.build_info.present |= PRESENT_REFERENCED_MAP
+}
+
+fn ToBuildInfo.set_change_file_set(mut t: ToBuildInfo, s: Snapshot, prog: BuildInfoProgram) {
+    let files = s.changed_files_set.items()
+    if files.len() == 0 { return }
+    files.sort_by { a, b => ordering_i64(base.path.compare_strings_case_sensitive(a, b)) }
+    for file in files {
+        let id = t.to_file_id(prog, file)
+        t.build_info.change_file_set.push(id)
+    }
+    t.build_info.present |= PRESENT_CHANGE_FILE_SET
+}
+
+fn ToBuildInfo.set_semantic_diagnostics(mut t: ToBuildInfo, s: Snapshot, prog: BuildInfoProgram) {
+    for i in 0..prog.files.len() {
+        let path = prog.files[i].path_key.clone()
+        match s.semantic_diagnostics_per_file.lookup_str(path) {
+            .None => {
+                if !s.changed_files_set.contains_str(path) {
+                    let id = t.to_file_id(prog, path)
+                    t.build_info.semantic_diagnostics_per_file.push(BuildInfoSemanticDiagnostic { file_id: id })
+                }
+            },
+            .Some(diagnostics) => {
+                if t.to_build_info_diagnostics_of_file(prog, path, diagnostics) is .Some(d) {
+                    t.build_info.semantic_diagnostics_per_file.push(BuildInfoSemanticDiagnostic { diagnostics: d })
+                }
+            },
+        }
+    }
+    if t.build_info.semantic_diagnostics_per_file.len() > 0 {
+        t.build_info.present |= PRESENT_SEMANTIC_DIAGNOSTICS_PER_FILE
+    }
+}
+
+fn ToBuildInfo.set_emit_diagnostics(mut t: ToBuildInfo, s: Snapshot, prog: BuildInfoProgram) {
+    let files = s.emit_diagnostics_per_file.keys()
+    if files.len() == 0 { return }
+    files.sort_by { a, b => ordering_i64(base.path.compare_strings_case_sensitive(a, b)) }
+    for path in files {
+        let value = s.emit_diagnostics_per_file.lookup_str(path) ?? SnapshotDiagnostics {}
+        if t.to_build_info_diagnostics_of_file(prog, path, value) is .Some(d) {
+            t.build_info.emit_diagnostics_per_file.push(d)
+        }
+    }
+    if t.build_info.emit_diagnostics_per_file.len() > 0 {
+        t.build_info.present |= PRESENT_EMIT_DIAGNOSTICS_PER_FILE
+    }
+}
+
+fn ToBuildInfo.set_affected_files_pending_emit(mut t: ToBuildInfo, s: Snapshot, prog: BuildInfoProgram) {
+    let files = s.affected_files_pending_emit.keys()
+    if files.len() == 0 { return }
+    files.sort_by { a, b => ordering_i64(base.path.compare_strings_case_sensitive(a, b)) }
+    let full_emit_kind = get_file_emit_kind(s.options)
+    for path in files {
+        let index = match find_program_file_index(prog, path) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if !prog.files[index].may_be_emitted { continue }
+        let pending_emit = s.affected_files_pending_emit.lookup_str(path) ?? 0
+        let emit_kind = if pending_emit == full_emit_kind { 0 } else { pending_emit }
+        let id = t.to_file_id(prog, path)
+        t.build_info.affected_files_pending_emit.push(BuildInfoFilePendingEmit { file_id: id, emit_kind: emit_kind })
+    }
+    if t.build_info.affected_files_pending_emit.len() > 0 {
+        t.build_info.present |= PRESENT_AFFECTED_FILES_PENDING_EMIT
+    }
+}
+
+fn ToBuildInfo.set_root_of_non_incremental_program(mut t: ToBuildInfo, prog: BuildInfoProgram) {
+    if prog.command_line_file_names.len() == 0 { return }
+    for file_name in prog.command_line_file_names {
+        let key = t.case_sensitivity.canonicalize(file_name)
+        let path = serialized_path_key_relative_to_build_info(t, key)
+        t.build_info.root.push(BuildInfoRoot { non_incremental: path })
+    }
+    t.build_info.present |= PRESENT_ROOT
+}
+
+fn ToBuildInfo.set_package_jsons(mut t: ToBuildInfo, s: Snapshot) {
+    if s.package_jsons is .Some(paths) {
+        if paths.len() > 0 {
+            for path in paths {
+                t.build_info.package_jsons.push(file_name_relative_to_build_info(t, path))
+            }
+            t.build_info.present |= PRESENT_PACKAGE_JSONS
+        }
+    }
+    if s.missing_package_jsons is .Some(paths) {
+        if paths.len() > 0 {
+            for path in paths {
+                t.build_info.missing_package_jsons.push(file_name_relative_to_build_info(t, path))
+            }
+            t.build_info.present |= PRESENT_MISSING_PACKAGE_JSONS
+        }
+    }
+}
+
+/// Go: snapshotToBuildInfo. Returns .None only if the content mapper project fails.
+pub fn snapshot_to_build_info(
+    s: Snapshot,
+    prog: BuildInfoProgram,
+    build_info_file_name: str,
+) -> Option<BuildInfo> {
+    if prog.content_mapper_failed { return .None }
+    let build_info = BuildInfo { version: base.TS_VERSION.clone() }
+    if prog.content_mapper_identities is .Some(identities) {
+        build_info.content_mapper_identities = identities.clone()
+        build_info.present |= PRESENT_CONTENT_MAPPER_IDENTITIES
+    }
+    let t = ToBuildInfo {
+        build_info: move build_info
+        build_info_directory: base.path.rooted_file_path_directory(build_info_file_name)
+        case_sensitivity: prog.case_sensitivity
+        file_name_to_file_id: Map.new<str, u64>()
+        file_names_to_file_id_list_id: Map.new<str, u64>()
+        roots: Map.new<str, str>()
+    }
+    for pair in prog.root_files {
+        t.roots.insert(pair.0.clone(), pair.1.clone())
+    }
+    if s.options.is_incremental() {
+        t.set_file_info_and_emit_signatures(s, prog)
+        t.set_root_of_incremental_program(prog)
+        t.set_compiler_options(s)
+        t.set_referenced_map(s, prog)
+        t.set_change_file_set(s, prog)
+        t.set_semantic_diagnostics(s, prog)
+        t.set_emit_diagnostics(s, prog)
+        t.set_affected_files_pending_emit(s, prog)
+        if s.latest_changed_dts_file != "" {
+            t.build_info.latest_changed_dts_file = file_name_relative_to_build_info(t, s.latest_changed_dts_file)
+        }
+    } else {
+        t.set_root_of_non_incremental_program(prog)
+    }
+    t.build_info.errors = s.has_errors.is_true()
+    t.build_info.semantic_errors = s.has_semantic_errors
+    t.build_info.check_pending = s.check_pending
+    t.set_package_jsons(s)
+    .Some(t.build_info)
+}

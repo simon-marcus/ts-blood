@@ -1,0 +1,943 @@
+/// Go: internal/execute/incremental/buildInfo.go. JSON shapes, option conversion and path lookups.
+namespace incremental
+
+// Presence of a non-nil slice field encoded as `[]` rather than omitted (Go's omitzero).
+pub const PRESENT_ROOT: u32 = 1 << 0
+pub const PRESENT_PACKAGE_JSONS: u32 = 1 << 1
+pub const PRESENT_MISSING_PACKAGE_JSONS: u32 = 1 << 2
+pub const PRESENT_CONTENT_MAPPER_IDENTITIES: u32 = 1 << 3
+pub const PRESENT_FILE_NAMES: u32 = 1 << 4
+pub const PRESENT_FILE_INFOS: u32 = 1 << 5
+pub const PRESENT_FILE_IDS_LIST: u32 = 1 << 6
+pub const PRESENT_REFERENCED_MAP: u32 = 1 << 7
+pub const PRESENT_SEMANTIC_DIAGNOSTICS_PER_FILE: u32 = 1 << 8
+pub const PRESENT_EMIT_DIAGNOSTICS_PER_FILE: u32 = 1 << 9
+pub const PRESENT_CHANGE_FILE_SET: u32 = 1 << 10
+pub const PRESENT_AFFECTED_FILES_PENDING_EMIT: u32 = 1 << 11
+pub const PRESENT_EMIT_SIGNATURES: u32 = 1 << 12
+pub const PRESENT_RESOLVED_ROOT: u32 = 1 << 13
+
+pub struct BuildInfoRoot {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub non_incremental: str = ""
+}
+
+/// BuildInfoFileInfo is encoded as a string, a noSignature object, or a withSignature object.
+/// encoding: 0 string, 1 noSignature object, 2 withSignature object.
+pub struct BuildInfoFileInfo {
+    pub encoding: u8 = 0
+    pub string_value: str = ""
+    pub version: str = ""
+    pub signature: str = ""
+    pub no_signature: bool = false
+    pub affects_global_scope: bool = false
+    pub implied_node_format: u32 = 0
+}
+
+@derive(Copy)
+pub struct BuildInfoReferenceMapEntry {
+    pub file_id: u64 = 0
+    pub file_id_list_id: u64 = 0
+}
+
+pub struct BuildInfoRepopulateInfo {
+    pub kind: u32 = 0
+    pub module_reference: str = ""
+    pub mode: u32 = 0
+    pub package_name: str = ""
+}
+
+pub struct BuildInfoDiagnostic {
+    pub file: u64 = 0
+    pub no_file: bool = false
+    pub pos: i64 = 0
+    pub end: i64 = 0
+    pub code: i32 = 0
+    pub category: u8 = 0
+    pub source: str = ""
+    pub message_text: str = ""
+    pub message_key: str = ""
+    pub message_args: Vec<str> = []
+    pub message_chain: Vec<BuildInfoDiagnostic> = []
+    pub related_information: Vec<BuildInfoDiagnostic> = []
+    pub reports_unnecessary: bool = false
+    pub reports_deprecated: bool = false
+    pub skipped_on_no_emit: bool = false
+    pub repopulate_info: Option<BuildInfoRepopulateInfo> = .None
+}
+
+pub struct BuildInfoDiagnosticsOfFile {
+    pub file_id: u64 = 0
+    pub diagnostics: Vec<BuildInfoDiagnostic> = []
+}
+
+/// file_id if pending emit equals compiler options; diagnostics if no file id (semantic diagnostics entry).
+pub struct BuildInfoSemanticDiagnostic {
+    pub file_id: u64 = 0
+    pub diagnostics: BuildInfoDiagnosticsOfFile = BuildInfoDiagnosticsOfFile {}
+}
+
+@derive(Copy)
+pub struct BuildInfoFilePendingEmit {
+    pub file_id: u64 = 0
+    pub emit_kind: u32 = 0
+}
+
+/// file_id if no custom signature; otherwise differs flags carry the original encoding.
+pub struct BuildInfoEmitSignature {
+    pub file_id: u64 = 0
+    pub signature: str = ""
+    pub differs_only_in_dts_map: bool = false
+    pub differs_in_options: bool = false
+}
+
+@derive(Copy)
+pub struct BuildInfoResolvedRoot {
+    pub resolved: u64 = 0
+    pub root: u64 = 0
+}
+
+pub struct BuildInfo {
+    pub version: str = ""
+    pub errors: bool = false
+    pub check_pending: bool = false
+    pub root: Vec<BuildInfoRoot> = []
+    pub package_jsons: Vec<str> = []
+    pub missing_package_jsons: Vec<str> = []
+    pub content_mapper_identities: Vec<str> = []
+    pub file_names: Vec<str> = []
+    pub file_infos: Vec<BuildInfoFileInfo> = []
+    pub file_ids_list: Vec<Vec<u64>> = []
+    pub options: Option<base.json.Object> = .None
+    pub referenced_map: Vec<BuildInfoReferenceMapEntry> = []
+    pub semantic_diagnostics_per_file: Vec<BuildInfoSemanticDiagnostic> = []
+    pub emit_diagnostics_per_file: Vec<BuildInfoDiagnosticsOfFile> = []
+    pub change_file_set: Vec<u64> = []
+    pub affected_files_pending_emit: Vec<BuildInfoFilePendingEmit> = []
+    pub latest_changed_dts_file: str = ""
+    pub emit_signatures: Vec<BuildInfoEmitSignature> = []
+    pub resolved_root: Vec<BuildInfoResolvedRoot> = []
+    pub semantic_errors: bool = false
+    /// Presence bits for slices that Go marshals as [] when non-nil empty.
+    pub present: u32 = 0
+}
+
+pub fn BuildInfo.is_valid_version(b: BuildInfo) -> bool {
+    b.version == base.TS_VERSION
+}
+
+pub fn BuildInfo.is_incremental(b: BuildInfo) -> bool {
+    b.file_names.len() != 0
+}
+
+pub fn BuildInfo.file_name(b: BuildInfo, file_id: u64) -> str {
+    if file_id < 1 || file_id > b.file_names.len() { return "" }
+    b.file_names[file_id - 1].clone()
+}
+
+pub fn BuildInfo.file_info(b: BuildInfo, file_id: u64) -> Option<BuildInfoFileInfo> {
+    if file_id < 1 || file_id > b.file_infos.len() { return .None }
+    .Some(b.file_infos[file_id - 1].clone())
+}
+
+pub fn BuildInfo.get_compiler_options(b: BuildInfo, build_info_directory: str) -> options.CompilerOptions {
+    let opts = options.CompilerOptions {}
+    let .Some(obj) = b.options else { return opts }
+    for i in 0..obj.len() {
+        let .Some(option) = obj.key_view_at(i) else { continue }
+        let .Some(value) = obj.value_view_at(i) else { continue }
+        if option == "pathsBasePath" {
+            let path = options.parse_string(value)
+            if path != "" && build_info_directory != "" {
+                opts.paths_base_path = base.path.rooted_directory_path_resolve_directory(build_info_directory, path)
+            }
+            continue
+        }
+        let declaration = options.compiler_option_map_get(option)
+        if build_info_directory == "" {
+            if declaration is .Some(option_decl) {
+                let path_kind = if option_decl.kind == .List {
+                    match option_decl.elements() {
+                        .Some(idx) => options.element_declaration(idx).path_kind,
+                        .None => option_decl.path_kind,
+                    }
+                } else {
+                    option_decl.path_kind
+                }
+                if path_kind.is_rooted() { continue }
+            }
+        }
+        if build_info_directory != "" {
+            if options.convert_option_to_absolute_path_value(option, options.clone_value(value), build_info_directory) is .Some(result) {
+                options.parse_compiler_options(option, result, mut opts)
+                continue
+            }
+        }
+        options.parse_compiler_options(option, options.clone_value(value), mut opts)
+    }
+    opts
+}
+
+pub fn BuildInfo.get_package_jsons(b: BuildInfo, build_info_directory: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(b.package_jsons.len())
+    for path in b.package_jsons {
+        out.push(base.path.rooted_directory_path_resolve_file(build_info_directory, path))
+    }
+    out
+}
+
+pub fn BuildInfo.get_missing_package_jsons(b: BuildInfo, build_info_directory: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(b.missing_package_jsons.len())
+    for path in b.missing_package_jsons {
+        out.push(base.path.rooted_directory_path_resolve_file(build_info_directory, path))
+    }
+    out
+}
+
+pub fn is_build_info_file_name_default_library(file_name: view str) -> bool {
+    !base.path.path_is_relative(file_name) && !base.path.path_is_absolute(file_name)
+}
+
+pub fn resolve_build_info_file_name(
+    file_name: view str,
+    build_info_directory: view str,
+    default_library_path: view str,
+) -> str {
+    if is_build_info_file_name_default_library(file_name) {
+        return base.path.rooted_directory_path_resolve_file(default_library_path, file_name)
+    }
+    base.path.to_rooted_file_path(file_name, build_info_directory)
+}
+
+pub fn BuildInfo.content_mapper_identities_match(b: BuildInfo, current: [str]) -> bool {
+    if b.content_mapper_identities.len() != current.len() { return false }
+    for i in 0..current.len() {
+        if b.content_mapper_identities[i] != current[i] { return false }
+    }
+    true
+}
+
+pub fn module_kind_string(value: u32) -> str {
+    match value {
+        0 => "None",
+        1 => "CommonJS",
+        2 => "AMD",
+        3 => "UMD",
+        4 => "System",
+        5 => "ES2015",
+        6 => "ES2020",
+        7 => "ES2022",
+        99 => "ESNext",
+        100 => "Node16",
+        101 => "Node18",
+        102 => "Node20",
+        199 => "NodeNext",
+        200 => "Preserve",
+        _ => "ModuleKind(${value})",
+    }
+}
+
+/// `newBuildInfoFileInfo` from Go snapshot.go.
+pub fn new_build_info_file_info(info: FileInfo) -> BuildInfoFileInfo {
+    if info.version == info.signature {
+        if !info.affects_global_scope && info.implied_node_format == 1 {
+            return BuildInfoFileInfo { encoding: 0, string_value: info.signature.clone() }
+        }
+    } else if info.signature == "" {
+        return BuildInfoFileInfo {
+            encoding: 1
+            version: info.version.clone()
+            no_signature: true
+            affects_global_scope: info.affects_global_scope
+            implied_node_format: info.implied_node_format
+        }
+    }
+    BuildInfoFileInfo {
+        encoding: 2
+        version: info.version.clone()
+        signature: if info.signature == info.version { "" } else { info.signature.clone() }
+        affects_global_scope: info.affects_global_scope
+        implied_node_format: info.implied_node_format
+    }
+}
+
+/// `BuildInfoFileInfo.GetFileInfo`.
+pub fn build_info_file_info_get_file_info(b: BuildInfoFileInfo) -> FileInfo {
+    if b.encoding == 0 {
+        if b.string_value != "" {
+            return FileInfo {
+                version: b.string_value.clone()
+                signature: b.string_value.clone()
+                affects_global_scope: false
+                implied_node_format: 1
+            }
+        }
+        return FileInfo {}
+    }
+    if b.encoding == 1 {
+        return FileInfo {
+            version: b.version.clone()
+            signature: ""
+            affects_global_scope: b.affects_global_scope
+            implied_node_format: b.implied_node_format
+        }
+    }
+    FileInfo {
+        version: b.version.clone()
+        signature: if b.signature == "" { b.version.clone() } else { b.signature.clone() }
+        affects_global_scope: b.affects_global_scope
+        implied_node_format: b.implied_node_format
+    }
+}
+
+pub fn BuildInfoFileInfo.has_signature(b: BuildInfoFileInfo) -> bool {
+    b.encoding == 0 && b.string_value != ""
+}
+
+// --- JSON writer -----------------------------------------------------------
+
+fn write_str_field(mut w: base.json.Writer, key: [u8], value: str) {
+    if value != "" { w.key(key); w.str_bytes(value) }
+}
+
+fn write_build_info_root_value(mut w: base.json.Writer, r: BuildInfoRoot) {
+    if r.start != 0 {
+        if r.end != 0 {
+            w.begin_array(); w.u64(r.start); w.u64(r.end); w.end_array()
+        } else {
+            w.u64(r.start)
+        }
+    } else {
+        w.str_bytes(r.non_incremental)
+    }
+}
+
+pub fn write_build_info_file_info_value(mut w: base.json.Writer, fi: BuildInfoFileInfo) {
+    if fi.encoding == 0 {
+        if fi.string_value == "" { w.null() } else { w.str_bytes(fi.string_value) }
+        return
+    }
+    w.begin_object()
+    write_str_field(mut w, b"version", fi.version)
+    if fi.encoding == 1 {
+        w.key(b"noSignature")
+        w.bool(true)
+        write_str_field(mut w, b"signature", fi.signature)
+    } else {
+        write_str_field(mut w, b"signature", fi.signature)
+    }
+    if fi.affects_global_scope { w.key(b"affectsGlobalScope"); w.bool(true) }
+    if fi.implied_node_format != 0 { w.key(b"impliedNodeFormat"); w.u64(fi.implied_node_format.to_u64()) }
+    w.end_object()
+}
+
+fn write_build_info_diagnostic(mut w: base.json.Writer, d: BuildInfoDiagnostic) {
+    w.begin_object()
+    if d.file != 0 { w.key(b"file"); w.u64(d.file) }
+    if d.no_file { w.key(b"noFile"); w.bool(true) }
+    if d.pos != 0 { w.key(b"pos"); w.i64(d.pos) }
+    if d.end != 0 { w.key(b"end"); w.i64(d.end) }
+    if d.code != 0 { w.key(b"code"); w.i64(d.code.to_i64()) }
+    if d.category != 0 { w.key(b"category"); w.u64(d.category.to_u64()) }
+    write_str_field(mut w, b"source", d.source)
+    write_str_field(mut w, b"messageText", d.message_text)
+    write_str_field(mut w, b"messageKey", d.message_key)
+    if d.message_args.len() > 0 {
+        w.key(b"messageArgs"); w.begin_array()
+        for a in d.message_args { w.str_bytes(a) }
+        w.end_array()
+    }
+    if d.message_chain.len() > 0 {
+        w.key(b"messageChain"); w.begin_array()
+        for c in d.message_chain { write_build_info_diagnostic(mut w, c) }
+        w.end_array()
+    }
+    if d.related_information.len() > 0 {
+        w.key(b"relatedInformation"); w.begin_array()
+        for c in d.related_information { write_build_info_diagnostic(mut w, c) }
+        w.end_array()
+    }
+    if d.reports_unnecessary { w.key(b"reportsUnnecessary"); w.bool(true) }
+    if d.reports_deprecated { w.key(b"reportsDeprecated"); w.bool(true) }
+    if d.skipped_on_no_emit { w.key(b"skippedOnNoEmit"); w.bool(true) }
+    if d.repopulate_info is .Some(info) {
+        w.key(b"repopulateInfo"); w.begin_object()
+        w.key(b"kind"); w.u64(info.kind.to_u64())
+        write_str_field(mut w, b"moduleReference", info.module_reference)
+        if info.mode != 0 { w.key(b"mode"); w.u64(info.mode.to_u64()) }
+        write_str_field(mut w, b"packageName", info.package_name)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+fn write_build_info_diagnostics_of_file(mut w: base.json.Writer, d: BuildInfoDiagnosticsOfFile) {
+    w.begin_array()
+    w.u64(d.file_id)
+    w.begin_array()
+    for item in d.diagnostics { write_build_info_diagnostic(mut w, item) }
+    w.end_array()
+    w.end_array()
+}
+
+pub fn write_build_info(mut w: base.json.Writer, b: BuildInfo) {
+    w.begin_object()
+    write_str_field(mut w, b"version", b.version)
+    if b.errors { w.key(b"errors"); w.bool(true) }
+    if b.check_pending { w.key(b"checkPending"); w.bool(true) }
+    if (b.present & PRESENT_ROOT) != 0 || b.root.len() > 0 {
+        w.key(b"root"); w.begin_array()
+        for r in b.root { write_build_info_root_value(mut w, r) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_PACKAGE_JSONS) != 0 || b.package_jsons.len() > 0 {
+        w.key(b"packageJsons"); w.begin_array()
+        for p in b.package_jsons { w.str_bytes(p) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_MISSING_PACKAGE_JSONS) != 0 || b.missing_package_jsons.len() > 0 {
+        w.key(b"missingPackageJsons"); w.begin_array()
+        for p in b.missing_package_jsons { w.str_bytes(p) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_CONTENT_MAPPER_IDENTITIES) != 0 || b.content_mapper_identities.len() > 0 {
+        w.key(b"contentMapperIdentities"); w.begin_array()
+        for p in b.content_mapper_identities { w.str_bytes(p) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_FILE_NAMES) != 0 || b.file_names.len() > 0 {
+        w.key(b"fileNames"); w.begin_array()
+        for p in b.file_names { w.str_bytes(p) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_FILE_INFOS) != 0 || b.file_infos.len() > 0 {
+        w.key(b"fileInfos"); w.begin_array()
+        for fi in b.file_infos { write_build_info_file_info_value(mut w, fi) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_FILE_IDS_LIST) != 0 || b.file_ids_list.len() > 0 {
+        w.key(b"fileIdsList"); w.begin_array()
+        for ids in b.file_ids_list {
+            w.begin_array()
+            for id in ids { w.u64(id) }
+            w.end_array()
+        }
+        w.end_array()
+    }
+    if b.options is .Some(obj) {
+        w.key(b"options"); w.begin_object()
+        for i in 0..obj.len() {
+            let .Some(k) = obj.key_view_at(i) else { continue }
+            let .Some(v) = obj.value_view_at(i) else { continue }
+            w.key(k)
+            w.write_value(v) catch { base.json.JsonError => w.null() }
+        }
+        w.end_object()
+    }
+    if (b.present & PRESENT_REFERENCED_MAP) != 0 || b.referenced_map.len() > 0 {
+        w.key(b"referencedMap"); w.begin_array()
+        for e in b.referenced_map {
+            w.begin_array(); w.u64(e.file_id); w.u64(e.file_id_list_id); w.end_array()
+        }
+        w.end_array()
+    }
+    if (b.present & PRESENT_SEMANTIC_DIAGNOSTICS_PER_FILE) != 0 || b.semantic_diagnostics_per_file.len() > 0 {
+        w.key(b"semanticDiagnosticsPerFile"); w.begin_array()
+        for d in b.semantic_diagnostics_per_file {
+            if d.file_id != 0 {
+                w.u64(d.file_id)
+            } else {
+                write_build_info_diagnostics_of_file(mut w, d.diagnostics)
+            }
+        }
+        w.end_array()
+    }
+    if (b.present & PRESENT_EMIT_DIAGNOSTICS_PER_FILE) != 0 || b.emit_diagnostics_per_file.len() > 0 {
+        w.key(b"emitDiagnosticsPerFile"); w.begin_array()
+        for d in b.emit_diagnostics_per_file { write_build_info_diagnostics_of_file(mut w, d) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_CHANGE_FILE_SET) != 0 || b.change_file_set.len() > 0 {
+        w.key(b"changeFileSet"); w.begin_array()
+        for id in b.change_file_set { w.u64(id) }
+        w.end_array()
+    }
+    if (b.present & PRESENT_AFFECTED_FILES_PENDING_EMIT) != 0 || b.affected_files_pending_emit.len() > 0 {
+        w.key(b"affectedFilesPendingEmit"); w.begin_array()
+        for p in b.affected_files_pending_emit {
+            if p.emit_kind == 0 {
+                w.u64(p.file_id)
+            } else if p.emit_kind == FILE_EMIT_KIND_DTS {
+                w.begin_array(); w.u64(p.file_id); w.end_array()
+            } else {
+                w.begin_array(); w.u64(p.file_id); w.u64(p.emit_kind.to_u64()); w.end_array()
+            }
+        }
+        w.end_array()
+    }
+    write_str_field(mut w, b"latestChangedDtsFile", b.latest_changed_dts_file)
+    if (b.present & PRESENT_EMIT_SIGNATURES) != 0 || b.emit_signatures.len() > 0 {
+        w.key(b"emitSignatures"); w.begin_array()
+        for s in b.emit_signatures {
+            if s.signature == "" && !s.differs_only_in_dts_map && !s.differs_in_options {
+                w.u64(s.file_id)
+            } else {
+                w.begin_array(); w.u64(s.file_id)
+                if s.differs_only_in_dts_map {
+                    w.begin_array(); w.end_array()
+                } else if s.differs_in_options {
+                    w.begin_array(); w.str_bytes(s.signature); w.end_array()
+                } else {
+                    w.str_bytes(s.signature)
+                }
+                w.end_array()
+            }
+        }
+        w.end_array()
+    }
+    if (b.present & PRESENT_RESOLVED_ROOT) != 0 || b.resolved_root.len() > 0 {
+        w.key(b"resolvedRoot"); w.begin_array()
+        for r in b.resolved_root {
+            w.begin_array(); w.u64(r.resolved); w.u64(r.root); w.end_array()
+        }
+        w.end_array()
+    }
+    if b.semantic_errors { w.key(b"semanticErrors"); w.bool(true) }
+    w.end_object()
+}
+
+pub fn build_info_to_json(b: BuildInfo) -> str {
+    let w = base.json.Writer.with_capacity(256)
+    write_build_info(mut w, b)
+    w.finish_str()
+}
+
+// --- JSON reader -----------------------------------------------------------
+
+fn json_str(v: base.json.Value) -> str {
+    if v is .Str(s) { return s.clone() }
+    ""
+}
+
+fn json_bool(v: base.json.Value) -> bool {
+    if v is .Bool(b) { return b }
+    false
+}
+
+fn json_u64(v: base.json.Value) -> u64 {
+    if v is .Number(n) {
+        if n >= 0.0 { return n.to_u64() }
+    }
+    0
+}
+
+fn json_i64(v: base.json.Value) -> i64 {
+    if v is .Number(n) { return n.to_i64() }
+    0
+}
+
+fn clone_json(v: base.json.Value) -> base.json.Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(n) => .Number(n),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out = Vec.with_capacity<base.json.Value>(items.len())
+            for item in items { out.push(clone_json(item)) }
+            .Array(out)
+        },
+        .Object(obj) => {
+            let out = base.json.Object.with_capacity(obj.len())
+            for i in 0..obj.len() {
+                let .Some(k) = obj.key_view_at(i) else { continue }
+                let .Some(val) = obj.value_view_at(i) else { continue }
+                out.set(k.to_owned(), clone_json(val))
+            }
+            .Object(out)
+        },
+    }
+}
+
+fn clone_json_object(obj: base.json.Object) -> base.json.Object {
+    let out = base.json.Object.with_capacity(obj.len())
+    for i in 0..obj.len() {
+        let .Some(k) = obj.key_view_at(i) else { continue }
+        let .Some(val) = obj.value_view_at(i) else { continue }
+        out.set(k.to_owned(), clone_json(val))
+    }
+    out
+}
+
+fn parse_string_array(v: base.json.Value) -> Vec<str> {
+    let out = Vec.with_capacity<str>(0)
+    if v is .Array(items) {
+        for item in items {
+            if item is .Str(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+fn parse_u64_array(v: base.json.Value) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(0)
+    if v is .Array(items) {
+        for item in items { out.push(json_u64(item)) }
+    }
+    out
+}
+
+fn parse_build_info_repopulate_info(v: base.json.Value) -> BuildInfoRepopulateInfo {
+    let info = BuildInfoRepopulateInfo {}
+    if v is .Object(obj) {
+        for i in 0..obj.len() {
+            let .Some(k) = obj.key_view_at(i) else { continue }
+            let .Some(val) = obj.value_view_at(i) else { continue }
+            if k == "kind" { info.kind = json_u64(val).to_u32() }
+            else if k == "moduleReference" { info.module_reference = json_str(val) }
+            else if k == "mode" { info.mode = json_u64(val).to_u32() }
+            else if k == "packageName" { info.package_name = json_str(val) }
+        }
+    }
+    info
+}
+
+fn parse_build_info_diagnostic(v: base.json.Value) -> BuildInfoDiagnostic {
+    let d = BuildInfoDiagnostic {}
+    if v is .Object(obj) {
+        for i in 0..obj.len() {
+            let .Some(k) = obj.key_view_at(i) else { continue }
+            let .Some(val) = obj.value_view_at(i) else { continue }
+            if k == "file" { d.file = json_u64(val) }
+            else if k == "noFile" { d.no_file = json_bool(val) }
+            else if k == "pos" { d.pos = json_i64(val) }
+            else if k == "end" { d.end = json_i64(val) }
+            else if k == "code" { d.code = json_i64(val).to_i32() }
+            else if k == "category" { d.category = json_u64(val).to_u8() }
+            else if k == "source" { d.source = json_str(val) }
+            else if k == "messageText" { d.message_text = json_str(val) }
+            else if k == "messageKey" { d.message_key = json_str(val) }
+            else if k == "messageArgs" { d.message_args = parse_string_array(val) }
+            else if k == "messageChain" {
+                if val is .Array(items) {
+                    for item in items { d.message_chain.push(parse_build_info_diagnostic(item)) }
+                }
+            } else if k == "relatedInformation" {
+                if val is .Array(items) {
+                    for item in items { d.related_information.push(parse_build_info_diagnostic(item)) }
+                }
+            } else if k == "reportsUnnecessary" { d.reports_unnecessary = json_bool(val) }
+            else if k == "reportsDeprecated" { d.reports_deprecated = json_bool(val) }
+            else if k == "skippedOnNoEmit" { d.skipped_on_no_emit = json_bool(val) }
+            else if k == "repopulateInfo" { d.repopulate_info = .Some(parse_build_info_repopulate_info(val)) }
+        }
+    }
+    d
+}
+
+fn parse_diagnostics_of_file(v: base.json.Value) -> BuildInfoDiagnosticsOfFile {
+    let d = BuildInfoDiagnosticsOfFile {}
+    if v is .Array(items) {
+        if items.len() >= 1 { d.file_id = json_u64(items[0]) }
+        if items.len() >= 2 && items[1] is .Array(diags) {
+            for item in diags { d.diagnostics.push(parse_build_info_diagnostic(item)) }
+        }
+    }
+    d
+}
+
+fn parse_build_info_file_info(v: base.json.Value) -> BuildInfoFileInfo {
+    if v is .Str(s) {
+        return BuildInfoFileInfo { encoding: 0, string_value: s.clone() }
+    }
+    let fi = BuildInfoFileInfo {}
+    if v is .Object(obj) {
+        let no_sig = false
+        for i in 0..obj.len() {
+            let .Some(k) = obj.key_view_at(i) else { continue }
+            let .Some(val) = obj.value_view_at(i) else { continue }
+            if k == "version" { fi.version = json_str(val) }
+            else if k == "signature" { fi.signature = json_str(val) }
+            else if k == "noSignature" { no_sig = json_bool(val) }
+            else if k == "affectsGlobalScope" { fi.affects_global_scope = json_bool(val) }
+            else if k == "impliedNodeFormat" { fi.implied_node_format = json_u64(val).to_u32() }
+        }
+        if no_sig {
+            fi.encoding = 1
+            fi.no_signature = true
+        } else {
+            fi.encoding = 2
+        }
+    }
+    fi
+}
+
+fn parse_build_info_root(v: base.json.Value) -> BuildInfoRoot {
+    let r = BuildInfoRoot {}
+    if v is .Number(n) {
+        r.start = n.to_u64()
+    } else if v is .Str(s) {
+        r.non_incremental = s.clone()
+    } else if v is .Array(items) {
+        if items.len() >= 1 { r.start = json_u64(items[0]) }
+        if items.len() >= 2 { r.end = json_u64(items[1]) }
+    }
+    r
+}
+
+fn parse_pending_emit(v: base.json.Value) -> BuildInfoFilePendingEmit {
+    let p = BuildInfoFilePendingEmit {}
+    if v is .Number(n) {
+        p.file_id = n.to_u64()
+    } else if v is .Array(items) {
+        if items.len() >= 1 { p.file_id = json_u64(items[0]) }
+        if items.len() == 1 {
+            p.emit_kind = FILE_EMIT_KIND_DTS
+        } else if items.len() >= 2 {
+            p.emit_kind = json_u64(items[1]).to_u32()
+        }
+    }
+    p
+}
+
+fn parse_emit_signature(v: base.json.Value) -> BuildInfoEmitSignature {
+    let s = BuildInfoEmitSignature {}
+    if v is .Number(n) {
+        s.file_id = n.to_u64()
+        return s
+    }
+    if v is .Array(items) {
+        if items.len() >= 1 { s.file_id = json_u64(items[0]) }
+        if items.len() >= 2 {
+            if items[1] is .Str(t) {
+                s.signature = t.clone()
+            } else if items[1] is .Array(sigs) {
+                if sigs.len() == 0 {
+                    s.differs_only_in_dts_map = true
+                } else if sigs.len() >= 1 {
+                    s.signature = json_str(sigs[0])
+                    s.differs_in_options = true
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Go's json.Unmarshal into BuildInfo. Returns .None on malformed JSON or shape errors.
+pub fn parse_build_info(data: [u8]) -> Option<BuildInfo> {
+    let root: base.json.Value = base.json.parse(data) ?? { return .None }
+    let .Object(obj) = root else { return .None }
+    let b = BuildInfo {}
+    for i in 0..obj.len() {
+        let .Some(k) = obj.key_view_at(i) else { continue }
+        let .Some(v) = obj.value_view_at(i) else { continue }
+        if k == "version" { b.version = json_str(v) }
+        else if k == "errors" { b.errors = json_bool(v) }
+        else if k == "checkPending" { b.check_pending = json_bool(v) }
+        else if k == "root" {
+            if v is .Array(items) {
+                b.present |= PRESENT_ROOT
+                for item in items { b.root.push(parse_build_info_root(item)) }
+            }
+        } else if k == "packageJsons" {
+            if v is .Array(items) {
+                b.present |= PRESENT_PACKAGE_JSONS
+                for item in items { b.package_jsons.push(json_str(item)) }
+            }
+        } else if k == "missingPackageJsons" {
+            if v is .Array(items) {
+                b.present |= PRESENT_MISSING_PACKAGE_JSONS
+                for item in items { b.missing_package_jsons.push(json_str(item)) }
+            }
+        } else if k == "contentMapperIdentities" {
+            if v is .Array(items) {
+                b.present |= PRESENT_CONTENT_MAPPER_IDENTITIES
+                for item in items { b.content_mapper_identities.push(json_str(item)) }
+            }
+        } else if k == "fileNames" {
+            if v is .Array(items) {
+                b.present |= PRESENT_FILE_NAMES
+                for item in items { b.file_names.push(json_str(item)) }
+            }
+        } else if k == "fileInfos" {
+            if v is .Array(items) {
+                b.present |= PRESENT_FILE_INFOS
+                for item in items { b.file_infos.push(parse_build_info_file_info(item)) }
+            }
+        } else if k == "fileIdsList" {
+            if v is .Array(items) {
+                b.present |= PRESENT_FILE_IDS_LIST
+                for item in items { b.file_ids_list.push(parse_u64_array(item)) }
+            }
+        } else if k == "options" {
+            if v is .Object(o) { b.options = .Some(clone_json_object(o)) }
+        } else if k == "referencedMap" {
+            if v is .Array(items) {
+                b.present |= PRESENT_REFERENCED_MAP
+                for item in items {
+                    let e = BuildInfoReferenceMapEntry {}
+                    if item is .Array(parts) {
+                        if parts.len() >= 1 { e.file_id = json_u64(parts[0]) }
+                        if parts.len() >= 2 { e.file_id_list_id = json_u64(parts[1]) }
+                    }
+                    b.referenced_map.push(e)
+                }
+            }
+        } else if k == "semanticDiagnosticsPerFile" {
+            if v is .Array(items) {
+                b.present |= PRESENT_SEMANTIC_DIAGNOSTICS_PER_FILE
+                for item in items {
+                    let d = BuildInfoSemanticDiagnostic {}
+                    if item is .Number(n) {
+                        d.file_id = n.to_u64()
+                    } else if item is .Array(_) {
+                        d.diagnostics = parse_diagnostics_of_file(item)
+                    }
+                    b.semantic_diagnostics_per_file.push(d)
+                }
+            }
+        } else if k == "emitDiagnosticsPerFile" {
+            if v is .Array(items) {
+                b.present |= PRESENT_EMIT_DIAGNOSTICS_PER_FILE
+                for item in items { b.emit_diagnostics_per_file.push(parse_diagnostics_of_file(item)) }
+            }
+        } else if k == "changeFileSet" {
+            if v is .Array(items) {
+                b.present |= PRESENT_CHANGE_FILE_SET
+                for item in items { b.change_file_set.push(json_u64(item)) }
+            }
+        } else if k == "affectedFilesPendingEmit" {
+            if v is .Array(items) {
+                b.present |= PRESENT_AFFECTED_FILES_PENDING_EMIT
+                for item in items { b.affected_files_pending_emit.push(parse_pending_emit(item)) }
+            }
+        } else if k == "latestChangedDtsFile" { b.latest_changed_dts_file = json_str(v) }
+        else if k == "emitSignatures" {
+            if v is .Array(items) {
+                b.present |= PRESENT_EMIT_SIGNATURES
+                for item in items { b.emit_signatures.push(parse_emit_signature(item)) }
+            }
+        } else if k == "resolvedRoot" {
+            if v is .Array(items) {
+                b.present |= PRESENT_RESOLVED_ROOT
+                for item in items {
+                    let r = BuildInfoResolvedRoot {}
+                    if item is .Array(parts) {
+                        if parts.len() >= 1 { r.resolved = json_u64(parts[0]) }
+                        if parts.len() >= 2 { r.root = json_u64(parts[1]) }
+                    }
+                    b.resolved_root.push(r)
+                }
+            }
+        } else if k == "semanticErrors" { b.semantic_errors = json_bool(v) }
+    }
+    .Some(b)
+}
+
+// --- BuildInfoRootInfoReader ------------------------------------------------
+
+pub struct BuildInfoRootInfoReader {
+    pub resolved_root_file_infos: Map<str, BuildInfoFileInfo> = Map.new<str, BuildInfoFileInfo>()
+    pub resolved_root_file_names: Map<str, str> = Map.new<str, str>()
+    pub root_file_names: Map<str, str> = Map.new<str, str>()
+    pub root_to_resolved: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+}
+
+pub fn BuildInfo.get_build_info_root_info_reader(
+    b: BuildInfo,
+    build_info_directory: str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> BuildInfoRootInfoReader {
+    let reader = BuildInfoRootInfoReader {
+        resolved_root_file_infos: Map.with_capacity<str, BuildInfoFileInfo>(b.file_names.len())
+        resolved_root_file_names: Map.with_capacity<str, str>(b.file_names.len())
+        root_file_names: Map.with_capacity<str, str>(b.file_names.len())
+        root_to_resolved: std.OrderedMap.with_capacity<str, str>(b.file_names.len())
+    }
+    let resolved_to_root: Map<str, str> = Map.new<str, str>()
+    for i in 0..b.resolved_root.len() {
+        let resolved = b.resolved_root[i]
+        let resolved_root = b.file_name(resolved.resolved)
+        let root = b.file_name(resolved.root)
+        if resolved_root != "" && root != "" {
+            let root_file_name = base.path.to_rooted_file_path(root, build_info_directory)
+            let root_path = case_sensitivity.canonicalize(root_file_name)
+            let resolved_file_name = base.path.to_rooted_file_path(resolved_root, build_info_directory)
+            resolved_to_root.insert(case_sensitivity.canonicalize(resolved_file_name), root_path.clone())
+            reader.root_file_names.insert(root_path.clone(), root_file_name)
+        }
+    }
+    for ri in 0..b.root.len() {
+        let root = b.root[ri]
+        if root.non_incremental != "" {
+            reader.add_root(b, build_info_directory, case_sensitivity, resolved_to_root, root.non_incremental, .None)
+        } else if root.end == 0 {
+            let info = b.file_info(root.start)
+            reader.add_root(b, build_info_directory, case_sensitivity, resolved_to_root, b.file_name(root.start), info)
+        } else {
+            let id = root.start
+            while id <= root.end {
+                let info = b.file_info(id)
+                reader.add_root(b, build_info_directory, case_sensitivity, resolved_to_root, b.file_name(id), info)
+                id += 1
+            }
+        }
+    }
+    reader
+}
+
+fn BuildInfoRootInfoReader.add_root(
+    mut r: BuildInfoRootInfoReader,
+    b: BuildInfo,
+    build_info_directory: str,
+    case_sensitivity: base.path.CaseSensitivity,
+    resolved_to_root: Map<str, str>,
+    resolved_root: str,
+    file_info: Option<BuildInfoFileInfo>,
+) {
+    if resolved_root == "" { return }
+    let resolved_root_file_name = base.path.to_rooted_file_path(resolved_root, build_info_directory)
+    let resolved_root_path = case_sensitivity.canonicalize(resolved_root_file_name)
+    r.resolved_root_file_names.insert(resolved_root_path.clone(), resolved_root_file_name.clone())
+    match resolved_to_root.lookup_str(resolved_root_path) {
+        .Some(root_path) => { r.root_to_resolved.insert(root_path, resolved_root_path.clone()) },
+        .None => {
+            r.root_to_resolved.insert(resolved_root_path.clone(), resolved_root_path.clone())
+            r.root_file_names.insert(resolved_root_path.clone(), resolved_root_file_name)
+        },
+    }
+    if file_info is .Some(info) {
+        r.resolved_root_file_infos.insert(resolved_root_path.clone(), info.clone())
+    }
+}
+
+/// Go: returns (fileInfo or nil, resolvedRootFileName).
+pub fn BuildInfoRootInfoReader.get_build_info_file_info(r: BuildInfoRootInfoReader, input_file_path: str) -> (Option<BuildInfoFileInfo>, str) {
+    match r.resolved_root_file_infos.lookup_str(input_file_path) {
+        .Some(info) => {
+            let name = r.resolved_root_file_names.lookup_str(input_file_path) ?? ""
+            return (.Some(info), name)
+        },
+        .None => {},
+    }
+    if r.root_to_resolved.get_cloned(input_file_path) is .Some(resolved) {
+        let info = r.resolved_root_file_infos.lookup_str(resolved)
+        let name = r.resolved_root_file_names.lookup_str(resolved) ?? ""
+        return (info, name)
+    }
+    (.None, "")
+}
+
+pub fn BuildInfoRootInfoReader.roots(r: BuildInfoRootInfoReader) -> Vec<str> {
+    r.root_to_resolved.keys()
+}
+
+pub fn BuildInfoRootInfoReader.has_root(r: BuildInfoRootInfoReader, path: str) -> bool {
+    r.root_to_resolved.contains(path)
+}
+
+pub fn BuildInfoRootInfoReader.root_file_name(r: BuildInfoRootInfoReader, path: str) -> str {
+    r.root_file_names.lookup_str(path) ?? { assert false; "" }
+}

@@ -1,0 +1,255 @@
+/// Go: internal/execute/incremental/snapshot.go. File state, emit kind bits and snapshot storage.
+namespace incremental
+
+pub struct FileInfo {
+    pub version: str = ""
+    pub signature: str = ""
+    pub affects_global_scope: bool = false
+    pub implied_node_format: u32 = 0
+}
+
+pub fn clone_file_info(f: FileInfo) -> FileInfo {
+    FileInfo { version: f.version.clone(), signature: f.signature.clone(),
+        affects_global_scope: f.affects_global_scope, implied_node_format: f.implied_node_format }
+}
+
+pub fn compute_hash(text: view str, hash_with_text: bool) -> str {
+    compute_hash_text(text, hash_with_text)
+}
+
+pub fn compute_hash_of_bytes(data: [u8], hash_with_text: bool) -> str {
+    let bytes = compute_hash_bytes(data, hash_with_text)
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+// FileEmitKind bits (Go snapshot.go).
+pub const FILE_EMIT_KIND_NONE: u32 = 0
+pub const FILE_EMIT_KIND_JS: u32 = 1
+pub const FILE_EMIT_KIND_JS_MAP: u32 = 2
+pub const FILE_EMIT_KIND_JS_INLINE_MAP: u32 = 4
+pub const FILE_EMIT_KIND_DTS_ERRORS: u32 = 8
+pub const FILE_EMIT_KIND_DTS_EMIT: u32 = 16
+pub const FILE_EMIT_KIND_DTS_MAP: u32 = 32
+pub const FILE_EMIT_KIND_DTS: u32 = FILE_EMIT_KIND_DTS_ERRORS | FILE_EMIT_KIND_DTS_EMIT
+pub const FILE_EMIT_KIND_ALL_JS: u32 = FILE_EMIT_KIND_JS | FILE_EMIT_KIND_JS_MAP | FILE_EMIT_KIND_JS_INLINE_MAP
+pub const FILE_EMIT_KIND_ALL_DTS_EMIT: u32 = FILE_EMIT_KIND_DTS_EMIT | FILE_EMIT_KIND_DTS_MAP
+pub const FILE_EMIT_KIND_ALL_DTS: u32 = FILE_EMIT_KIND_DTS | FILE_EMIT_KIND_DTS_MAP
+pub const FILE_EMIT_KIND_ALL: u32 = FILE_EMIT_KIND_ALL_JS | FILE_EMIT_KIND_ALL_DTS
+
+pub fn get_file_emit_kind(options: options.CompilerOptions) -> u32 {
+    let result = FILE_EMIT_KIND_JS
+    if options.source_map.is_true() { result |= FILE_EMIT_KIND_JS_MAP }
+    if options.inline_source_map.is_true() { result |= FILE_EMIT_KIND_JS_INLINE_MAP }
+    if options.get_emit_declarations() { result |= FILE_EMIT_KIND_DTS }
+    if options.declaration_map.is_true() { result |= FILE_EMIT_KIND_DTS_MAP }
+    if options.emit_declaration_only.is_true() { result &= FILE_EMIT_KIND_ALL_DTS }
+    result
+}
+
+pub fn get_pending_emit_kind_with_options(opts: options.CompilerOptions, old_opts: options.CompilerOptions) -> u32 {
+    let old_emit_kind = get_file_emit_kind(old_opts)
+    let new_emit_kind = get_file_emit_kind(opts)
+    get_pending_emit_kind(new_emit_kind, old_emit_kind)
+}
+
+pub fn get_pending_emit_kind(emit_kind: u32, old_emit_kind: u32) -> u32 {
+    if old_emit_kind == emit_kind { return FILE_EMIT_KIND_NONE }
+    if old_emit_kind == 0 || emit_kind == 0 { return emit_kind }
+    let diff = old_emit_kind ^ emit_kind
+    let result = FILE_EMIT_KIND_NONE
+    if (diff & FILE_EMIT_KIND_ALL_JS) != 0 { result |= emit_kind & FILE_EMIT_KIND_ALL_JS }
+    if (diff & FILE_EMIT_KIND_DTS_ERRORS) != 0 { result |= emit_kind & FILE_EMIT_KIND_ALL_DTS }
+    if (diff & FILE_EMIT_KIND_ALL_DTS_EMIT) != 0 { result |= emit_kind & FILE_EMIT_KIND_ALL_DTS_EMIT }
+    result
+}
+
+pub struct EmitSignature {
+    pub signature: str = ""
+    /// None is Go's nil slice; Some is a non-nil slice (possibly empty).
+    pub signature_with_different_options: Option<Vec<str>> = .None
+}
+
+pub fn emit_signature_clone(e: EmitSignature) -> EmitSignature {
+    let opts: Option<Vec<str>> = match e.signature_with_different_options {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    EmitSignature { signature: e.signature.clone(), signature_with_different_options: opts }
+}
+
+/// Go: (*emitSignature).getNewEmitSignature.
+pub fn EmitSignature.get_new_emit_signature(e: EmitSignature, old_options: options.CompilerOptions, new_options: options.CompilerOptions) -> EmitSignature {
+    if old_options.declaration_map.is_true() == new_options.declaration_map.is_true() {
+        return emit_signature_clone(e)
+    }
+    if e.signature_with_different_options is .None {
+        let list: Vec<str> = []
+        if e.signature != "" { list.push(e.signature.clone()) }
+        return EmitSignature { signature_with_different_options: .Some(list) }
+    }
+    let list = e.signature_with_different_options ?? []
+    let sig = if list.len() > 0 { list[0].clone() } else { "" }
+    EmitSignature { signature: sig }
+}
+
+/// Go: buildInfoDiagnosticWithFileName, also used for diagnostics from a live checker.
+pub struct SnapshotDiagnostic {
+    pub file: str = ""
+    pub no_file: bool = false
+    pub pos: i64 = 0
+    pub end: i64 = 0
+    pub code: i32 = 0
+    pub category: u8 = 0
+    pub source: str = ""
+    pub message_text: str = ""
+    pub message_key: str = ""
+    pub message_args: Vec<str> = []
+    pub message_chain: Vec<SnapshotDiagnostic> = []
+    pub related_information: Vec<SnapshotDiagnostic> = []
+    pub reports_unnecessary: bool = false
+    pub reports_deprecated: bool = false
+    pub skipped_on_no_emit: bool = false
+    pub repopulate_info: Option<BuildInfoRepopulateInfo> = .None
+}
+
+pub fn snapshot_diagnostic_clone(d: SnapshotDiagnostic) -> SnapshotDiagnostic {
+    let args = d.message_args.clone()
+    let chain: Vec<SnapshotDiagnostic> = []
+    for c in d.message_chain { chain.push(snapshot_diagnostic_clone(c)) }
+    let related: Vec<SnapshotDiagnostic> = []
+    for c in d.related_information { related.push(snapshot_diagnostic_clone(c)) }
+    let repop: Option<BuildInfoRepopulateInfo> = match d.repopulate_info {
+        .Some(info) => .Some(BuildInfoRepopulateInfo {
+            kind: info.kind, module_reference: info.module_reference.clone(),
+            mode: info.mode, package_name: info.package_name.clone()
+        }),
+        .None => .None,
+    }
+    SnapshotDiagnostic {
+        file: d.file.clone(), no_file: d.no_file, pos: d.pos, end: d.end, code: d.code, category: d.category,
+        source: d.source.clone(), message_text: d.message_text.clone(), message_key: d.message_key.clone(),
+        message_args: args, message_chain: chain, related_information: related,
+        reports_unnecessary: d.reports_unnecessary, reports_deprecated: d.reports_deprecated,
+        skipped_on_no_emit: d.skipped_on_no_emit, repopulate_info: repop,
+    }
+}
+
+pub struct SnapshotDiagnostics {
+    pub diagnostics: Vec<SnapshotDiagnostic> = []
+}
+
+pub fn SnapshotDiagnostics.empty() -> SnapshotDiagnostics { SnapshotDiagnostics {} }
+
+pub fn SnapshotDiagnostics.clone_snapshot_diagnostics(d: SnapshotDiagnostics) -> SnapshotDiagnostics {
+    let out: Vec<SnapshotDiagnostic> = []
+    for item in d.diagnostics { out.push(snapshot_diagnostic_clone(item)) }
+    SnapshotDiagnostics { diagnostics: out }
+}
+
+/// Go: referenceMap.
+pub struct ReferenceMap {
+    references: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    referenced_by: Option<Map<str, Set<str>>> = .None
+}
+
+pub fn ReferenceMap.store_references(mut r: ReferenceMap, path: str, refs: Set<str>) {
+    r.references.insert(path.clone(), refs.clone())
+}
+
+pub fn ReferenceMap.get_references(r: ReferenceMap, path: str) -> Option<Set<str>> {
+    r.references.lookup_str(path)
+}
+
+pub fn ReferenceMap.get_paths_with_references(r: ReferenceMap) -> Vec<str> {
+    r.references.keys()
+}
+
+pub fn ReferenceMap.get_referenced_by(mut r: ReferenceMap, path: str) -> Vec<str> {
+    if r.referenced_by is .None {
+        let by: Map<str, Set<str>> = Map.new<str, Set<str>>()
+        for key in r.references.keys() {
+            let refs = r.references.lookup_str(key) ?? Set.new<str>()
+            for ref in refs.items_view() {
+                let existing = by.remove(ref.clone()) ?? Set.new<str>()
+                existing.insert(key.clone())
+                by.insert(ref.clone(), existing)
+            }
+        }
+        r.referenced_by = .Some(by)
+    }
+    match r.referenced_by {
+        .Some(by) => match by.lookup_str(path) {
+            .Some(s) => s.items(),
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn set_equals(a: Set<str>, b: Set<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for item in a.items_view() {
+        if !b.contains_str(item) { return false }
+    }
+    true
+}
+
+/// Go: snapshot.
+pub struct Snapshot {
+    pub file_infos: Map<str, FileInfo> = Map.new<str, FileInfo>()
+    pub options: options.CompilerOptions = options.CompilerOptions {}
+    pub referenced_map: ReferenceMap = ReferenceMap {}
+    pub semantic_diagnostics_per_file: Map<str, SnapshotDiagnostics> = Map.new<str, SnapshotDiagnostics>()
+    pub emit_diagnostics_per_file: Map<str, SnapshotDiagnostics> = Map.new<str, SnapshotDiagnostics>()
+    pub changed_files_set: Set<str> = Set.new<str>()
+    pub affected_files_pending_emit: Map<str, u32> = Map.new<str, u32>()
+    pub latest_changed_dts_file: str = ""
+    pub emit_signatures: Map<str, EmitSignature> = Map.new<str, EmitSignature>()
+    pub has_errors: options.Tristate = .TSUnknown
+    pub has_semantic_errors: bool = false
+    pub check_pending: bool = false
+    pub package_jsons: Option<Vec<str>> = .None
+    pub missing_package_jsons: Option<Vec<str>> = .None
+
+    // State not serialized.
+    pub file_order: Vec<str> = []
+    pub build_info_emit_pending: bool = false
+    pub has_errors_from_old_state: options.Tristate = .TSUnknown
+    pub has_semantic_errors_from_old_state: bool = false
+    pub all_files_excluding_default_library_file_once: bool = false
+    pub package_jsons_from_old_state: Vec<str> = []
+    pub missing_package_jsons_from_old_state: Vec<str> = []
+    pub all_files_excluding_default_library_file: Vec<u32> = []
+    pub has_changed_dts_file: bool = false
+    pub has_emit_diagnostics: bool = false
+    pub hash_with_text: bool = false
+}
+
+pub fn Snapshot.new() -> Snapshot {
+    Snapshot {}
+}
+
+pub fn Snapshot.add_file_to_change_set(mut s: Snapshot, file_path: str) {
+    s.changed_files_set.insert(file_path.clone())
+    s.build_info_emit_pending = true
+}
+
+pub fn Snapshot.add_file_to_affected_files_pending_emit(mut s: Snapshot, file_path: str, emit_kind: u32) {
+    let existing = s.affected_files_pending_emit.lookup_str(file_path) ?? 0
+    s.affected_files_pending_emit.insert(file_path.clone(), existing | emit_kind)
+    if (emit_kind & FILE_EMIT_KIND_DTS_ERRORS) != 0 {
+        let _ = s.emit_diagnostics_per_file.remove(file_path.clone())
+    }
+    s.build_info_emit_pending = true
+}
+
+pub fn Snapshot.compute_hash(s: Snapshot, text: view str) -> str {
+    incremental.compute_hash(text, s.hash_with_text)
+}
+
+pub fn Snapshot.can_use_incremental_state(s: Snapshot) -> bool {
+    if !s.options.is_incremental() && s.options.build.is_true() {
+        return false
+    }
+    true
+}

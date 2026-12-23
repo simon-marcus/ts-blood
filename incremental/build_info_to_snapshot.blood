@@ -1,0 +1,171 @@
+/// Go: internal/execute/incremental/buildinfotosnapshot.go.
+namespace incremental
+
+fn file_path_key(file_paths: [str], file_id: u64) -> str {
+    if file_id < 1 || file_id > file_paths.len() { assert false; return "" }
+    file_paths[file_id - 1].clone()
+}
+
+fn file_path_set(file_path_sets: [Set<str>], file_id_list_id: u64) -> Set<str> {
+    if file_id_list_id < 1 || file_id_list_id > file_path_sets.len() { assert false; return Set.new<str>() }
+    file_path_sets[file_id_list_id - 1].clone()
+}
+
+fn snapshot_diagnostic_from_build_info(
+    file_paths: [str],
+    d: BuildInfoDiagnostic,
+) -> SnapshotDiagnostic {
+    let file = if d.file != 0 { file_path_key(file_paths, d.file) } else { "" }
+    let out = SnapshotDiagnostic {
+        file: file
+        no_file: d.no_file
+        pos: d.pos
+        end: d.end
+        code: d.code
+        category: d.category
+        source: d.source.clone()
+        message_text: d.message_text.clone()
+        message_key: d.message_key.clone()
+        message_args: d.message_args.clone()
+        reports_unnecessary: d.reports_unnecessary
+        reports_deprecated: d.reports_deprecated
+        skipped_on_no_emit: d.skipped_on_no_emit
+    }
+    for c in d.message_chain { out.message_chain.push(snapshot_diagnostic_from_build_info(file_paths, c)) }
+    for c in d.related_information { out.related_information.push(snapshot_diagnostic_from_build_info(file_paths, c)) }
+    if d.repopulate_info is .Some(info) {
+        out.repopulate_info = .Some(BuildInfoRepopulateInfo {
+            kind: info.kind
+            module_reference: info.module_reference.clone()
+            mode: info.mode
+            package_name: info.package_name.clone()
+        })
+    }
+    out
+}
+
+fn snapshot_diagnostics_from_build_info(
+    file_paths: [str],
+    d: BuildInfoDiagnosticsOfFile,
+) -> SnapshotDiagnostics {
+    let out = SnapshotDiagnostics {}
+    for item in d.diagnostics { out.diagnostics.push(snapshot_diagnostic_from_build_info(file_paths, item)) }
+    out
+}
+
+/// Go: buildInfoToSnapshot.
+pub fn build_info_to_snapshot(
+    b: BuildInfo,
+    build_info_file_name: str,
+    case_sensitivity: base.path.CaseSensitivity,
+    default_library_path: str,
+) -> Snapshot {
+    let build_info_directory = base.path.rooted_file_path_directory(build_info_file_name)
+    let file_paths: Vec<str> = []
+    for name in b.file_names {
+        let resolved = resolve_build_info_file_name(name, build_info_directory, default_library_path)
+        file_paths.push(case_sensitivity.canonicalize(resolved))
+    }
+    let file_path_sets: Vec<Set<str>> = []
+    for i in 0..b.file_ids_list.len() {
+        let ids = b.file_ids_list[i]
+        let set: Set<str> = Set.with_capacity<str>(ids.len())
+        for id in ids { set.insert(file_path_key(file_paths, id)) }
+        file_path_sets.push(set)
+    }
+    let s = Snapshot {}
+    s.file_order = file_paths.clone()
+    s.options = b.get_compiler_options(build_info_directory)
+
+    let is_composite = s.options.composite.is_true()
+    for index in 0..b.file_infos.len() {
+        let path = file_path_key(file_paths, index + 1)
+        let info = build_info_file_info_get_file_info(b.file_infos[index].clone())
+        if info.signature != "" && is_composite {
+            s.emit_signatures.insert(path.clone(), EmitSignature { signature: info.signature.clone() })
+        }
+        s.file_infos.insert(path, info)
+    }
+    for i in 0..b.emit_signatures.len() {
+        let value = b.emit_signatures[i].clone()
+        if value.signature == "" && !value.differs_only_in_dts_map && !value.differs_in_options {
+            let path = file_path_key(file_paths, value.file_id)
+            let _ = s.emit_signatures.remove(path)
+        } else {
+            let path = file_path_key(file_paths, value.file_id)
+            let old_info = s.emit_signatures.lookup_str(path)
+            let sig = build_info_emit_signature_to_emit_signature(value, old_info)
+            s.emit_signatures.insert(path, sig)
+        }
+    }
+    for entry in b.referenced_map {
+        let key = file_path_key(file_paths, entry.file_id)
+        let refs = file_path_set(file_path_sets, entry.file_id_list_id)
+        s.referenced_map.store_references(key, refs)
+    }
+    for id in b.change_file_set {
+        let path = file_path_key(file_paths, id)
+        s.changed_files_set.insert(path)
+    }
+    // Semantic diagnostics: all unchanged files start with no cached diagnostics.
+    for path in s.file_infos.keys() {
+        if !s.changed_files_set.contains_str(path) {
+            s.semantic_diagnostics_per_file.insert(path.clone(), SnapshotDiagnostics {})
+        }
+    }
+    for item in b.semantic_diagnostics_per_file {
+        if item.file_id != 0 {
+            let path = file_path_key(file_paths, item.file_id)
+            let _ = s.semantic_diagnostics_per_file.remove(path)
+        } else {
+            let path = file_path_key(file_paths, item.diagnostics.file_id)
+            let diags = snapshot_diagnostics_from_build_info(file_paths, item.diagnostics)
+            s.semantic_diagnostics_per_file.insert(path, diags)
+        }
+    }
+    for item in b.emit_diagnostics_per_file {
+        let path = file_path_key(file_paths, item.file_id)
+        let diags = snapshot_diagnostics_from_build_info(file_paths, item)
+        s.emit_diagnostics_per_file.insert(path, diags)
+    }
+    if b.affected_files_pending_emit.len() > 0 {
+        let own_options_emit_kind = get_file_emit_kind(s.options)
+        for item in b.affected_files_pending_emit {
+            let path = file_path_key(file_paths, item.file_id)
+            let kind = if item.emit_kind == 0 { own_options_emit_kind } else { item.emit_kind }
+            s.affected_files_pending_emit.insert(path, kind)
+        }
+    }
+    if b.latest_changed_dts_file != "" {
+        s.latest_changed_dts_file = base.path.rooted_directory_path_resolve_file(build_info_directory, b.latest_changed_dts_file)
+    }
+    s.has_errors = if b.errors { .TSTrue } else { .TSFalse }
+    s.has_semantic_errors = b.semantic_errors
+    s.check_pending = b.check_pending
+    let pkg: Vec<str> = []
+    for path in b.package_jsons {
+        pkg.push(base.path.rooted_directory_path_resolve_file(build_info_directory, path))
+    }
+    s.package_jsons = .Some(pkg)
+    let missing: Vec<str> = []
+    for path in b.missing_package_jsons {
+        missing.push(base.path.rooted_directory_path_resolve_file(build_info_directory, path))
+    }
+    s.missing_package_jsons = .Some(missing)
+    s
+}
+
+fn build_info_emit_signature_to_emit_signature(
+    b: BuildInfoEmitSignature,
+    existing: Option<EmitSignature>,
+) -> EmitSignature {
+    if b.differs_only_in_dts_map {
+        let list: Vec<str> = []
+        if existing is .Some(info) { list.push(info.signature.clone()) }
+        return EmitSignature { signature_with_different_options: .Some(list) }
+    }
+    if b.differs_in_options {
+        return EmitSignature { signature_with_different_options: .Some([b.signature.clone()]) }
+    }
+    EmitSignature { signature: b.signature.clone() }
+}
