@@ -9,22 +9,106 @@ pub fn Checker.create_normalized_type_reference(mut c: Checker, p: ast.Program, 
 
 // checker.go:24288
 pub fn Checker.create_normalized_tuple_type_ex(mut c: Checker, p: ast.Program, target: ast.Ty, element_types: Tys, object_flags: u32) -> ast.Ty {
-    base.todo("check: createNormalizedTupleTypeEx")
+    let d = c.tuple(target)
+    if (d.combined_flags & ast.EF_NON_REQUIRED) == 0 { return c.create_type_reference_ex(target, element_types, object_flags) }
+    if (d.combined_flags & ast.EF_VARIADIC) != 0 {
+        for i in 0..element_types.len() {
+            let e = element_types.at(c, i)
+            if i < d.element_count && (c.tuple_element_info(d, i).flags & ast.EF_VARIADIC) != 0 && (c.flags(e) & (ast.TF_NEVER | ast.TF_UNION)) != 0 {
+                let check_types: Vec<ast.Ty> = []
+                for j in 0..element_types.len() {
+                    check_types.push(if j < d.element_count && (c.tuple_element_info(d, j).flags & ast.EF_VARIADIC) != 0 {
+                        element_types.at(c, j)
+                    } else { c.unknown_type })
+                }
+                if c.check_cross_product_union(p, check_types) {
+                    return c.map_type(p, e, { c, p, t =>
+                        let replaced = element_types.to_vec(c)
+                        replaced[i.to_u64()] = t
+                        c.create_normalized_tuple_type_ex(p, target, c.tys(replaced), object_flags)
+                    })
+                }
+            }
+        }
+    }
+    let n = TupleNormalizer {}
+    if !c.tuple_normalizer_normalize(p, mut n, element_types.slice(0, d.element_count), d) { return c.error_type }
+    // A trailing 'this' argument isn't part of the tuple.
+    if element_types.len() > d.element_count { n.types.push(element_types.at(c, d.element_count)) }
+    let normalized = c.get_tuple_target_type(p, n.infos, d.is_readonly)
+    if normalized == c.empty_generic_type { return c.empty_object_type }
+    if n.types.len() != 0 { return c.create_type_reference_ex(normalized, c.tys(n.types), object_flags) }
+    normalized
 }
 
 // checker.go:24336
 pub fn Checker.create_normalized_tuple_type(mut c: Checker, p: ast.Program, target: ast.Ty, element_types: Tys) -> ast.Ty {
-    base.todo("check: createNormalizedTupleType")
+    c.create_normalized_tuple_type_ex(p, target, element_types, ast.OF_NONE)
 }
 
 // checker.go:24349 TupleNormalizer.normalize
 pub fn Checker.tuple_normalizer_normalize(mut c: Checker, p: ast.Program, mut n: TupleNormalizer, element_types: Tys, tuple: TupleType) -> bool {
-    base.todo("check: TupleNormalizer.normalize")
+    n.last_required_index = -1
+    n.first_rest_index = -1
+    n.last_optional_or_rest_index = -1
+    for i in 0..element_types.len() {
+        let t = element_types.at(c, i)
+        let info = c.tuple_element_info(tuple, i)
+        if (info.flags & ast.EF_VARIADIC) == 0 { c.tuple_normalizer_add(p, mut n, t, info); continue }
+        let rest = TupleElementInfo { flags: ast.EF_REST, labeled_declaration: info.labeled_declaration }
+        if (c.flags(t) & ast.TF_ANY) != 0 {
+            c.tuple_normalizer_add(p, mut n, t, rest)
+        } else if c.some_contained_type(p, t, { c, p, u => (c.flags(u) & ast.TF_INSTANTIABLE_NON_PRIMITIVE) != 0 || c.is_generic_mapped_type(p, u) }) {
+            c.tuple_normalizer_add(p, mut n, t, info)
+        } else if c.is_tuple_type(p, t) {
+            let spread = c.get_element_types(p, t)
+            if spread.len().to_u64() + n.types.len() >= 10000 {
+                let node = c.current_node
+                if node.id != 0 {
+                    let message = if c.read(p).is_part_of_type_node(node) { diag.TYPE_PRODUCES_A_TUPLE_TYPE_THAT_IS_TOO_LARGE_TO_REPRESENT }
+                        else { diag.EXPRESSION_PRODUCES_A_TUPLE_TYPE_THAT_IS_TOO_LARGE_TO_REPRESENT }
+                    let _ = c.error(p, node, message, [])
+                }
+                return false
+            }
+            let d = c.target_tuple(t)
+            for j in 0..spread.len() { c.tuple_normalizer_add(p, mut n, spread.at(c, j), c.tuple_element_info(d, j)) }
+        } else {
+            let s = if c.is_array_like_type(p, t) { c.get_index_type_of_type(p, t, c.number_type) } else { ast.Ty {} }
+            if s.id == 0 { s = c.error_type }
+            c.tuple_normalizer_add(p, mut n, s, rest)
+        }
+    }
+    for i in 0..n.last_required_index {
+        if (n.infos[i.to_u64()].flags & ast.EF_OPTIONAL) != 0 { n.infos[i.to_u64()].flags = ast.EF_REQUIRED }
+    }
+    if n.first_rest_index >= 0 && n.first_rest_index < n.last_optional_or_rest_index {
+        let first = n.first_rest_index.to_u64()
+        let last = n.last_optional_or_rest_index.to_u64()
+        let types: Vec<ast.Ty> = []
+        for i in first..=last {
+            let t = n.types[i]
+            if (n.infos[i].flags & ast.EF_VARIADIC) != 0 { t = c.get_indexed_access_type(p, t, c.number_type) }
+            types.push(t)
+        }
+        n.types[first] = c.get_union_type(p, types)
+        for i in last + 1..n.types.len() {
+            n.types[i - last + first] = n.types[i]
+            n.infos[i - last + first] = n.infos[i]
+        }
+        n.types.truncate(n.types.len() - (last - first))
+        n.infos.truncate(n.infos.len() - (last - first))
+    }
+    true
 }
 
 // checker.go:24422 TupleNormalizer.add
 pub fn Checker.tuple_normalizer_add(mut c: Checker, p: ast.Program, mut n: TupleNormalizer, t: ast.Ty, info: TupleElementInfo) {
-    base.todo("check: TupleNormalizer.add")
+    if (info.flags & ast.EF_REQUIRED) != 0 { n.last_required_index = n.types.len().to_i32() }
+    if (info.flags & ast.EF_REST) != 0 && n.first_rest_index < 0 { n.first_rest_index = n.types.len().to_i32() }
+    if (info.flags & (ast.EF_OPTIONAL | ast.EF_REST)) != 0 { n.last_optional_or_rest_index = n.types.len().to_i32() }
+    n.types.push(c.add_optionality_ex(p, t, true, (info.flags & ast.EF_OPTIONAL) != 0))
+    n.infos.push(info)
 }
 
 // checker.go:24437
@@ -285,22 +369,40 @@ pub fn Checker.create_tuple_target_type(mut c: Checker, p: ast.Program, element_
 
 // checker.go:25837
 pub fn Checker.get_element_type_of_slice_of_tuple_type(mut c: Checker, p: ast.Program, t: ast.Ty, index: u32, end_skip_count: u32, writing: bool, no_reductions: bool) -> ast.Ty {
-    base.todo("check: getElementTypeOfSliceOfTupleType")
+    let arity = c.get_type_reference_arity(p, t)
+    if end_skip_count >= arity || index >= arity - end_skip_count { return ast.Ty {} }
+    let d = c.target_tuple(t)
+    let args = c.get_type_arguments(p, t)
+    let types: Vec<ast.Ty> = []
+    for i in index..(arity - end_skip_count) {
+        let e = args.at(c, i)
+        if (c.tuple_element_info(d, i).flags & ast.EF_VARIADIC) != 0 { e = c.get_indexed_access_type(p, e, c.number_type) }
+        types.push(e)
+    }
+    if writing { return c.get_intersection_type(p, types) }
+    c.get_union_type_ex(p, types, if no_reductions { .None } else { .Literal }, TypeAlias {}, ast.Ty {})
 }
 
 // checker.go:25858
 pub fn Checker.get_rest_type_of_tuple_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getRestTypeOfTupleType")
+    c.get_element_type_of_slice_of_tuple_type(p, t, c.target_tuple(t).fixed_length, 0, false, false)
 }
 
 // checker.go:25862
 pub fn Checker.get_tuple_element_type_out_of_start_count(mut c: Checker, p: ast.Program, t: ast.Ty, index: f64, undefined_like_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getTupleElementTypeOutOfStartCount")
+    c.map_type(p, t, { c, p, u =>
+        let rest = c.get_rest_type_of_tuple_type(p, u)
+        if rest.id == 0 { return c.undefined_type }
+        if undefined_like_type.id != 0 && index >= c.get_total_fixed_element_count(p, c.target(u)).to_f64() {
+            return c.get_union_type(p, [rest, undefined_like_type])
+        }
+        rest
+    })
 }
 
 // checker.go:25875
 pub fn Checker.is_generic_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isGenericType")
+    c.get_generic_object_flags(p, t) != 0
 }
 
 // checker.go:25879
@@ -361,10 +463,21 @@ pub fn Checker.is_generic_mapped_type(mut c: Checker, p: ast.Program, t: ast.Ty)
 
 // checker.go:25939
 pub fn Checker.is_generic_reducible_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isGenericReducibleType")
+    if (c.flags(t) & ast.TF_UNION) != 0 && (c.object_flags(t) & ast.OF_CONTAINS_INTERSECTIONS) != 0 {
+        let types = c.types_of(t)
+        for i in 0..types.len() { if c.is_generic_reducible_type(p, types.at(c, i)) { return true } }
+    }
+    (c.flags(t) & ast.TF_INTERSECTION) != 0 && c.is_reducible_intersection(p, t)
 }
 
 // checker.go:25944
 pub fn Checker.is_reducible_intersection(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isReducibleIntersection")
+    let slot = c.as_union(t)
+    if c.unions[slot].unique_literal_filled_instantiation.id == 0 {
+        let mapper = c.unique_literal_mapper
+        let inst = c.instantiate_type(p, t, mapper)
+        c.unions[slot].unique_literal_filled_instantiation = inst
+    }
+    let inst = c.unions[slot].unique_literal_filled_instantiation
+    c.get_reduced_type(p, inst) != inst
 }
