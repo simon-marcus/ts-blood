@@ -1,0 +1,456 @@
+/// Go: internal/execute/incremental/emitfileshandler.go.
+namespace incremental
+
+struct EmitUpdate {
+    pending_kind: u32 = 0
+    result: program.EmitResult = program.EmitResult {}
+    dts_errors_from_cache: bool = false
+}
+
+struct EmitWriterState {
+    can_use_incremental_state: bool = false
+    is_composite: bool = false
+    is_build: bool = false
+    hash_with_text: bool = false
+    old_file_infos: Map<str, str> = Map.new<str, str>()
+    old_emit_signatures: Map<str, EmitSignature> = Map.new<str, EmitSignature>()
+    file_names: Vec<str> = []
+    file_path_keys: Vec<str> = []
+    signatures: Map<str, str> = Map.new<str, str>()
+    emit_signatures: Map<str, EmitSignature> = Map.new<str, EmitSignature>()
+    latest_changed_dts_files: Map<str, str> = Map.new<str, str>()
+    differs_only_in_map_files: Vec<str> = []
+}
+
+@derive(Copy)
+struct IncrementalEmitWriter {
+    state: view std.sync.Mutex<EmitWriterState>
+}
+
+priv fn write_diag_sig_bytes(
+    d: ast.FileDiagnostic,
+    file_names: [str],
+    owner_file_index: u32,
+    mut b: std.bytes.Bytes,
+) {
+    b.push_byte('\n')
+    let owner_name = file_names[owner_file_index.to_u64()]
+    let target_file_index: Option<u32> = match d.file {
+        .Some(0) => .None,
+        .Some(idx) => .Some(idx - 1),
+        .None => .Some(owner_file_index),
+    }
+    if target_file_index is .Some(idx) {
+        if idx != owner_file_index {
+            let diag_name = file_names[idx.to_u64()]
+            match base.path.CaseSensitivity.CaseInsensitive.relative_path_from_file(owner_name, diag_name) {
+                .Some(rel) => b.push_str(base.path.relative_path_as_module_specifier(rel)),
+                .None => b.push_str(diag_name),
+            }
+        }
+        let pos = d.span.pos
+        let len = if d.span.end >= d.span.pos { d.span.end - d.span.pos } else { 0u32 }
+        b.push_str("(${pos},${len}): ")
+    }
+    let cat = d.category ?? d.message.category()
+    b.push_str(cat.name())
+    let code = if d.external_code != 0 { d.external_code } else { d.message.code() }
+    b.push_str("${code}: ")
+    if !d.message.is_none() { b.push_str(d.message.key()) }
+    b.push_byte('\n')
+    for arg in d.args {
+        b.push_str(arg)
+        b.push_byte('\n')
+    }
+    for chain in d.chain { write_diag_sig_bytes(chain, file_names, owner_file_index, mut b) }
+    for rel in d.related { write_diag_sig_bytes(rel, file_names, owner_file_index, mut b) }
+}
+
+impl program.WriteFile for IncrementalEmitWriter {
+    fn write_file(writer: IncrementalEmitWriter, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
+        if !base.path.is_declaration_file_name(path) { return .Disk }
+        let skip = writer.state.with { mut st =>
+            if !st.can_use_incremental_state { return false }
+            let idx = data.source_file
+            let path_key = st.file_path_keys[idx.to_u64()].clone()
+            let prefix = get_text_handling_source_map_for_signature(text, data.source_map_url_pos)
+            let b = std.bytes.Bytes.with_capacity(prefix.len() + data.diagnostics.len() * 64)
+            b.push_bytes(prefix)
+            for d in data.diagnostics {
+                write_diag_sig_bytes(d, st.file_names.view_of(), idx, mut b)
+            }
+            let signature = compute_hash_of_bytes(b.view_of(), st.hash_with_text)
+            let emit_sig = if data.diagnostics.is_empty() { signature.clone() } else { "" }
+            let old_info_sig = st.old_file_infos.lookup_str(path_key) ?? ""
+            if signature != old_info_sig {
+                st.signatures.insert(path_key.clone(), signature)
+            }
+            if st.is_composite {
+                let old_sig = ""
+                let old_sig_fmt = st.old_emit_signatures.lookup_str(path_key)
+                if old_sig_fmt is .Some(fmt) {
+                    if fmt.signature != "" {
+                        old_sig = fmt.signature.clone()
+                    } else if fmt.signature_with_different_options is .Some(list) && list.len() > 0 {
+                        old_sig = list[0].clone()
+                    }
+                }
+                let new_sig = if emit_sig != "" { emit_sig } else { compute_hash_of_bytes(prefix, st.hash_with_text) }
+                if new_sig == old_sig {
+                    if old_sig_fmt is .Some(fmt) && fmt.signature == old_sig {
+                        return true
+                    }
+                    if st.is_build {
+                        st.differs_only_in_map_files.push(path.to_owned())
+                    }
+                } else {
+                    st.latest_changed_dts_files.insert(path_key.clone(), path.to_owned())
+                }
+                st.emit_signatures.insert(path_key, EmitSignature { signature: new_sig })
+            }
+            false
+        }
+        if skip { .SkippedDts } else { .Disk }
+    }
+}
+
+priv fn make_writer_state(inc: Program, p: program.Program) -> EmitWriterState {
+    let st = EmitWriterState {
+        can_use_incremental_state: inc.snapshot.can_use_incremental_state()
+        is_composite: inc.snapshot.options.composite.is_true()
+        is_build: inc.snapshot.options.build.is_true()
+        hash_with_text: inc.snapshot.hash_with_text
+    }
+    for f in p.syntax.files {
+        st.file_names.push(f.file_name.clone())
+        st.file_path_keys.push(f.path_key.clone())
+        if inc.snapshot.file_infos.lookup_str(f.path_key) is .Some(info) {
+            st.old_file_infos.insert(f.path_key.clone(), info.signature.clone())
+        }
+        if inc.snapshot.emit_signatures.lookup_str(f.path_key) is .Some(es) {
+            st.old_emit_signatures.insert(f.path_key.clone(), emit_signature_clone(es))
+        }
+    }
+    st
+}
+
+priv fn capture_dts_mtimes(inc: Program, p: program.Program, cfg: program.Config, targets: [u32]) -> Map<str, i64> needs { base.vfs.Files } {
+    let mtimes: Map<str, i64> = Map.new<str, i64>()
+    if !inc.snapshot.options.composite.is_true() || !inc.snapshot.options.build.is_true() { return mtimes }
+    let paths_opts = cfg.output_options()
+    let force = emit.sourcemap.ForceEmitPaths {}
+    for file_idx in targets {
+        let f = p.syntax.files[file_idx.to_u64()]
+        let out = emit.sourcemap.get_output_paths_for(f.file_name, f.is_json_source_file(), f.content_mapper(), paths_opts, p.graph, force)
+        if out.declaration_file_path != "" {
+            mtimes.insert(out.declaration_file_path.clone(), inc.host.get_m_time(out.declaration_file_path))
+        }
+    }
+    mtimes
+}
+
+priv fn restore_differs_only_in_map_mtimes(inc: Program, files: [str], old_mtimes: Map<str, i64>) needs { base.vfs.Files } {
+    for path in files {
+        if old_mtimes.lookup_str(path) is .Some(mtime) {
+            let _ = inc.host.set_m_time(path, mtime)
+        }
+    }
+}
+
+priv fn get_pending_emit_kind_for_emit_options(emit_kind: u32, only: program.EmitOnly, is_for_dts_errors: bool) -> u32 {
+    let pending = get_pending_emit_kind(emit_kind, 0)
+    if only is .Dts { pending &= FILE_EMIT_KIND_ALL_DTS }
+    if is_for_dts_errors { pending &= FILE_EMIT_KIND_DTS_ERRORS }
+    pending
+}
+
+priv fn combine_emit_results(move results: Vec<program.EmitResult>) -> program.EmitResult {
+    let out = program.EmitResult {}
+    for r in move results {
+        if r.emit_skipped { out.emit_skipped = true }
+        out.diagnostics.append_move(move r.diagnostics)
+        out.emitted_files.append_move(move r.emitted_files)
+        out.source_maps.append_move(move r.source_maps)
+    }
+    out
+}
+
+priv fn emit_with_tracking(
+    inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    blocked: Map<str, bool>,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    mut signatures: Map<str, str>,
+    mut emit_signatures: Map<str, EmitSignature>,
+    mut latest_changed_dts_files: Map<str, str>,
+) -> program.EmitResult needs { std.tasks.Tasks, base.vfs.Files } {
+    if !inc.snapshot.options.get_emit_declarations() {
+        return p.emit_files(cfg, blocked, eo, mut workers, program.DiskWriter {})
+    }
+    let targets = p.get_source_files_to_emit(cfg, eo)
+    let old_mtimes = capture_dts_mtimes(inc, p, cfg, targets.view_of())
+    let st = std.sync.Mutex.new<EmitWriterState>(make_writer_state(inc, p))
+    let writer = IncrementalEmitWriter { state: st }
+    let res = p.emit_files(cfg, blocked, eo, mut workers, writer)
+    let final_st = std.sync.Mutex.into_inner<EmitWriterState>(move st)
+    restore_differs_only_in_map_mtimes(inc, final_st.differs_only_in_map_files.view_of(), old_mtimes)
+    for k in final_st.signatures.keys() {
+        signatures.insert(k.clone(), final_st.signatures.lookup_str(k) ?? "")
+    }
+    for k in final_st.emit_signatures.keys() {
+        if final_st.emit_signatures.lookup_str(k) is .Some(v) {
+            emit_signatures.insert(k.clone(), v)
+        }
+    }
+    for k in final_st.latest_changed_dts_files.keys() {
+        latest_changed_dts_files.insert(k.clone(), final_st.latest_changed_dts_files.lookup_str(k) ?? "")
+    }
+    res
+}
+
+/// Go: emitFiles.
+pub fn emit_files(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    ds: program.Diagnostics,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    is_for_dts_errors: bool,
+) -> program.EmitResult needs { std.tasks.Tasks, base.vfs.Files } {
+    let signatures: Map<str, str> = Map.new<str, str>()
+    let emit_signatures: Map<str, EmitSignature> = Map.new<str, EmitSignature>()
+    let latest_changed_dts_files: Map<str, str> = Map.new<str, str>()
+    let deleted_pending_kinds: Set<str> = Set.new<str>()
+    let emit_updates: Map<str, EmitUpdate> = Map.new<str, EmitUpdate>()
+    let has_emit_diagnostics = false
+
+    // Single file emit - direct from program.
+    if !is_for_dts_errors && eo.target_source_files.is_some() {
+        let res = emit_with_tracking(
+            inc, p, cfg, ds.blocked, eo, mut workers,
+            mut signatures, mut emit_signatures, mut latest_changed_dts_files,
+        )
+        if !res.diagnostics.is_empty() { has_emit_diagnostics = true }
+        let _ = update_emit_snapshot(
+            mut inc, p, signatures, emit_signatures, latest_changed_dts_files,
+            deleted_pending_kinds, mut emit_updates, has_emit_diagnostics,
+        )
+        return res
+    }
+
+    if inc.snapshot.can_use_incremental_state() {
+        collect_all_affected_files(mut inc, p, cfg, eo, mut workers)
+
+        let pending_keys = inc.snapshot.affected_files_pending_emit.keys()
+        pending_keys.sort()
+        let force_none = emit.sourcemap.ForceEmitPaths {}
+        for path in pending_keys {
+            let emit_kind = inc.snapshot.affected_files_pending_emit.lookup_str(path) ?? 0
+            let .Some(file_idx) = p.graph.by_path.lookup_str(path) else {
+                let _ = deleted_pending_kinds.insert(path.clone())
+                continue
+            }
+            if !program.source_file_may_be_emitted(p.syntax.files[file_idx.to_u64()], p.graph.files[file_idx.to_u64()], cfg, p.graph.cs, force_none) {
+                let _ = deleted_pending_kinds.insert(path.clone())
+                continue
+            }
+            let pending_kind = get_pending_emit_kind_for_emit_options(emit_kind, eo.only, is_for_dts_errors)
+            if pending_kind == 0 { continue }
+
+            let emit_only = program.EmitOnly.All
+            let has_js = (pending_kind & FILE_EMIT_KIND_ALL_JS) != 0
+            let has_dts = (pending_kind & FILE_EMIT_KIND_ALL_DTS) != 0
+            if has_js && has_dts { emit_only = .All }
+            else if has_js { emit_only = .Js }
+            else if has_dts { emit_only = .Dts }
+
+            let res = if !is_for_dts_errors {
+                let single_opts = program.EmitOptions {
+                    only: emit_only
+                    force: eo.force
+                    target_source_files: .Some([file_idx])
+                    emit_bom: eo.emit_bom
+                    crlf: eo.crlf
+                    remove_comments: eo.remove_comments
+                    no_emit_helpers: eo.no_emit_helpers
+                    use_define_for_class_fields: eo.use_define_for_class_fields
+                    disable_dynamic_rewriting: eo.disable_dynamic_rewriting
+                    strip_internal: eo.strip_internal
+                }
+                emit_with_tracking(
+                    inc, p, cfg, ds.blocked, single_opts, mut workers,
+                    mut signatures, mut emit_signatures, mut latest_changed_dts_files,
+                )
+            } else {
+                let host = program.EmitHost { p, cfg }
+                let w = p.assignment.checker[file_idx.to_u64()].to_u64()
+                let dts_diags = host.get_declaration_diagnostics(mut workers[w], file_idx, eo)
+                let ed: Vec<program.EmitDiagnostic> = []
+                for d in move dts_diags { ed.push(program.EmitDiagnostic { file: .Some(file_idx), diagnostic: move d }) }
+                program.EmitResult { emit_skipped: true, diagnostics: move ed }
+            }
+            if !res.diagnostics.is_empty() { has_emit_diagnostics = true }
+            emit_updates.insert(path.clone(), EmitUpdate {
+                pending_kind: get_pending_emit_kind(emit_kind, pending_kind)
+                result: move res
+                dts_errors_from_cache: false
+            })
+        }
+
+        // Get updated errors that were not included in affected files emit.
+        let cached_emit_diag_keys = inc.snapshot.emit_diagnostics_per_file.keys()
+        for path in cached_emit_diag_keys {
+            if emit_updates.contains_str(path) { continue }
+            let .Some(file_idx) = p.graph.by_path.lookup_str(path) else {
+                let _ = deleted_pending_kinds.insert(path.clone())
+                continue
+            }
+            if !program.source_file_may_be_emitted(p.syntax.files[file_idx.to_u64()], p.graph.files[file_idx.to_u64()], cfg, p.graph.cs, force_none) {
+                let _ = deleted_pending_kinds.insert(path.clone())
+                continue
+            }
+            let pending_kind = inc.snapshot.affected_files_pending_emit.lookup_str(path) ?? 0
+            let cached = inc.snapshot.emit_diagnostics_per_file.lookup_str(path) ?? SnapshotDiagnostics {}
+            let file_diags = snapshot_diagnostics_to_file_diagnostics(cached, p, mut workers, file_idx)
+            let ed: Vec<program.EmitDiagnostic> = []
+            for d in move file_diags { ed.push(program.EmitDiagnostic { file: .Some(file_idx), diagnostic: move d }) }
+            emit_updates.insert(path.clone(), EmitUpdate {
+                pending_kind: pending_kind
+                result: program.EmitResult { emit_skipped: true, diagnostics: move ed }
+                dts_errors_from_cache: true
+            })
+        }
+
+        let results = update_emit_snapshot(
+            mut inc, p, signatures, emit_signatures, latest_changed_dts_files,
+            deleted_pending_kinds, mut emit_updates, has_emit_diagnostics,
+        )
+
+        if is_for_dts_errors {
+            if eo.target_source_files is .Some(targets) {
+                let ed: Vec<program.EmitDiagnostic> = []
+                for idx in targets {
+                    let key = p.syntax.files[idx.to_u64()].path_key
+                    if inc.snapshot.emit_diagnostics_per_file.lookup_str(key) is .Some(cached) {
+                        let diags = snapshot_diagnostics_to_file_diagnostics(cached, p, mut workers, idx)
+                        for d in move diags {
+                            ed.push(program.EmitDiagnostic { file: .Some(idx), diagnostic: move d })
+                        }
+                    }
+                }
+                return program.EmitResult { emit_skipped: true, diagnostics: move ed }
+            }
+            return combine_emit_results(move results)
+        }
+        let combined = combine_emit_results(move results)
+        if inc.emit_build_info(p, cfg, ds, mut workers) is .Some(bi_res) {
+            combined.diagnostics.append_move(move bi_res.diagnostics)
+            combined.emitted_files.append_move(move bi_res.emitted_files)
+        }
+        return combined
+    } else if !is_for_dts_errors {
+        let res = emit_with_tracking(
+            inc, p, cfg, ds.blocked, eo, mut workers,
+            mut signatures, mut emit_signatures, mut latest_changed_dts_files,
+        )
+        if !res.diagnostics.is_empty() { has_emit_diagnostics = true }
+        let _ = update_emit_snapshot(
+            mut inc, p, signatures, emit_signatures, latest_changed_dts_files,
+            deleted_pending_kinds, mut emit_updates, has_emit_diagnostics,
+        )
+        if inc.emit_build_info(p, cfg, ds, mut workers) is .Some(bi_res) {
+            res.diagnostics.append_move(move bi_res.diagnostics)
+            res.emitted_files.append_move(move bi_res.emitted_files)
+        }
+        return res
+    } else {
+        let host = program.EmitHost { p, cfg }
+        let ed: Vec<program.EmitDiagnostic> = []
+        if eo.target_source_files is .Some(targets) {
+            for idx in targets {
+                let w = p.assignment.checker[idx.to_u64()].to_u64()
+                let diags = host.get_declaration_diagnostics(mut workers[w], idx, eo)
+                for d in move diags {
+                    ed.push(program.EmitDiagnostic { file: .Some(idx), diagnostic: move d })
+                }
+            }
+        } else {
+            for i in 0..p.syntax.files.len() {
+                let idx = i.to_u32()
+                let w = p.assignment.checker[i].to_u64()
+                let diags = host.get_declaration_diagnostics(mut workers[w], idx, eo)
+                for d in move diags {
+                    ed.push(program.EmitDiagnostic { file: .Some(idx), diagnostic: move d })
+                }
+            }
+        }
+        if !ed.is_empty() { inc.snapshot.has_emit_diagnostics = true }
+        return program.EmitResult { emit_skipped: true, diagnostics: move ed }
+    }
+}
+
+priv fn update_emit_snapshot(
+    mut inc: Program,
+    p: program.Program,
+    signatures: Map<str, str>,
+    emit_signatures: Map<str, EmitSignature>,
+    latest_changed_dts_files: Map<str, str>,
+    deleted_pending_kinds: Set<str>,
+    mut emit_updates: Map<str, EmitUpdate>,
+    has_emit_diagnostics: bool,
+) -> Vec<program.EmitResult> {
+    if inc.snapshot.can_use_incremental_state() {
+        for file in signatures.keys() {
+            let sig = signatures.lookup_str(file) ?? ""
+            if inc.snapshot.file_infos.lookup_str(file) is .Some(info) {
+                info.signature = sig
+                inc.snapshot.file_infos.insert(file.clone(), info)
+                if inc.testing {
+                    inc.updated_signature_kinds.insert(file.clone(), .StoredAtEmit)
+                }
+                inc.snapshot.build_info_emit_pending = true
+            }
+        }
+        for file in emit_signatures.keys() {
+            if emit_signatures.lookup_str(file) is .Some(sig) {
+                inc.snapshot.emit_signatures.insert(file.clone(), sig)
+                inc.snapshot.build_info_emit_pending = true
+            }
+        }
+        for file in deleted_pending_kinds.items_view() {
+            let _ = inc.snapshot.affected_files_pending_emit.remove(file.clone())
+            inc.snapshot.build_info_emit_pending = true
+        }
+        let results: Vec<program.EmitResult> = []
+        for f in p.syntax.files {
+            let path = f.path_key.clone()
+            if latest_changed_dts_files.lookup_str(path) is .Some(latest) {
+                inc.snapshot.latest_changed_dts_file = latest
+                inc.snapshot.build_info_emit_pending = true
+                inc.snapshot.has_changed_dts_file = true
+            }
+            if emit_updates.remove(path.clone()) is .Some(update) {
+                if !update.dts_errors_from_cache {
+                    if update.pending_kind == 0 {
+                        let _ = inc.snapshot.affected_files_pending_emit.remove(path.clone())
+                    } else {
+                        inc.snapshot.affected_files_pending_emit.insert(path.clone(), update.pending_kind)
+                    }
+                    inc.snapshot.build_info_emit_pending = true
+                }
+                if !update.result.diagnostics.is_empty() {
+                    let fds: Vec<ast.FileDiagnostic> = [d.diagnostic.clone() for d in update.result.diagnostics]
+                    inc.snapshot.emit_diagnostics_per_file.insert(path, file_diagnostics_to_snapshot(p, f.path_key, fds.view_of()))
+                }
+                results.push(move update.result)
+            }
+        }
+        return results
+    } else if has_emit_diagnostics {
+        inc.snapshot.has_emit_diagnostics = true
+    }
+    []
+}

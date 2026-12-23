@@ -1,3 +1,4 @@
+/// Go: internal/execute/incremental/program.go.
 namespace incremental
 
 @derive(Copy, Eq)
@@ -6,8 +7,440 @@ pub enum SignatureUpdateKind { ComputedDts, StoredAtEmit, UsedVersion }
 /// The caller lends the frozen program and config separately. Only the
 /// incremental state survives a watch cycle or a read from build info.
 pub struct Program {
+    pub snapshot: Snapshot = Snapshot {}
     pub host: Host = Host {}
     pub testing: bool = false
     pub updated_signature_kinds: Map<str, SignatureUpdateKind> = Map.new<str, SignatureUpdateKind>()
     pub nested_emit_ns: u64 = 0
+    pub last_emitted_build_info: Option<BuildInfo> = .None
+}
+
+/// Go: NewProgram.
+pub fn new_program(
+    p: program.Program,
+    cfg: program.Config,
+    opts: options.CompilerOptions,
+    old_program: Option<Program>,
+    host: Host,
+    mut workers: Vec<check.Checker>,
+    testing: bool,
+) -> Program {
+    let snap = program_to_snapshot(p, cfg, opts, old_program, mut workers, testing)
+    Program {
+        snapshot: move snap
+        host: host
+        testing: testing
+    }
+}
+
+pub fn Program.take_nested_emit_ns(mut inc: Program) -> u64 {
+    let ns = inc.nested_emit_ns
+    inc.nested_emit_ns = 0
+    ns
+}
+
+pub fn Program.has_changed_dts_file(inc: Program) -> bool {
+    inc.snapshot.has_changed_dts_file
+}
+
+pub fn Program.options(inc: Program) -> options.CompilerOptions {
+    inc.snapshot.options.clone()
+}
+
+/// Go: (*Program).ForEachEmittedDeclarationFile.
+pub fn Program.emitted_declaration_files(inc: Program, p: program.Program, cfg: program.Config) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if inc.snapshot.options.no_emit.is_true() { return out }
+    let paths_opts = cfg.output_options()
+    let force = emit.sourcemap.ForceEmitPaths {}
+    for path in inc.snapshot.emit_signatures.keys() {
+        let .Some(file_idx) = p.graph.by_path.lookup_str(path) else { continue }
+        let f = p.syntax.files[file_idx.to_u64()]
+        if program.source_file_may_be_emitted(f, p.graph.files[file_idx.to_u64()], cfg, p.graph.cs, force) {
+            let paths = emit.sourcemap.get_output_paths_for(f.file_name, f.is_json_source_file(), f.content_mapper(), paths_opts, p.graph, force)
+            if paths.declaration_file_path != "" {
+                out.push((paths.declaration_file_path, file_idx))
+            }
+        }
+    }
+    out
+}
+
+/// Go: (*Program).collectSemanticDiagnosticsOfAffectedFiles.
+pub fn Program.collect_semantic_diagnostics_of_affected_files(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file: Option<u32>,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    if inc.snapshot.can_use_incremental_state() {
+        collect_all_affected_files(mut inc, p, cfg, eo, mut workers)
+        if inc.snapshot.semantic_diagnostics_per_file.len() == p.syntax.files.len() {
+            return
+        }
+    }
+
+    let affected_indices: Vec<u64> = []
+    if file is .Some(idx) {
+        let key = p.syntax.files[idx.to_u64()].path_key
+        if inc.snapshot.semantic_diagnostics_per_file.contains_str(key) { return }
+        affected_indices.push(idx.to_u64())
+    } else {
+        for i in 0..p.syntax.files.len() {
+            if !inc.snapshot.semantic_diagnostics_per_file.contains_str(p.syntax.files[i].path_key) {
+                affected_indices.push(i)
+            }
+        }
+    }
+
+    let checked = p.check_files_for_incremental(mut workers, affected_indices.view_of())
+    for k in 0..affected_indices.len() {
+        let i = affected_indices[k]
+        let filtered = program.filter_semantic_file_diagnostics(p.syntax, cfg, p.graph, i, checked[k].view_of())
+        let key = p.syntax.files[i].path_key.clone()
+        inc.snapshot.semantic_diagnostics_per_file.insert(key.clone(), file_diagnostics_to_snapshot(p, key, filtered.view_of()))
+        let _ = inc.snapshot.reused_semantic_diagnostics.remove(key)
+    }
+    if inc.snapshot.semantic_diagnostics_per_file.len() == p.syntax.files.len()
+        && inc.snapshot.check_pending
+        && !inc.snapshot.options.no_check.is_true() {
+        inc.snapshot.check_pending = false
+    }
+    inc.snapshot.build_info_emit_pending = true
+}
+
+/// Returns semantic diagnostics (after FilterNoEmitSemanticDiagnostics, excluding include processor
+/// diagnostics which the caller merges from program.Diagnostics.include) for a single file or all files.
+/// Go: (*Program).GetSemanticDiagnostics (semantic part).
+pub fn Program.get_semantic_diagnostics(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file: Option<u32>,
+) -> Vec<(u32, Vec<ast.FileDiagnostic>)> needs { std.tasks.Tasks, base.vfs.Files } {
+    if inc.snapshot.options.no_check.is_true() { return [] }
+    inc.collect_semantic_diagnostics_of_affected_files(p, cfg, eo, mut workers, file)
+    let out: Vec<(u32, Vec<ast.FileDiagnostic>)> = []
+    if file is .Some(idx) {
+        out.push((idx, inc.get_semantic_diagnostics_of_file(p, mut workers, idx)))
+        return out
+    }
+    for i in 0..p.syntax.files.len() {
+        let idx = i.to_u32()
+        out.push((idx, inc.get_semantic_diagnostics_of_file(p, mut workers, idx)))
+    }
+    out
+}
+
+priv fn Program.get_semantic_diagnostics_of_file(
+    inc: Program,
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    file_idx: u32,
+) -> Vec<ast.FileDiagnostic> {
+    let key = p.syntax.files[file_idx.to_u64()].path_key
+    let .Some(cached) = inc.snapshot.semantic_diagnostics_per_file.lookup_str(key) else {
+        assert false
+        return []
+    }
+    let diags = snapshot_diagnostics_to_file_diagnostics(cached, p, mut workers, file_idx)
+    if !inc.snapshot.options.no_emit.is_true() { return diags }
+    let filtered: Vec<ast.FileDiagnostic> = []
+    for d in move diags {
+        if !d.skipped_on_no_emit { filtered.push(move d) }
+    }
+    filtered
+}
+
+/// Go: (*Program).GetDeclarationDiagnostics.
+pub fn Program.get_declaration_diagnostics(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    ds: program.Diagnostics,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file: Option<u32>,
+) -> Vec<program.EmitDiagnostic> needs { std.tasks.Tasks, base.vfs.Files } {
+    let opts = program.EmitOptions {
+        only: eo.only
+        force: eo.force
+        target_source_files: match file { .Some(idx) => .Some([idx]), .None => .None }
+        emit_bom: eo.emit_bom
+        crlf: eo.crlf
+        remove_comments: eo.remove_comments
+        no_emit_helpers: eo.no_emit_helpers
+        use_define_for_class_fields: eo.use_define_for_class_fields
+        disable_dynamic_rewriting: eo.disable_dynamic_rewriting
+        strip_internal: eo.strip_internal
+    }
+    let res = emit_files(mut inc, p, cfg, ds, opts, mut workers, true)
+    res.diagnostics
+}
+
+/// Go: (*Program).Emit.
+/// `has_pre_emit_diagnostics`: true when GetDiagnosticsOfAnyProgram (with skipNoEmitCheckForDtsDiagnostics=true)
+/// returned any diagnostics; used when noEmitOnError is enabled.
+pub fn Program.emit(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    ds: program.Diagnostics,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    has_pre_emit_diagnostics: bool,
+) -> program.EmitResult needs { std.tasks.Tasks, base.vfs.Files } {
+    if !eo.force && !(eo.only is .BuilderSignature) {
+        if inc.snapshot.options.no_emit.is_true() {
+            if eo.target_source_files.is_some() {
+                return program.EmitResult { emit_skipped: true }
+            }
+            if inc.emit_build_info(p, cfg, ds, mut workers) is .Some(bi_res) {
+                return bi_res
+            }
+            return program.EmitResult {}
+        }
+        if inc.snapshot.options.no_emit_on_error.is_true() && has_pre_emit_diagnostics {
+            let res = program.EmitResult { emit_skipped: true }
+            if eo.target_source_files.is_none() {
+                if inc.emit_build_info(p, cfg, ds, mut workers) is .Some(bi_res) {
+                    res.diagnostics.append_move(move bi_res.diagnostics)
+                    res.emitted_files.append_move(move bi_res.emitted_files)
+                }
+            }
+            return res
+        }
+    }
+    emit_files(mut inc, p, cfg, ds, eo, mut workers, false)
+}
+
+priv fn build_info_program_from_live(p: program.Program, cfg: program.Config) -> BuildInfoProgram {
+    let prog = BuildInfoProgram {
+        case_sensitivity: p.graph.cs
+        command_line_file_names: cfg.roots.clone()
+    }
+    if !cfg.mapper_ids.is_empty() {
+        prog.content_mapper_identities = .Some(cfg.mapper_ids.clone())
+    }
+    let force_none = emit.sourcemap.ForceEmitPaths {}
+    for i in 0..p.syntax.files.len() {
+        let f = p.syntax.files[i]
+        let meta = p.graph.files[i]
+        prog.files.push(BuildInfoProgramFile {
+            path_key: f.path_key.clone()
+            default_lib_name: meta.default_lib_name.clone()
+            is_default_library: meta.library
+            default_lib_replaced: meta.library_replaced
+            is_json: f.is_json_source_file()
+            may_be_emitted: program.source_file_may_be_emitted(f, meta, cfg, p.graph.cs, force_none)
+        })
+    }
+    for root_name in cfg.roots {
+        let resolved_name = cfg.references.parse_name(root_name, p.graph.cs)
+        let resolved_key = p.graph.cs.canonicalize(resolved_name)
+        if p.graph.by_path.lookup_str(resolved_key) is .Some(idx) {
+            let actual_key = p.syntax.files[idx.to_u64()].path_key.clone()
+            prog.root_files.push((actual_key, p.graph.cs.canonicalize(root_name)))
+        }
+    }
+    prog
+}
+
+/// Go: (*Program).emitBuildInfo.
+pub fn Program.emit_build_info(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    ds: program.Diagnostics,
+    mut workers: Vec<check.Checker>,
+) -> Option<program.EmitResult> needs { std.tasks.Tasks, base.vfs.Files } {
+    let out_opts = cfg.output_options()
+    out_opts.build = match inc.snapshot.options.build { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+    let build_info_file_name = emit.sourcemap.get_build_info_file_name(out_opts, p.graph.cs)
+    if build_info_file_name == "" || ds.blocked.contains(p.graph.cs.canonicalize(build_info_file_name)) {
+        return .None
+    }
+    if inc.snapshot.has_errors is .TSUnknown {
+        inc.ensure_has_errors_for_state(p, ds, mut workers)
+        if inc.snapshot.has_errors != inc.snapshot.has_errors_from_old_state
+            || inc.snapshot.has_semantic_errors != inc.snapshot.has_semantic_errors_from_old_state {
+            inc.snapshot.build_info_emit_pending = true
+        }
+    }
+    if inc.snapshot.package_jsons is .None {
+        inc.ensure_package_jsons_for_state(p, cfg)
+        let cur_pkg = inc.snapshot.package_jsons.clone() ?? []
+        let cur_missing = inc.snapshot.missing_package_jsons.clone() ?? []
+        if !str_vecs_equal(cur_pkg, inc.snapshot.package_jsons_from_old_state)
+            || !str_vecs_equal(cur_missing, inc.snapshot.missing_package_jsons_from_old_state) {
+            inc.snapshot.build_info_emit_pending = true
+        }
+    }
+    if !inc.snapshot.build_info_emit_pending { return .None }
+    let prog_view = build_info_program_from_live(p, cfg)
+    let .Some(bi) = snapshot_to_build_info(inc.snapshot, prog_view, build_info_file_name.clone()) else {
+        return .None
+    }
+    let text = build_info_to_json(bi)
+    if !base.vfs.Files.write_file(build_info_file_name, text) {
+        return .Some(program.EmitResult {
+            emit_skipped: true
+            diagnostics: [program.EmitDiagnostic {
+                file: .None
+                diagnostic: ast.FileDiagnostic {
+                    span: ast.SYNTHETIC
+                    message: diag.COULD_NOT_WRITE_FILE_0_COLON_1
+                    args: [build_info_file_name.clone(), "write failed"]
+                }
+            }]
+        })
+    }
+    inc.snapshot.build_info_emit_pending = false
+    inc.last_emitted_build_info = .Some(move bi)
+    .Some(program.EmitResult {
+        emit_skipped: false
+        emitted_files: [build_info_file_name]
+    })
+}
+
+priv fn str_vecs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Go: (*Program).ensureHasErrorsForState.
+priv fn Program.ensure_has_errors_for_state(
+    mut inc: Program,
+    p: program.Program,
+    ds: program.Diagnostics,
+    mut workers: Vec<check.Checker>,
+) needs { std.tasks.Tasks } {
+    let has_include = !ds.include.is_empty()
+    let has_emit_diags = false
+    if inc.snapshot.can_use_incremental_state() {
+        for f in p.syntax.files {
+            if inc.snapshot.emit_diagnostics_per_file.contains_str(f.path_key) {
+                has_emit_diags = true
+                break
+            }
+        }
+    } else {
+        has_emit_diags = inc.snapshot.has_emit_diagnostics
+    }
+
+    if has_emit_diags {
+        inc.snapshot.has_errors = if inc.snapshot.options.is_incremental() { .TSFalse } else { .TSTrue }
+        inc.snapshot.has_semantic_errors = false
+        return
+    }
+
+    let has_globals = if !workers.is_empty() { !p.globals(mut workers).is_empty() } else { false }
+    if has_include || !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty() || has_globals {
+        inc.snapshot.has_errors = .TSTrue
+        inc.snapshot.has_semantic_errors = false
+        return
+    }
+
+    inc.snapshot.has_errors = .TSFalse
+    let has_sem = false
+    for f in p.syntax.files {
+        match inc.snapshot.semantic_diagnostics_per_file.lookup_str(f.path_key) {
+            .None => {
+                if inc.snapshot.options.is_incremental() {
+                    has_sem = true
+                    break
+                }
+            },
+            .Some(diags) => {
+                if !diags.diagnostics.is_empty() {
+                    has_sem = true
+                    break
+                }
+            },
+        }
+    }
+    if has_sem {
+        inc.snapshot.has_semantic_errors = !inc.snapshot.options.is_incremental()
+    }
+}
+
+priv fn normalize_package_jsons(move list: Vec<str>) -> Vec<str> {
+    list.sort()
+    let out: Vec<str> = []
+    for item in move list {
+        if out.is_empty() || out[out.len() - 1] != item { out.push(move item) }
+    }
+    out
+}
+
+/// Go: (*Program).ensurePackageJsonsForState.
+priv fn Program.ensure_package_jsons_for_state(mut inc: Program, p: program.Program, cfg: program.Config) needs { base.vfs.Files } {
+    let existing: Vec<str> = []
+    let missing: Vec<str> = []
+    let config_dir = base.path.rooted_file_path_directory(cfg.resolution.config_file_path)
+    if config_dir != "" {
+        for entry in p.graph.package_json_entries {
+            let pkg = base.path.rooted_directory_path_resolve_file(entry.directory, "package.json")
+            if entry.exists || entry.directory_exists {
+                pkg = base.vfs.Files.realpath(pkg)
+            }
+            if entry.exists {
+                existing.push(move pkg)
+            } else if base.path.rooted_file_path_contains_lowercase_directory_sequence(pkg, "/node_modules/") {
+                missing.push(move pkg)
+            }
+        }
+    }
+    inc.snapshot.package_jsons = .Some(normalize_package_jsons(move existing))
+    inc.snapshot.missing_package_jsons = .Some(normalize_package_jsons(move missing))
+}
+
+/// Go: (*Program).PackageJsonLookupPaths.
+pub fn Program.package_json_lookup_paths(inc: Program, p: program.Program, cfg: program.Config) -> Vec<str> needs { base.vfs.Files } {
+    let config_dir = base.path.rooted_file_path_directory(cfg.resolution.config_file_path)
+    if config_dir == "" { return [] }
+    let out: Vec<str> = []
+    for entry in p.graph.package_json_entries {
+        let pkg = base.path.rooted_directory_path_resolve_file(entry.directory, "package.json")
+        if entry.exists || entry.directory_exists {
+            pkg = base.vfs.Files.realpath(pkg)
+        }
+        out.push(move pkg)
+    }
+    normalize_package_jsons(move out)
+}
+
+/// Go: (*TestSys).OnProgram baseline formatting for incremental testing.
+pub fn Program.format_testing_baseline(inc: Program, p: program.Program, cwd: view str, mut out: str) {
+    if !out.is_empty() { out.push("\n") }
+    let cfg_path = inc.snapshot.options.config_file_path
+    if cfg_path != "" {
+        let label = p.graph.cs.relative_path_from_directory(cwd, cfg_path) ?? cfg_path.clone()
+        out.push("${label}::\n")
+    }
+    out.push("SemanticDiagnostics::\n")
+    for f in p.syntax.files {
+        if inc.snapshot.semantic_diagnostics_per_file.contains_str(f.path_key) {
+            if !inc.snapshot.reused_semantic_diagnostics.contains_str(f.path_key) {
+                out.push("*refresh*    ${f.file_name}\n")
+            }
+        } else {
+            out.push("*not cached* ${f.file_name}\n")
+        }
+    }
+    out.push("Signatures::\n")
+    for f in p.syntax.files {
+        if inc.updated_signature_kinds.lookup_str(f.path_key) is .Some(kind) {
+            match kind {
+                .ComputedDts => out.push("(computed .d.ts) ${f.file_name}\n"),
+                .StoredAtEmit => out.push("(stored at emit) ${f.file_name}\n"),
+                .UsedVersion => out.push("(used version)   ${f.file_name}\n"),
+            }
+        }
+    }
 }

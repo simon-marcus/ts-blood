@@ -1,0 +1,407 @@
+/// Go: internal/execute/incremental/affectedfileshandler.go.
+namespace incremental
+
+struct UpdatedSignature {
+    signature: str = ""
+    kind: SignatureUpdateKind = .ComputedDts
+}
+
+struct CapturedDts {
+    text: Vec<u8> = []
+    source_map_url_pos: i64 = -1
+    diagnostics: Vec<ast.FileDiagnostic> = []
+    captured: bool = false
+}
+
+@derive(Copy)
+struct SignatureWriter {
+    state: view std.sync.Mutex<CapturedDts>
+}
+
+impl program.WriteFile for SignatureWriter {
+    fn write_file(writer: SignatureWriter, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
+        if !base.path.is_declaration_file_name(path) {
+            return .Error("File extension for signature expected to be dts, got : ${path}")
+        }
+        let copy_bytes = std.bytes.Bytes.with_capacity(text.len())
+        copy_bytes.push_bytes(text)
+        let bytes_vec = std.bytes.Bytes.into_vec(move copy_bytes)
+        let diags: Vec<ast.FileDiagnostic> = [d.clone() for d in data.diagnostics]
+        writer.state.with { mut cap =>
+            cap.text = move bytes_vec
+            cap.source_map_url_pos = data.source_map_url_pos
+            cap.diagnostics = move diags
+            cap.captured = true
+        }
+        .Written
+    }
+}
+
+struct AffectedFilesHandler {
+    has_all_files_excluding_default_library_file: bool = false
+    updated_signatures: Map<str, UpdatedSignature> = Map.new<str, UpdatedSignature>()
+    dts_may_change: Vec<Map<str, u32>> = []
+    files_to_remove_diagnostics: Set<str> = Set.new<str>()
+    cleaned_diagnostics_of_lib_files: bool = false
+    seen_file_and_references: Map<str, bool> = Map.new<str, bool>()
+}
+
+priv fn AffectedFilesHandler.is_changed_signature(h: AffectedFilesHandler, inc: Program, path: view str) -> bool {
+    let new_sig = h.updated_signatures.lookup_str(path) ?? UpdatedSignature {}
+    let old_info = inc.snapshot.file_infos.lookup_str(path) ?? FileInfo {}
+    new_sig.signature != old_info.signature
+}
+
+priv fn AffectedFilesHandler.remove_semantic_diagnostics_of(mut h: AffectedFilesHandler, path: str) {
+    let _ = h.files_to_remove_diagnostics.insert(path.clone())
+}
+
+priv fn AffectedFilesHandler.remove_diagnostics_of_library_files(mut h: AffectedFilesHandler, p: program.Program, cfg: program.Config) {
+    if h.cleaned_diagnostics_of_lib_files { return }
+    h.cleaned_diagnostics_of_lib_files = true
+    for i in 0..p.syntax.files.len() {
+        let meta = p.graph.files[i]
+        if meta.library && !program.skip_type_checking(p.syntax.files[i], meta, cfg, true) {
+            h.remove_semantic_diagnostics_of(p.syntax.files[i].path_key.clone())
+        }
+    }
+}
+
+priv fn compute_dts_signature(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file_idx: u32,
+) -> str needs { std.tasks.Tasks, base.vfs.Files } {
+    let start = std.perf.now_ns()
+    let cap_state = std.sync.Mutex.new<CapturedDts>(CapturedDts {})
+    let writer = SignatureWriter { state: cap_state }
+    let opts = program.EmitOptions {
+        only: .BuilderSignature
+        target_source_files: .Some([file_idx])
+        emit_bom: eo.emit_bom
+        crlf: eo.crlf
+        remove_comments: eo.remove_comments
+        no_emit_helpers: eo.no_emit_helpers
+        use_define_for_class_fields: eo.use_define_for_class_fields
+        disable_dynamic_rewriting: eo.disable_dynamic_rewriting
+        strip_internal: eo.strip_internal
+    }
+    let empty_blocked: Map<str, bool> = Map.new<str, bool>()
+    let _ = p.emit_files(cfg, empty_blocked, opts, mut workers, writer)
+    let captured = std.sync.Mutex.into_inner<CapturedDts>(move cap_state)
+    inc.nested_emit_ns += std.perf.now_ns() - start
+    if !captured.captured { return "" }
+    inc.snapshot.compute_signature_with_diagnostics(
+        p,
+        file_idx,
+        captured.text.view_of(),
+        captured.source_map_url_pos,
+        captured.diagnostics.view_of(),
+    )
+}
+
+fn AffectedFilesHandler.update_shape_signature(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file_idx: u32,
+    use_file_version_as_signature: bool,
+) -> bool needs { std.tasks.Tasks, base.vfs.Files } {
+    let f = p.syntax.files[file_idx.to_u64()]
+    let path_key = f.path_key.clone()
+    if h.updated_signatures.contains_str(path_key) {
+        return h.is_changed_signature(inc, path_key)
+    }
+    let info = inc.snapshot.file_infos.lookup_str(path_key) ?? FileInfo {}
+    let prev_signature = info.signature.clone()
+    let sig = ""
+    let kind = SignatureUpdateKind.ComputedDts
+    if !f.is_declaration_file && !f.is_json_source_file() && !use_file_version_as_signature {
+        sig = compute_dts_signature(mut inc, p, cfg, eo, mut workers, file_idx)
+    }
+    if sig == "" {
+        sig = info.version.clone()
+        kind = .UsedVersion
+    }
+    h.updated_signatures.insert(path_key, UpdatedSignature { signature: sig.clone(), kind })
+    sig != prev_signature
+}
+
+fn AffectedFilesHandler.collect_files_affected_by(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    path: str,
+    mut result: Set<u32>,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    let .Some(file_idx) = p.graph.by_path.lookup_str(path) else { return }
+    if !h.update_shape_signature(mut inc, p, cfg, eo, mut workers, file_idx, false) {
+        result.insert(file_idx)
+        return
+    }
+    let info = inc.snapshot.file_infos.lookup_str(path) ?? FileInfo {}
+    if info.affects_global_scope {
+        h.has_all_files_excluding_default_library_file = true
+        for affected_idx in inc.snapshot.get_all_files_excluding_default_library_file(p, .Some(file_idx)) {
+            result.insert(affected_idx)
+        }
+        return
+    }
+    result.insert(file_idx)
+    if inc.snapshot.options.isolated_modules.is_true() { return }
+    h.collect_referencing_files(mut inc, p, cfg, eo, mut workers, file_idx, mut result)
+}
+
+priv fn AffectedFilesHandler.collect_referencing_files(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    file_idx: u32,
+    mut result: Set<u32>,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    let key = p.syntax.files[file_idx.to_u64()].path_key.clone()
+    let refs = inc.snapshot.referenced_map.get_referenced_by(key)
+    for ref_path in refs {
+        let .Some(curr_idx) = p.graph.by_path.lookup_str(ref_path) else { continue }
+        if !result.insert(curr_idx) { continue }
+        if h.update_shape_signature(mut inc, p, cfg, eo, mut workers, curr_idx, false) {
+            h.collect_referencing_files(mut inc, p, cfg, eo, mut workers, curr_idx, mut result)
+        }
+    }
+}
+
+priv fn AffectedFilesHandler.handle_dts_may_change_of_affected_file(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    mut dts_may_change: Map<str, u32>,
+    affected_idx: u32,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    let f = p.syntax.files[affected_idx.to_u64()]
+    let path_key = f.path_key.clone()
+    h.remove_semantic_diagnostics_of(path_key.clone())
+
+    if h.has_all_files_excluding_default_library_file {
+        h.remove_diagnostics_of_library_files(p, cfg)
+        let _ = h.update_shape_signature(mut inc, p, cfg, eo, mut workers, affected_idx, false)
+        return
+    }
+
+    if inc.snapshot.options.assume_changes_only_affect_direct_dependencies.is_true() {
+        return
+    }
+
+    if !inc.snapshot.changed_files_set.contains_str(path_key) || !h.is_changed_signature(inc, path_key) {
+        return
+    }
+
+    if inc.snapshot.options.isolated_modules.is_true() {
+        let seen: Set<str> = Set.new<str>()
+        seen.insert(path_key.clone())
+        let queue = inc.snapshot.referenced_map.get_referenced_by(path_key.clone())
+        while queue.len() > 0 {
+            let curr_path = queue.pop() ?? { break }
+            if !seen.insert(curr_path.clone()) { continue }
+            if h.handle_dts_may_change_of_global_scope(mut inc, p, cfg, eo, mut workers, mut dts_may_change, curr_path.clone(), false) {
+                break
+            }
+            h.handle_dts_may_change_of(mut inc, p, cfg, eo, mut workers, mut dts_may_change, curr_path.clone(), false)
+            if h.is_changed_signature(inc, curr_path) {
+                for next_ref in inc.snapshot.referenced_map.get_referenced_by(curr_path) {
+                    queue.push(next_ref.clone())
+                }
+            }
+        }
+    }
+
+    // Check if exported const enum -> must invalidate JS files too.
+    let invalidate_js_files = false
+    let file_sym = p.syntax.tree.symbol(f.root)
+    if file_sym.id != 0 {
+        let exports = p.syntax.symbols.record(file_sym).exports
+        if exports.id != 0 {
+            let w = p.assignment.checker[affected_idx.to_u64()].to_u64()
+            let count = p.syntax.symbols.table_len(exports)
+            for i in 0..count {
+                let exported = p.syntax.symbols.entry_at(exports, i).symbol
+                if (p.syntax.symbols.record(exported).flags & ast.SF_CONST_ENUM) != 0 {
+                    invalidate_js_files = true
+                    break
+                }
+                let aliased = workers[w].skip_alias(p.syntax, exported)
+                if aliased == exported { continue }
+                if (workers[w].sym_flags(p.syntax, aliased) & ast.SF_CONST_ENUM) != 0 {
+                    let decls = workers[w].sym_declarations(p.syntax, aliased)
+                    for d_idx in 0..decls.len() {
+                        let decl = workers[w].program_node(p.syntax, decls.at(workers[w], p.syntax, d_idx))
+                        if decl.id != 0 && p.syntax.file_index(decl) == affected_idx {
+                            invalidate_js_files = true
+                            break
+                        }
+                    }
+                    if invalidate_js_files { break }
+                }
+            }
+        }
+    }
+
+    let direct_refs = inc.snapshot.referenced_map.get_referenced_by(path_key)
+    for file_ref_changed in direct_refs {
+        if h.handle_dts_may_change_of_global_scope(mut inc, p, cfg, eo, mut workers, mut dts_may_change, file_ref_changed.clone(), invalidate_js_files) {
+            return
+        }
+        let indirect_refs = inc.snapshot.referenced_map.get_referenced_by(file_ref_changed)
+        for file_ref_affected in indirect_refs {
+            if h.handle_dts_may_change_of_file_and_references(mut inc, p, cfg, eo, mut workers, mut dts_may_change, file_ref_affected, invalidate_js_files) {
+                return
+            }
+        }
+    }
+}
+
+priv fn AffectedFilesHandler.handle_dts_may_change_of_file_and_references(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    mut dts_may_change: Map<str, u32>,
+    file_path: str,
+    invalidate_js_files: bool,
+) -> bool needs { std.tasks.Tasks, base.vfs.Files } {
+    if h.seen_file_and_references.lookup_str(file_path) is .Some(existing) {
+        if existing || !invalidate_js_files { return false }
+        h.seen_file_and_references.insert(file_path.clone(), true)
+    } else {
+        h.seen_file_and_references.insert(file_path.clone(), invalidate_js_files)
+    }
+
+    if h.handle_dts_may_change_of_global_scope(mut inc, p, cfg, eo, mut workers, mut dts_may_change, file_path.clone(), invalidate_js_files) {
+        return true
+    }
+    h.handle_dts_may_change_of(mut inc, p, cfg, eo, mut workers, mut dts_may_change, file_path.clone(), invalidate_js_files)
+
+    let refs = inc.snapshot.referenced_map.get_referenced_by(file_path)
+    for ref_path in refs {
+        if h.handle_dts_may_change_of_file_and_references(mut inc, p, cfg, eo, mut workers, mut dts_may_change, ref_path, invalidate_js_files) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn AffectedFilesHandler.handle_dts_may_change_of_global_scope(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    mut dts_may_change: Map<str, u32>,
+    file_path: str,
+    invalidate_js_files: bool,
+) -> bool needs { std.tasks.Tasks, base.vfs.Files } {
+    let .Some(info) = inc.snapshot.file_infos.lookup_str(file_path) else { return false }
+    if !info.affects_global_scope { return false }
+    for idx in inc.snapshot.get_all_files_excluding_default_library_file(p, .None) {
+        let key = p.syntax.files[idx.to_u64()].path_key.clone()
+        h.handle_dts_may_change_of(mut inc, p, cfg, eo, mut workers, mut dts_may_change, key, invalidate_js_files)
+    }
+    h.remove_diagnostics_of_library_files(p, cfg)
+    true
+}
+
+priv fn AffectedFilesHandler.handle_dts_may_change_of(
+    mut h: AffectedFilesHandler,
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+    mut dts_may_change: Map<str, u32>,
+    path: str,
+    invalidate_js_files: bool,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    if inc.snapshot.changed_files_set.contains_str(path) { return }
+    let .Some(file_idx) = p.graph.by_path.lookup_str(path) else { return }
+    h.remove_semantic_diagnostics_of(path.clone())
+    let _ = h.update_shape_signature(mut inc, p, cfg, eo, mut workers, file_idx, true)
+    if invalidate_js_files {
+        let existing = dts_may_change.lookup_str(path) ?? 0
+        dts_may_change.insert(path.clone(), existing | get_file_emit_kind(inc.snapshot.options))
+    } else if inc.snapshot.options.get_emit_declarations() {
+        let kind = if inc.snapshot.options.declaration_map.is_true() { FILE_EMIT_KIND_ALL_DTS } else { FILE_EMIT_KIND_DTS }
+        let existing = dts_may_change.lookup_str(path) ?? 0
+        dts_may_change.insert(path.clone(), existing | kind)
+    }
+}
+
+priv fn AffectedFilesHandler.update_snapshot(h: AffectedFilesHandler, mut inc: Program) {
+    for file_path in h.updated_signatures.keys() {
+        let update = h.updated_signatures.lookup_str(file_path) ?? UpdatedSignature {}
+        if inc.snapshot.file_infos.lookup_str(file_path) is .Some(info) {
+            info.signature = update.signature.clone()
+            inc.snapshot.file_infos.insert(file_path.clone(), info)
+            if inc.testing {
+                inc.updated_signature_kinds.insert(file_path.clone(), update.kind)
+            }
+        }
+    }
+    for file_path in h.files_to_remove_diagnostics.items_view() {
+        let _ = inc.snapshot.semantic_diagnostics_per_file.remove(file_path.clone())
+        let _ = inc.snapshot.reused_semantic_diagnostics.remove(file_path.clone())
+    }
+    for change in h.dts_may_change {
+        for file_path in change.keys() {
+            let kind = change.lookup_str(file_path) ?? 0
+            inc.snapshot.add_file_to_affected_files_pending_emit(file_path, kind)
+        }
+    }
+    inc.snapshot.changed_files_set = Set.new<str>()
+    inc.snapshot.build_info_emit_pending = true
+}
+
+/// Go: collectAllAffectedFiles.
+pub fn collect_all_affected_files(
+    mut inc: Program,
+    p: program.Program,
+    cfg: program.Config,
+    eo: program.EmitOptions,
+    mut workers: Vec<check.Checker>,
+) needs { std.tasks.Tasks, base.vfs.Files } {
+    if inc.snapshot.changed_files_set.len() == 0 { return }
+    let h = AffectedFilesHandler {}
+    let result: Set<u32> = Set.new<u32>()
+    let changed_paths = inc.snapshot.changed_files_set.items()
+    changed_paths.sort()
+    for path in changed_paths {
+        h.collect_files_affected_by(mut inc, p, cfg, eo, mut workers, path, mut result)
+    }
+    let emit_kind = get_file_emit_kind(inc.snapshot.options)
+    let affected_indices = result.items()
+    affected_indices.sort_by { a, b => a.cmp(b) }
+    for idx in affected_indices {
+        let path_key = p.syntax.files[idx.to_u64()].path_key.clone()
+        let change_map: Map<str, u32> = Map.new<str, u32>()
+        change_map.insert(path_key, emit_kind)
+        h.handle_dts_may_change_of_affected_file(mut inc, p, cfg, eo, mut workers, mut change_map, idx)
+        h.dts_may_change.push(move change_map)
+    }
+    h.update_snapshot(mut inc)
+}

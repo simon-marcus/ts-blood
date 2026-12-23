@@ -1,0 +1,715 @@
+/// Go: internal/execute/incremental/programtosnapshot.go and diagnostic/signature helpers from snapshot.go.
+namespace incremental
+
+priv fn category_to_u8(cat: diag.Category) -> u8 {
+    match cat {
+        .Warning => 0,
+        .Error => 1,
+        .Suggestion => 2,
+        .Message => 3,
+    }
+}
+
+priv fn u8_to_category(v: u8) -> diag.Category {
+    match v {
+        0 => .Warning,
+        1 => .Error,
+        2 => .Suggestion,
+        _ => .Message,
+    }
+}
+
+priv fn check_mode_from_u32(mode: u32) -> check.ModuleKind {
+    match mode {
+        1 => .CommonJS,
+        99 => .ESNext,
+        _ => .None,
+    }
+}
+
+/// Go: astDiagToBuildInfoDiag / toBuildInfoDiagnosticsFromDiagnostics (single item).
+pub fn file_diagnostic_to_snapshot(p: program.Program, owner_path_key: view str, d: ast.FileDiagnostic) -> SnapshotDiagnostic {
+    let file = ""
+    let no_file = false
+    if d.file is .Some(idx) {
+        if idx == 0 {
+            no_file = true
+        } else {
+            let f_key = p.syntax.files[(idx - 1).to_u64()].path_key
+            if f_key != owner_path_key { file = f_key.clone() }
+        }
+    }
+    let code = if d.external_code != 0 { d.external_code } else { d.message.code() }
+    let cat = d.category ?? d.message.category()
+    let message_key = if d.message.is_none() { "" } else { d.message.key() }
+    let pos = if d.span.pos == std.u32.MAX { -1i64 } else { d.span.pos.to_i64() }
+    let end = if d.span.end == std.u32.MAX { -1i64 } else { d.span.end.to_i64() }
+    let out = SnapshotDiagnostic {
+        file: file
+        no_file: no_file
+        pos: pos
+        end: end
+        code: code
+        category: category_to_u8(cat)
+        source: d.source.clone()
+        message_text: d.message_text.clone()
+        message_key: message_key
+        message_args: d.args.clone()
+        reports_unnecessary: !d.message.is_none() && d.message.reports_unnecessary()
+        reports_deprecated: !d.message.is_none() && d.message.reports_deprecated()
+        skipped_on_no_emit: d.skipped_on_no_emit
+    }
+    if d.repopulate_kind != 0 {
+        out.repopulate_info = .Some(BuildInfoRepopulateInfo {
+            kind: d.repopulate_kind
+            module_reference: d.repopulate_module_reference.clone()
+            mode: d.repopulate_mode
+            package_name: d.repopulate_package_name.clone()
+        })
+    }
+    for c in d.chain { out.message_chain.push(file_diagnostic_to_snapshot(p, owner_path_key, c)) }
+    for r in d.related { out.related_information.push(file_diagnostic_to_snapshot(p, owner_path_key, r)) }
+    out
+}
+
+pub fn file_diagnostics_to_snapshot(p: program.Program, owner_path_key: view str, items: [ast.FileDiagnostic]) -> SnapshotDiagnostics {
+    let out = SnapshotDiagnostics {}
+    for d in items { out.diagnostics.push(file_diagnostic_to_snapshot(p, owner_path_key, d)) }
+    out
+}
+
+priv fn checker_details_args(c: check.Checker, p: ast.Program, args: check.Args) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        let text: Vec<u8> = []
+        c.push_arg(p, args.at(c, i), mut text)
+        out.push(std.bytes.to_str(text) ?? "")
+    }
+    out
+}
+
+/// Recomputes a single repopulate-tagged diagnostic entry against the current program's checkers.
+priv fn repopulate_snapshot_diagnostic(
+    d: SnapshotDiagnostic,
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    file_index: Option<u32>,
+) -> SnapshotDiagnostic {
+    let .Some(info) = d.repopulate_info else { return snapshot_diagnostic_clone(d) }
+    let .Some(idx) = file_index else { return snapshot_diagnostic_clone(d) }
+    if workers.is_empty() { return snapshot_diagnostic_clone(d) }
+    let w = p.assignment.checker[idx.to_u64()].to_u64()
+    let file_node = p.syntax.files[idx.to_u64()].root
+    let details: Option<check.DiagnosticDetails> = if info.kind == 1 {
+        .Some(check.create_mode_mismatch_details(mut workers[w], p.syntax, file_node))
+    } else if info.kind == 2 {
+        let pkg = if info.package_name == "" { info.module_reference.clone() } else { info.package_name.clone() }
+        let mod_atom = workers[w].atom(p.syntax, info.module_reference)
+        let pkg_atom = workers[w].atom(p.syntax, pkg)
+        .Some(workers[w].module_not_found_details(p.syntax, file_node, mod_atom, check_mode_from_u32(info.mode), pkg_atom))
+    } else {
+        .None
+    }
+    let .Some(det) = details else { return snapshot_diagnostic_clone(d) }
+    let args = checker_details_args(workers[w], p.syntax, det.args)
+    let next_chain: Vec<SnapshotDiagnostic> = []
+    for c in d.message_chain {
+        let c_file: Option<u32> = if c.file != "" { p.graph.by_path.lookup_str(c.file) } else if c.no_file { .None } else { file_index }
+        next_chain.push(repopulate_snapshot_diagnostic(c, p, mut workers, c_file))
+    }
+    SnapshotDiagnostic {
+        file: d.file.clone()
+        no_file: d.no_file
+        pos: d.pos
+        end: d.end
+        code: det.message.code()
+        category: category_to_u8(det.message.category())
+        source: ""
+        message_text: ""
+        message_key: det.message.key()
+        message_args: args
+        message_chain: next_chain
+        related_information: []
+        reports_unnecessary: false
+        reports_deprecated: false
+        skipped_on_no_emit: false
+        repopulate_info: d.repopulate_info.clone()
+    }
+}
+
+priv fn repopulate_chain_list(
+    chain: [SnapshotDiagnostic],
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    file_index: Option<u32>,
+) -> Option<Vec<SnapshotDiagnostic>> {
+    if chain.is_empty() { return .None }
+    let changed = false
+    let result: Vec<SnapshotDiagnostic> = []
+    for c in chain {
+        let c_file: Option<u32> = if c.file != "" { p.graph.by_path.lookup_str(c.file) } else if c.no_file { .None } else { file_index }
+        if c.repopulate_info is .Some(_) {
+            result.push(repopulate_snapshot_diagnostic(c, p, mut workers, c_file))
+            changed = true
+        } else if repopulate_chain_list(c.message_chain, p, mut workers, c_file) is .Some(nested) {
+            let copy = snapshot_diagnostic_clone(c)
+            copy.message_chain = move nested
+            result.push(move copy)
+            changed = true
+        } else {
+            result.push(snapshot_diagnostic_clone(c))
+        }
+    }
+    if !changed { return .None }
+    .Some(result)
+}
+
+/// Go: repopulateDiagnosticsOfFile. Returns (diagnostics, changed_in_place).
+priv fn repopulate_diagnostics_of_file(
+    diags: SnapshotDiagnostics,
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    file_index: u32,
+) -> (SnapshotDiagnostics, bool) {
+    if diags.from_build_info {
+        return (diags.clone_snapshot_diagnostics(), false)
+    }
+    let changed = false
+    let out: Vec<SnapshotDiagnostic> = []
+    for d in diags.diagnostics {
+        let d_file: Option<u32> = if d.file != "" { p.graph.by_path.lookup_str(d.file) } else if d.no_file { .None } else { .Some(file_index) }
+        if repopulate_chain_list(d.message_chain, p, mut workers, d_file) is .Some(repop) {
+            let copy = snapshot_diagnostic_clone(d)
+            copy.message_chain = move repop
+            out.push(move copy)
+            changed = true
+        } else {
+            out.push(snapshot_diagnostic_clone(d))
+        }
+    }
+    if !changed { return (diags.clone_snapshot_diagnostics(), false) }
+    (SnapshotDiagnostics { diagnostics: out, from_build_info: false }, true)
+}
+
+/// Go: (*buildInfoDiagnosticWithFileName).toDiagnostic.
+pub fn snapshot_diagnostic_to_file_diagnostic(
+    d: SnapshotDiagnostic,
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    owner_file_index: Option<u32>,
+) -> ast.FileDiagnostic {
+    let target_index: Option<u32> = if d.file != "" {
+        p.graph.by_path.lookup_str(d.file)
+    } else if !d.no_file {
+        owner_file_index
+    } else {
+        .None
+    }
+    let effective = if d.repopulate_info is .Some(_) {
+        repopulate_snapshot_diagnostic(d, p, mut workers, target_index)
+    } else {
+        snapshot_diagnostic_clone(d)
+    }
+    let file_field: Option<u32> = match target_index {
+        .Some(idx) => .Some(idx + 1),
+        .None => .Some(0u32),
+    }
+    let msg = if effective.message_key != "" {
+        diag.message_by_key(effective.message_key) ?? diag.Message.none()
+    } else {
+        diag.Message.none()
+    }
+    let pos = if effective.pos < 0 { std.u32.MAX } else { effective.pos.to_u32() }
+    let end = if effective.end < 0 { std.u32.MAX } else { effective.end.to_u32() }
+    let out = ast.FileDiagnostic {
+        span: ast.Span { pos, end }
+        message: msg
+        args: effective.message_args.clone()
+        file: file_field
+        category: .Some(u8_to_category(effective.category))
+        skipped_on_no_emit: effective.skipped_on_no_emit
+        source: effective.source.clone()
+        message_text: effective.message_text.clone()
+        external_code: if effective.source != "" || effective.message_text != "" { effective.code } else { 0i32 }
+    }
+    if effective.repopulate_info is .Some(info) {
+        out.repopulate_kind = info.kind
+        out.repopulate_module_reference = info.module_reference.clone()
+        out.repopulate_mode = info.mode
+        out.repopulate_package_name = info.package_name.clone()
+    }
+    for c in effective.message_chain {
+        out.chain.push(snapshot_diagnostic_to_file_diagnostic(c, p, mut workers, target_index))
+    }
+    for r in effective.related_information {
+        out.related.push(snapshot_diagnostic_to_file_diagnostic(r, p, mut workers, target_index))
+    }
+    out
+}
+
+pub fn snapshot_diagnostics_to_file_diagnostics(
+    diags: SnapshotDiagnostics,
+    p: program.Program,
+    mut workers: Vec<check.Checker>,
+    owner_file_index: u32,
+) -> Vec<ast.FileDiagnostic> {
+    let out: Vec<ast.FileDiagnostic> = []
+    for d in diags.diagnostics {
+        out.push(snapshot_diagnostic_to_file_diagnostic(d, p, mut workers, .Some(owner_file_index)))
+    }
+    out
+}
+
+/// Go: (*snapshot).getAllFilesExcludingDefaultLibraryFile.
+pub fn Snapshot.get_all_files_excluding_default_library_file(
+    mut s: Snapshot,
+    p: program.Program,
+    first_source_file: Option<u32>,
+) -> Vec<u32> {
+    if !s.all_files_excluding_default_library_file_once {
+        s.all_files_excluding_default_library_file_once = true
+        let list: Vec<u32> = []
+        if first_source_file is .Some(first) {
+            if !p.graph.files[first.to_u64()].library { list.push(first) }
+        }
+        for i in 0..p.syntax.files.len() {
+            let idx = i.to_u32()
+            if first_source_file is .Some(first) && idx == first { continue }
+            if !p.graph.files[i].library { list.push(idx) }
+        }
+        s.all_files_excluding_default_library_file = move list
+    }
+    s.all_files_excluding_default_library_file.clone()
+}
+
+/// Go: getTextHandlingSourceMapForSignature.
+pub fn get_text_handling_source_map_for_signature(text: [u8], source_map_url_pos: i64) -> [u8] from { text } {
+    if source_map_url_pos >= 0 && source_map_url_pos.to_u64() <= text.len() {
+        return text[0..source_map_url_pos.to_u64()]
+    }
+    text
+}
+
+priv fn diagnostic_to_signature_bytes(
+    d: ast.FileDiagnostic,
+    p: ast.Program,
+    owner_file_index: u32,
+    mut b: std.bytes.Bytes,
+) {
+    b.push_byte('\n')
+    let owner_name = p.files[owner_file_index.to_u64()].file_name
+    let target_file_index: Option<u32> = match d.file {
+        .Some(0) => .None,
+        .Some(idx) => .Some(idx - 1),
+        .None => .Some(owner_file_index),
+    }
+    if target_file_index is .Some(idx) {
+        if idx != owner_file_index {
+            let diag_name = p.files[idx.to_u64()].file_name
+            match base.path.CaseSensitivity.CaseInsensitive.relative_path_from_file(owner_name, diag_name) {
+                .Some(rel) => b.push_str(base.path.relative_path_as_module_specifier(rel)),
+                .None => b.push_str(diag_name),
+            }
+        }
+        let pos = d.span.pos
+        let len = if d.span.end >= d.span.pos { d.span.end - d.span.pos } else { 0u32 }
+        b.push_str("(${pos},${len}): ")
+    }
+    let cat = d.category ?? d.message.category()
+    b.push_str(cat.name())
+    let code = if d.external_code != 0 { d.external_code } else { d.message.code() }
+    b.push_str("${code}: ")
+    if !d.message.is_none() { b.push_str(d.message.key()) }
+    b.push_byte('\n')
+    for arg in d.args {
+        b.push_str(arg)
+        b.push_byte('\n')
+    }
+    for chain in d.chain { diagnostic_to_signature_bytes(chain, p, owner_file_index, mut b) }
+    for rel in d.related { diagnostic_to_signature_bytes(rel, p, owner_file_index, mut b) }
+}
+
+/// Go: (*snapshot).computeSignatureWithDiagnostics.
+pub fn Snapshot.compute_signature_with_diagnostics(
+    s: Snapshot,
+    p: program.Program,
+    file_index: u32,
+    text: [u8],
+    source_map_url_pos: i64,
+    diagnostics: [ast.FileDiagnostic],
+) -> str {
+    let prefix = get_text_handling_source_map_for_signature(text, source_map_url_pos)
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + diagnostics.len() * 64)
+    b.push_bytes(prefix)
+    for d in diagnostics {
+        diagnostic_to_signature_bytes(d, p.syntax, file_index, mut b)
+    }
+    compute_hash_of_bytes(b.view_of(), s.hash_with_text)
+}
+
+/// Go: fileAffectsGlobalScope.
+pub fn file_affects_global_scope(p: ast.Program, file_idx: u64) -> bool {
+    let f = p.files[file_idx]
+    for aug in f.module_augmentations {
+        if p.tree.is_global_scope_augmentation(p.tree.parent(aug)) { return true }
+    }
+    if f.is_external_or_common_js_module() || f.is_json_source_file() { return false }
+    let stmts = p.tree.source_file_statements(f.root)
+    let n = p.tree.list_len(stmts)
+    for i in 0..n {
+        if !p.tree.is_module_with_string_literal_name(p.tree.list_at(stmts, i)) { return true }
+    }
+    false
+}
+
+priv fn add_referenced_files_from_symbol(
+    p: ast.Program,
+    c: check.Checker,
+    owner_path_key: view str,
+    mut referenced_files: Set<str>,
+    symbol: ast.Sym,
+) {
+    if symbol.id == 0 { return }
+    let decls = c.sym_declarations(p, symbol)
+    for i in 0..decls.len() {
+        let decl = c.program_node(p, decls.at(c, p, i))
+        if decl.id == 0 { continue }
+        let file_key = p.file_of(decl).path_key
+        if file_key != owner_path_key {
+            referenced_files.insert(file_key.clone())
+        }
+    }
+}
+
+priv fn add_referenced_files_from_import_literal(
+    p: ast.Program,
+    mut c: check.Checker,
+    owner_path_key: view str,
+    mut referenced_files: Set<str>,
+    import_name: ast.Node,
+) {
+    let sym = c.get_symbol_at_location(p, import_name)
+    add_referenced_files_from_symbol(p, c, owner_path_key, mut referenced_files, sym)
+}
+
+priv fn add_referenced_file_from_file_name(
+    cfg: program.Config,
+    cs: base.path.CaseSensitivity,
+    file_name: str,
+    mut referenced_files: Set<str>,
+) {
+    let resolved = cfg.references.parse_name(file_name, cs)
+    let _ = referenced_files.insert(cs.canonicalize(resolved))
+}
+
+/// Go: getReferencedFiles.
+pub fn get_referenced_files(
+    p: program.Program,
+    cfg: program.Config,
+    mut c: check.Checker,
+    file_idx: u64,
+) -> Option<Set<str>> {
+    let f = p.syntax.files[file_idx]
+    let owner_key = f.path_key.clone()
+    let referenced_files: Set<str> = Set.new<str>()
+
+    for import_name in f.imports {
+        add_referenced_files_from_import_literal(p.syntax, mut c, owner_key, mut referenced_files, import_name)
+    }
+
+    let source_dir = base.path.rooted_file_path_directory(f.file_name)
+    for ref in f.referenced_files {
+        add_referenced_file_from_file_name(
+            cfg,
+            p.graph.cs,
+            base.path.to_rooted_file_path(ref.file_name, source_dir),
+            mut referenced_files,
+        )
+    }
+
+    for tr in p.graph.files[file_idx].types {
+        if tr.result.resolved_file_name != "" {
+            add_referenced_file_from_file_name(cfg, p.graph.cs, tr.result.resolved_file_name.clone(), mut referenced_files)
+        }
+    }
+
+    for aug in f.module_augmentations {
+        if !p.syntax.tree.is_string_literal(aug) { continue }
+        add_referenced_files_from_import_literal(p.syntax, mut c, owner_key, mut referenced_files, aug)
+    }
+
+    let ambients = c.get_ambient_modules(p.syntax)
+    for i in 0..ambients.len() {
+        add_referenced_files_from_symbol(p.syntax, c, owner_key, mut referenced_files, ambients.at(c, i))
+    }
+
+    if referenced_files.len() > 0 { .Some(referenced_files) } else { .None }
+}
+
+/// Go: globalFileOrderChanged.
+pub fn global_file_order_changed(old_snapshot: Snapshot, new_snapshot: Snapshot) -> bool {
+    let old_index: u64 = 0
+    for path in new_snapshot.file_order {
+        if !is_shared_global(old_snapshot, new_snapshot, path) { continue }
+        while old_index < old_snapshot.file_order.len()
+            && !is_shared_global(old_snapshot, new_snapshot, old_snapshot.file_order[old_index]) {
+            old_index += 1
+        }
+        if old_index == old_snapshot.file_order.len() || old_snapshot.file_order[old_index] != path {
+            return true
+        }
+        old_index += 1
+    }
+    false
+}
+
+priv fn is_shared_global(old_snapshot: Snapshot, new_snapshot: Snapshot, path: view str) -> bool {
+    let .Some(old_info) = old_snapshot.file_infos.lookup_str(path) else { return false }
+    let .Some(new_info) = new_snapshot.file_infos.lookup_str(path) else { return false }
+    old_info.affects_global_scope && new_info.affects_global_scope
+}
+
+priv fn file_version_bytes(f: ast.FileRec) -> Vec<u8> {
+    if f.content_mapper() != "" {
+        let orig = f.original_text()
+        let id = f.content_mapper_transform_identity()
+        let b = std.bytes.Bytes.with_capacity(orig.len() + 1 + id.len())
+        b.push_bytes(orig)
+        b.push_byte(0)
+        b.push_str(id)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    let b = std.bytes.Bytes.with_capacity(f.text.len())
+    b.push_bytes(f.text.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Go: programToSnapshot.
+pub fn program_to_snapshot(
+    p: program.Program,
+    cfg: program.Config,
+    opts: options.CompilerOptions,
+    old_program: Option<Program>,
+    mut workers: Vec<check.Checker>,
+    hash_with_text: bool,
+) -> Snapshot {
+    let s = Snapshot {
+        options: opts.clone()
+        hash_with_text: hash_with_text
+        check_pending: opts.no_check.is_true()
+    }
+    for f in p.syntax.files { s.file_order.push(f.path_key.clone()) }
+    if !s.can_use_incremental_state() { return s }
+
+    let global_file_removed = false
+
+    // reuseFromOldProgram
+    if old_program is .Some(old) {
+        let old_snap: view Snapshot = old.snapshot
+        if s.options.composite.is_true() {
+            s.latest_changed_dts_file = old_snap.latest_changed_dts_file.clone()
+        }
+        s.build_info_emit_pending = old_snap.build_info_emit_pending
+        for key in old_snap.changed_files_set.items_view() {
+            if p.graph.by_path.contains(key) {
+                let _ = s.changed_files_set.insert(key.clone())
+            } else {
+                s.build_info_emit_pending = true
+            }
+        }
+        for key in old_snap.affected_files_pending_emit.keys() {
+            if p.graph.by_path.contains(key) {
+                let kind = old_snap.affected_files_pending_emit.lookup_str(key) ?? 0
+                s.affected_files_pending_emit.insert(key.clone(), kind)
+            } else {
+                s.build_info_emit_pending = true
+            }
+        }
+        s.has_errors_from_old_state = old_snap.has_errors
+        s.has_semantic_errors_from_old_state = old_snap.has_semantic_errors
+        s.package_jsons_from_old_state = old_snap.package_jsons.clone() ?? []
+        s.missing_package_jsons_from_old_state = old_snap.missing_package_jsons.clone() ?? []
+    } else {
+        s.build_info_emit_pending = s.options.is_incremental()
+    }
+
+    // computeProgramFileChanges
+    let can_copy_semantic_diagnostics = if old_program is .Some(old) {
+        !options.compiler_options_affect_semantic_diagnostics(old.snapshot.options, s.options)
+    } else { false }
+    let can_copy_emit_signatures = if old_program is .Some(old) {
+        s.options.composite.is_true() && !options.compiler_options_affect_declaration_path(old.snapshot.options, s.options)
+    } else { false }
+    let copy_declaration_file_diagnostics = if old_program is .Some(old) {
+        can_copy_semantic_diagnostics && s.options.skip_lib_check.is_true() == old.snapshot.options.skip_lib_check.is_true()
+    } else { false }
+    let copy_lib_file_diagnostics = if old_program is .Some(old) {
+        copy_declaration_file_diagnostics && s.options.skip_default_lib_check.is_true() == old.snapshot.options.skip_default_lib_check.is_true()
+    } else { false }
+
+    for i in 0..p.syntax.files.len() {
+        let f = p.syntax.files[i]
+        let path_key = f.path_key.clone()
+        let vbytes = file_version_bytes(f)
+        let version = compute_hash_of_bytes(vbytes.view_of(), s.hash_with_text)
+        let implied_node_format = p.graph.files[i].implied
+        let affects_global = file_affects_global_scope(p.syntax, i)
+        let signature = ""
+
+        let w = p.assignment.checker[i].to_u64()
+        let new_refs = get_referenced_files(p, cfg, mut workers[w], i)
+        if new_refs is .Some(refs) {
+            s.referenced_map.store_references(path_key.clone(), refs)
+        }
+
+        if old_program is .Some(old) {
+            let old_snap: view Snapshot = old.snapshot
+            if old_snap.file_infos.lookup_str(path_key) is .Some(old_info) {
+                signature = old_info.signature.clone()
+                let changed = false
+                if old_info.version != version || old_info.affects_global_scope != affects_global || old_info.implied_node_format != implied_node_format {
+                    changed = true
+                } else {
+                    let old_refs = old_snap.referenced_map.get_references(path_key)
+                    let refs_equal = if new_refs is .Some(a) && old_refs is .Some(b) {
+                        set_equals(a, b)
+                    } else {
+                        new_refs.is_none() && old_refs.is_none()
+                    }
+                    if !refs_equal {
+                        changed = true
+                    } else if new_refs is .Some(refs) {
+                        for ref_path in refs.items_view() {
+                            if !p.graph.by_path.contains(ref_path) && old_snap.file_infos.contains_str(ref_path) {
+                                changed = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    s.add_file_to_change_set(path_key.clone())
+                }
+            } else {
+                s.add_file_to_change_set(path_key.clone())
+            }
+            if !s.changed_files_set.contains_str(path_key) {
+                if old_snap.emit_diagnostics_per_file.lookup_str(path_key) is .Some(emit_diags) {
+                    let (repop, _) = repopulate_diagnostics_of_file(emit_diags, p, mut workers, i.to_u32())
+                    s.emit_diagnostics_per_file.insert(path_key.clone(), repop)
+                }
+                if can_copy_semantic_diagnostics {
+                    if (!f.is_declaration_file || copy_declaration_file_diagnostics)
+                        && (!p.graph.files[i].library || copy_lib_file_diagnostics) {
+                        if old_snap.semantic_diagnostics_per_file.lookup_str(path_key) is .Some(sem_diags) {
+                            let (repop, changed) = repopulate_diagnostics_of_file(sem_diags, p, mut workers, i.to_u32())
+                            s.semantic_diagnostics_per_file.insert(path_key.clone(), repop)
+                            if !changed { let _ = s.reused_semantic_diagnostics.insert(path_key.clone()) }
+                        }
+                    }
+                }
+            }
+            if can_copy_emit_signatures {
+                if old_snap.emit_signatures.lookup_str(path_key) is .Some(old_emit_sig) {
+                    s.emit_signatures.insert(path_key.clone(), old_emit_sig.get_new_emit_signature(old_snap.options, s.options))
+                }
+            }
+        } else {
+            s.add_file_to_affected_files_pending_emit(path_key.clone(), get_file_emit_kind(s.options))
+            signature = version.clone()
+        }
+
+        s.file_infos.insert(path_key, FileInfo {
+            version: version
+            signature: signature
+            affects_global_scope: affects_global
+            implied_node_format: implied_node_format
+        })
+    }
+
+    // handleGlobalFileOrderChange
+    if old_program is .Some(old) && global_file_order_changed(old.snapshot, s) {
+        for f in p.syntax.files {
+            s.add_file_to_change_set(f.path_key.clone())
+            let _ = s.semantic_diagnostics_per_file.remove(f.path_key.clone())
+            let _ = s.reused_semantic_diagnostics.remove(f.path_key.clone())
+            let _ = s.emit_diagnostics_per_file.remove(f.path_key.clone())
+        }
+    }
+
+    // handleFileDelete
+    if old_program is .Some(old) {
+        let old_snap: view Snapshot = old.snapshot
+        for old_path in old_snap.file_infos.keys() {
+            if !s.file_infos.contains_str(old_path) {
+                let old_info = old_snap.file_infos.lookup_str(old_path) ?? FileInfo {}
+                s.build_info_emit_pending = true
+                let _ = s.changed_files_set.remove(old_path.clone())
+                let _ = s.affected_files_pending_emit.remove(old_path.clone())
+                if old_info.affects_global_scope { global_file_removed = true }
+            }
+        }
+        if global_file_removed {
+            invalidate_global_scope(mut s, p, cfg)
+        }
+    }
+
+    // handleGlobalScopeChange
+    if old_program is .Some(old) && !global_file_removed {
+        let old_snap: view Snapshot = old.snapshot
+        let global_scope_lost = false
+        for old_path in old_snap.file_infos.keys() {
+            let old_info = old_snap.file_infos.lookup_str(old_path) ?? FileInfo {}
+            if !old_info.affects_global_scope { continue }
+            if s.file_infos.lookup_str(old_path) is .Some(new_info) && !new_info.affects_global_scope {
+                global_scope_lost = true
+                break
+            }
+        }
+        if global_scope_lost {
+            invalidate_global_scope(mut s, p, cfg)
+        }
+    }
+
+    // handlePendingEmit
+    if old_program is .Some(old) && !global_file_removed {
+        let old_snap: view Snapshot = old.snapshot
+        let pending_emit_kind = if options.compiler_options_affect_emit(old_snap.options, s.options) {
+            get_file_emit_kind(s.options)
+        } else {
+            get_pending_emit_kind_with_options(s.options, old_snap.options)
+        }
+        if pending_emit_kind != FILE_EMIT_KIND_NONE {
+            for f in p.syntax.files {
+                if !s.changed_files_set.contains_str(f.path_key) {
+                    s.add_file_to_affected_files_pending_emit(f.path_key.clone(), pending_emit_kind)
+                }
+            }
+            s.build_info_emit_pending = true
+        }
+    }
+
+    // handlePendingCheck
+    if old_program is .Some(old)
+        && s.semantic_diagnostics_per_file.len() != p.syntax.files.len()
+        && old.snapshot.check_pending != s.check_pending {
+        s.build_info_emit_pending = true
+    }
+
+    s
+}
+
+/// Go: (*toProgramSnapshot).invalidateGlobalScope.
+pub fn invalidate_global_scope(mut s: Snapshot, p: program.Program, cfg: program.Config) {
+    s.build_info_emit_pending = true
+    for i in 0..p.syntax.files.len() {
+        let f = p.syntax.files[i]
+        let meta = p.graph.files[i]
+        if !meta.library {
+            s.add_file_to_change_set(f.path_key.clone())
+        } else if !program.skip_type_checking(f, meta, cfg, true) {
+            let _ = s.semantic_diagnostics_per_file.remove(f.path_key.clone())
+            let _ = s.reused_semantic_diagnostics.remove(f.path_key.clone())
+        }
+    }
+}

@@ -1,0 +1,310 @@
+/// Ported Go unit tests from internal/execute/incremental/*_test.go.
+namespace incremental
+
+const DELETION_TEST_LIB: str = "interface Array<T> {}\ninterface Boolean {}\ninterface CallableFunction {}\ninterface Function {}\ninterface IArguments {}\ninterface NewableFunction {}\ninterface Number {}\ninterface Object {}\ninterface RegExp {}\ninterface String {}\n"
+
+priv fn test_config(opts: options.CompilerOptions, roots: [str]) -> program.Config {
+    let r = resolve.ResolveOptions {
+        composite: match opts.composite { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        declaration: match opts.declaration { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        declaration_map: match opts.declaration_map { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        strict: match opts.strict { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        lib_replacement: match opts.lib_replacement { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        config_file_path: opts.config_file_path.clone()
+        root_dir: opts.root_dir.clone()
+        out_dir: opts.out_dir.clone()
+        declaration_dir: opts.declaration_dir.clone()
+    }
+    program.Config {
+        library_path: "/lib"
+        roots: [base.path.to_rooted_file_path(name, "/project") for name in roots]
+        base_directory: "/project"
+        resolution: move r
+        libs: opts.lib.clone()
+        skip_lib_check: opts.skip_lib_check.is_true()
+        skip_default_lib_check: opts.skip_default_lib_check.is_true()
+        no_check: opts.no_check.is_true()
+        single_threaded: opts.single_threaded.is_true()
+        ts_build_info_file: opts.ts_build_info_file.clone()
+        incremental: match opts.incremental { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+        no_emit: match opts.no_emit { .TSTrue => .True, .TSFalse => .False, .TSUnknown => .Unknown }
+    }
+}
+
+priv fn make_test_program(
+    files: Map<str, str>,
+    roots: [str],
+    opts: options.CompilerOptions,
+    old: Option<Program>,
+) -> (program.Program, program.Config, Vec<check.Checker>, Program) needs { std.tasks.Tasks } {
+    let state = base.vfs.memory_new(.CaseSensitive)
+    for k in files.keys() {
+        let v = files.lookup_str(k) ?? ""
+        base.vfs.memory_add_file(state, k, v)
+    }
+    let default_lib = "/lib/lib.es2026.full.d.ts"
+    if files.lookup_str("/lib/lib.d.ts") is .Some(lib_text) && !files.contains_str(default_lib) {
+        base.vfs.memory_add_file(state, default_lib, lib_text)
+    }
+    let cfg = test_config(opts, roots)
+    provide { base.vfs.Files.Memory(move state) } {
+        let p = program.load(cfg)
+        let workers = p.create_checkers(cfg)
+        let inc = new_program(p, cfg, opts, old, Host {}, mut workers, false)
+        (move p, move cfg, move workers, move inc)
+    }
+}
+
+/// Go: TestGlobalFileOrderChanged (programtosnapshot_test.go).
+test "global file order changed detects shared global reorders" {
+    let cases: [(Vec<str>, Vec<str>, bool); 6] = [
+        (["/a", "/module", "/b"], ["/a", "/module", "/b"], false),
+        (["/a", "/module", "/b"], ["/b", "/module", "/a"], true),
+        (["/a", "/module", "/b"], ["/module", "/a", "/b"], false),
+        (["/a", "/b"], ["/a", "/new", "/b"], false),
+        (["/a", "/removed", "/b"], ["/a", "/b"], false),
+        (["/a", "/removed", "/b"], ["/b", "/a"], true),
+    ]
+    for tc in cases {
+        let old = Snapshot { file_order: tc.0.clone() }
+        let curr = Snapshot { file_order: tc.1.clone() }
+        for path in tc.0 {
+            old.file_infos.insert(path.clone(), FileInfo { affects_global_scope: path != "/module" })
+        }
+        for path in tc.1 {
+            curr.file_infos.insert(path.clone(), FileInfo { affects_global_scope: path != "/module" })
+        }
+        assert global_file_order_changed(old, curr) == tc.2
+    }
+}
+
+/// Go: TestExternalDiagnosticBuildInfoRoundTrip (external_diagnostic_test.go).
+test "external diagnostic survives snapshot round trip" {
+    provide { std.tasks.PoolTasks } {
+        let files: Map<str, str> = Map.new<str, str>()
+        files.insert("/lib/lib.d.ts", DELETION_TEST_LIB.clone())
+        files.insert("/project/app.ts", "export const x = 1;")
+        let opts = options.CompilerOptions { incremental: .TSTrue, no_emit: .TSTrue }
+        let (p, _, workers, _) = make_test_program(files, ["app.ts"], opts, .None)
+        let app_idx = p.graph.by_path.lookup_str("/project/app.ts") ?? 0u32
+        let ext = ast.FileDiagnostic {
+            span: ast.Span { pos: 1, end: 2 }
+            message: diag.Message.none()
+            file: .Some(app_idx + 1)
+            category: .Some(.Warning)
+            source: "vue"
+            message_text: "mapper warning"
+            external_code: 1001
+        }
+        let serialized = file_diagnostic_to_snapshot(p, "/project/app.ts", ext)
+        assert serialized.source == "vue"
+        assert serialized.message_text == "mapper warning"
+        assert serialized.code == 1001
+        assert serialized.category == 0
+        let restored = snapshot_diagnostic_to_file_diagnostic(serialized, p, mut workers, .Some(app_idx))
+        assert restored.source == "vue"
+        assert restored.message_text == "mapper warning"
+        assert restored.external_code == 1001
+    }
+}
+
+/// Go: TestBuildInfoPathJSONRoundTrip (buildinfo_path_test.go).
+test "build info path json round trip" {
+    let bi = BuildInfo {
+        root: [BuildInfoRoot { non_incremental: "./src/root.ts" }]
+        package_jsons: ["./package.json"]
+        missing_package_jsons: ["../package.json"]
+        file_names: ["./src/root.ts", "lib.es5.d.ts"]
+        latest_changed_dts_file: "./dist/root.d.ts"
+    }
+    let expected = r#"{"root":["./src/root.ts"],"packageJsons":["./package.json"],"missingPackageJsons":["../package.json"],"fileNames":["./src/root.ts","lib.es5.d.ts"],"latestChangedDtsFile":"./dist/root.d.ts"}"#
+    let json = build_info_to_json(bi)
+    assert json == expected
+    let rt = parse_build_info(json) ?? { assert false; BuildInfo {} }
+    assert rt.root.len() == 1 && rt.root[0].non_incremental == "./src/root.ts"
+    assert rt.package_jsons.len() == 1 && rt.package_jsons[0] == "./package.json"
+    assert rt.missing_package_jsons.len() == 1 && rt.missing_package_jsons[0] == "../package.json"
+    assert rt.file_names.len() == 2 && rt.file_names[1] == "lib.es5.d.ts"
+    assert rt.latest_changed_dts_file == "./dist/root.d.ts"
+}
+
+/// Go: TestBuildInfoCompilerOptionsJSONRoundTrip (buildinfo_path_test.go).
+test "build info compiler options json round trip" {
+    let input = r#"{"options":{"paths":{"second":["b","a"],"first":[]},"rootDirs":["./src","../generated"],"typeRoots":["./types"],"types":[],"customConditions":["custom"],"pathsBasePath":"../configs/first"}}"#
+    let bi = parse_build_info(input) ?? { assert false; BuildInfo {} }
+    let opts = bi.get_compiler_options("/project/dist")
+    match opts.types { .Some(t) => assert t.is_empty(), .None => assert false }
+    match opts.root_dirs { .Some(rd) => assert rd.len() == 2 && rd[0] == "/project/dist/src" && rd[1] == "/project/generated", .None => assert false }
+    match opts.type_roots { .Some(tr) => assert tr.len() == 1 && tr[0] == "/project/dist/types", .None => assert false }
+    assert opts.paths_base_path == "/project/configs/first"
+    assert bi.get_compiler_options("").paths_base_path == ""
+    let data = build_info_to_json(bi)
+    assert data == input
+    let restored = parse_build_info(data) ?? { assert false; BuildInfo {} }
+    let restored_opts = restored.get_compiler_options("/project/dist")
+    assert !options.compiler_options_affect_emit(opts, restored_opts)
+    assert !options.compiler_options_affect_semantic_diagnostics(opts, restored_opts)
+}
+
+/// Go: TestGlobalDeletionInvalidatesRetainedLibraryDiagnostics (buildinfo_path_test.go).
+test "global deletion and scope loss invalidate retained library diagnostics" {
+    provide { std.tasks.PoolTasks } {
+        for kind in 0..3 {
+            let opts = options.CompilerOptions {
+                incremental: .TSTrue, no_emit: .TSTrue, ts_build_info_file: "/project/state.tsbuildinfo"
+            }
+            let library = if kind == 1 {
+                "${DELETION_TEST_LIB}interface Shared<T> {}"
+            } else {
+                "${DELETION_TEST_LIB}interface LibraryConsumer { property: RemovedGlobal; }"
+            }
+            let global_text = if kind == 1 {
+                "interface Shared<T, U> {}"
+            } else {
+                "interface RemovedGlobal { x: string; }"
+            }
+            let state1 = base.vfs.memory_new(.CaseSensitive)
+            base.vfs.memory_add_file(state1, "/lib/lib.es2026.full.d.ts", library)
+            base.vfs.memory_add_file(state1, "/project/global.d.ts", global_text)
+            base.vfs.memory_add_file(state1, "/project/consumer.ts", "export const unchanged = 1;")
+            base.vfs.memory_add_file(state1, "/project/module.d.ts", "export interface Unrelated {}")
+            let old_inc = provide { base.vfs.Files.Memory(move state1) } {
+                let cfg1 = test_config(opts, ["global.d.ts", "consumer.ts", "module.d.ts"])
+                let p1 = program.load(cfg1)
+                let ds1 = program.before_checking(p1.syntax, p1.graph, cfg1)
+                let w1 = p1.create_checkers(cfg1)
+                let inc1 = new_program(p1, cfg1, opts, .None, Host {}, mut w1, false)
+                let _ = inc1.get_semantic_diagnostics(p1, cfg1, program.EmitOptions {}, mut w1, .None)
+                let _ = inc1.emit(p1, cfg1, ds1, program.EmitOptions {}, mut w1, false)
+                inc1
+            }
+
+            let state2 = base.vfs.memory_new(.CaseSensitive)
+            base.vfs.memory_add_file(state2, "/lib/lib.es2026.full.d.ts", library)
+            base.vfs.memory_add_file(state2, "/project/consumer.ts", "export const unchanged = 1;")
+            let roots2: Vec<str> = ["consumer.ts"]
+            if kind == 2 {
+                base.vfs.memory_add_file(state2, "/project/global.d.ts", "export ${global_text}")
+                roots2.push("global.d.ts")
+            }
+            provide { base.vfs.Files.Memory(move state2) } {
+                let cfg2 = test_config(opts, roots2)
+                let p2 = program.load(cfg2)
+                let w_inc = p2.create_checkers(cfg2)
+                let inc2 = new_program(p2, cfg2, opts, .Some(old_inc), Host {}, mut w_inc, false)
+                let w_cold = p2.create_checkers(cfg2)
+                let cold = new_program(p2, cfg2, opts, .None, Host {}, mut w_cold, false)
+                let actual = inc2.get_semantic_diagnostics(p2, cfg2, program.EmitOptions {}, mut w_inc, .None)
+                let expected = cold.get_semantic_diagnostics(p2, cfg2, program.EmitOptions {}, mut w_cold, .None)
+                let act_count: u64 = 0
+                let exp_count: u64 = 0
+                let act_code: i32 = 0
+                let exp_code: i32 = 0
+                for pair in actual {
+                    for d in pair.1 { act_count += 1; act_code = d.message.code() }
+                }
+                for pair in expected {
+                    for d in pair.1 { exp_count += 1; exp_code = d.message.code() }
+                }
+                if kind == 1 {
+                    assert exp_count == 0 && act_count == 0
+                } else {
+                    assert exp_count == 1 && exp_code == 2304
+                    assert act_count == 1 && act_code == 2304
+                }
+            }
+        }
+    }
+}
+
+/// Go: TestModuleDeletionPreservesUnrelatedCachedDiagnostics & TestRemovedPendingPathsWithoutFileInfo.
+test "module deletion preserves unrelated cached diagnostics and discards missing pending state" {
+    provide { std.tasks.PoolTasks } {
+        let opts = options.CompilerOptions {
+            incremental: .TSTrue, no_emit: .TSTrue, ts_build_info_file: "/project/state.tsbuildinfo"
+        }
+        let state1 = base.vfs.memory_new(.CaseSensitive)
+        base.vfs.memory_add_file(state1, "/lib/lib.es2026.full.d.ts", DELETION_TEST_LIB.clone())
+        base.vfs.memory_add_file(state1, "/project/consumer.ts", "export const unchanged = 1;")
+        base.vfs.memory_add_file(state1, "/project/module.d.ts", "export interface Unrelated {}")
+        let old_inc = provide { base.vfs.Files.Memory(move state1) } {
+            let cfg1 = test_config(opts, ["consumer.ts", "module.d.ts"])
+            let p1 = program.load(cfg1)
+            let ds1 = program.before_checking(p1.syntax, p1.graph, cfg1)
+            let w1 = p1.create_checkers(cfg1)
+            let inc1 = new_program(p1, cfg1, opts, .None, Host {}, mut w1, false)
+            let _ = inc1.get_semantic_diagnostics(p1, cfg1, program.EmitOptions {}, mut w1, .None)
+            let _ = inc1.emit(p1, cfg1, ds1, program.EmitOptions {}, mut w1, false)
+            let _ = inc1.snapshot.changed_files_set.insert("/project/missing.ts")
+            inc1.snapshot.affected_files_pending_emit.insert("/project/missing.ts", FILE_EMIT_KIND_JS)
+            inc1
+        }
+        let state2 = base.vfs.memory_new(.CaseSensitive)
+        base.vfs.memory_add_file(state2, "/lib/lib.es2026.full.d.ts", DELETION_TEST_LIB.clone())
+        base.vfs.memory_add_file(state2, "/project/consumer.ts", "export const unchanged = 1;")
+        provide { base.vfs.Files.Memory(move state2) } {
+            let cfg2 = test_config(opts, ["consumer.ts"])
+            let p2 = program.load(cfg2)
+            let w2 = p2.create_checkers(cfg2)
+            let inc2 = new_program(p2, cfg2, opts, .Some(old_inc), Host {}, mut w2, false)
+            assert !inc2.snapshot.changed_files_set.contains_str("/project/consumer.ts")
+            assert !inc2.snapshot.changed_files_set.contains_str("/project/missing.ts")
+            assert !inc2.snapshot.affected_files_pending_emit.contains_str("/project/missing.ts")
+            assert inc2.snapshot.reused_semantic_diagnostics.contains_str("/project/consumer.ts")
+            assert inc2.snapshot.build_info_emit_pending
+        }
+    }
+}
+
+/// Go: TestUpdateShapeSignatureCachedResult (affectedfileshandler_internal_test.go).
+test "update shape signature cached result preserves changed status" {
+    provide { std.tasks.PoolTasks } {
+        let opts = options.CompilerOptions {
+            strict: .TSTrue, no_emit: .TSTrue, incremental: .TSTrue, skip_lib_check: .TSTrue,
+            ts_build_info_file: "/project/tsconfig.tsbuildinfo"
+        }
+        let state = base.vfs.memory_new(.CaseSensitive)
+        base.vfs.memory_add_file(state, "/lib/lib.es2026.full.d.ts", DELETION_TEST_LIB.clone())
+        base.vfs.memory_add_file(state, "/project/a.ts", "export const a = 1;")
+        base.vfs.memory_add_file(state, "/project/b.ts", "import { a } from \"./a\"; export const b = a; declare global { interface Window { fromB: string; } }")
+        base.vfs.memory_add_file(state, "/project/c.ts", "export const c = window.fromB;")
+        base.vfs.memory_add_file(state, "/project/d.ts", "import { b } from \"./b\"; export const d = 2;")
+        let roots = ["a.ts", "b.ts", "c.ts", "d.ts"]
+        provide { base.vfs.Files.Memory(move state) } {
+            let cfg = test_config(opts, roots)
+            // Build 1
+            let p1 = program.load(cfg)
+            let ds1 = program.before_checking(p1.syntax, p1.graph, cfg)
+            let w1 = p1.create_checkers(cfg)
+            let inc1 = new_program(p1, cfg, opts, .None, Host {}, mut w1, false)
+            let _ = inc1.get_semantic_diagnostics(p1, cfg, program.EmitOptions {}, mut w1, .None)
+            let _ = inc1.emit(p1, cfg, ds1, program.EmitOptions {}, mut w1, false)
+            // Build 2: comment edit on a.ts replaces version-based signatures with computed ones
+            assert base.vfs.Files.write_file("/project/a.ts", "export const a = 1;\n// edit\n")
+            let p2 = program.load(cfg)
+            let ds2 = program.before_checking(p2.syntax, p2.graph, cfg)
+            let w2 = p2.create_checkers(cfg)
+            let inc2 = new_program(p2, cfg, opts, .Some(inc1), Host {}, mut w2, false)
+            let _ = inc2.get_semantic_diagnostics(p2, cfg, program.EmitOptions {}, mut w2, .None)
+            let _ = inc2.emit(p2, cfg, ds2, program.EmitOptions {}, mut w2, false)
+            // Build 3: change type of a and touch b
+            assert base.vfs.Files.write_file("/project/a.ts", "export const a = \"changed\";")
+            assert base.vfs.Files.write_file("/project/b.ts", "import { a } from \"./a\"; export const b = a; declare global { interface Window { fromB: string; } }\n// edit\n")
+            let p3 = program.load(cfg)
+            let w3 = p3.create_checkers(cfg)
+            let inc3 = new_program(p3, cfg, opts, .Some(inc2), Host {}, mut w3, false)
+            let b_idx = p3.graph.by_path.lookup_str("/project/b.ts") ?? 0u32
+            let c_idx = p3.graph.by_path.lookup_str("/project/c.ts") ?? 0u32
+            let d_idx = p3.graph.by_path.lookup_str("/project/d.ts") ?? 0u32
+            let h = AffectedFilesHandler {}
+            assert h.update_shape_signature(mut inc3, p3, cfg, program.EmitOptions {}, mut w3, b_idx, false)
+            assert h.update_shape_signature(mut inc3, p3, cfg, program.EmitOptions {}, mut w3, b_idx, false)
+            assert !h.update_shape_signature(mut inc3, p3, cfg, program.EmitOptions {}, mut w3, d_idx, false)
+            assert !h.update_shape_signature(mut inc3, p3, cfg, program.EmitOptions {}, mut w3, d_idx, false)
+            let result: Set<u32> = Set.new<u32>()
+            h.collect_files_affected_by(mut inc3, p3, cfg, program.EmitOptions {}, mut w3, "/project/b.ts", mut result)
+            assert h.has_all_files_excluding_default_library_file
+            assert result.contains(c_idx)
+        }
+    }
+}
