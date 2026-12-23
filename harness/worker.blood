@@ -53,18 +53,22 @@ priv fn baseline_case(data: [u8], record: Range, index: Map<str, Range>) -> Base
 
 fn baseline_text(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? base.todo("harness: non-UTF8 fixture unit") }
 
-priv fn units(fixture: BaselineCase, p: program.Program) -> Vec<TestFile> needs { base.vfs.Files } {
-    let out: Vec<TestFile> = []
+/// A source or output can contain invalid UTF-8. Keep its bytes until a
+/// baseline operation actually needs text.
+struct BaselineFile { unit_name: str, content: Vec<u8> }
+
+priv fn units(fixture: BaselineCase, p: program.Program) -> Vec<BaselineFile> needs { base.vfs.Files } {
+    let out: Vec<BaselineFile> = []
     for names in [fixture.inputs.view_of(), fixture.others.view_of()] {
         for name in names {
             if p.graph.by_path.lookup_str(p.graph.cs.canonicalize(name)) is .Some(i) && p.syntax.files[i.to_u64()].content_mapper() != "" {
-                out.push(TestFile { unit_name: name.clone(), content: baseline_text(p.syntax.files[i.to_u64()].text) })
+                out.push(BaselineFile { unit_name: name.clone(), content: p.syntax.files[i.to_u64()].text.clone() })
             } else if !fixture.unit_texts.is_empty() {
-                let text = fixture.unit_texts[out.len()].clone()
-                out.push(TestFile { unit_name: name.clone(), content: move text })
+                let text = std.bytes.of_str(fixture.unit_texts[out.len()])
+                out.push(BaselineFile { unit_name: name.clone(), content: move text })
             } else {
                 let text = base.vfs.Files.read_file(name) ?? base.todo("harness: missing fixture unit")
-                out.push(TestFile { unit_name: name.clone(), content: baseline_text(text) })
+                out.push(BaselineFile { unit_name: name.clone(), content: move text })
             }
         }
     }
@@ -76,6 +80,26 @@ fn write_stage(name: str, data: [u8]) needs { std.sys.Stdio } fails { std.sys.Io
     std.sys.Stdio.write_out(data)?
 }
 
+/// The baseline is taken from Go's post-emit program. Import elision
+/// visits uses before semantic checking, which can change the origin of
+/// a circularity. Run that resolver walk even in checker-only runs.
+priv fn mark_emit_references(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut workers: Vec<check.Checker>) {
+    let opts = c.cfg.resolution
+    if c.cfg.no_emit.is_true() || fixture.no_emit_on_error || opts.emit_declaration_only.is_true() ||
+        opts.verbatim_module_syntax.is_true() || fixture.order == "isolated" { return }
+    let files = p.get_source_files_to_emit(c.cfg, fixture.emit_options)
+    for j in 0..files.len() {
+        let i = files[files.len()-1-j].to_u64()
+        let f = p.syntax.files[i]
+        if p.syntax.tree.is_in_js_file(f.root) || f.is_json_source_file() { continue }
+        if !blocked.is_empty() {
+            let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), c.cfg.output_options(), p.graph, fixture.emit_options.force_paths())
+            if blocked.contains(p.graph.cs.canonicalize(paths.js_file_path)) { continue }
+        }
+        workers[p.assignment.checker[i].to_u64()].resolver_mark_linked_references_recursively(p.syntax, f.root)
+    }
+}
+
 priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, stages: Vec<str>) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
     let ds = program.before_checking(p.syntax, p.graph, c.cfg)
     let workers = p.create_checkers(c.cfg)
@@ -84,6 +108,7 @@ priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, s
     ids.append_copy(ds.syntactic)
     if fixture.order == "editorfirst" { base.todo<()>("harness: makeEditorRequests") }
     if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
+    mark_emit_references(c, p, fixture, ds.blocked, mut workers)
     if fixture.order == "isolated" {
         for i in 0..p.syntax.files.len() {
             if p.graph.files[i].skip { continue }
