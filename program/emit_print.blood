@@ -18,6 +18,7 @@ pub trait WriteFile {
     fn write_file(writer: Self, path: view str, text: [u8], data: WriteFileData) -> WriteResult
 }
 
+@derive(Copy)
 pub struct DiskWriter {}
 impl WriteFile for DiskWriter {
     fn write_file(writer: DiskWriter, path: view str, text: [u8], data: WriteFileData) -> WriteResult {
@@ -42,6 +43,24 @@ fn EmitResult.combine(mut result: EmitResult, move other: EmitResult) {
     result.diagnostics.append_move(move other.diagnostics)
     result.emitted_files.append_move(move other.emitted_files)
     result.source_maps.append_move(move other.source_maps)
+}
+
+/// DiagnosticsCollection.GetDiagnostics is evaluated at each generated file
+/// write. A map error is already visible to the callback for the main output.
+fn EmitResult.order_diagnostics(mut result: EmitResult,p: ast.Program,cfg: Config) {
+    if result.diagnostics.len() < 2 { return }
+    let sink = diag.Diagnostics.new()
+    let items: Map<u32,EmitDiagnostic> = Map.new()
+    let pending = std.mem.take(mut result.diagnostics)
+    for item in move pending {
+        let file = match item.file { .None => 0u32, .Some(i) => i+1 }
+        let d = add_file_diagnostic(mut sink,file,item.diagnostic)
+        if sink.collect(d) == d { items.insert(d.id(),move item) }
+    }
+    for d in sink.get_diagnostics(Sources { p,config: cfg.syntax }) {
+        let .Some(item) = items.remove(d.id()) else { assert false; continue }
+        result.diagnostics.push(move item)
+    }
 }
 
 fn script_target(t: resolve.ScriptTarget) -> syntax.scan.ScriptTarget {
@@ -91,7 +110,7 @@ priv fn EmitResult.write_text<W: WriteFile>(mut result: EmitResult, w: W, path: 
     } else { result.emitted_files.push(path.to_owned()) }
 }
 
-fn print_source_file<W: WriteFile>(mut result: EmitResult, w: W, s: emit.printer.Source, file: u32, root: ast.Node, g: Graph, cfg: Config, options: EmitOptions, path: view str, map_path: view str, dts: bool, diagnostics: [ast.FileDiagnostic]) needs { base.vfs.Files } {
+fn print_source_file<W: WriteFile>(mut result: EmitResult, w: W, s: emit.printer.Source, file: u32, root: ast.Node, g: Graph, cfg: Config, options: EmitOptions, path: view str, map_path: view str, dts: bool) needs { base.vfs.Files } {
     let source = s.file(file).file_name
     let inline = !dts && cfg.inline_source_map.is_true()
     let maps = if dts { !(options.only is .BuilderSignature) && cfg.resolution.declaration_map.is_true() } else { cfg.source_map.is_true() || inline }
@@ -123,15 +142,19 @@ fn print_source_file<W: WriteFile>(mut result: EmitResult, w: W, s: emit.printer
         }
         if map_path != "" {
             let data = WriteFileData { source_file: file, diagnostics: [] }
+            let before = result.diagnostics.len()
             result.write_text(w, map_path, path, json, data)
+            if result.diagnostics.len() != before { result.order_diagnostics(s.p,cfg) }
         }
     } else {
         text = printer.emit_file(s, root)
         finish_line(mut text, options.crlf)
     }
     if options.emit_bom { text = base.text.add_utf8_byte_order_mark(text) }
-    let data = WriteFileData { source_file: file, source_map_url_pos: url_pos, diagnostics }
+    let diagnostics: Vec<ast.FileDiagnostic> = [d.diagnostic.clone() for d in result.diagnostics]
+    let data = WriteFileData { source_file: file, source_map_url_pos: url_pos, diagnostics: diagnostics.view_of() }
     result.write_text(w, path, path, text, data)
+    if result.diagnostics.len() != diagnostics.len() { result.order_diagnostics(s.p,cfg) }
 }
 
 priv fn finish_line(mut text: Vec<u8>, crlf: bool) {
