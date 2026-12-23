@@ -467,8 +467,8 @@ def predicates(layouts):
 
 def reader_utilities():
     """The queries of Tree, for a Reader: same bodies, names looked up through the reader."""
-    files = ("ancestors assignment context declarations decorators emit expressions imports jsdoc meaning modifiers "
-             "modules names parseoptions precedence predicates references syntax utilities").split()
+    files = ("ancestors assignment context declarations decorators emit expressions facts compute_facts flow imports jsdoc meaning modifiers "
+             "module_state modules names parseoptions precedence predicates references source syntax utilities").split()
     known = set()
     for name in ("reader_accessors", "overlay"):
         text = (ROOT / "ast" / (name + ".blood")).read_text()
