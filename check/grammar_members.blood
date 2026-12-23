@@ -1,182 +1,987 @@
 /// Errors of grammar: accessors, members, variables, `await`, imports.
 namespace check
 
+priv fn source_file_implied_node_format(c: Checker, p: ast.Program, source_file: ast.Node) -> ModuleKind {
+    let i = p.file_index(source_file).to_u64()
+    if i < c.host.files.len() { c.host.files[i].implied_node_format } else { .None }
+}
+
+priv fn emit_format_of_file(c: Checker, p: ast.Program, file: ast.Node) -> ModuleKind {
+    let i = p.file_index(file).to_u64()
+    if i < c.host.files.len() { c.host.files[i].emit_module_format } else { c.options.emit_module_kind }
+}
+
+priv fn token_span_of(p: ast.Program, node: ast.Node) -> ast.Span {
+    let f = p.file_of(node)
+    let r = syntax.scan.get_range_of_token_at_position(f.text, p.span(node).pos, file_variant(f))
+    ast.Span { pos: r.pos, end: r.end }
+}
+
+priv fn is_module_kind_node_js(kind: ModuleKind) -> bool {
+    kind == .Node16 || kind == .Node18 || kind == .Node20 || kind == .NodeNext
+}
+
 // grammarchecks.go:1187
 pub fn Checker.check_grammar_for_in_or_for_of_statement(mut c: Checker, p: ast.Program, for_in_or_of_statement: ast.Node) -> bool {
-    base.todo("check: checkGrammarForInOrForOfStatement")
+    let node = for_in_or_of_statement
+    if c.check_grammar_statement_in_ambient_context(p, node) { return true }
+    let await_modifier = p.tree.for_of_statement_await_modifier(node)
+    if p.kind(node) == .ForOfStatement && await_modifier.id != 0 {
+        if (p.flags(node) & ast.NF_AWAIT_CONTEXT) == 0 {
+            let source_file = p.get_source_file_of_node(node)
+            if p.tree.is_in_top_level_context(node) {
+                if !c.has_parse_diagnostics(p, source_file) {
+                    if !p.file_of(source_file).is_effective_external_module(c.options.emit_module_kind.wire()) {
+                        let n = c.new_diagnostic_for_node(p, await_modifier, diag.X_FOR_AWAIT_LOOPS_ARE_ONLY_ALLOWED_AT_THE_TOP_LEVEL_OF_A_FILE_WHEN_THAT_FILE_IS_A_MODULE_BUT_THIS_FILE_HAS_NO_IMPORTS__829b1e444, [])
+                        c.add_diagnostic(p, n)
+                    }
+                    let kind = c.module_kind
+                    if is_module_kind_node_js(kind) {
+                        if source_file_implied_node_format(c, p, source_file) == .CommonJS {
+                            let n = c.new_diagnostic_for_node(p, await_modifier, diag.THE_CURRENT_FILE_IS_A_COMMONJS_MODULE_AND_CANNOT_USE_AWAIT_AT_THE_TOP_LEVEL, [])
+                            let _ = c.add_diagnostic(p, n)
+                        } else if c.language_version.value() < ScriptTarget.ES2017.value() {
+                            let n = c.new_diagnostic_for_node(p, await_modifier, diag.TOP_LEVEL_FOR_AWAIT_LOOPS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE20__06136df20, [])
+                            let _ = c.add_diagnostic(p, n)
+                        }
+                    } else if kind == .ES2022 || kind == .ESNext || kind == .Preserve || kind == .System {
+                        if c.language_version.value() < ScriptTarget.ES2017.value() {
+                            let n = c.new_diagnostic_for_node(p, await_modifier, diag.TOP_LEVEL_FOR_AWAIT_LOOPS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE20__06136df20, [])
+                            let _ = c.add_diagnostic(p, n)
+                        }
+                    } else {
+                        let n = c.new_diagnostic_for_node(p, await_modifier, diag.TOP_LEVEL_FOR_AWAIT_LOOPS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE20__06136df20, [])
+                        let _ = c.add_diagnostic(p, n)
+                    }
+                }
+            } else {
+                if !c.has_parse_diagnostics(p, source_file) {
+                    let diagnostic = c.new_diagnostic_for_node(p, await_modifier, diag.X_FOR_AWAIT_LOOPS_ARE_ONLY_ALLOWED_WITHIN_ASYNC_FUNCTIONS_AND_AT_THE_TOP_LEVELS_OF_MODULES, [])
+                    let containing_func = p.tree.get_containing_function(node)
+                    if containing_func.id != 0 && p.kind(containing_func) != .Constructor {
+                        assert (p.tree.get_function_flags(containing_func) & ast.FUNC_ASYNC) == 0
+                        let related = c.new_diagnostic_for_node(p, containing_func, diag.DID_YOU_MEAN_TO_MARK_THIS_FUNCTION_AS_ASYNC, [])
+                        c.add_related_info(diagnostic, related)
+                    }
+                    let _ = c.add_diagnostic(p, diagnostic)
+                    return true
+                }
+            }
+        }
+    }
+    let initializer = p.tree.for_of_statement_initializer(node)
+    if p.tree.is_for_of_statement(node) && (p.flags(node) & ast.NF_AWAIT_CONTEXT) == 0 && p.tree.is_identifier(initializer) && p.text(initializer) == p.atoms.lookup("async") {
+        let _ = c.grammar_error_on_node(p, initializer, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_OF_STATEMENT_MAY_NOT_BE_ASYNC, [])
+        return false
+    }
+    if p.kind(initializer) == .VariableDeclarationList {
+        let variable_list = initializer
+        if !c.check_grammar_variable_declaration_list(p, variable_list) {
+            let declarations = p.tree.variable_declaration_list_declarations(variable_list)
+            if p.list_len(declarations) == 0 { return false }
+            if p.list_len(declarations) > 1 {
+                let message = if p.kind(node) == .ForInStatement {
+                    diag.ONLY_A_SINGLE_VARIABLE_DECLARATION_IS_ALLOWED_IN_A_FOR_IN_STATEMENT
+                } else {
+                    diag.ONLY_A_SINGLE_VARIABLE_DECLARATION_IS_ALLOWED_IN_A_FOR_OF_STATEMENT
+                }
+                return c.grammar_error_on_first_token(p, p.list_at(declarations, 1), message, [])
+            }
+            let first_variable_declaration = p.list_at(declarations, 0)
+            if p.tree.variable_declaration_initializer(first_variable_declaration).id != 0 {
+                let message = if p.kind(node) == .ForInStatement {
+                    diag.THE_VARIABLE_DECLARATION_OF_A_FOR_IN_STATEMENT_CANNOT_HAVE_AN_INITIALIZER
+                } else {
+                    diag.THE_VARIABLE_DECLARATION_OF_A_FOR_OF_STATEMENT_CANNOT_HAVE_AN_INITIALIZER
+                }
+                return c.grammar_error_on_node(p, p.tree.name(first_variable_declaration), message, [])
+            }
+            if p.tree.variable_declaration_type(first_variable_declaration).id != 0 {
+                let message = if p.kind(node) == .ForInStatement {
+                    diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_USE_A_TYPE_ANNOTATION
+                } else {
+                    diag.THE_LEFT_HAND_SIDE_OF_A_FOR_OF_STATEMENT_CANNOT_USE_A_TYPE_ANNOTATION
+                }
+                return c.grammar_error_on_node(p, first_variable_declaration, message, [])
+            }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1294
 pub fn Checker.check_grammar_accessor(mut c: Checker, p: ast.Program, accessor: ast.Node) -> bool {
-    base.todo("check: checkGrammarAccessor")
+    let body = p.tree.body(accessor)
+    let parent = p.parent(accessor)
+    let parent_kind = p.kind(parent)
+    if (p.flags(accessor) & ast.NF_AMBIENT) == 0 && parent_kind != .TypeLiteral && parent_kind != .InterfaceDeclaration {
+        if body.id == 0 && !p.tree.has_syntactic_modifier(accessor, ast.MF_ABSTRACT) {
+            return c.grammar_error_at_pos(p, accessor, p.span(accessor).end - 1, 1, diag.X_0_EXPECTED, [.Text(c.text("{"))])
+        }
+    }
+    if body.id != 0 {
+        if p.tree.has_syntactic_modifier(accessor, ast.MF_ABSTRACT) {
+            return c.grammar_error_on_node(p, accessor, diag.AN_ABSTRACT_ACCESSOR_CANNOT_HAVE_AN_IMPLEMENTATION, [])
+        }
+        if parent_kind == .TypeLiteral || parent_kind == .InterfaceDeclaration {
+            return c.grammar_error_on_node(p, body, diag.AN_IMPLEMENTATION_CANNOT_BE_DECLARED_IN_AMBIENT_CONTEXTS, [])
+        }
+    }
+    let type_parameters = p.tree.type_parameters(accessor)
+    if type_parameters.id != 0 {
+        return c.grammar_error_on_node(p, p.tree.name(accessor), diag.AN_ACCESSOR_CANNOT_HAVE_TYPE_PARAMETERS, [])
+    }
+    if !c.does_accessor_have_correct_parameter_count(p, accessor) {
+        let message = if p.kind(accessor) == .GetAccessor { diag.A_GET_ACCESSOR_CANNOT_HAVE_PARAMETERS } else { diag.A_SET_ACCESSOR_MUST_HAVE_EXACTLY_ONE_PARAMETER }
+        return c.grammar_error_on_node(p, p.tree.name(accessor), message, [])
+    }
+    if p.kind(accessor) == .SetAccessor {
+        if p.tree.type_node(accessor).id != 0 {
+            return c.grammar_error_on_node(p, p.tree.name(accessor), diag.A_SET_ACCESSOR_CANNOT_HAVE_A_RETURN_TYPE_ANNOTATION, [])
+        }
+        let parameter_node = get_set_accessor_value_parameter(p, accessor)
+        assert parameter_node.id != 0
+        let parameter = parameter_node
+        if p.tree.parameter_dot_dot_dot_token(parameter).id != 0 {
+            return c.grammar_error_on_node(p, p.tree.parameter_dot_dot_dot_token(parameter), diag.A_SET_ACCESSOR_CANNOT_HAVE_REST_PARAMETER, [])
+        }
+        if p.tree.parameter_question_token(parameter).id != 0 {
+            return c.grammar_error_on_node(p, p.tree.parameter_question_token(parameter), diag.A_SET_ACCESSOR_CANNOT_HAVE_AN_OPTIONAL_PARAMETER, [])
+        }
+        if p.tree.parameter_initializer(parameter).id != 0 {
+            return c.grammar_error_on_node(p, p.tree.name(accessor), diag.A_SET_ACCESSOR_PARAMETER_CANNOT_HAVE_AN_INITIALIZER, [])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1350
 pub fn Checker.does_accessor_have_correct_parameter_count(c: Checker, p: ast.Program, accessor: ast.Node) -> bool {
-    base.todo("check: doesAccessorHaveCorrectParameterCount")
+    let expected: u32 = if p.kind(accessor) == .GetAccessor { 0 } else { 1 }
+    c.get_accessor_this_parameter(p, accessor).id != 0 || p.list_len(p.tree.parameters(accessor)) == expected
 }
 
 // grammarchecks.go:1356
 pub fn Checker.check_grammar_type_operator_node(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarTypeOperatorNode")
+    let operator = p.tree.type_operator_operator(node)
+    if operator == .UniqueKeyword {
+        let inner_type = p.tree.type_operator_type(node)
+        if p.kind(inner_type) != .SymbolKeyword {
+            return c.grammar_error_on_node(p, inner_type, diag.X_0_EXPECTED, [.Text(c.text(syntax.scan.token_to_string(.SymbolKeyword)))])
+        }
+        let parent = p.tree.walk_up_parenthesized_types(p.parent(node))
+        match p.kind(parent) {
+            .VariableDeclaration => {
+                if p.kind(p.tree.name(parent)) != .Identifier {
+                    return c.grammar_error_on_node(p, node, diag.X_UNIQUE_SYMBOL_TYPES_MAY_NOT_BE_USED_ON_A_VARIABLE_DECLARATION_WITH_A_BINDING_NAME, [])
+                }
+                if !is_variable_declaration_in_variable_statement(p, parent) {
+                    return c.grammar_error_on_node(p, node, diag.X_UNIQUE_SYMBOL_TYPES_ARE_ONLY_ALLOWED_ON_VARIABLES_IN_A_VARIABLE_STATEMENT, [])
+                }
+                if (p.flags(p.parent(parent)) & ast.NF_CONST) == 0 {
+                    return c.grammar_error_on_node(p, p.tree.name(parent), diag.A_VARIABLE_WHOSE_TYPE_IS_A_UNIQUE_SYMBOL_TYPE_MUST_BE_CONST, [])
+                }
+            },
+            .PropertyDeclaration => {
+                if !p.tree.is_static(parent) || !has_readonly_modifier(p, parent) {
+                    return c.grammar_error_on_node(p, p.tree.name(parent), diag.A_PROPERTY_OF_A_CLASS_WHOSE_TYPE_IS_A_UNIQUE_SYMBOL_TYPE_MUST_BE_BOTH_STATIC_AND_READONLY, [])
+                }
+            },
+            .PropertySignature => {
+                if !p.tree.has_syntactic_modifier(parent, ast.MF_READONLY) {
+                    return c.grammar_error_on_node(p, p.tree.name(parent), diag.A_PROPERTY_OF_AN_INTERFACE_OR_TYPE_LITERAL_WHOSE_TYPE_IS_A_UNIQUE_SYMBOL_TYPE_MUST_BE_READONLY, [])
+                }
+            },
+            _ => {
+                return c.grammar_error_on_node(p, node, diag.X_UNIQUE_SYMBOL_TYPES_ARE_NOT_ALLOWED_HERE, [])
+            }
+        }
+    } else if operator == .ReadonlyKeyword {
+        let inner_type = p.tree.type_operator_type(node)
+        if p.kind(inner_type) != .ArrayType && p.kind(inner_type) != .TupleType {
+            return c.grammar_error_on_first_token(p, node, diag.X_READONLY_TYPE_MODIFIER_IS_ONLY_PERMITTED_ON_ARRAY_AND_TUPLE_LITERAL_TYPES, [.Text(c.text(syntax.scan.token_to_string(.SymbolKeyword)))])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1396
 pub fn Checker.check_grammar_for_invalid_dynamic_name(mut c: Checker, p: ast.Program, node: ast.Node, message: diag.Message) -> bool {
-    base.todo("check: checkGrammarForInvalidDynamicName")
+    if !c.is_non_bindable_dynamic_name(p, node) { return false }
+    let expression = if p.tree.is_element_access_expression(node) {
+        p.tree.skip_parentheses(p.tree.element_access_expression_argument_expression(node))
+    } else {
+        p.tree.expression(node)
+    }
+    if !p.tree.is_entity_name_expression(expression) {
+        return c.grammar_error_on_node(p, node, message, [])
+    }
+    false
 }
 
 // grammarchecks.go:1415
 pub fn Checker.is_non_bindable_dynamic_name(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isNonBindableDynamicName")
+    p.tree.is_dynamic_name(node) && !c.is_late_bindable_name(p, node)
 }
 
 // grammarchecks.go:1419
 pub fn Checker.check_grammar_method(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarMethod")
+    if c.check_grammar_function_like_declaration(p, node) { return true }
+    let kind = p.kind(node)
+    let parent = p.parent(node)
+    if kind == .MethodDeclaration {
+        if p.kind(parent) == .ObjectLiteralExpression {
+            let modifiers = p.tree.modifiers(node)
+            if modifiers.id != 0 && !(p.list_len(modifiers) == 1 && p.kind(p.list_at(modifiers, 0)) == .AsyncKeyword) {
+                return c.grammar_error_on_first_token(p, node, diag.MODIFIERS_CANNOT_APPEAR_HERE, [])
+            }
+            let postfix = p.tree.method_declaration_postfix_token(node)
+            if c.check_grammar_for_invalid_question_mark(p, postfix, diag.AN_OBJECT_MEMBER_CANNOT_BE_DECLARED_OPTIONAL) { return true }
+            if c.check_grammar_for_invalid_exclamation_token(p, postfix, diag.A_DEFINITE_ASSIGNMENT_ASSERTION_IS_NOT_PERMITTED_IN_THIS_CONTEXT) { return true }
+            if p.tree.body(node).id == 0 {
+                return c.grammar_error_at_pos(p, node, p.span(node).end - 1, 1, diag.X_0_EXPECTED, [.Text(c.text("{"))])
+            }
+        }
+        if c.check_grammar_for_generator(p, node) { return true }
+    }
+    if p.tree.is_class_like(parent) {
+        if (p.flags(node) & ast.NF_AMBIENT) != 0 {
+            return c.check_grammar_for_invalid_dynamic_name(p, p.tree.name(node), diag.A_COMPUTED_PROPERTY_NAME_IN_AN_AMBIENT_CONTEXT_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE)
+        } else if kind == .MethodDeclaration && p.tree.body(node).id == 0 {
+            return c.check_grammar_for_invalid_dynamic_name(p, p.tree.name(node), diag.A_COMPUTED_PROPERTY_NAME_IN_A_METHOD_OVERLOAD_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE)
+        }
+    } else if p.kind(parent) == .InterfaceDeclaration {
+        return c.check_grammar_for_invalid_dynamic_name(p, p.tree.name(node), diag.A_COMPUTED_PROPERTY_NAME_IN_AN_INTERFACE_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE)
+    } else if p.kind(parent) == .TypeLiteral {
+        return c.check_grammar_for_invalid_dynamic_name(p, p.tree.name(node), diag.A_COMPUTED_PROPERTY_NAME_IN_A_TYPE_LITERAL_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE)
+    }
+    false
 }
 
 // grammarchecks.go:1467
 pub fn Checker.check_grammar_break_or_continue_statement(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarBreakOrContinueStatement")
+    let target_label = p.tree.label(node)
+    let current = node
+    while current.id != 0 {
+        if p.tree.is_function_like_or_class_static_block_declaration(current) {
+            return c.grammar_error_on_node(p, node, diag.JUMP_TARGET_CANNOT_CROSS_FUNCTION_BOUNDARY, [])
+        }
+        match p.kind(current) {
+            .LabeledStatement => {
+                let current_label = p.tree.label(current)
+                if target_label.id != 0 && p.text(current_label) == p.text(target_label) {
+                    let is_misplaced_continue_label = p.kind(node) == .ContinueStatement && !p.tree.is_iteration_statement(p.tree.statement(current), true)
+                    if is_misplaced_continue_label {
+                        return c.grammar_error_on_node(p, node, diag.A_CONTINUE_STATEMENT_CAN_ONLY_JUMP_TO_A_LABEL_OF_AN_ENCLOSING_ITERATION_STATEMENT, [])
+                    }
+                    return false
+                }
+            },
+            .SwitchStatement => {
+                if p.kind(node) == .BreakStatement && target_label.id == 0 { return false }
+            },
+            _ => {
+                if p.tree.is_iteration_statement(current, false) && target_label.id == 0 { return false }
+            }
+        }
+        current = p.parent(current)
+    }
+    if target_label.id != 0 {
+        let message = if p.kind(node) == .BreakStatement {
+            diag.A_BREAK_STATEMENT_CAN_ONLY_JUMP_TO_A_LABEL_OF_AN_ENCLOSING_STATEMENT
+        } else {
+            diag.A_CONTINUE_STATEMENT_CAN_ONLY_JUMP_TO_A_LABEL_OF_AN_ENCLOSING_ITERATION_STATEMENT
+        }
+        return c.grammar_error_on_node(p, node, message, [])
+    } else {
+        let message = if p.kind(node) == .BreakStatement {
+            diag.A_BREAK_STATEMENT_CAN_ONLY_BE_USED_WITHIN_AN_ENCLOSING_ITERATION_OR_SWITCH_STATEMENT
+        } else {
+            diag.A_CONTINUE_STATEMENT_CAN_ONLY_BE_USED_WITHIN_AN_ENCLOSING_ITERATION_STATEMENT
+        }
+        return c.grammar_error_on_node(p, node, message, [])
+    }
 }
 
 // grammarchecks.go:1523
 pub fn Checker.check_grammar_binding_element(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarBindingElement")
+    let dot_dot_dot = p.tree.binding_element_dot_dot_dot_token(node)
+    if dot_dot_dot.id != 0 {
+        let elements = p.tree.elements(p.parent(node))
+        let count = p.list_len(elements)
+        let last = if count > 0 { p.list_at(elements, count - 1) } else { ast.Node {} }
+        if node != last {
+            return c.grammar_error_on_node(p, node, diag.A_REST_ELEMENT_MUST_BE_LAST_IN_A_DESTRUCTURING_PATTERN, [])
+        }
+        let _ = c.check_grammar_for_disallowed_trailing_comma(p, elements, diag.A_REST_PARAMETER_OR_BINDING_PATTERN_MAY_NOT_HAVE_A_TRAILING_COMMA)
+        if p.tree.binding_element_property_name(node).id != 0 {
+            return c.grammar_error_on_node(p, p.tree.binding_element_name(node), diag.A_REST_ELEMENT_CANNOT_HAVE_A_PROPERTY_NAME, [])
+        }
+    }
+    let initializer = p.tree.binding_element_initializer(node)
+    if dot_dot_dot.id != 0 && initializer.id != 0 {
+        return c.grammar_error_at_pos(p, node, p.span(initializer).pos - 1, 1, diag.A_REST_ELEMENT_CANNOT_HAVE_AN_INITIALIZER, [])
+    }
+    false
 }
 
 // grammarchecks.go:1544
 pub fn Checker.check_grammar_variable_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarVariableDeclaration")
+    let node_flags = c.get_combined_node_flags_cached(p, node)
+    let block_scope_kind = node_flags & ast.NF_BLOCK_SCOPED
+    let name = p.tree.name(node)
+    let initializer = p.tree.variable_declaration_initializer(node)
+    let type_node = p.tree.variable_declaration_type(node)
+    if p.tree.is_binding_pattern(name) {
+        if block_scope_kind == ast.NF_AWAIT_USING {
+            return c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_MAY_NOT_HAVE_BINDING_PATTERNS, [.Text(c.text("await using"))])
+        } else if block_scope_kind == ast.NF_USING {
+            return c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_MAY_NOT_HAVE_BINDING_PATTERNS, [.Text(c.text("using"))])
+        }
+    }
+    let grandparent = p.parent(p.parent(node))
+    let gp_kind = p.kind(grandparent)
+    if gp_kind != .ForInStatement && gp_kind != .ForOfStatement {
+        if (node_flags & ast.NF_AMBIENT) != 0 {
+            let _ = c.check_ambient_initializer(p, node)
+        } else if initializer.id == 0 {
+            if p.tree.is_binding_pattern(name) && !p.tree.is_binding_pattern(p.parent(node)) {
+                return c.grammar_error_on_node(p, node, diag.A_DESTRUCTURING_DECLARATION_MUST_HAVE_AN_INITIALIZER, [])
+            }
+            if block_scope_kind == ast.NF_AWAIT_USING {
+                return c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_MUST_BE_INITIALIZED, [.Text(c.text("await using"))])
+            } else if block_scope_kind == ast.NF_USING {
+                return c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_MUST_BE_INITIALIZED, [.Text(c.text("using"))])
+            } else if block_scope_kind == ast.NF_CONST {
+                return c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_MUST_BE_INITIALIZED, [.Text(c.text("const"))])
+            }
+        }
+    }
+    let exclamation = p.tree.variable_declaration_exclamation_token(node)
+    if exclamation.id != 0 && (gp_kind != .VariableStatement || type_node.id == 0 || initializer.id != 0 || (node_flags & ast.NF_AMBIENT) != 0) {
+        let message = if initializer.id != 0 {
+            diag.DECLARATIONS_WITH_INITIALIZERS_CANNOT_ALSO_HAVE_DEFINITE_ASSIGNMENT_ASSERTIONS
+        } else if type_node.id == 0 {
+            diag.DECLARATIONS_WITH_DEFINITE_ASSIGNMENT_ASSERTIONS_MUST_ALSO_HAVE_TYPE_ANNOTATIONS
+        } else {
+            diag.A_DEFINITE_ASSIGNMENT_ASSERTION_IS_NOT_PERMITTED_IN_THIS_CONTEXT
+        }
+        return c.grammar_error_on_node(p, exclamation, message, [])
+    }
+    if emit_format_of_file(c, p, p.get_source_file_of_node(node)).value() < ModuleKind.System.value() &&
+        (p.flags(grandparent) & ast.NF_AMBIENT) == 0 && p.tree.has_syntactic_modifier(grandparent, ast.MF_EXPORT) {
+        let _ = c.check_grammar_for_es_module_marker_in_binding_name(p, name)
+    }
+    block_scope_kind != 0 && c.check_grammar_name_in_let_or_const_declarations(p, name)
 }
 
 // grammarchecks.go:1601
 pub fn Checker.check_grammar_for_es_module_marker_in_binding_name(mut c: Checker, p: ast.Program, name: ast.Node) -> bool {
-    base.todo("check: checkGrammarForEsModuleMarkerInBindingName")
+    if p.tree.is_identifier(name) {
+        if p.text(name) == p.atoms.lookup("__esModule") {
+            return c.grammar_error_on_node_skipped_on_no_emit(p, name, diag.IDENTIFIER_EXPECTED_ESMODULE_IS_RESERVED_AS_AN_EXPORTED_MARKER_WHEN_TRANSFORMING_ECMASCRIPT_MODULES, [])
+        }
+    } else {
+        let elements = p.tree.elements(name)
+        for i in 0..p.list_len(elements) {
+            let element = p.list_at(elements, i)
+            let element_name = p.tree.name(element)
+            if element_name.id != 0 { return c.check_grammar_for_es_module_marker_in_binding_name(p, element_name) }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1616
 pub fn Checker.check_grammar_name_in_let_or_const_declarations(mut c: Checker, p: ast.Program, name: ast.Node) -> bool {
-    base.todo("check: checkGrammarNameInLetOrConstDeclarations")
+    if p.kind(name) == .Identifier {
+        if p.text(name) == p.atoms.lookup("let") {
+            return c.grammar_error_on_node(p, name, diag.X_LET_IS_NOT_ALLOWED_TO_BE_USED_AS_A_NAME_IN_LET_OR_CONST_DECLARATIONS, [])
+        }
+    } else {
+        let elements = p.tree.elements(name)
+        for i in 0..p.list_len(elements) {
+            let element = p.list_at(elements, i)
+            let element_name = p.tree.name(element)
+            if element_name.id != 0 { let _ = c.check_grammar_name_in_let_or_const_declarations(p, element_name) }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1633
 pub fn Checker.check_grammar_variable_declaration_list(mut c: Checker, p: ast.Program, declaration_list: ast.Node) -> bool {
-    base.todo("check: checkGrammarVariableDeclarationList")
+    let declarations = p.tree.variable_declaration_list_declarations(declaration_list)
+    if c.check_grammar_for_disallowed_trailing_comma(p, declarations, diag.TRAILING_COMMA_NOT_ALLOWED) { return true }
+    if p.list_len(declarations) == 0 {
+        let span = p.list_span(declarations)
+        return c.grammar_error_at_pos(p, declaration_list, span.pos, span.end - span.pos, diag.VARIABLE_DECLARATION_LIST_CANNOT_BE_EMPTY, [])
+    }
+    let block_scope_flags = p.flags(declaration_list) & ast.NF_BLOCK_SCOPED
+    if block_scope_flags == ast.NF_USING || block_scope_flags == ast.NF_AWAIT_USING {
+        let parent = p.parent(declaration_list)
+        if p.tree.is_for_in_statement(parent) {
+            let message = if block_scope_flags == ast.NF_USING {
+                diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_BE_A_USING_DECLARATION
+            } else {
+                diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_BE_AN_AWAIT_USING_DECLARATION
+            }
+            return c.grammar_error_on_node(p, declaration_list, message, [])
+        }
+        if (p.flags(declaration_list) & ast.NF_AMBIENT) != 0 {
+            let message = if block_scope_flags == ast.NF_USING {
+                diag.X_USING_DECLARATIONS_ARE_NOT_ALLOWED_IN_AMBIENT_CONTEXTS
+            } else {
+                diag.X_AWAIT_USING_DECLARATIONS_ARE_NOT_ALLOWED_IN_AMBIENT_CONTEXTS
+            }
+            return c.grammar_error_on_node(p, declaration_list, message, [])
+        }
+        let grandparent = p.parent(parent)
+        if p.tree.is_variable_statement(parent) && (p.tree.is_case_clause(grandparent) || p.tree.is_default_clause(grandparent)) {
+            let message = if block_scope_flags == ast.NF_USING {
+                diag.X_USING_DECLARATIONS_ARE_NOT_ALLOWED_IN_CASE_OR_DEFAULT_CLAUSES_UNLESS_CONTAINED_WITHIN_A_BLOCK
+            } else {
+                diag.X_AWAIT_USING_DECLARATIONS_ARE_NOT_ALLOWED_IN_CASE_OR_DEFAULT_CLAUSES_UNLESS_CONTAINED_WITHIN_A_BLOCK
+            }
+            return c.grammar_error_on_node(p, declaration_list, message, [])
+        }
+    }
+    if block_scope_flags == ast.NF_AWAIT_USING {
+        return c.check_grammar_await_or_await_using(p, declaration_list)
+    }
+    false
 }
 
 // grammarchecks.go:1663
 pub fn Checker.check_grammar_await_or_await_using(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarAwaitOrAwaitUsing")
+    let has_error = false
+    let container = get_containing_function_or_class_static_block(p, node)
+    if container.id != 0 && p.kind(container) == .ClassStaticBlockDeclaration {
+        let message = if p.tree.is_await_expression(node) {
+            diag.X_AWAIT_EXPRESSION_CANNOT_BE_USED_INSIDE_A_CLASS_STATIC_BLOCK
+        } else {
+            diag.X_AWAIT_USING_STATEMENTS_CANNOT_BE_USED_INSIDE_A_CLASS_STATIC_BLOCK
+        }
+        let _ = c.error(p, node, message, [])
+        has_error = true
+    } else if (p.flags(node) & ast.NF_AWAIT_CONTEXT) == 0 {
+        if p.tree.is_in_top_level_context(node) {
+            let source_file = p.get_source_file_of_node(node)
+            if !c.has_parse_diagnostics(p, source_file) {
+                let span = ast.Span {}
+                let span_calculated = false
+                if !p.file_of(source_file).is_effective_external_module(c.options.emit_module_kind.wire()) {
+                    span = token_span_of(p, node)
+                    span_calculated = true
+                    let message = if p.tree.is_await_expression(node) {
+                        diag.X_AWAIT_EXPRESSIONS_ARE_ONLY_ALLOWED_AT_THE_TOP_LEVEL_OF_A_FILE_WHEN_THAT_FILE_IS_A_MODULE_BUT_THIS_FILE_HAS_NO_IMPORT_6a4b2a279
+                    } else {
+                        diag.X_AWAIT_USING_STATEMENTS_ARE_ONLY_ALLOWED_AT_THE_TOP_LEVEL_OF_A_FILE_WHEN_THAT_FILE_IS_A_MODULE_BUT_THIS_FILE_HAS_NO_I_80369e339
+                    }
+                    let diagnostic = c.new_diagnostic(source_file, span, message, [])
+                    let _ = c.add_diagnostic(p, diagnostic)
+                    has_error = true
+                }
+                let kind = c.module_kind
+                if is_module_kind_node_js(kind) {
+                    if source_file_implied_node_format(c, p, source_file) == .CommonJS {
+                        if !span_calculated { span = token_span_of(p, node) }
+                        let _ = c.add_diagnostic(p, c.new_diagnostic(source_file, span, diag.THE_CURRENT_FILE_IS_A_COMMONJS_MODULE_AND_CANNOT_USE_AWAIT_AT_THE_TOP_LEVEL, []))
+                        has_error = true
+                    } else if c.language_version.value() < ScriptTarget.ES2017.value() {
+                        if !span_calculated { span = token_span_of(p, node) }
+                        let message = if p.tree.is_await_expression(node) {
+                            diag.TOP_LEVEL_AWAIT_EXPRESSIONS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE2_1ed6d1385
+                        } else {
+                            diag.TOP_LEVEL_AWAIT_USING_STATEMENTS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18__8e1baf3c6
+                        }
+                        let _ = c.add_diagnostic(p, c.new_diagnostic(source_file, span, message, []))
+                        has_error = true
+                    }
+                } else if kind == .ES2022 || kind == .ESNext || kind == .Preserve || kind == .System {
+                    if c.language_version.value() < ScriptTarget.ES2017.value() {
+                        if !span_calculated { span = token_span_of(p, node) }
+                        let message = if p.tree.is_await_expression(node) {
+                            diag.TOP_LEVEL_AWAIT_EXPRESSIONS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE2_1ed6d1385
+                        } else {
+                            diag.TOP_LEVEL_AWAIT_USING_STATEMENTS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18__8e1baf3c6
+                        }
+                        let _ = c.add_diagnostic(p, c.new_diagnostic(source_file, span, message, []))
+                        has_error = true
+                    }
+                } else {
+                    if !span_calculated { span = token_span_of(p, node) }
+                    let message = if p.tree.is_await_expression(node) {
+                        diag.TOP_LEVEL_AWAIT_EXPRESSIONS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18_NODE2_1ed6d1385
+                    } else {
+                        diag.TOP_LEVEL_AWAIT_USING_STATEMENTS_ARE_ONLY_ALLOWED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ES2022_ESNEXT_SYSTEM_NODE16_NODE18__8e1baf3c6
+                    }
+                    let _ = c.add_diagnostic(p, c.new_diagnostic(source_file, span, message, []))
+                    has_error = true
+                }
+            }
+        } else {
+            let source_file = p.get_source_file_of_node(node)
+            if !c.has_parse_diagnostics(p, source_file) {
+                let span = token_span_of(p, node)
+                let message = if p.tree.is_await_expression(node) {
+                    diag.X_AWAIT_EXPRESSIONS_ARE_ONLY_ALLOWED_WITHIN_ASYNC_FUNCTIONS_AND_AT_THE_TOP_LEVELS_OF_MODULES
+                } else {
+                    diag.X_AWAIT_USING_STATEMENTS_ARE_ONLY_ALLOWED_WITHIN_ASYNC_FUNCTIONS_AND_AT_THE_TOP_LEVELS_OF_MODULES
+                }
+                let diagnostic = c.new_diagnostic(source_file, span, message, [])
+                if container.id != 0 && p.kind(container) != .Constructor && !has_async_modifier(p, container) {
+                    let related = c.new_diagnostic_for_node(p, container, diag.DID_YOU_MEAN_TO_MARK_THIS_FUNCTION_AS_ASYNC, [])
+                    c.add_related_info(diagnostic, related)
+                }
+                let _ = c.add_diagnostic(p, diagnostic)
+                has_error = true
+            }
+        }
+    }
+    if p.tree.is_await_expression(node) && c.is_in_parameter_initializer_before_containing_function(p, node) {
+        let _ = c.error(p, node, diag.X_AWAIT_EXPRESSIONS_CANNOT_BE_USED_IN_A_PARAMETER_INITIALIZER, [])
+        has_error = true
+    }
+    has_error
 }
 
 // grammarchecks.go:1764
 pub fn Checker.check_grammar_yield_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarYieldExpression")
+    let has_error = false
+    if (p.flags(node) & ast.NF_YIELD_CONTEXT) == 0 {
+        let _ = c.grammar_error_on_first_token(p, node, diag.A_YIELD_EXPRESSION_IS_ONLY_ALLOWED_IN_A_GENERATOR_BODY, [])
+        has_error = true
+    }
+    if c.is_in_parameter_initializer_before_containing_function(p, node) {
+        let _ = c.error(p, node, diag.X_YIELD_EXPRESSIONS_CANNOT_BE_USED_IN_A_PARAMETER_INITIALIZER, [])
+        has_error = true
+    }
+    has_error
 }
 
 // grammarchecks.go:1777
 pub fn Checker.check_grammar_for_disallowed_block_scoped_variable_statement(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarForDisallowedBlockScopedVariableStatement")
+    if !c.container_allows_block_scoped_variable(p, p.parent(node)) {
+        let block_scope_kind = c.get_combined_node_flags_cached(p, p.tree.variable_statement_declaration_list(node)) & ast.NF_BLOCK_SCOPED
+        if block_scope_kind != 0 {
+            let keyword = if block_scope_kind == ast.NF_LET { "let" }
+                else if block_scope_kind == ast.NF_CONST { "const" }
+                else if block_scope_kind == ast.NF_USING { "using" }
+                else if block_scope_kind == ast.NF_AWAIT_USING { "await using" }
+                else { assert false; "" }
+            let _ = c.error(p, node, diag.X_0_DECLARATIONS_CAN_ONLY_BE_DECLARED_INSIDE_A_BLOCK, [.Text(c.text(keyword))])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1801
 pub fn Checker.container_allows_block_scoped_variable(c: Checker, p: ast.Program, parent: ast.Node) -> bool {
-    base.todo("check: containerAllowsBlockScopedVariable")
+    match p.kind(parent) {
+        .IfStatement | .DoStatement | .WhileStatement | .WithStatement | .ForStatement | .ForInStatement | .ForOfStatement => false,
+        .LabeledStatement => c.container_allows_block_scoped_variable(p, p.parent(parent)),
+        _ => true
+    }
 }
 
 // grammarchecks.go:1818
 pub fn Checker.check_grammar_meta_property(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarMetaProperty")
+    let node_name = p.tree.name(node)
+    let name_text = p.text(node_name)
+    let keyword = p.tree.meta_property_keyword_token(node)
+    if keyword == .NewKeyword {
+        if name_text != p.atoms.lookup("target") {
+            return c.grammar_error_on_node(p, node_name, diag.X_0_IS_NOT_A_VALID_META_PROPERTY_FOR_KEYWORD_1_DID_YOU_MEAN_2, [.Atom(name_text), .Text(c.text(syntax.scan.token_to_string(keyword))), .Text(c.text("target"))])
+        }
+    } else if keyword == .ImportKeyword {
+        if name_text != p.atoms.lookup("meta") {
+            let parent = p.parent(node)
+            let is_callee = p.tree.is_call_expression(parent) && p.tree.expression(parent) == node
+            if p.tree.is_import_phase_meta_property(node) {
+                if !is_callee {
+                    return c.grammar_error_at_pos(p, node, p.span(node).end, 0, diag.X_0_EXPECTED, [.Text(c.text("("))])
+                }
+            } else {
+                if is_callee {
+                    return c.grammar_error_on_node(p, node_name, diag.X_0_IS_NOT_A_VALID_META_PROPERTY_FOR_KEYWORD_IMPORT_DID_YOU_MEAN_META_DEFER_OR_SOURCE, [.Atom(name_text)])
+                }
+                return c.grammar_error_on_node(p, node_name, diag.X_0_IS_NOT_A_VALID_META_PROPERTY_FOR_KEYWORD_1_DID_YOU_MEAN_2, [.Atom(name_text), .Text(c.text(syntax.scan.token_to_string(keyword))), .Text(c.text("meta"))])
+            }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1846
 pub fn Checker.check_grammar_constructor_type_parameters(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarConstructorTypeParameters")
+    let range_ = p.tree.constructor_declaration_type_parameters(node)
+    if range_.id != 0 {
+        let span = p.list_span(range_)
+        let pos = if span.pos == span.end { span.pos } else { syntax.scan.skip_trivia(p.file_of(node).text, span.pos) }
+        return c.grammar_error_at_pos(p, node, pos, span.end - pos, diag.TYPE_PARAMETERS_CANNOT_APPEAR_ON_A_CONSTRUCTOR_DECLARATION, [])
+    }
+    false
 }
 
 // grammarchecks.go:1861
 pub fn Checker.check_grammar_constructor_type_annotation(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarConstructorTypeAnnotation")
+    let t = p.tree.constructor_declaration_type(node)
+    if t.id != 0 {
+        return c.grammar_error_on_node(p, t, diag.TYPE_ANNOTATION_CANNOT_APPEAR_ON_A_CONSTRUCTOR_DECLARATION, [])
+    }
+    false
 }
 
 // grammarchecks.go:1869
 pub fn Checker.check_grammar_property(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarProperty")
+    let property_name = p.tree.name(node)
+    let parent = p.parent(node)
+    let parent_kind = p.kind(parent)
+    if p.kind(property_name) == .ComputedPropertyName {
+        let expression = p.tree.computed_property_name_expression(property_name)
+        if p.kind(expression) == .BinaryExpression && p.kind(p.tree.binary_expression_operator_token(expression)) == .InKeyword {
+            let members = p.tree.members(parent)
+            return c.grammar_error_on_node(p, p.list_at(members, 0), diag.A_MAPPED_TYPE_MAY_NOT_DECLARE_PROPERTIES_OR_METHODS, [])
+        }
+    }
+    if p.tree.is_class_like(parent) {
+        if p.tree.is_string_literal(property_name) && p.text(property_name) == p.atoms.lookup("constructor") {
+            return c.grammar_error_on_node(p, property_name, diag.CLASSES_MAY_NOT_HAVE_A_FIELD_NAMED_CONSTRUCTOR, [])
+        }
+        if c.check_grammar_for_invalid_dynamic_name(p, property_name, diag.A_COMPUTED_PROPERTY_NAME_IN_A_CLASS_PROPERTY_DECLARATION_MUST_HAVE_A_SIMPLE_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE) {
+            return true
+        }
+        if p.tree.is_auto_accessor_property_declaration(node) && c.check_grammar_for_invalid_question_mark(p, p.tree.postfix_token(node), diag.AN_ACCESSOR_PROPERTY_CANNOT_BE_DECLARED_OPTIONAL) {
+            return true
+        }
+    } else if parent_kind == .InterfaceDeclaration {
+        if c.check_grammar_for_invalid_dynamic_name(p, property_name, diag.A_COMPUTED_PROPERTY_NAME_IN_AN_INTERFACE_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE) {
+            return true
+        }
+        assert p.tree.is_property_signature_declaration(node)
+        let initializer = p.tree.initializer(node)
+        if initializer.id != 0 {
+            return c.grammar_error_on_node(p, initializer, diag.AN_INTERFACE_PROPERTY_CANNOT_HAVE_AN_INITIALIZER, [])
+        }
+    } else if p.tree.is_type_literal_node(parent) {
+        if c.check_grammar_for_invalid_dynamic_name(p, property_name, diag.A_COMPUTED_PROPERTY_NAME_IN_A_TYPE_LITERAL_MUST_REFER_TO_AN_EXPRESSION_WHOSE_TYPE_IS_A_LITERAL_TYPE_OR_A_UNIQUE_SYMBOL_TYPE) {
+            return true
+        }
+        assert p.tree.is_property_signature_declaration(node)
+        let initializer = p.tree.initializer(node)
+        if initializer.id != 0 {
+            return c.grammar_error_on_node(p, initializer, diag.A_TYPE_LITERAL_PROPERTY_CANNOT_HAVE_AN_INITIALIZER, [])
+        }
+    }
+    if (p.flags(node) & ast.NF_AMBIENT) != 0 {
+        let _ = c.check_ambient_initializer(p, node)
+    }
+    if p.tree.is_property_declaration(node) {
+        let postfix_token = p.tree.postfix_token(node)
+        if postfix_token.id != 0 && p.kind(postfix_token) == .ExclamationToken {
+            if p.tree.property_declaration_initializer(node).id != 0 {
+                return c.grammar_error_on_node(p, postfix_token, diag.DECLARATIONS_WITH_INITIALIZERS_CANNOT_ALSO_HAVE_DEFINITE_ASSIGNMENT_ASSERTIONS, [])
+            } else if p.tree.property_declaration_type(node).id == 0 {
+                return c.grammar_error_on_node(p, postfix_token, diag.DECLARATIONS_WITH_DEFINITE_ASSIGNMENT_ASSERTIONS_MUST_ALSO_HAVE_TYPE_ANNOTATIONS, [])
+            } else if !p.tree.is_class_like(parent) || (p.flags(node) & ast.NF_AMBIENT) != 0 || p.tree.is_static(node) || p.tree.has_abstract_modifier(node) {
+                return c.grammar_error_on_node(p, postfix_token, diag.A_DEFINITE_ASSIGNMENT_ASSERTION_IS_NOT_PERMITTED_IN_THIS_CONTEXT, [])
+            }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1930
 pub fn Checker.check_ambient_initializer(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkAmbientInitializer")
+    let kind = p.kind(node)
+    if kind != .VariableDeclaration && kind != .PropertyDeclaration && kind != .PropertySignature {
+        assert false
+        return false
+    }
+    let initializer = p.tree.initializer(node)
+    let type_node = p.tree.type_node(node)
+    if initializer.id != 0 {
+        let is_invalid_initializer = !(is_initializer_string_or_number_literal_expression(p, initializer) ||
+            c.is_initializer_simple_literal_enum_reference(p, initializer) ||
+            p.kind(initializer) == .TrueKeyword || p.kind(initializer) == .FalseKeyword ||
+            is_initializer_big_int_literal_expression(p, initializer))
+        let is_const_or_readonly = is_declaration_readonly(p, node) || (p.tree.is_variable_declaration(node) && c.is_var_const_like(p, node))
+        if is_const_or_readonly && type_node.id == 0 {
+            if is_invalid_initializer {
+                return c.grammar_error_on_node(p, initializer, diag.A_CONST_INITIALIZER_IN_AN_AMBIENT_CONTEXT_MUST_BE_A_STRING_OR_NUMERIC_LITERAL_OR_LITERAL_ENUM_REFERENCE, [])
+            }
+        } else {
+            return c.grammar_error_on_node(p, initializer, diag.INITIALIZERS_ARE_NOT_ALLOWED_IN_AMBIENT_CONTEXTS, [])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:1965
 pub fn is_initializer_string_or_number_literal_expression(p: ast.Program, expr: ast.Node) -> bool {
-    base.todo("check: isInitializerStringOrNumberLiteralExpression")
+    p.tree.is_string_or_numeric_literal_like(expr) ||
+        (p.kind(expr) == .PrefixUnaryExpression && p.tree.prefix_unary_expression_operator(expr) == .MinusToken &&
+            p.kind(p.tree.prefix_unary_expression_operand(expr)) == .NumericLiteral)
 }
 
 // grammarchecks.go:1970
 pub fn is_initializer_big_int_literal_expression(p: ast.Program, expr: ast.Node) -> bool {
-    base.todo("check: isInitializerBigIntLiteralExpression")
+    if p.kind(expr) == .BigIntLiteral { return true }
+    if p.kind(expr) == .PrefixUnaryExpression {
+        return p.tree.prefix_unary_expression_operator(expr) == .MinusToken && p.kind(p.tree.prefix_unary_expression_operand(expr)) == .BigIntLiteral
+    }
+    false
 }
 
 // grammarchecks.go:1983
 pub fn Checker.is_initializer_simple_literal_enum_reference(mut c: Checker, p: ast.Program, expr: ast.Node) -> bool {
-    base.todo("check: isInitializerSimpleLiteralEnumReference")
+    if p.tree.is_property_access_expression(expr) {
+        return (c.flags(c.check_expression_cached(p, expr)) & ast.TF_ENUM_LIKE) != 0
+    }
+    if p.tree.is_element_access_expression(expr) {
+        return is_initializer_string_or_number_literal_expression(p, p.tree.element_access_expression_argument_expression(expr)) &&
+            p.tree.is_entity_name_expression(p.tree.element_access_expression_expression(expr)) &&
+            (c.flags(c.check_expression_cached(p, expr)) & ast.TF_ENUM_LIKE) != 0
+    }
+    false
 }
 
 // grammarchecks.go:1999
 pub fn Checker.check_grammar_top_level_element_for_required_declare_modifier(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarTopLevelElementForRequiredDeclareModifier")
+    let kind = p.kind(node)
+    if kind == .InterfaceDeclaration || kind == .TypeAliasDeclaration || kind == .ImportDeclaration ||
+        kind == .JSImportDeclaration || kind == .ImportEqualsDeclaration || kind == .ExportDeclaration ||
+        kind == .ExportAssignment || kind == .NamespaceExportDeclaration ||
+        p.tree.has_syntactic_modifier(node, ast.MF_AMBIENT | ast.MF_EXPORT | ast.MF_DEFAULT) {
+        return false
+    }
+    c.grammar_error_on_first_token(p, node, diag.TOP_LEVEL_DECLARATIONS_IN_D_TS_FILES_MUST_START_WITH_EITHER_A_DECLARE_OR_EXPORT_MODIFIER, [])
 }
 
 // grammarchecks.go:2019
 pub fn Checker.check_grammar_top_level_elements_for_required_declare_modifier(mut c: Checker, p: ast.Program, file: ast.Node) -> bool {
-    base.todo("check: checkGrammarTopLevelElementsForRequiredDeclareModifier")
+    let statements = p.tree.statements(file)
+    for i in 0..p.list_len(statements) {
+        let decl = p.list_at(statements, i)
+        if p.tree.is_declaration_node(decl) || p.kind(decl) == .VariableStatement {
+            if c.check_grammar_top_level_element_for_required_declare_modifier(p, decl) { return true }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:2030
 pub fn Checker.check_grammar_source_file(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarSourceFile")
+    (p.flags(node) & ast.NF_AMBIENT) != 0 && c.check_grammar_top_level_elements_for_required_declare_modifier(p, node)
 }
 
 // grammarchecks.go:2034
 pub fn Checker.check_grammar_statement_in_ambient_context(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarStatementInAmbientContext")
+    if (p.flags(node) & ast.NF_AMBIENT) != 0 {
+        let parent = p.parent(node)
+        if !c.node_links.get(node.id).has_reported_statement_in_ambient_context &&
+            (p.tree.is_function_like(parent) || p.tree.is_accessor(parent)) {
+            let reported = c.grammar_error_on_first_token(p, node, diag.AN_IMPLEMENTATION_CANNOT_BE_DECLARED_IN_AMBIENT_CONTEXTS, [])
+            c.node_links.rows[c.node_links.place(node.id)].has_reported_statement_in_ambient_context = reported
+            return reported
+        }
+        let parent_kind = p.kind(parent)
+        if parent_kind == .Block || parent_kind == .ModuleBlock || parent_kind == .SourceFile {
+            if !c.node_links.get(parent.id).has_reported_statement_in_ambient_context {
+                let reported = c.grammar_error_on_first_token(p, node, diag.STATEMENTS_ARE_NOT_ALLOWED_IN_AMBIENT_CONTEXTS, [])
+                c.node_links.rows[c.node_links.place(parent.id)].has_reported_statement_in_ambient_context = reported
+                return reported
+            }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:2064
 pub fn Checker.check_grammar_numeric_literal(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkGrammarNumericLiteral")
+    let node_text = syntax.scan.get_text_of_node_from_source_file(p.tree, p.atoms, p.file_of(node).text, node, false)
+    let is_fractional = std.bytes.find_byte(node_text, 0, node_text.len(), '.') < node_text.len()
+    let is_scientific = (p.tree.numeric_literal_token_flags(node) & ast.TOK_SCIENTIFIC) != 0
+    if is_fractional || is_scientific { return }
+    let value = base.jsnum.from_string(p.atoms.text(p.text(node)))
+    if value.value <= base.jsnum.MAX_SAFE_INTEGER { return }
+    c.error_or_suggestion(p, false, node, diag.NUMERIC_LITERALS_WITH_ABSOLUTE_VALUES_EQUAL_TO_2_53_OR_GREATER_ARE_TOO_LARGE_TO_BE_REPRESENTED_ACCURATELY_AS_INTEGERS, [])
 }
 
 // grammarchecks.go:2092
 pub fn Checker.check_grammar_big_int_literal(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarBigIntLiteral")
+    let parent = p.parent(node)
+    let literal_type = p.tree.is_literal_type_node(parent) ||
+        (p.tree.is_prefix_unary_expression(parent) && p.tree.is_literal_type_node(p.parent(parent)))
+    if !literal_type {
+        if (p.flags(node) & ast.NF_AMBIENT) == 0 && c.language_version.value() < ScriptTarget.ES2020.value() {
+            if c.grammar_error_on_node(p, node, diag.BIGINT_LITERALS_ARE_NOT_AVAILABLE_WHEN_TARGETING_LOWER_THAN_ES2020, []) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 // grammarchecks.go:2105
 pub fn Checker.check_grammar_import_clause(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarImportClause")
+    let phase = p.tree.import_clause_phase_modifier(node)
+    let name = p.tree.import_clause_name(node)
+    let named_bindings = p.tree.import_clause_named_bindings(node)
+    if phase == .TypeKeyword {
+        if (p.flags(node) & ast.NF_JSDOC) == 0 && name.id != 0 && named_bindings.id != 0 {
+            return c.grammar_error_on_node(p, node, diag.A_TYPE_ONLY_IMPORT_CAN_SPECIFY_A_DEFAULT_IMPORT_OR_NAMED_BINDINGS_BUT_NOT_BOTH, [])
+        }
+        if named_bindings.id != 0 && p.kind(named_bindings) == .NamedImports {
+            return c.check_grammar_type_only_named_imports_or_exports(p, named_bindings)
+        }
+    } else if phase == .DeferKeyword {
+        if name.id != 0 {
+            return c.grammar_error_on_node(p, node, diag.DEFAULT_IMPORTS_ARE_NOT_ALLOWED_IN_A_DEFERRED_IMPORT, [])
+        }
+        if named_bindings.id == 0 {
+            return c.grammar_error_on_node(p, node, diag.A_DEFERRED_IMPORT_MUST_SPECIFY_A_NAMESPACE_BINDING, [])
+        }
+        if p.kind(named_bindings) == .NamedImports {
+            return c.grammar_error_on_node(p, node, diag.NAMED_IMPORTS_ARE_NOT_ALLOWED_IN_A_DEFERRED_IMPORT, [])
+        }
+        if c.module_kind.supports_deferred_imports() { return false }
+        return c.grammar_error_on_node(p, node, diag.DEFERRED_IMPORTS_ARE_ONLY_SUPPORTED_WHEN_THE_MODULE_FLAG_IS_SET_TO_ESNEXT_OR_PRESERVE, [])
+    } else if phase == .SourceKeyword {
+        if named_bindings.id != 0 {
+            return c.grammar_error_on_node(p, node, diag.NAMED_AND_NAMESPACE_IMPORTS_ARE_NOT_ALLOWED_IN_A_SOURCE_PHASE_IMPORT, [])
+        }
+        if name.id == 0 {
+            return c.grammar_error_on_node(p, node, diag.A_SOURCE_PHASE_IMPORT_MUST_SPECIFY_A_LOCAL_BINDING, [])
+        }
+        if c.module_kind.supports_source_phase_imports() {
+            let module_specifier = get_module_specifier_from_node(p, p.parent(node))
+            if c.get_emit_syntax_for_module_specifier_expression(p, module_specifier) == .CommonJS {
+                return c.grammar_error_on_node(p, node, diag.SOURCE_PHASE_IMPORTS_ARE_NOT_ALLOWED_ON_STATEMENTS_THAT_COMPILE_TO_COMMONJS_REQUIRE_CALLS, [])
+            }
+            return false
+        }
+        return c.grammar_error_on_node(p, node, diag.SOURCE_PHASE_IMPORTS_ARE_ONLY_SUPPORTED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ESNEXT_NODENEXT_OR_PRESERVE, [])
+    }
+    false
 }
 
 // grammarchecks.go:2147
 pub fn Checker.check_grammar_import_attribute_values(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarImportAttributeValues")
+    let has_error = false
+    let attributes = p.tree.import_attributes_attributes(node)
+    for i in 0..p.list_len(attributes) {
+        let attribute = p.list_at(attributes, i)
+        let value = p.tree.import_attribute_value(attribute)
+        if p.kind(value) == .StringLiteral { continue }
+        has_error = true
+        let _ = c.error(p, value, diag.IMPORT_ATTRIBUTE_VALUES_MUST_BE_STRING_LITERAL_EXPRESSIONS, [])
+    }
+    has_error
 }
 
 // grammarchecks.go:2160
 pub fn Checker.check_grammar_type_only_named_imports_or_exports(mut c: Checker, p: ast.Program, named_bindings: ast.Node) -> bool {
-    base.todo("check: checkGrammarTypeOnlyNamedImportsOrExports")
+    let node_list = p.tree.elements(named_bindings)
+    for i in 0..p.list_len(node_list) {
+        let specifier = p.list_at(node_list, i)
+        let specifier_is_type_only = if p.kind(specifier) == .ImportSpecifier {
+            p.tree.import_specifier_is_type_only(specifier)
+        } else {
+            p.tree.export_specifier_is_type_only(specifier)
+        }
+        let message = if p.kind(specifier) == .ImportSpecifier {
+            diag.THE_TYPE_MODIFIER_CANNOT_BE_USED_ON_A_NAMED_IMPORT_WHEN_IMPORT_TYPE_IS_USED_ON_ITS_IMPORT_STATEMENT
+        } else {
+            diag.THE_TYPE_MODIFIER_CANNOT_BE_USED_ON_A_NAMED_EXPORT_WHEN_EXPORT_TYPE_IS_USED_ON_ITS_EXPORT_STATEMENT
+        }
+        if specifier_is_type_only {
+            return c.grammar_error_on_first_token(p, specifier, message, [])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:2181
 pub fn Checker.check_grammar_import_call_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: checkGrammarImportCallExpression")
+    if c.options.verbatim_module_syntax == .True && c.module_kind == .CommonJS {
+        return c.grammar_error_on_node(p, node, get_verbatim_module_syntax_error_message(p, node), [])
+    }
+    let expression = p.tree.call_expression_expression(node)
+    if p.tree.is_import_source_meta_property(expression) {
+        if !c.module_kind.supports_source_phase_imports() {
+            return c.grammar_error_on_node(p, node, diag.SOURCE_PHASE_IMPORTS_ARE_ONLY_SUPPORTED_WHEN_THE_MODULE_OPTION_IS_SET_TO_ESNEXT_NODENEXT_OR_PRESERVE, [])
+        }
+    } else if p.tree.is_import_defer_meta_property(expression) {
+        if !c.module_kind.supports_deferred_imports() {
+            return c.grammar_error_on_node(p, node, diag.DEFERRED_IMPORTS_ARE_ONLY_SUPPORTED_WHEN_THE_MODULE_FLAG_IS_SET_TO_ESNEXT_OR_PRESERVE, [])
+        }
+    } else if c.module_kind == .ES2015 {
+        return c.grammar_error_on_node(p, node, diag.DYNAMIC_IMPORTS_ARE_ONLY_SUPPORTED_WHEN_THE_MODULE_FLAG_IS_SET_TO_ES2020_ES2022_ESNEXT_COMMONJS_AMD_SYSTEM_UMD_NODE16__fd19c65ce, [])
+    }
+    if p.tree.is_source_phase_import_call(node) && p.tree.call_expression_question_dot_token(node).id != 0 {
+        return c.grammar_error_on_node(p, p.tree.call_expression_question_dot_token(node), diag.OPTIONAL_CHAINING_CANNOT_BE_USED_WITH_IMPORT_SOURCE, [])
+    }
+    if p.tree.call_expression_type_arguments(node).id != 0 {
+        return c.grammar_error_on_node(p, node, diag.THIS_USE_OF_IMPORT_IS_INVALID_IMPORT_CALLS_CAN_BE_WRITTEN_BUT_THEY_MUST_HAVE_PARENTHESES_AND_CANNOT_HAVE_TYPE_ARGUMENTS, [])
+    }
+    let node_arguments = p.tree.call_expression_arguments(node)
+    let argument_count = p.list_len(node_arguments)
+    let in_node_range = c.module_kind.value() >= ModuleKind.Node16.value() && c.module_kind.value() <= ModuleKind.NodeNext.value()
+    if !in_node_range && c.module_kind != .ESNext && c.module_kind != .Preserve {
+        let _ = c.check_grammar_for_disallowed_trailing_comma(p, node_arguments, diag.TRAILING_COMMA_NOT_ALLOWED)
+        if argument_count > 1 {
+            return c.grammar_error_on_node(p, p.list_at(node_arguments, 1), diag.DYNAMIC_IMPORTS_ONLY_SUPPORT_A_SECOND_ARGUMENT_WHEN_THE_MODULE_OPTION_IS_SET_TO_ESNEXT_NODE16_NODE18_NODE20_NODENEXT_OR_PRESERVE, [])
+        }
+    }
+    if argument_count == 0 || argument_count > 2 {
+        return c.grammar_error_on_node(p, node, diag.DYNAMIC_IMPORTS_CAN_ONLY_ACCEPT_A_MODULE_SPECIFIER_AND_AN_OPTIONAL_SET_OF_ATTRIBUTES_AS_ARGUMENTS, [])
+    }
+    for i in 0..argument_count {
+        let argument = p.list_at(node_arguments, i)
+        if p.kind(argument) == .SpreadElement {
+            return c.grammar_error_on_node(p, argument, diag.ARGUMENT_OF_DYNAMIC_IMPORT_CANNOT_BE_SPREAD_ELEMENT, [])
+        }
+    }
+    false
 }
 
 // grammarchecks.go:2234
 pub fn Checker.check_grammar_import_attributes_type(mut c: Checker, p: ast.Program, attributes: ast.Node) -> bool {
-    base.todo("check: checkGrammarImportAttributesType")
+    let members = p.tree.type_literal_members(attributes)
+    if members.id == 0 { return false }
+    for i in 0..p.list_len(members) {
+        let member = p.list_at(members, i)
+        if p.kind(member) != .PropertySignature {
+            return c.grammar_error_on_node(p, member, diag.AN_IMPORT_ATTRIBUTES_TYPE_MAY_ONLY_CONTAIN_PROPERTY_SIGNATURES, [])
+        }
+        let modifiers = p.tree.property_signature_modifiers(member)
+        if modifiers.id != 0 {
+            for mi in 0..p.list_len(modifiers) {
+                let modifier = p.list_at(modifiers, mi)
+                if p.kind(modifier) == .ReadonlyKeyword {
+                    return c.grammar_error_on_node(p, modifier, diag.AN_IMPORT_ATTRIBUTES_PROPERTY_CANNOT_HAVE_A_READONLY_MODIFIER, [])
+                }
+            }
+        }
+        let type_node = p.tree.property_signature_type(member)
+        if type_node.id == 0 {
+            return c.grammar_error_on_node(p, member, diag.AN_IMPORT_ATTRIBUTES_PROPERTY_MUST_HAVE_A_TYPE_ANNOTATION, [])
+        }
+        if p.tree.question_token(member).id != 0 {
+            return c.grammar_error_on_node(p, member, diag.AN_IMPORT_ATTRIBUTES_PROPERTY_CANNOT_BE_OPTIONAL, [])
+        }
+        let name = p.tree.name(member)
+        if !(p.tree.is_string_literal_like(name) || p.tree.is_identifier(name)) {
+            return c.grammar_error_on_node(p, name, diag.AN_IMPORT_ATTRIBUTES_PROPERTY_MUST_HAVE_A_STRING_LITERAL_OR_IDENTIFIER_NAME, [])
+        }
+        if p.text(name) == p.atoms.lookup("resolution-mode") {
+            return c.grammar_error_on_node(p, name, diag.X_0_IS_NOT_A_VALID_KEY_FOR_AN_IMPORT_ATTRIBUTES_TYPE, [.Atom(p.text(name))])
+        }
+        if !p.tree.is_literal_type_node(type_node) || p.kind(p.tree.literal_type_literal(type_node)) != .StringLiteral {
+            return c.grammar_error_on_node(p, type_node, diag.AN_IMPORT_ATTRIBUTES_PROPERTY_MUST_HAVE_A_STRING_LITERAL_TYPE_ANNOTATION, [])
+        }
+    }
+    false
 }

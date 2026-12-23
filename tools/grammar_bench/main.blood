@@ -1,0 +1,363 @@
+/// Runs the grammar functions on every file of out/ast.pack and compares their diagnostics with Go's
+/// (out/grammar_compare/go.txt, written by tools/grammar_oracle/run.sh).
+namespace grammar_bench
+
+@derive(Copy)
+struct Range { start: u64, end: u64 }
+
+priv fn Range.of(r: Range, data: [u8]) -> [u8] from { data } { data[r.start..r.end] }
+
+priv fn number(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+@derive(Copy)
+struct Entry { name: Range, value: Range, next: u64 }
+
+priv fn read_field(data: [u8], pos: u64) -> Entry {
+    let start = pos + 7
+    let space = std.bytes.find_byte(data, start, data.len(), ' ')
+    let line = std.bytes.find_byte(data, space, data.len(), '\n')
+    let end = line + 1 + number(data[space + 1..line])
+    assert data[end] == '\n'
+    Entry { name: Range { start, end: space }, value: Range { start: line + 1, end }, next: end + 1 }
+}
+
+priv fn script_kind(name: [u8]) -> u32 {
+    if name.eq("ScriptKindJS") { return syntax.parse.JS }
+    if name.eq("ScriptKindJSX") { return syntax.parse.JSX }
+    if name.eq("ScriptKindTS") { return syntax.parse.TS }
+    if name.eq("ScriptKindTSX") { return syntax.parse.TSX }
+    assert name.eq("ScriptKindJSON")
+    syntax.parse.JSON
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' + (n - 10) } }
+
+priv fn write_diag(c: check.Checker, p: ast.Program, d: check.Diagnostic, prefix: [u8], mut b: std.bytes.Bytes) {
+    let r = c.diagnostic(d)
+    b.push_bytes(prefix)
+    b.push_byte('|')
+    b.push_i64(r.message.code().to_i64())
+    b.push_byte('|')
+    b.push_bytes(match r.category { .Warning => "warning", .Error => "error", .Suggestion => "suggestion", .Message => "message" })
+    b.push_byte('|')
+    if r.file.id != 0 { b.push_byte('f') } else { b.push_byte('-') }
+    b.push_byte('|')
+    b.push_u64(r.span.pos.to_u64())
+    b.push_byte('|')
+    b.push_u64(r.span.end.to_u64())
+    b.push_byte('|')
+    b.push_bytes(if r.skipped_on_no_emit { "true" } else { "false" })
+    b.push_byte('|')
+    b.push_bytes(r.message.key())
+    for i in 0..r.args.len() {
+        let arg = r.args.at(c, i)
+        let bytes: Vec<u8> = []
+        c.push_arg(p, arg, mut bytes)
+        b.push_byte('|')
+        for x in bytes {
+            b.push_byte(hex_digit((x >> 4) & 15))
+            b.push_byte(hex_digit(x & 15))
+        }
+    }
+    b.push_byte('\n')
+    for i in 0..r.related_information.len() {
+        let related = r.related_information.at(c, i)
+        let next: Vec<u8> = []
+        next.push_bytes(prefix)
+        next.push_byte('R')
+        write_diag(c, p, related, next.view_of(), mut b)
+    }
+}
+
+priv fn has_dynamic_name(p: ast.Program, n: ast.Node) -> bool {
+    let name = p.tree.name(n)
+    name.id != 0 && p.tree.is_dynamic_name(name)
+}
+
+priv fn object_literal_safe(p: ast.Program, n: ast.Node) -> bool {
+    let properties = p.tree.object_literal_expression_properties(n)
+    for i in 0..p.list_len(properties) {
+        let prop = p.list_at(properties, i)
+        if p.kind(prop) == .SpreadAssignment { continue }
+        let name = p.tree.name(prop)
+        if name.id != 0 && p.tree.is_computed_property_name(name) {
+            let e = p.tree.expression(name)
+            if !p.tree.is_string_or_numeric_literal_like(e) && !p.tree.is_signed_numeric_literal(e) { return false }
+        }
+    }
+    true
+}
+
+priv fn ambient_initializer_unsafe(p: ast.Program, n: ast.Node) -> bool {
+    if (p.flags(n) & ast.NF_AMBIENT) == 0 { return false }
+    let init = p.tree.initializer(n)
+    init.id != 0 && (p.kind(init) == .PropertyAccessExpression || p.kind(init) == .ElementAccessExpression)
+}
+
+priv fn drive(mut c: check.Checker, p: ast.Program, n: ast.Node) {
+    let kind = p.kind(n)
+    match kind {
+        .VariableStatement => {
+            if !c.check_grammar_modifiers(p, n) {
+                let list = p.tree.variable_statement_declaration_list(n)
+                if !c.check_grammar_variable_declaration_list(p, list) {
+                    let _ = c.check_grammar_for_disallowed_block_scoped_variable_statement(p, n)
+                }
+            }
+        },
+        .VariableDeclaration => if !ambient_initializer_unsafe(p, n) { let _ = c.check_grammar_variable_declaration(p, n) },
+        .Parameter | .TypeParameter | .EnumDeclaration | .TypeAliasDeclaration |
+        .ClassStaticBlockDeclaration | .IndexSignature => { let _ = c.check_grammar_modifiers(p, n) },
+        .ModuleDeclaration => {
+            let message = if p.tree.is_ambient_module(n) {
+                diag.AN_AMBIENT_MODULE_DECLARATION_IS_ONLY_ALLOWED_AT_THE_TOP_LEVEL_IN_A_FILE
+            } else {
+                diag.A_NAMESPACE_DECLARATION_IS_ONLY_ALLOWED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+            }
+            if !c.check_grammar_module_element_context(p, n, message) {
+                let _ = c.check_grammar_modifiers(p, n)
+                let attrs = p.tree.module_declaration_attributes(n)
+                if attrs.id != 0 { let _ = c.check_grammar_import_attributes_type(p, attrs) }
+            }
+        },
+        .BindingElement => { let _ = c.check_grammar_binding_element(p, n) },
+        .FunctionDeclaration => {
+            let _ = c.check_grammar_function_like_declaration(p, n)
+            let _ = c.check_grammar_for_generator(p, n)
+        },
+        .FunctionExpression => {
+            if !c.check_grammar_function_like_declaration(p, n) { let _ = c.check_grammar_for_generator(p, n) }
+        },
+        .ArrowFunction | .FunctionType | .CallSignature | .ConstructSignature => { let _ = c.check_grammar_function_like_declaration(p, n) },
+        .Constructor => {
+            if !c.check_grammar_function_like_declaration(p, n) {
+                if !c.check_grammar_constructor_type_parameters(p, n) {
+                    let _ = c.check_grammar_constructor_type_annotation(p, n)
+                }
+            }
+        },
+        .MethodDeclaration | .MethodSignature => {
+            if has_dynamic_name(p, n) {
+                let _ = c.check_grammar_function_like_declaration(p, n)
+            } else if !c.check_grammar_method(p, n) {
+                let name = p.tree.name(n)
+                if name.id != 0 { let _ = c.check_grammar_computed_property_name(p, name) }
+            }
+        },
+        .GetAccessor | .SetAccessor => {
+            if has_dynamic_name(p, n) {
+                let _ = c.check_grammar_function_like_declaration(p, n)
+                let _ = c.check_grammar_accessor(p, n)
+            } else if !c.check_grammar_function_like_declaration(p, n) && !c.check_grammar_accessor(p, n) {
+                let name = p.tree.name(n)
+                if name.id != 0 { let _ = c.check_grammar_computed_property_name(p, name) }
+            }
+        },
+        .PropertyDeclaration | .PropertySignature => {
+            if has_dynamic_name(p, n) || ambient_initializer_unsafe(p, n) {
+                let _ = c.check_grammar_modifiers(p, n)
+            } else if !c.check_grammar_modifiers(p, n) && !c.check_grammar_property(p, n) {
+                let name = p.tree.name(n)
+                if name.id != 0 { let _ = c.check_grammar_computed_property_name(p, name) }
+            }
+        },
+        .ClassDeclaration | .ClassExpression => { let _ = c.check_grammar_class_like_declaration(p, n) },
+        .InterfaceDeclaration => if !c.check_grammar_modifiers(p, n) { let _ = c.check_grammar_interface_declaration(p, n) },
+        .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration => {
+            let message = if (p.flags(n) & ast.NF_JAVA_SCRIPT_FILE) != 0 {
+                diag.AN_IMPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_MODULE
+            } else {
+                diag.AN_IMPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+            }
+            if !c.check_grammar_module_element_context(p, n, message) {
+                let _ = c.check_grammar_modifiers(p, n)
+                if kind != .ImportEqualsDeclaration {
+                    let attrs = p.tree.get_import_attributes(n)
+                    if attrs.id != 0 { let _ = c.check_grammar_import_attribute_values(p, attrs) }
+                }
+            }
+        },
+        .ExportDeclaration => {
+            let message = if (p.flags(n) & ast.NF_JAVA_SCRIPT_FILE) != 0 {
+                diag.AN_EXPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_MODULE
+            } else {
+                diag.AN_EXPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+            }
+            if !c.check_grammar_module_element_context(p, n, message) {
+                let _ = c.check_grammar_modifiers(p, n)
+                let _ = c.check_grammar_export_declaration(p, n)
+            }
+        },
+        .ExportAssignment => {
+            let message = if p.tree.export_assignment_is_export_equals(n) {
+                diag.AN_EXPORT_ASSIGNMENT_MUST_BE_AT_THE_TOP_LEVEL_OF_A_FILE_OR_MODULE_DECLARATION
+            } else {
+                diag.A_DEFAULT_EXPORT_MUST_BE_AT_THE_TOP_LEVEL_OF_A_FILE_OR_MODULE_DECLARATION
+            }
+            if !c.check_grammar_module_element_context(p, n, message) {
+                let _ = c.check_grammar_modifiers(p, n)
+            }
+        },
+        .ImportClause => {
+            let phase = p.tree.import_clause_phase_modifier(n)
+            if !(phase == .SourceKeyword && c.module_kind.supports_source_phase_imports()) {
+                let _ = c.check_grammar_import_clause(p, n)
+            }
+        },
+        .ImportAttributes => { let _ = c.check_grammar_import_attribute_values(p, n) },
+        .ImportType => {
+            let attrs = p.tree.import_type_attributes(n)
+            if attrs.id != 0 { let _ = c.check_grammar_import_attribute_values(p, attrs) }
+        },
+        .TypeOperator => { let _ = c.check_grammar_type_operator_node(p, n) },
+        .NumericLiteral => c.check_grammar_numeric_literal(p, n),
+        .BigIntLiteral => { let _ = c.check_grammar_big_int_literal(p, n) },
+        .CallExpression => {
+            if p.tree.is_import_call(n) { let _ = c.check_grammar_import_call_expression(p, n) }
+            let _ = c.check_grammar_type_arguments(p, n, p.tree.type_arguments(n))
+        },
+        .NewExpression => { let _ = c.check_grammar_type_arguments(p, n, p.tree.type_arguments(n)) },
+        .TaggedTemplateExpression => {
+            if !c.check_grammar_tagged_template_chain(p, n) {
+                let _ = c.check_grammar_type_arguments(p, n, p.tree.type_arguments(n))
+            }
+        },
+        .TypeReference => { let _ = c.check_grammar_type_arguments(p, n, p.tree.type_arguments(n)) },
+        .ExpressionWithTypeArguments => { let _ = c.check_grammar_expression_with_type_arguments(p, n) },
+        .MappedType => { let _ = c.check_grammar_mapped_type(p, n) },
+        .Decorator => { let _ = c.check_grammar_decorator(p, n) },
+        .ObjectLiteralExpression => if object_literal_safe(p, n) { let _ = c.check_grammar_object_literal_expression(p, n, false) },
+        .RegularExpressionLiteral => { let _ = c.check_grammar_regular_expression_literal(p, n) },
+        .JsxOpeningElement | .JsxSelfClosingElement => { let _ = c.check_grammar_jsx_element(p, n) },
+        .JsxExpression => { let _ = c.check_grammar_jsx_expression(p, n) },
+        .ForInStatement | .ForOfStatement => { let _ = c.check_grammar_for_in_or_for_of_statement(p, n) },
+        .BreakStatement | .ContinueStatement => {
+            if !c.check_grammar_statement_in_ambient_context(p, n) { let _ = c.check_grammar_break_or_continue_statement(p, n) }
+        },
+        .AwaitExpression => { let _ = c.check_grammar_await_or_await_using(p, n) },
+        .YieldExpression => { let _ = c.check_grammar_yield_expression(p, n) },
+        .MetaProperty => { let _ = c.check_grammar_meta_property(p, n) },
+        .PrivateIdentifier => {
+            if p.tree.get_containing_class(n).id == 0 || p.kind(p.parent(n)) == .ForInStatement {
+                let _ = c.check_grammar_private_identifier_expression(p, n)
+            }
+        },
+        .Block | .ExpressionStatement | .IfStatement | .DoStatement | .WhileStatement | .ForStatement |
+        .ReturnStatement | .WithStatement | .SwitchStatement | .LabeledStatement | .ThrowStatement |
+        .TryStatement | .EmptyStatement | .DebuggerStatement => { let _ = c.check_grammar_statement_in_ambient_context(p, n) },
+        _ => {}
+    }
+    let children = p.tree.children(n)
+    loop {
+        let child = p.tree.next_child(mut children)
+        if child.id == 0 { break }
+        drive(mut c, p, child)
+    }
+}
+
+priv fn next_section(data: [u8], pos: u64) -> (Range, Range, u64) {
+    assert pos < data.len()
+    let line_end = std.bytes.find_byte(data, pos, data.len(), '\n')
+    assert data[pos] == '@' && data[pos + 1] == ' '
+    let key = Range { start: pos + 2, end: line_end }
+    let body_start = line_end + 1
+    let at = body_start
+    let end = data.len()
+    while at < data.len() {
+        if data[at] == '@' && at + 1 < data.len() && data[at + 1] == ' ' { end = at; break }
+        at = std.bytes.find_byte(data, at, data.len(), '\n') + 1
+    }
+    (key, Range { start: body_start, end }, end)
+}
+
+priv fn first_difference(want: [u8], got: [u8]) -> str {
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < want.len() && i < got.len() {
+        if want[i] != got[i] {
+            let ws = std.bytes.find_byte(want, 0, i, '\n')
+            let _ = ws
+            return "line $line: want `${shown(want[i..min(want.len(), i + 90)])}` got `${shown(got[i..min(got.len(), i + 90)])}`"
+        }
+        if want[i] == '\n' { line += 1 }
+        i += 1
+    }
+    if want.len() != got.len() {
+        return "line $line: want ${want.len()} bytes, got ${got.len()} bytes"
+    }
+    "same"
+}
+
+priv fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn shown(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data).replace("\n", "|")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let show: u64 = if args.len() > 0 { number(std.bytes.of_str(args[0])) } else { 5 }
+    let out_path = if args.len() > 2 { args[2].clone() } else { "out/grammar_compare/go.txt" }
+    let data = std.sys.Fs.read("out/ast.pack")?
+    let expected = std.sys.Fs.read(out_path)?
+    let stage = read_field(data, 0)
+    let index = read_field(data, stage.next)
+    let at = index.value.start
+    let exp_at: u64 = 0
+    let files: u64 = 0
+    let diffs: u64 = 0
+    let diags: u64 = 0
+    let skipped_dynamic: u64 = 0
+    let skipped_object: u64 = 0
+    let skipped_ambient: u64 = 0
+    let skipped_private: u64 = 0
+    let skipped_source_import: u64 = 0
+    while at < index.value.end {
+        let line = std.bytes.find_byte(data, at, data.len(), '\n')
+        let tab = std.bytes.find_byte(data, at, line, '\t')
+        let tab2 = std.bytes.find_byte(data, tab + 1, line, '\t')
+        let key = data[at..tab]
+        at = line + 1
+        if !(key.len() > 5 && key[0..5].eq("file ")) { continue }
+        let start = index.next + number(data[tab + 1..tab2])
+        let end = start + number(data[tab2 + 1..line])
+        let path_field = read_field(data, start)
+        let options = read_field(data, path_field.next)
+        let kind = read_field(data, options.next)
+        let text = read_field(data, kind.next)
+        let path = std.text.from_utf8_lossy(path_field.value.of(data))
+        let options_text = std.text.from_utf8_lossy(options.value.of(data))
+        let parse_options = ast.ParseOptions {
+            script_kind: script_kind(kind.value.of(data)),
+            jsx: options_text.contains("\"JSX\":true"),
+            force: options_text.contains("\"Force\":true")
+        }
+        let source = syntax.parse.parse_source_file(text.value.of(data), parse_options, path, path)
+        let p = provide { std.tasks.PoolTasks } { ast.Program.freeze([move source]) }
+        let c = check.Checker.new_without_globals(p, check.Options {}, check.Host { files: [check.HostFile {}] })
+        let root = p.files[0].root
+        let _ = c.check_grammar_source_file(p, root)
+        drive(mut c, p, root)
+        let got = std.bytes.Bytes.new()
+        let errors = c.sorted_diagnostics(p, root, false)
+        for d in errors { write_diag(c, p, d, [69u8], mut got); diags += 1 }
+        let suggestions = c.sorted_diagnostics(p, root, true)
+        for d in suggestions { write_diag(c, p, d, [83u8], mut got); diags += 1 }
+        let (want_key, want_body, next) = next_section(expected, exp_at)
+        exp_at = next
+        assert expected[want_key.start..want_key.end] == key[5..]
+        files += 1
+        if want_body.of(expected) != got.view_of() {
+            diffs += 1
+            if diffs <= show {
+                std.sys.Stdio.write_out("$path (${std.text.from_utf8_lossy(key[5..])}) differs at ${first_difference(want_body.of(expected), got.view_of())}\n")?
+            }
+        }
+    }
+    let _ = skipped_dynamic + skipped_object + skipped_ambient + skipped_private + skipped_source_import
+    std.sys.Stdio.write_out("$diffs of $files files differ ($diags diagnostics)\n")?
+}
