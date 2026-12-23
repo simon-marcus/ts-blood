@@ -183,3 +183,16 @@ special-case it. `std.text.decode_char` returns `Char`; bind `let code: u32 = d.
   allow `?`, so `provide` + `Fs.read` + `?` is concise.
 - Name overloading is not allowed: `Diagnostics.new()` constructor and a diagnostic
   constructor cannot both be `Diagnostics.new`; the latter became `new_diagnostic`.
+
+
+## Many locks in a layer
+
+`Shared<Mutex<T>>` as a layer's own `let` is released by itself; a `Vec` of locks is not. Use
+`Vec<std.sync.CachePadded<std.sync.Mutex<T>>>`, built by a named function, with
+`defer close(move shards)` right after the `let`, where `close` calls `shards.drain_with(...)`.
+See `base/vfs/cached.blood`.
+
+- `for shard in shards` tries to copy the locks (`not_copyable`): loop over the index.
+- A closure given to `Mutex.with` that returns `Option<str>` is refused inside a layer's function
+  (`unsupported closure`); the same closure in a named `fn` that takes `view Mutex<T>` is fine.
+- Build keys and hash before taking the lock, not inside it.
