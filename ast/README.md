@@ -42,3 +42,8 @@ a `Vec<File>` in program order. Use `p.file_of(n)`, `p.atoms.lookup("value")`,
 `let o = ast.Overlay.new(p)` supports the same builders. Pass global ids directly.
 `let r = ast.Reader.new(p, o)` has the same getters and child cursor for either
 origin. Finish a read before changing the overlay, then construct a fresh reader.
+
+Utilities live on `Tree` (also `p.tree`), `FileRec`, and `Symbols`. Use
+`text_bytes(n, atoms)` for compound JSX names and JSDoc fragments.
+Resolve lazy comments with `file.resolve_jsdoc(n, parse)` before freeze.
+Frozen queries read the completed cache and never invoke the parser.

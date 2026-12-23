@@ -1,0 +1,100 @@
+namespace ast
+
+// Parse callbacks run on the owning File. Frozen readers see only completed entries.
+pub fn File.resolve_jsdoc(mut f: File, n: Node, parse: (mut File, Node) -> List) -> List {
+    if (f.tree.flags(n) & NF_HAS_JSDOC) == 0 { return List {} }
+    for entry in f.info.jsdoc { if entry.node == n { return entry.docs } }
+    if !f.info.has_lazy_jsdoc { return List {} }
+    let docs = parse(mut f, n)
+    f.info.jsdoc.push(JsDocEntry { node: n, docs })
+    docs
+}
+pub fn Tree.eager_jsdoc(t: Tree, f: FileRec, n: Node) -> List {
+    if (t.flags(n) & NF_HAS_JSDOC) == 0 { return List {} }
+    f.jsdoc(n)
+}
+pub fn Tree.for_each_child_and_jsdoc(t: Tree, n: Node, f: FileRec, visit: Node -> bool) -> bool {
+    let docs = t.eager_jsdoc(f, n)
+    for i in 0..t.list_len(docs) { if visit(t.list_at(docs, i)) { return true } }
+    t.for_each_child(n, visit)
+}
+pub fn Tree.get_jsdoc_deprecated_tag(t: Tree, f: FileRec, n: Node) -> Node {
+    let docs = t.eager_jsdoc(f, n)
+    for i in 0..t.list_len(docs) {
+        let tags = t.jsdoc_tags(t.list_at(docs, i))
+        for j in 0..t.list_len(tags) {
+            let tag = t.list_at(tags, j)
+            if t.is_jsdoc_deprecated_tag(tag) { return tag }
+        }
+    }
+    Node {}
+}
+pub fn Tree.is_deprecated_declaration(t: Tree, f: FileRec, n: Node) -> bool {
+    t.is_deprecated_declaration_with_cached_flags(f, n, t.get_combined_node_flags(n))
+}
+pub fn Tree.is_deprecated_declaration_with_cached_flags(t: Tree, f: FileRec, n: Node, flags: u32) -> bool {
+    if (flags & NF_POSSIBLY_CONTAINS_DEPRECATED_TAG) == 0 { return false }
+    let at = n
+    while at.id != 0 {
+        if (t.flags(at) & NF_POSSIBLY_CONTAINS_DEPRECATED_TAG) != 0 {
+            return t.get_jsdoc_deprecated_tag(f, at).id != 0
+        }
+        at = t.parent(at)
+    }
+    false
+}
+pub fn Tree.is_jsdoc_single_comment_node_list(t: Tree, list: List) -> bool {
+    let parent = t.parent(t.first_or_none(list))
+    parent.id != 0 && t.is_jsdoc_single_comment_node(parent) && t.comment(parent) == list
+}
+pub fn Tree.is_jsdoc_name_reference_context(t: Tree, n: Node) -> bool {
+    if (t.flags(n) & NF_JSDOC) == 0 { return false }
+    let context = t.find_ancestor(n) { x => t.is_jsdoc_name_reference(x) || t.is_jsdoc_link_like(x) }
+    context.id != 0
+}
+pub fn Tree.get_jsdoc_root(t: Tree, n: Node) -> Node { t.find_ancestor_kind(t.parent(n), .JSDoc) }
+pub fn Tree.get_jsdoc_host(t: Tree, n: Node) -> Node { t.parent(t.get_jsdoc_root(n)) }
+pub fn Tree.get_host_signature_from_jsdoc(t: Tree, n: Node) -> Node {
+    let host = t.get_jsdoc_host(n)
+    if t.is_property_signature_declaration(host) && t.is_function_like(t.type_node(host)) { return t.type_node(host) }
+    if t.is_function_like(host) { host } else { Node {} }
+}
+pub fn Program.is_implicitly_exported_jsdoc_declaration(p: Program, n: Node) -> bool {
+    let parent = p.tree.parent(n)
+    if !p.tree.is_source_file(parent) || !p.file_of(parent).is_external_or_common_js_module() { return false }
+    p.tree.is_js_type_alias_declaration(n) || (p.tree.is_module_declaration(n) && (p.tree.flags(n) & NF_REPARSED) != 0)
+}
+pub fn Span.contains(s: Span, inner: Span) -> bool { s.pos <= inner.pos && inner.end <= s.end }
+priv fn Tree.find_clone_in_node(t: Tree, root: Node, original: Node) -> Node {
+    let n = root
+    let span = t.span(original)
+    while n.id != 0 {
+        if t.kind(n) == t.kind(original) && t.span(n) == span { return n }
+        let c = t.children(n)
+        loop {
+            n = t.next_child(mut c)
+            if n.id == 0 || t.span(n).contains(span) { break }
+        }
+    }
+    Node {}
+}
+pub fn Tree.get_reparsed_node_for_node(t: Tree, f: FileRec, n: Node) -> Node {
+    if (t.flags(n) & (NF_JSDOC | NF_REPARSED)) != NF_JSDOC || f.reparsed_clones.len() == 0 { return n }
+    let lo: u64 = 0
+    let hi = f.reparsed_clones.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.compare_node_positions(f.reparsed_clones[mid], n) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && (lo == f.reparsed_clones.len() || t.compare_node_positions(f.reparsed_clones[lo], n) != 0) { lo -= 1 }
+    let candidate = f.reparsed_clones[lo]
+    if t.span(candidate).contains(t.span(n)) {
+        let found = t.find_clone_in_node(candidate, n)
+        if found.id != 0 { return found }
+    }
+    n
+}
+pub fn Program.get_reparsed_node_for_node(p: Program, n: Node) -> Node {
+    if n.id == 0 { return n }
+    p.tree.get_reparsed_node_for_node(p.file_of(n), n)
+}
