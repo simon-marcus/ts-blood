@@ -1,0 +1,412 @@
+/// Unit tests for `syntax.scan`: ported from Go's `internal/scanner/scanner_test.go`
+/// plus coverage of SIMD paths, rescans, regex checker, utilities, and zero-alloc hot path.
+namespace syntax.scan
+
+// --- Ported from Go's internal/scanner/scanner_test.go ---
+
+test "scan string preserves lone surrogates" {
+    let s: Scanner = Scanner.new()
+    let text: str = "\"🦀\\ud7ff\\ud800\\ud801\\uD83E\\uDD80\""
+    assert s.scan(text) == ast.Kind.StringLiteral
+    let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected.push_str("🦀")
+    base.text.push_js_string_rune(mut expected, 0xD7FFu32)
+    base.text.push_js_string_rune(mut expected, 0xD800u32)
+    base.text.push_js_string_rune(mut expected, 0xD801u32)
+    expected.push_str("🦀")
+    assert s.token_value_bytes(text).eq(expected.view_of())
+}
+
+test "normalize jsdoc type source text" {
+    let c1: Vec<u8> = normalize_jsdoc_type_source_text(" \t* \tFoo")
+    assert c1.view_of().eq("Foo")
+
+    let c2: Vec<u8> = normalize_jsdoc_type_source_text("Foo\r\n * Bar\r\t* Baz\u{2028} * Qux\u{2029}* Quux")
+    assert c2.view_of().eq("Foo\nBar\nBaz\nQux\nQuux")
+
+    let c3: Vec<u8> = normalize_jsdoc_type_source_text("Foo\r\n *\r\n")
+    assert c3.view_of().eq("Foo\n\n")
+
+    let c4: Vec<u8> = normalize_jsdoc_type_source_text("Foo\n  Bar")
+    assert c4.view_of().eq("Foo\nBar")
+
+    let c5: Vec<u8> = normalize_jsdoc_type_source_text("**Foo")
+    assert c5.view_of().eq("*Foo")
+}
+
+test "is jsdoc type expression or child" {
+    let t: ast.Tree = ast.Tree.new()
+    let id1: ast.Node = t.new_identifier(ast.Atom { id: 1u32 })
+    let ordinary_type: ast.Node = t.new_type_reference(id1, ast.List {})
+    let jsdoc_type_expr: ast.Node = t.new_jsdoc_type_expression(ordinary_type)
+
+    let id2: ast.Node = t.new_identifier(ast.Atom { id: 1u32 })
+    let jsdoc_type: ast.Node = t.new_type_reference(id2, ast.List {})
+    t.set_flags(jsdoc_type, ast.NF_JSDOC)
+    let jsdoc_type_child: ast.Node = t.new_identifier(ast.Atom { id: 1u32 })
+    t.set_flags(jsdoc_type_child, ast.NF_JSDOC)
+    t.set_parent(jsdoc_type_child, jsdoc_type)
+
+    let reparsed_type: ast.Node = t.new_type_literal(ast.List {})
+    t.set_flags(reparsed_type, ast.NF_REPARSED)
+    let reparsed_type_child: ast.Node = t.new_identifier(ast.Atom { id: 1u32 })
+    t.set_flags(reparsed_type_child, ast.NF_REPARSED)
+    t.set_parent(reparsed_type_child, reparsed_type)
+
+    let tag_name: ast.Node = t.new_identifier(ast.Atom { id: 2u32 })
+    let param_name: ast.Node = t.new_identifier(ast.Atom { id: 3u32 })
+    let jsdoc_tag: ast.Node = t.new_jsdoc_parameter_tag(tag_name, param_name, ast.Node {}, ast.TagForm {}, ast.List {})
+    t.set_flags(jsdoc_tag, ast.NF_JSDOC)
+    let jsdoc_tag_child: ast.Node = t.new_identifier(ast.Atom { id: 1u32 })
+    t.set_flags(jsdoc_tag_child, ast.NF_JSDOC)
+    t.set_parent(jsdoc_tag_child, jsdoc_tag)
+
+    assert is_jsdoc_type_expression_or_child(t, jsdoc_type_expr)
+    assert is_jsdoc_type_expression_or_child(t, jsdoc_type)
+    assert is_jsdoc_type_expression_or_child(t, jsdoc_type_child)
+    assert is_jsdoc_type_expression_or_child(t, reparsed_type)
+    assert is_jsdoc_type_expression_or_child(t, reparsed_type_child)
+    assert !is_jsdoc_type_expression_or_child(t, ordinary_type)
+    assert !is_jsdoc_type_expression_or_child(t, jsdoc_tag_child)
+}
+
+test "get text of node from jsdoc type preserves asterisk type" {
+    let source: str = "\n * *"
+    let t: ast.Tree = ast.Tree.new()
+    let node: ast.Node = t.new_jsdoc_all_type()
+    t.set_flags(node, ast.NF_JSDOC)
+    t.set_span(node, ast.Span { pos: 0u32, end: source.len().to_u32() })
+    let got: Vec<u8> = get_text_of_node_from_source_text(t, source, node, false)
+    assert got.view_of().eq("*")
+}
+
+test "scan source keyword" {
+    let s: Scanner = Scanner.new()
+    let text: str = "source sourceValue"
+    assert s.scan(text) == ast.Kind.SourceKeyword
+    assert token_to_string(ast.Kind.SourceKeyword) == "source"
+    assert string_to_token("source") == ast.Kind.SourceKeyword
+    assert s.scan(text) == ast.Kind.Identifier
+    assert s.token_value_bytes(text).eq("sourceValue")
+}
+
+priv fn check_conflict_prefix(prefix: [u8], expected: bool) {
+    let markers: [str; 4] = ["<<<<<<< x", "======= x", ">>>>>>> x", "||||||| x"]
+    for i in 0..markers.len() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_bytes(prefix)
+        b.push_str(markers[i])
+        assert is_conflict_marker_trivia(b.view_of(), prefix.len().to_u32()) == expected
+    }
+}
+
+test "conflict marker line start" {
+    check_conflict_prefix("", true)
+    check_conflict_prefix("\n", true)
+    check_conflict_prefix("\r", true)
+    check_conflict_prefix("\r\n", true)
+    check_conflict_prefix("\u{2028}", true)
+    check_conflict_prefix("\u{2029}", true)
+    check_conflict_prefix("a\u{2028}", true)
+    check_conflict_prefix("a", false)
+    check_conflict_prefix("ab", false)
+    check_conflict_prefix("\nab", false)
+    check_conflict_prefix("\n  ", false)
+    check_conflict_prefix("\né", false)
+    check_conflict_prefix("\n€", false)
+    check_conflict_prefix("\n🦀", false)
+    check_conflict_prefix("\u{2028}ab", false)
+    check_conflict_prefix("\u{2029}ab", false)
+    check_conflict_prefix([0xFFu8], false)
+    check_conflict_prefix([0x0Au8, 0xFFu8, 0xFEu8], false)
+}
+
+test "lookup keyword matches keyword table" {
+    // Check every entry in KEYWORD_TABLE plus negative cases.
+    let count: u64 = 0
+    for i in 0..KEYWORD_TABLE.len() {
+        let kw: str = KEYWORD_TABLE[i].text.clone()
+        let kind: ast.Kind = KEYWORD_TABLE[i].kind
+        if kw.len() == 0 {
+            continue
+        }
+        count += 1
+        assert lookup_keyword(kw) == kind
+        assert get_identifier_token(kw) == kind
+        assert token_to_string(kind) == kw
+        assert string_to_token(kw) == kind
+        let underscored: str = "_"
+        underscored.push(kw)
+        assert lookup_keyword(underscored) == ast.Kind.Unknown
+        assert get_identifier_token(underscored) == ast.Kind.Identifier
+    }
+    assert count == 85
+    assert lookup_keyword("") == ast.Kind.Unknown
+    assert lookup_keyword("a") == ast.Kind.Unknown
+    assert lookup_keyword([0u8, 0u8]) == ast.Kind.Unknown
+    assert lookup_keyword("élse") == ast.Kind.Unknown
+    assert get_identifier_token("élse") == ast.Kind.Identifier
+}
+
+test "regexp literal replacement character in class range" {
+    let fffd: str = "\u{FFFD}"
+    assert fffd.len() == 3
+    let cases: [str; 5] = [
+        "export const r = /[\\uFFF9-\u{FFFD}]/;",
+        "export const r = /[\\uFFF9-\u{FFFD}]/u;",
+        "export const r = /[\\uFFF9-\\uFFFD]/;",
+        "export const r = /\u{FFFD}/;",
+        "export const r = /[\u{FFFD}-\\uFFFF]/;",
+    ]
+    for i in 0..cases.len() {
+        let s: Scanner = Scanner.new()
+        let text: str = cases[i].clone()
+        while true {
+            let tok: ast.Kind = s.scan(text)
+            if tok == ast.Kind.SlashToken || tok == ast.Kind.SlashEqualsToken {
+                tok = s.re_scan_slash_token(text, true)
+            }
+            if tok == ast.Kind.EndOfFile {
+                break
+            }
+        }
+        for j in 0..s.errors.len() {
+            let code: i32 = s.errors[j].message.code()
+            assert code != 1516 && code != 1517
+        }
+    }
+}
+
+// --- Additional unit tests covering SIMD, rescans, regexes, utilities, and zero-alloc ---
+
+test "simd long runs whitespace comments identifiers strings templates" {
+    let s: Scanner = Scanner.new()
+    let text: str = "                    // long single line comment exceeding thirty two bytes easily\n"
+    text.push("/* multi line comment\n * spanning many lines and exceeding thirty two bytes easily\n */\n")
+    text.push("veryLongIdentifierNameExceedingThirtyTwoBytes = \"a very long string literal without escapes exceeding 32 bytes\"\n")
+    text.push("`a very long template literal without escapes or cr exceeding 32 bytes`")
+
+    assert s.scan(text) == ast.Kind.Identifier
+    assert s.token_value_bytes(text).eq("veryLongIdentifierNameExceedingThirtyTwoBytes")
+    assert s.has_preceding_line_break()
+
+    assert s.scan(text) == ast.Kind.EqualsToken
+    assert s.scan(text) == ast.Kind.StringLiteral
+    assert s.token_value_bytes(text).eq("a very long string literal without escapes exceeding 32 bytes")
+    assert !s.state.value_is_cooked
+
+    assert s.scan(text) == ast.Kind.NoSubstitutionTemplateLiteral
+    assert s.token_value_bytes(text).eq("a very long template literal without escapes or cr exceeding 32 bytes")
+    assert !s.state.value_is_cooked
+    assert s.scan(text) == ast.Kind.EndOfFile
+}
+
+test "numbers hex binary octal legacy bigint separators" {
+    let s: Scanner = Scanner.new()
+    let text: str = "0 42 1_000 0xDEAD_BEEF 0x1An 0b1010_0101 0b101n 0o77 0o77n 1.5e2 0777 08"
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("0")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("42")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("1000")
+    assert (s.token_flags() & ast.TOK_CONTAINS_SEPARATOR) != 0
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("3735928559")
+    assert s.scan(text) == ast.Kind.BigIntLiteral
+    assert s.token_value_bytes(text).eq("0x1an")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("165")
+    assert s.scan(text) == ast.Kind.BigIntLiteral
+    assert s.token_value_bytes(text).eq("5n")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("63")
+    assert s.scan(text) == ast.Kind.BigIntLiteral
+    assert s.token_value_bytes(text).eq("63n")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("150")
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("511")
+    assert (s.token_flags() & ast.TOK_OCTAL) != 0
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.token_value_bytes(text).eq("8")
+    assert (s.token_flags() & ast.TOK_CONTAINS_LEADING_ZERO) != 0
+    assert s.errors.len() == 2
+}
+
+test "rescans greater less asterisk question hash template" {
+    let s: Scanner = Scanner.new()
+    let t1: str = ">>>= >> >= << *= ?? #foo `a$${1}b\\r\\nc`"
+    assert s.scan(t1) == ast.Kind.GreaterThanToken
+    assert s.re_scan_greater_than_token(t1) == ast.Kind.GreaterThanGreaterThanGreaterThanEqualsToken
+    assert s.scan(t1) == ast.Kind.GreaterThanToken
+    assert s.re_scan_greater_than_token(t1) == ast.Kind.GreaterThanGreaterThanToken
+    assert s.scan(t1) == ast.Kind.GreaterThanToken
+    assert s.re_scan_greater_than_token(t1) == ast.Kind.GreaterThanEqualsToken
+    assert s.scan(t1) == ast.Kind.LessThanLessThanToken
+    assert s.re_scan_less_than_token() == ast.Kind.LessThanToken
+    assert s.scan(t1) == ast.Kind.LessThanToken
+    assert s.scan(t1) == ast.Kind.AsteriskEqualsToken
+    assert s.re_scan_asterisk_equals_token() == ast.Kind.EqualsToken
+    assert s.scan(t1) == ast.Kind.EqualsToken
+    assert s.scan(t1) == ast.Kind.QuestionQuestionToken
+    assert s.re_scan_question_token() == ast.Kind.QuestionToken
+    assert s.scan(t1) == ast.Kind.QuestionToken
+    assert s.scan(t1) == ast.Kind.PrivateIdentifier
+    assert s.re_scan_hash_token() == ast.Kind.HashToken
+    assert s.scan(t1) == ast.Kind.Identifier
+    assert s.scan(t1) == ast.Kind.TemplateHead
+    assert s.token_value_bytes(t1).eq("a")
+    assert s.scan(t1) == ast.Kind.NumericLiteral
+    assert s.scan(t1) == ast.Kind.CloseBraceToken
+    assert s.re_scan_template_token(t1, false) == ast.Kind.TemplateTail
+    assert s.token_value_bytes(t1).eq("b\r\nc")
+}
+
+test "jsx scanning and rescans" {
+    let s: Scanner = Scanner.new()
+    s.set_language_variant(LanguageVariant.JSX)
+    let text: str = "<div data-foo=\"bar\nbaz\">hello world</div>"
+    assert s.scan(text) == ast.Kind.LessThanToken
+    assert s.scan(text) == ast.Kind.Identifier
+    assert s.scan_jsx_identifier(text) == ast.Kind.Identifier
+    assert s.token_value_bytes(text).eq("div")
+    assert s.scan(text) == ast.Kind.Identifier
+    assert s.scan_jsx_identifier(text) == ast.Kind.Identifier
+    assert s.token_value_bytes(text).eq("data-foo")
+    assert s.scan(text) == ast.Kind.EqualsToken
+    assert s.scan_jsx_attribute_value(text) == ast.Kind.StringLiteral
+    assert s.token_value_bytes(text).eq("bar\nbaz")
+    assert s.scan(text) == ast.Kind.GreaterThanToken
+    assert s.scan_jsx_token(text) == ast.Kind.JsxText
+    assert s.token_value_bytes(text).eq("hello world")
+    assert s.scan_jsx_token(text) == ast.Kind.LessThanSlashToken
+    assert s.scan(text) == ast.Kind.Identifier
+    assert s.scan(text) == ast.Kind.GreaterThanToken
+}
+
+test "jsdoc scanning and tag flags" {
+    let s: Scanner = Scanner.new()
+    let text: str = "/** @deprecated @see foo */\nconst x = 1"
+    assert s.scan(text) == ast.Kind.ConstKeyword
+    assert s.has_preceding_jsdoc_comment()
+    assert s.has_preceding_jsdoc_with_deprecated_tag()
+    assert s.has_preceding_jsdoc_with_see_or_link()
+
+    let jsdoc_src: str = "@param {string} x hello @see y"
+    let s2: Scanner = Scanner.new()
+    assert s2.scan_jsdoc_token(jsdoc_src) == ast.Kind.AtToken
+    assert s2.can_follow_jsdoc_at(jsdoc_src)
+    assert s2.scan_jsdoc_token(jsdoc_src) == ast.Kind.Identifier
+    assert s2.token_value_bytes(jsdoc_src).eq("param")
+    assert s2.scan_jsdoc_comment_text_token(jsdoc_src, false) == ast.Kind.JSDocCommentTextToken
+    assert s2.token_value_bytes(jsdoc_src).eq(" ")
+    assert s2.scan_jsdoc_comment_text_token(jsdoc_src, false) == ast.Kind.OpenBraceToken
+}
+
+test "regexp syntax checker diagnostics" {
+    // 1. Duplicate flag, unknown flag, u+v conflict
+    let s: Scanner = Scanner.new()
+    let t1: str = "/abc/ggzuv"
+    assert s.scan(t1) == ast.Kind.SlashToken
+    assert s.re_scan_slash_token(t1, true) == ast.Kind.RegularExpressionLiteral
+    assert s.errors.len() == 3
+
+    // 2. Named capture group reference typo + spelling suggestion
+    let s2: Scanner = Scanner.new()
+    let t2: str = "/(?<alpha>a)\\k<alpa>/u"
+    assert s2.scan(t2) == ast.Kind.SlashToken
+    assert s2.re_scan_slash_token(t2, true) == ast.Kind.RegularExpressionLiteral
+    assert s2.errors.len() == 2
+    assert s2.errors[0].message == diag.THERE_IS_NO_CAPTURING_GROUP_NAMED_0_IN_THIS_REGULAR_EXPRESSION
+    assert s2.errors[1].message == diag.DID_YOU_MEAN_0
+    assert s2.errors[1].arg == "alpha"
+
+    // 3. Unicode sets /v mode class set subtraction & negated string property error
+    let s3: Scanner = Scanner.new()
+    let t3: str = "/[^\\p{Basic_Emoji}]/v"
+    assert s3.scan(t3) == ast.Kind.SlashToken
+    assert s3.re_scan_slash_token(t3, true) == ast.Kind.RegularExpressionLiteral
+    assert s3.errors.len() == 1
+    assert s3.errors[0].message == diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS
+
+    // 4. Out-of-order quantifier & backreference to nonexistent group
+    let s4: Scanner = Scanner.new()
+    let t4: str = "/a{5,2}\\1/"
+    assert s4.scan(t4) == ast.Kind.SlashToken
+    assert s4.re_scan_slash_token(t4, true) == ast.Kind.RegularExpressionLiteral
+    assert s4.errors.len() == 2
+    assert s4.errors[0].message == diag.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER
+}
+
+test "mark and rewind preserve cooked values directives and errors" {
+    let s: Scanner = Scanner.new()
+    let text: str = "\"a\\nb\" // @ts-ignore\n\"c\\nd\" 0777"
+    assert s.scan(text) == ast.Kind.StringLiteral
+    assert s.token_value_bytes(text).eq("a\nb")
+    let saved: ScannerState = s.mark()
+
+    assert s.scan(text) == ast.Kind.StringLiteral
+    assert s.token_value_bytes(text).eq("c\nd")
+    assert s.comment_directives.len() == 1
+    assert s.scan(text) == ast.Kind.NumericLiteral
+    assert s.errors.len() == 1
+
+    s.rewind(saved)
+    assert s.token() == ast.Kind.StringLiteral
+    assert s.token_value_bytes(text).eq("a\nb")
+    assert s.comment_directives.len() == 0
+    assert s.errors.len() == 0
+}
+
+test "utilities trivia comments lines shebang string offset" {
+    let src: str = "#!/usr/bin/env node\n// first\n/* second */\nconst x = 1 // trailing\n"
+    assert get_shebang(src).eq("#!/usr/bin/env node")
+    assert skip_trivia(src, 0u32) == 42u32
+
+    let leading: Vec<CommentRange> = get_leading_comment_ranges(src, 0u32)
+    assert leading.len() == 2
+    assert leading[0].kind == ast.Kind.SingleLineCommentTrivia
+    assert leading[0].has_trailing_new_line
+    assert leading[1].kind == ast.Kind.MultiLineCommentTrivia
+    assert leading[1].has_trailing_new_line
+
+    let trailing: Vec<CommentRange> = get_trailing_comment_ranges(src, 53u32)
+    assert trailing.len() == 1
+    assert trailing[0].kind == ast.Kind.SingleLineCommentTrivia
+
+    let line_starts: Vec<u32> = base.text.compute_ecma_line_starts(src)
+    assert compute_line_of_position(line_starts.view_of(), 42u32) == 3u32
+    let (line, col) = get_ecma_line_and_byte_offset_of_position(line_starts.view_of(), 48u32)
+    assert line == 3u32 && col == 6u32
+
+    // String literal source offset with escapes and CRLF template normalization
+    assert get_string_literal_source_offset("a\\nb", 2, false) == 3
+    assert get_string_literal_source_offset("a\r\nb", 2, true) == 3
+    assert is_valid_identifier("foo_1$")
+    assert !is_valid_identifier("1abc")
+    assert is_identifier_text("data-x", LanguageVariant.JSX)
+    assert !is_identifier_text("data-x", LanguageVariant.Standard)
+    assert is_intrinsic_jsx_name("div")
+    assert is_intrinsic_jsx_name("Custom-El")
+    assert !is_intrinsic_jsx_name("MyComponent")
+}
+
+test "zero heap allocations on hot token scan" {
+    let s: Scanner = Scanner.new()
+    s.set_record_errors(false)
+    let text: str = "export function add(a: number, b: number): number { return a + b + 42; }\n"
+    // Warm up once
+    while s.scan(text) != ast.Kind.EndOfFile {}
+    s.reset()
+    s.set_record_errors(false)
+
+    let before: u64 = std.perf.heap_allocs()
+    let count: u64 = 0
+    while s.scan(text) != ast.Kind.EndOfFile {
+        count += 1
+    }
+    let after: u64 = std.perf.heap_allocs()
+    assert count == 23
+    assert after == before
+}

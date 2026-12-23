@@ -1,0 +1,1416 @@
+/// Regular expression literal syntax and semantic checker, plus Levenshtein spelling suggestions.
+/// Ported from Go's `internal/scanner/regexp.go` and `internal/core/core.go`.
+namespace syntax.scan
+
+priv const REGEXP_FLAGS_NONE: u32 = 0u32
+priv const REGEXP_FLAGS_HAS_INDICES: u32 = 1u32 << 0
+priv const REGEXP_FLAGS_GLOBAL: u32 = 1u32 << 1
+priv const REGEXP_FLAGS_IGNORE_CASE: u32 = 1u32 << 2
+priv const REGEXP_FLAGS_MULTILINE: u32 = 1u32 << 3
+priv const REGEXP_FLAGS_DOT_ALL: u32 = 1u32 << 4
+priv const REGEXP_FLAGS_UNICODE: u32 = 1u32 << 5
+priv const REGEXP_FLAGS_UNICODE_SETS: u32 = 1u32 << 6
+priv const REGEXP_FLAGS_STICKY: u32 = 1u32 << 7
+priv const REGEXP_FLAGS_ANY_UNICODE_MODE: u32 = REGEXP_FLAGS_UNICODE | REGEXP_FLAGS_UNICODE_SETS
+priv const REGEXP_FLAGS_MODIFIERS: u32 = REGEXP_FLAGS_IGNORE_CASE | REGEXP_FLAGS_MULTILINE | REGEXP_FLAGS_DOT_ALL
+
+priv fn char_code_to_regexp_flag(ch: u32) -> u32 {
+    match ch {
+        'd' => REGEXP_FLAGS_HAS_INDICES,
+        'g' => REGEXP_FLAGS_GLOBAL,
+        'i' => REGEXP_FLAGS_IGNORE_CASE,
+        'm' => REGEXP_FLAGS_MULTILINE,
+        's' => REGEXP_FLAGS_DOT_ALL,
+        'u' => REGEXP_FLAGS_UNICODE,
+        'v' => REGEXP_FLAGS_UNICODE_SETS,
+        'y' => REGEXP_FLAGS_STICKY,
+        _ => 0u32,
+    }
+}
+
+priv fn check_regexp_flag_availability(mut s: Scanner, flag: u32, pos: u32, size: u32) {
+    let avail: ScriptTarget = if flag == REGEXP_FLAGS_HAS_INDICES {
+        ScriptTarget.ES2022
+    } else if flag == REGEXP_FLAGS_DOT_ALL {
+        ScriptTarget.ES2018
+    } else if flag == REGEXP_FLAGS_UNICODE_SETS {
+        ScriptTarget.ES2024
+    } else {
+        return
+    }
+    if s.language_version().rank() < avail.rank() {
+        scan_error_at_arg(
+            mut s,
+            diag.THIS_REGULAR_EXPRESSION_FLAG_IS_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+            pos,
+            size,
+            avail.to_lower_name(),
+        )
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ClassSetExpressionType {
+    Unknown
+    ClassUnion
+    ClassIntersection
+    ClassSubtraction
+}
+
+priv struct GroupNameRef {
+    pos: u32
+    end: u32
+    name: str
+}
+
+@derive(Copy)
+priv struct DecimalEscapeVal {
+    pos: u32
+    end: u32
+    value: i64
+}
+
+priv struct RegExpParser {
+    end: u64
+    reg_exp_flags: u32
+    any_unicode_mode: bool
+    unicode_sets_mode: bool
+    annex_b: bool
+    any_unicode_mode_or_non_annex_b: bool
+    named_capture_groups: bool
+    may_contain_strings: bool
+    number_of_capturing_groups: i64
+    group_specifiers: Map<str, bool>
+    group_name_references: Vec<GroupNameRef>
+    decimal_escapes: Vec<DecimalEscapeVal>
+    named_capturing_groups: Vec<Map<str, bool>>
+    pending_low_surrogate: u32
+}
+
+priv fn check_regexp_body(mut s: Scanner, text: [u8], reg_exp_flags: u32, named_capture_groups: bool) {
+    let any_unicode: bool = (reg_exp_flags & REGEXP_FLAGS_ANY_UNICODE_MODE) != 0
+    let unicode_sets: bool = (reg_exp_flags & REGEXP_FLAGS_UNICODE_SETS) != 0
+    let p: RegExpParser = RegExpParser {
+        end: text.len(),
+        reg_exp_flags,
+        any_unicode_mode: any_unicode,
+        unicode_sets_mode: unicode_sets,
+        annex_b: true,
+        any_unicode_mode_or_non_annex_b: any_unicode,
+        named_capture_groups,
+        may_contain_strings: false,
+        number_of_capturing_groups: 0,
+        group_specifiers: Map.new(),
+        group_name_references: [],
+        decimal_escapes: [],
+        named_capturing_groups: [],
+        pending_low_surrogate: 0u32,
+    }
+    regexp_run(mut p, mut s, text)
+}
+
+priv fn regexp_char(s: Scanner, text: [u8]) -> i32 {
+    let pos: u64 = s.state.pos.to_u64()
+    if pos < text.len() {
+        text[pos].to_i32()
+    } else {
+        -1
+    }
+}
+
+priv fn regexp_char_at(text: [u8], pos: u64) -> i32 {
+    if pos < text.len() {
+        text[pos].to_i32()
+    } else {
+        -1
+    }
+}
+
+priv fn ascii_byte_to_str(b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(b)
+    out.to_str() ?? ""
+}
+
+priv fn compare_decimal_strings(a_in: [u8], b_in: [u8]) -> Ordering {
+    let ia: u64 = 0
+    while ia < a_in.len() && a_in[ia] == '0' { ia += 1 }
+    let a: [u8] = if ia == a_in.len() { "0" } else { a_in[ia..] }
+    let ib: u64 = 0
+    while ib < b_in.len() && b_in[ib] == '0' { ib += 1 }
+    let b: [u8] = if ib == b_in.len() { "0" } else { b_in[ib..] }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    base.text.compare_strings_case_sensitive(a, b)
+}
+
+priv fn parse_positive_decimal_clamped(digits: [u8]) -> i64 {
+    let acc: u64 = 0
+    let max_i64: u64 = 9223372036854775807u64
+    for i in 0..digits.len() {
+        let d: u64 = (digits[i] - '0').to_u64()
+        if acc > (max_i64 - d) / 10 {
+            return max_i64.to_i64()
+        }
+        acc = acc * 10 + d
+    }
+    acc.to_i64()
+}
+
+priv fn regexp_scan_digits_range(mut s: Scanner, text: [u8]) -> (u64, u64) {
+    let start: u64 = s.state.pos.to_u64()
+    let p: u64 = start
+    while p < text.len() && text[p] >= '0' && text[p] <= '9' {
+        p += 1
+    }
+    s.state.pos = p.to_u32()
+    (start, p)
+}
+
+priv fn regexp_scan_expected_char(mut s: Scanner, text: [u8], ch: u8) {
+    let p: u64 = s.state.pos.to_u64()
+    if p < text.len() && text[p] == ch {
+        s.state.pos = (p + 1).to_u32()
+    } else {
+        scan_error_at_arg(mut s, diag.X_0_EXPECTED, s.state.pos, 0u32, ascii_byte_to_str(ch))
+    }
+}
+
+priv fn regexp_run(mut p: RegExpParser, mut s: Scanner, text: [u8]) {
+    p.any_unicode_mode_or_non_annex_b = p.any_unicode_mode || !p.annex_b
+    regexp_scan_disjunction(mut p, mut s, text, false)
+
+    for i in 0..p.group_name_references.len() {
+        let pos: u32 = p.group_name_references[i].pos
+        let end: u32 = p.group_name_references[i].end
+        let name: str = p.group_name_references[i].name.clone()
+        if !p.group_specifiers.contains(name) {
+            scan_error_at_arg(
+                mut s,
+                diag.THERE_IS_NO_CAPTURING_GROUP_NAMED_0_IN_THIS_REGULAR_EXPRESSION,
+                pos,
+                end - pos,
+                name.clone(),
+            )
+            if p.group_specifiers.len() > 0 {
+                let candidates: Vec<str> = []
+                p.group_specifiers.for_each { k, _ =>
+                    candidates.push(k.clone())
+                }
+                let suggestion: str = get_spelling_suggestion_for_strings(name, candidates.view_of())
+                if suggestion.len() > 0 {
+                    scan_error_at_arg(mut s, diag.DID_YOU_MEAN_0, pos, end - pos, move suggestion)
+                }
+            }
+        }
+    }
+
+    for i in 0..p.decimal_escapes.len() {
+        let esc: DecimalEscapeVal = p.decimal_escapes[i]
+        if esc.value > p.number_of_capturing_groups {
+            if p.number_of_capturing_groups > 0 {
+                let count_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20)
+                count_buf.push_i64(p.number_of_capturing_groups)
+                let count_str: str = count_buf.to_str() ?? ""
+                scan_error_at_arg(
+                    mut s,
+                    diag.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_ONLY_0_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    esc.pos,
+                    esc.end - esc.pos,
+                    move count_str,
+                )
+            } else {
+                scan_error_at(
+                    mut s,
+                    diag.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_NO_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    esc.pos,
+                    esc.end - esc.pos,
+                )
+            }
+        }
+    }
+}
+
+priv fn regexp_scan_disjunction(mut p: RegExpParser, mut s: Scanner, text: [u8], is_in_group: bool) {
+    let disjunction_names: Vec<str> = []
+    while true {
+        p.named_capturing_groups.push(Map.new())
+        regexp_scan_alternative(mut p, mut s, text, is_in_group)
+        let last_idx: u64 = p.named_capturing_groups.len() - 1
+        p.named_capturing_groups[last_idx].for_each { name, _ =>
+            disjunction_names.push(name.clone())
+        }
+        p.named_capturing_groups.truncate(last_idx)
+        if regexp_char(s, text) != '|' {
+            break
+        }
+        s.state.pos += 1
+    }
+    if is_in_group && p.named_capturing_groups.len() > 0 {
+        let parent_idx: u64 = p.named_capturing_groups.len() - 1
+        for i in 0..disjunction_names.len() {
+            p.named_capturing_groups[parent_idx].insert(disjunction_names[i].clone(), true)
+        }
+    }
+}
+
+priv fn regexp_scan_alternative(mut p: RegExpParser, mut s: Scanner, text: [u8], is_in_group: bool) {
+    let is_prev_quantifiable: bool = false
+    while s.state.pos.to_u64() < p.end {
+        let start: u32 = s.state.pos
+        let ch: i32 = regexp_char(s, text)
+        match ch {
+            94 | 36 => {
+                // '^' | '$'
+                s.state.pos += 1
+                is_prev_quantifiable = false
+            },
+            92 => {
+                // '\\'
+                s.state.pos += 1
+                let next: i32 = regexp_char(s, text)
+                if next == 'b' || next == 'B' {
+                    s.state.pos += 1
+                    is_prev_quantifiable = false
+                } else {
+                    regexp_scan_atom_escape(mut p, mut s, text)
+                    is_prev_quantifiable = true
+                }
+            },
+            40 => {
+                // '('
+                s.state.pos += 1
+                if regexp_char(s, text) == '?' {
+                    s.state.pos += 1
+                    let c2: i32 = regexp_char(s, text)
+                    if c2 == '=' || c2 == '!' {
+                        s.state.pos += 1
+                        is_prev_quantifiable = !p.any_unicode_mode_or_non_annex_b
+                    } else if c2 == '<' {
+                        let group_name_start: u32 = s.state.pos
+                        s.state.pos += 1
+                        let c3: i32 = regexp_char(s, text)
+                        if c3 == '=' || c3 == '!' {
+                            s.state.pos += 1
+                            is_prev_quantifiable = false
+                        } else {
+                            regexp_scan_group_name(mut p, mut s, text, false)
+                            regexp_scan_expected_char(mut s, text, '>')
+                            if s.language_version().rank() < ScriptTarget.ES2018.rank() {
+                                scan_error_at(
+                                    mut s,
+                                    diag.NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_ES2018_OR_LATER,
+                                    group_name_start,
+                                    s.state.pos - group_name_start,
+                                )
+                            }
+                            p.number_of_capturing_groups += 1
+                            is_prev_quantifiable = true
+                        }
+                    } else {
+                        let flags_start: u32 = s.state.pos
+                        let set_flags: u32 = regexp_scan_pattern_modifiers(mut s, text, p.end, REGEXP_FLAGS_NONE)
+                        if regexp_char(s, text) == '-' {
+                            s.state.pos += 1
+                            let _ = regexp_scan_pattern_modifiers(mut s, text, p.end, set_flags)
+                            if s.state.pos == flags_start + 1 {
+                                scan_error_at(
+                                    mut s,
+                                    diag.SUBPATTERN_FLAGS_MUST_BE_PRESENT_WHEN_THERE_IS_A_MINUS_SIGN,
+                                    flags_start,
+                                    s.state.pos - flags_start,
+                                )
+                            }
+                        }
+                        if s.state.pos != flags_start && s.language_version().rank() < ScriptTarget.ES2025.rank() {
+                            scan_error_at_arg(
+                                mut s,
+                                diag.REGULAR_EXPRESSION_PATTERN_MODIFIERS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                                flags_start,
+                                s.state.pos - flags_start,
+                                ScriptTarget.ES2025.to_lower_name(),
+                            )
+                        }
+                        regexp_scan_expected_char(mut s, text, ':')
+                        is_prev_quantifiable = true
+                    }
+                } else {
+                    p.number_of_capturing_groups += 1
+                    is_prev_quantifiable = true
+                }
+                regexp_scan_disjunction(mut p, mut s, text, true)
+                regexp_scan_expected_char(mut s, text, ')')
+            },
+            123 => {
+                // '{'
+                s.state.pos += 1
+                let digits_start: u32 = s.state.pos
+                let (min_a, min_b) = regexp_scan_digits_range(mut s, text)
+                let min_empty: bool = min_a == min_b
+                if !p.any_unicode_mode_or_non_annex_b && min_empty {
+                    is_prev_quantifiable = true
+                    continue
+                }
+                if regexp_char(s, text) == ',' {
+                    s.state.pos += 1
+                    let (max_a, max_b) = regexp_scan_digits_range(mut s, text)
+                    let max_empty: bool = max_a == max_b
+                    if min_empty {
+                        if !max_empty || regexp_char(s, text) == '}' {
+                            scan_error_at(mut s, diag.INCOMPLETE_QUANTIFIER_DIGIT_EXPECTED, digits_start, 0u32)
+                        } else {
+                            scan_error_at_arg(
+                                mut s,
+                                diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                                start,
+                                1u32,
+                                "{",
+                            )
+                            is_prev_quantifiable = true
+                            continue
+                        }
+                    } else if !max_empty {
+                        if compare_decimal_strings(text[min_a..min_b], text[max_a..max_b]) == .Greater
+                            && (p.any_unicode_mode_or_non_annex_b || regexp_char(s, text) == '}')
+                        {
+                            scan_error_at(
+                                mut s,
+                                diag.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER,
+                                digits_start,
+                                s.state.pos - digits_start,
+                            )
+                        }
+                    }
+                } else if min_empty {
+                    if p.any_unicode_mode_or_non_annex_b {
+                        scan_error_at_arg(
+                            mut s,
+                            diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                            start,
+                            1u32,
+                            "{",
+                        )
+                    }
+                    is_prev_quantifiable = true
+                    continue
+                }
+                if regexp_char(s, text) != '}' {
+                    if p.any_unicode_mode_or_non_annex_b {
+                        scan_error_at_arg(mut s, diag.X_0_EXPECTED, s.state.pos, 0u32, "}")
+                        s.state.pos -= 1
+                    } else {
+                        is_prev_quantifiable = true
+                        continue
+                    }
+                }
+                // Fall through to quantifier suffix.
+                s.state.pos += 1
+                if regexp_char(s, text) == '?' {
+                    s.state.pos += 1
+                }
+                if !is_prev_quantifiable {
+                    scan_error_at(mut s, diag.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, s.state.pos - start)
+                }
+                is_prev_quantifiable = false
+            },
+            42 | 43 | 63 => {
+                // '*' | '+' | '?'
+                s.state.pos += 1
+                if regexp_char(s, text) == '?' {
+                    s.state.pos += 1
+                }
+                if !is_prev_quantifiable {
+                    scan_error_at(mut s, diag.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, s.state.pos - start)
+                }
+                is_prev_quantifiable = false
+            },
+            46 => {
+                // '.'
+                s.state.pos += 1
+                is_prev_quantifiable = true
+            },
+            91 => {
+                // '['
+                s.state.pos += 1
+                if p.unicode_sets_mode {
+                    regexp_scan_class_set_expression(mut p, mut s, text)
+                } else {
+                    regexp_scan_class_ranges(mut p, mut s, text)
+                    p.pending_low_surrogate = 0u32
+                }
+                regexp_scan_expected_char(mut s, text, ']')
+                is_prev_quantifiable = true
+            },
+            41 => {
+                // ')'
+                if is_in_group {
+                    return
+                }
+                scan_error_at_arg(
+                    mut s,
+                    diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    s.state.pos,
+                    1u32,
+                    ")",
+                )
+                s.state.pos += 1
+                is_prev_quantifiable = true
+            },
+            93 | 125 => {
+                // ']' | '}'
+                if p.any_unicode_mode_or_non_annex_b {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                        s.state.pos,
+                        1u32,
+                        ascii_byte_to_str(ch.to_u8()),
+                    )
+                }
+                s.state.pos += 1
+                is_prev_quantifiable = true
+            },
+            47 | 124 => {
+                // '/' | '|'
+                return
+            },
+            _ => {
+                let _ = regexp_scan_source_character(mut p, mut s, text)
+                is_prev_quantifiable = true
+            },
+        }
+    }
+}
+
+priv fn regexp_scan_pattern_modifiers(mut s: Scanner, text: [u8], end: u64, init_flags: u32) -> u32 {
+    let curr: u32 = init_flags
+    while s.state.pos.to_u64() < end {
+        let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+        if d.ch == base.text.RUNE_ERROR || !is_identifier_part(d.ch) {
+            break
+        }
+        let flag: u32 = char_code_to_regexp_flag(d.ch)
+        if flag == 0 {
+            scan_error_at(mut s, diag.UNKNOWN_REGULAR_EXPRESSION_FLAG, s.state.pos, d.size.to_u32())
+        } else if (curr & flag) != 0 {
+            scan_error_at(mut s, diag.DUPLICATE_REGULAR_EXPRESSION_FLAG, s.state.pos, d.size.to_u32())
+        } else if (flag & REGEXP_FLAGS_MODIFIERS) == 0 {
+            scan_error_at(
+                mut s,
+                diag.THIS_REGULAR_EXPRESSION_FLAG_CANNOT_BE_TOGGLED_WITHIN_A_SUBPATTERN,
+                s.state.pos,
+                d.size.to_u32(),
+            )
+        } else {
+            curr = curr | flag
+        }
+        s.state.pos += d.size.to_u32()
+    }
+    curr
+}
+
+priv fn regexp_scan_atom_escape(mut p: RegExpParser, mut s: Scanner, text: [u8]) {
+    let ch: i32 = regexp_char(s, text)
+    if ch == 'k' {
+        s.state.pos += 1
+        if regexp_char(s, text) == '<' {
+            s.state.pos += 1
+            regexp_scan_group_name(mut p, mut s, text, true)
+            regexp_scan_expected_char(mut s, text, '>')
+        } else if p.any_unicode_mode_or_non_annex_b || p.named_capture_groups {
+            scan_error_at(
+                mut s,
+                diag.X_K_MUST_BE_FOLLOWED_BY_A_CAPTURING_GROUP_NAME_ENCLOSED_IN_ANGLE_BRACKETS,
+                s.state.pos - 2,
+                2u32,
+            )
+        }
+        return
+    }
+    if ch == 'q' && p.unicode_sets_mode {
+        s.state.pos += 1
+        scan_error_at(mut s, diag.X_Q_IS_ONLY_AVAILABLE_INSIDE_CHARACTER_CLASS, s.state.pos - 2, 2u32)
+        return
+    }
+    if !regexp_scan_character_class_escape(mut p, mut s, text) && !regexp_scan_decimal_escape(mut p, mut s, text) {
+        let _ = regexp_scan_character_escape(p, mut s, text, true)
+    }
+}
+
+priv fn regexp_scan_decimal_escape(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> bool {
+    let ch: i32 = regexp_char(s, text)
+    if ch >= '1' && ch <= '9' {
+        let start: u32 = s.state.pos
+        let (a, b) = regexp_scan_digits_range(mut s, text)
+        let val: i64 = parse_positive_decimal_clamped(text[a..b])
+        p.decimal_escapes.push(DecimalEscapeVal { pos: start, end: s.state.pos, value: val })
+        return true
+    }
+    false
+}
+
+priv fn regexp_scan_character_escape(p: RegExpParser, mut s: Scanner, text: [u8], atom_escape: bool) -> Vec<u8> {
+    let ch: i32 = regexp_char(s, text)
+    if ch < 0 {
+        scan_error_at(mut s, diag.UNDETERMINED_CHARACTER_ESCAPE, s.state.pos - 1, 1u32)
+        return ['\\']
+    }
+    if ch == 'c' {
+        s.state.pos += 1
+        let c2: i32 = regexp_char(s, text)
+        if c2 >= 0 && base.text.is_ascii_letter(c2.to_u32()) {
+            s.state.pos += 1
+            return [(c2 & 0x1F).to_u8()]
+        }
+        if p.any_unicode_mode_or_non_annex_b {
+            scan_error_at(mut s, diag.X_C_MUST_BE_FOLLOWED_BY_AN_ASCII_LETTER, s.state.pos - 2, 2u32)
+        } else if atom_escape {
+            s.state.pos -= 1
+            return ['\\']
+        }
+        if c2 < 0 {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+            base.text.push_utf8_rune(mut out, base.text.RUNE_ERROR)
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        return [c2.to_u8()]
+    }
+    match ch.to_u8() {
+        '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+            s.state.pos += 1
+            return [ch.to_u8()]
+        },
+        _ => {},
+    }
+    s.state.pos -= 1
+    let flags: u32 = ESC_REGULAR_EXPRESSION
+        | (if p.annex_b { ESC_ANNEX_B } else { 0u32 })
+        | (if p.any_unicode_mode { ESC_ANY_UNICODE_MODE } else { 0u32 })
+        | (if atom_escape { ESC_ATOM_ESCAPE } else { 0u32 })
+    let before: u64 = s.cooked.len()
+    scan_escape_sequence_to_cooked(mut s, text, flags)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.cooked.len() - before)
+    out.push_bytes(s.cooked.view_of()[before..s.cooked.len()])
+    s.cooked.truncate(before)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn regexp_named_groups_contains(p: RegExpParser, name: str) -> bool {
+    for i in 0..p.named_capturing_groups.len() {
+        if p.named_capturing_groups[i].contains(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn regexp_scan_group_name(mut p: RegExpParser, mut s: Scanner, text: [u8], is_reference: bool) {
+    s.state.token_start = s.state.pos
+    if !scan_identifier(mut s, text, 0, IdentifierVariant.RegExpGroupName) {
+        scan_error_at(mut s, diag.EXPECTED_A_CAPTURING_GROUP_NAME, s.state.pos, 0u32)
+        return
+    }
+    let name: str = std.text.from_utf8_lossy(s.token_value_bytes(text))
+    if is_reference {
+        p.group_name_references.push(GroupNameRef {
+            pos: s.state.token_start,
+            end: s.state.pos,
+            name: move name,
+        })
+    } else if regexp_named_groups_contains(p, name) {
+        scan_error_at(
+            mut s,
+            diag.NAMED_CAPTURING_GROUPS_WITH_THE_SAME_NAME_MUST_BE_MUTUALLY_EXCLUSIVE_TO_EACH_OTHER,
+            s.state.token_start,
+            s.state.pos - s.state.token_start,
+        )
+    } else {
+        if p.group_specifiers.contains(name)
+            && s.language_version().rank() >= ScriptTarget.ES2018.rank()
+            && s.language_version().rank() < ScriptTarget.ES2025.rank()
+        {
+            scan_error_at_arg(
+                mut s,
+                diag.DUPLICATE_NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                s.state.token_start,
+                s.state.pos - s.state.token_start,
+                ScriptTarget.ES2025.to_lower_name(),
+            )
+        }
+        if p.named_capturing_groups.len() > 0 {
+            let top: u64 = p.named_capturing_groups.len() - 1
+            p.named_capturing_groups[top].insert(name.clone(), true)
+        }
+        p.group_specifiers.insert(move name, true)
+    }
+}
+
+priv fn regexp_is_class_exit(p: RegExpParser, s: Scanner, ch: i32) -> bool {
+    ch == ']' || s.state.pos.to_u64() >= p.end
+}
+
+priv fn regexp_scan_class_ranges(mut p: RegExpParser, mut s: Scanner, text: [u8]) {
+    p.pending_low_surrogate = 0u32
+    if regexp_char(s, text) == '^' {
+        s.state.pos += 1
+    }
+    while s.state.pos.to_u64() < p.end {
+        let ch: i32 = regexp_char(s, text)
+        if regexp_is_class_exit(p, s, ch) {
+            return
+        }
+        let min_start: u32 = s.state.pos
+        let min_ch: Vec<u8> = regexp_scan_class_atom(mut p, mut s, text)
+        if regexp_char(s, text) == '-' {
+            s.state.pos += 1
+            let ch2: i32 = regexp_char(s, text)
+            if regexp_is_class_exit(p, s, ch2) {
+                return
+            }
+            if min_ch.is_empty() && p.any_unicode_mode_or_non_annex_b {
+                scan_error_at(
+                    mut s,
+                    diag.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    min_start,
+                    s.state.pos - 1 - min_start,
+                )
+            }
+            let max_start: u32 = s.state.pos
+            let max_ch: Vec<u8> = regexp_scan_class_atom(mut p, mut s, text)
+            if max_ch.is_empty() && p.any_unicode_mode_or_non_annex_b {
+                scan_error_at(
+                    mut s,
+                    diag.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    max_start,
+                    s.state.pos - max_start,
+                )
+                continue
+            }
+            if min_ch.is_empty() {
+                continue
+            }
+            let min_d: base.text.DecodedRune = base.text.decode_js_string_rune(min_ch.view_of(), 0)
+            let max_d: base.text.DecodedRune = base.text.decode_js_string_rune(max_ch.view_of(), 0)
+            if min_ch.len() == min_d.size && max_ch.len() == max_d.size && min_d.ch > max_d.ch {
+                scan_error_at(
+                    mut s,
+                    diag.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS,
+                    min_start,
+                    s.state.pos - min_start,
+                )
+            }
+        }
+    }
+}
+
+priv fn is_two_chars_op(text: [u8], pos: u64, end: u64) -> bool {
+    if pos + 1 >= end {
+        return false
+    }
+    let a: u8 = text[pos]
+    let b: u8 = text[pos + 1]
+    (a == '-' && b == '-') || (a == '&' && b == '&')
+}
+
+priv fn regexp_scan_class_set_expression(mut p: RegExpParser, mut s: Scanner, text: [u8]) {
+    let is_complement: bool = false
+    if regexp_char(s, text) == '^' {
+        s.state.pos += 1
+        is_complement = true
+    }
+    let expr_may_contain_strings: bool = false
+    if regexp_is_class_exit(p, s, regexp_char(s, text)) {
+        return
+    }
+    let start: u32 = s.state.pos
+    let operand: Vec<u8> = []
+    if is_two_chars_op(text, s.state.pos.to_u64(), p.end) {
+        scan_error_at(mut s, diag.EXPECTED_A_CLASS_SET_OPERAND, s.state.pos, 0u32)
+        p.may_contain_strings = false
+    } else {
+        operand = regexp_scan_class_set_operand(mut p, mut s, text)
+    }
+
+    let c: i32 = regexp_char(s, text)
+    if c == '-' && s.state.pos.to_u64() + 1 < p.end && regexp_char_at(text, s.state.pos.to_u64() + 1) == '-' {
+        if is_complement && p.may_contain_strings {
+            scan_error_at(
+                mut s,
+                diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                start,
+                s.state.pos - start,
+            )
+        }
+        expr_may_contain_strings = p.may_contain_strings
+        regexp_scan_class_set_sub_expression(mut p, mut s, text, ClassSetExpressionType.ClassSubtraction)
+        p.may_contain_strings = !is_complement && expr_may_contain_strings
+        return
+    } else if c == '&' && s.state.pos.to_u64() + 1 < p.end && regexp_char_at(text, s.state.pos.to_u64() + 1) == '&' {
+        regexp_scan_class_set_sub_expression(mut p, mut s, text, ClassSetExpressionType.ClassIntersection)
+        if is_complement && p.may_contain_strings {
+            scan_error_at(
+                mut s,
+                diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                start,
+                s.state.pos - start,
+            )
+        }
+        expr_may_contain_strings = p.may_contain_strings
+        p.may_contain_strings = !is_complement && expr_may_contain_strings
+        return
+    } else {
+        if is_complement && p.may_contain_strings {
+            scan_error_at(
+                mut s,
+                diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                start,
+                s.state.pos - start,
+            )
+        }
+        expr_may_contain_strings = p.may_contain_strings
+    }
+
+    while s.state.pos.to_u64() < p.end {
+        let ch: i32 = regexp_char(s, text)
+        if ch == '-' {
+            s.state.pos += 1
+            let ch2: i32 = regexp_char(s, text)
+            if regexp_is_class_exit(p, s, ch2) {
+                p.may_contain_strings = !is_complement && expr_may_contain_strings
+                return
+            }
+            if ch2 == '-' {
+                s.state.pos += 1
+                scan_error_at(
+                    mut s,
+                    diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                    s.state.pos - 2,
+                    2u32,
+                )
+                start = s.state.pos - 2
+                operand = ['-', '-']
+                continue
+            } else {
+                if operand.is_empty() {
+                    scan_error_at(
+                        mut s,
+                        diag.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                        start,
+                        s.state.pos - 1 - start,
+                    )
+                }
+                let second_start: u32 = s.state.pos
+                let second_op: Vec<u8> = regexp_scan_class_set_operand(mut p, mut s, text)
+                if is_complement && p.may_contain_strings {
+                    scan_error_at(
+                        mut s,
+                        diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                        second_start,
+                        s.state.pos - second_start,
+                    )
+                }
+                expr_may_contain_strings = expr_may_contain_strings || p.may_contain_strings
+                if second_op.is_empty() {
+                    scan_error_at(
+                        mut s,
+                        diag.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                        second_start,
+                        s.state.pos - second_start,
+                    )
+                } else if !operand.is_empty() {
+                    let min_d: base.text.DecodedRune = base.text.decode_js_string_rune(operand.view_of(), 0)
+                    let max_d: base.text.DecodedRune = base.text.decode_js_string_rune(second_op.view_of(), 0)
+                    if operand.len() == min_d.size && second_op.len() == max_d.size && min_d.ch > max_d.ch {
+                        scan_error_at(
+                            mut s,
+                            diag.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS,
+                            start,
+                            s.state.pos - start,
+                        )
+                    }
+                }
+            }
+        } else if ch == '&' && s.state.pos.to_u64() + 1 < p.end && regexp_char_at(text, s.state.pos.to_u64() + 1) == '&' {
+            start = s.state.pos
+            s.state.pos += 2
+            scan_error_at(
+                mut s,
+                diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                s.state.pos - 2,
+                2u32,
+            )
+            if regexp_char(s, text) == '&' {
+                scan_error_at_arg(
+                    mut s,
+                    diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    s.state.pos,
+                    1u32,
+                    "&",
+                )
+                s.state.pos += 1
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity((s.state.pos - start).to_u64())
+            b.push_bytes(text[start.to_u64()..s.state.pos.to_u64()])
+            operand = std.bytes.Bytes.into_vec(move b)
+            continue
+        }
+
+        if regexp_is_class_exit(p, s, regexp_char(s, text)) {
+            break
+        }
+        start = s.state.pos
+        if is_two_chars_op(text, s.state.pos.to_u64(), p.end) {
+            scan_error_at(
+                mut s,
+                diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                s.state.pos,
+                2u32,
+            )
+            s.state.pos += 2
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+            b.push_bytes(text[start.to_u64()..s.state.pos.to_u64()])
+            operand = std.bytes.Bytes.into_vec(move b)
+        } else {
+            operand = regexp_scan_class_set_operand(mut p, mut s, text)
+            if is_complement && p.may_contain_strings {
+                scan_error_at(
+                    mut s,
+                    diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    start,
+                    s.state.pos - start,
+                )
+            }
+            expr_may_contain_strings = expr_may_contain_strings || p.may_contain_strings
+        }
+    }
+    p.may_contain_strings = !is_complement && expr_may_contain_strings
+}
+
+priv fn regexp_scan_class_set_sub_expression(
+    mut p: RegExpParser,
+    mut s: Scanner,
+    text: [u8],
+    expr_type: ClassSetExpressionType,
+) {
+    let expr_may_contain_strings: bool = p.may_contain_strings
+    while s.state.pos.to_u64() < p.end {
+        let ch: i32 = regexp_char(s, text)
+        if regexp_is_class_exit(p, s, ch) {
+            break
+        }
+        if ch == '-' {
+            s.state.pos += 1
+            if regexp_char(s, text) == '-' {
+                s.state.pos += 1
+                if expr_type != ClassSetExpressionType.ClassSubtraction {
+                    scan_error_at(
+                        mut s,
+                        diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                        s.state.pos - 2,
+                        2u32,
+                    )
+                }
+            } else {
+                scan_error_at(
+                    mut s,
+                    diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                    s.state.pos - 1,
+                    1u32,
+                )
+            }
+        } else if ch == '&' {
+            s.state.pos += 1
+            if regexp_char(s, text) == '&' {
+                s.state.pos += 1
+                if expr_type != ClassSetExpressionType.ClassIntersection {
+                    scan_error_at(
+                        mut s,
+                        diag.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                        s.state.pos - 2,
+                        2u32,
+                    )
+                }
+                if regexp_char(s, text) == '&' {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                        s.state.pos,
+                        1u32,
+                        "&",
+                    )
+                    s.state.pos += 1
+                }
+            } else {
+                scan_error_at_arg(
+                    mut s,
+                    diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    s.state.pos - 1,
+                    1u32,
+                    "&",
+                )
+            }
+        } else {
+            if expr_type == ClassSetExpressionType.ClassSubtraction {
+                scan_error_at_arg(mut s, diag.X_0_EXPECTED, s.state.pos, 0u32, "--")
+            } else if expr_type == ClassSetExpressionType.ClassIntersection {
+                scan_error_at_arg(mut s, diag.X_0_EXPECTED, s.state.pos, 0u32, "&&")
+            }
+        }
+        if regexp_is_class_exit(p, s, regexp_char(s, text)) {
+            scan_error_at(mut s, diag.EXPECTED_A_CLASS_SET_OPERAND, s.state.pos, 0u32)
+            break
+        }
+        let _ = regexp_scan_class_set_operand(mut p, mut s, text)
+        if expr_type == ClassSetExpressionType.ClassIntersection {
+            expr_may_contain_strings = expr_may_contain_strings && p.may_contain_strings
+        }
+    }
+    p.may_contain_strings = expr_may_contain_strings
+}
+
+priv fn regexp_scan_class_set_operand(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> Vec<u8> {
+    p.may_contain_strings = false
+    let ch: i32 = regexp_char(s, text)
+    if ch == '[' {
+        s.state.pos += 1
+        regexp_scan_class_set_expression(mut p, mut s, text)
+        regexp_scan_expected_char(mut s, text, ']')
+        return []
+    }
+    if ch == '\\' {
+        s.state.pos += 1
+        if regexp_scan_character_class_escape(mut p, mut s, text) {
+            return []
+        }
+        if regexp_char(s, text) == 'q' {
+            s.state.pos += 1
+            if regexp_char(s, text) == '{' {
+                s.state.pos += 1
+                regexp_scan_class_string_disjunction_contents(mut p, mut s, text)
+                regexp_scan_expected_char(mut s, text, '}')
+                return []
+            } else {
+                scan_error_at(
+                    mut s,
+                    diag.X_Q_MUST_BE_FOLLOWED_BY_STRING_ALTERNATIVES_ENCLOSED_IN_BRACES,
+                    s.state.pos - 2,
+                    2u32,
+                )
+                return ['q']
+            }
+        }
+        s.state.pos -= 1
+    }
+    regexp_scan_class_set_character(mut p, mut s, text)
+}
+
+priv fn regexp_scan_class_string_disjunction_contents(mut p: RegExpParser, mut s: Scanner, text: [u8]) {
+    let char_count: u64 = 0
+    while s.state.pos.to_u64() < p.end {
+        let ch: i32 = regexp_char(s, text)
+        if ch == '}' {
+            if char_count != 1 {
+                p.may_contain_strings = true
+            }
+            return
+        } else if ch == '|' {
+            if char_count != 1 {
+                p.may_contain_strings = true
+            }
+            s.state.pos += 1
+            char_count = 0
+        } else {
+            let _ = regexp_scan_class_set_character(mut p, mut s, text)
+            char_count += 1
+        }
+    }
+}
+
+priv fn regexp_scan_class_set_character(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> Vec<u8> {
+    let ch: i32 = regexp_char(s, text)
+    if ch == '\\' {
+        s.state.pos += 1
+        let inner: i32 = regexp_char(s, text)
+        if inner == 'b' {
+            s.state.pos += 1
+            return [0x08u8]
+        }
+        if inner >= 0 {
+            match inner.to_u8() {
+                '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => {
+                    s.state.pos += 1
+                    return [inner.to_u8()]
+                },
+                _ => {},
+            }
+        }
+        return regexp_scan_character_escape(p, mut s, text, false)
+    } else if ch >= 0 && s.state.pos.to_u64() + 1 < p.end && ch == regexp_char_at(text, s.state.pos.to_u64() + 1) {
+        match ch.to_u8() {
+            '&' | '!' | '#' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '`' | '~' => {
+                scan_error_at(
+                    mut s,
+                    diag.A_CHARACTER_CLASS_MUST_NOT_CONTAIN_A_RESERVED_DOUBLE_PUNCTUATOR_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    s.state.pos,
+                    2u32,
+                )
+                s.state.pos += 2
+                return [ch.to_u8(), ch.to_u8()]
+            },
+            _ => {},
+        }
+    }
+    if ch >= 0 {
+        match ch.to_u8() {
+            '/' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '|' => {
+                scan_error_at_arg(
+                    mut s,
+                    diag.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    s.state.pos,
+                    1u32,
+                    ascii_byte_to_str(ch.to_u8()),
+                )
+                s.state.pos += 1
+                return [ch.to_u8()]
+            },
+            _ => {},
+        }
+    }
+    regexp_scan_source_character(mut p, mut s, text)
+}
+
+priv fn regexp_scan_class_atom(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> Vec<u8> {
+    if regexp_char(s, text) == '\\' {
+        s.state.pos += 1
+        let ch: i32 = regexp_char(s, text)
+        if ch == 'b' {
+            s.state.pos += 1
+            return [0x08u8]
+        }
+        if ch == '-' {
+            s.state.pos += 1
+            return ['-']
+        }
+        if regexp_scan_character_class_escape(mut p, mut s, text) {
+            return []
+        }
+        return regexp_scan_character_escape(p, mut s, text, false)
+    }
+    regexp_scan_source_character(mut p, mut s, text)
+}
+
+priv fn regexp_scan_word_chars_range(mut s: Scanner, text: [u8]) -> (u64, u64) {
+    let start: u64 = s.state.pos.to_u64()
+    let pos: u64 = start
+    while pos < text.len() && is_word_character(text[pos].to_u32()) {
+        pos += 1
+    }
+    s.state.pos = pos.to_u32()
+    (start, pos)
+}
+
+priv fn regexp_scan_character_class_escape(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> bool {
+    let is_complement: bool = false
+    let start: u32 = s.state.pos - 1
+    let ch: i32 = regexp_char(s, text)
+    if ch < 0 {
+        return false
+    }
+    match ch.to_u8() {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            s.state.pos += 1
+            return true
+        },
+        'P' | 'p' => {
+            is_complement = ch == 'P'
+            s.state.pos += 1
+            if regexp_char(s, text) == '{' {
+                s.state.pos += 1
+                let prop_start: u32 = s.state.pos
+                let (pa, pb) = regexp_scan_word_chars_range(mut s, text)
+                let prop_slice: [u8] = text[pa..pb]
+                if regexp_char(s, text) == '=' {
+                    let prop_name: str = lookup_non_binary_unicode_property(prop_slice)
+                    if s.state.pos == prop_start {
+                        scan_error_at(mut s, diag.EXPECTED_A_UNICODE_PROPERTY_NAME, s.state.pos, 0u32)
+                    } else if prop_name.len() == 0 {
+                        scan_error_at(mut s, diag.UNKNOWN_UNICODE_PROPERTY_NAME, prop_start, s.state.pos - prop_start)
+                        let sugg: str = get_spelling_suggestion_for_strings(prop_slice, NON_BINARY_UNICODE_PROPERTY_NAMES)
+                        if sugg.len() > 0 {
+                            scan_error_at_arg(mut s, diag.DID_YOU_MEAN_0, prop_start, s.state.pos - prop_start, move sugg)
+                        }
+                    }
+                    s.state.pos += 1
+                    let val_start: u32 = s.state.pos
+                    let (va, vb) = regexp_scan_word_chars_range(mut s, text)
+                    let val_slice: [u8] = text[va..vb]
+                    if s.state.pos == val_start {
+                        scan_error_at(mut s, diag.EXPECTED_A_UNICODE_PROPERTY_VALUE, s.state.pos, 0u32)
+                    } else if prop_name.len() > 0 {
+                        if !is_non_binary_property_value(prop_name, val_slice) {
+                            scan_error_at(mut s, diag.UNKNOWN_UNICODE_PROPERTY_VALUE, val_start, s.state.pos - val_start)
+                            let sugg: str = if prop_name == "General_Category" {
+                                get_spelling_suggestion_for_strings(val_slice, GENERAL_CATEGORY_VALUES)
+                            } else {
+                                get_spelling_suggestion_for_strings(val_slice, SCRIPT_VALUES)
+                            }
+                            if sugg.len() > 0 {
+                                scan_error_at_arg(mut s, diag.DID_YOU_MEAN_0, val_start, s.state.pos - val_start, move sugg)
+                            }
+                        }
+                    }
+                } else {
+                    if s.state.pos == prop_start {
+                        scan_error_at(mut s, diag.EXPECTED_A_UNICODE_PROPERTY_NAME_OR_VALUE, s.state.pos, 0u32)
+                    } else if is_binary_unicode_property_of_strings(prop_slice) {
+                        if !p.unicode_sets_mode {
+                            scan_error_at(
+                                mut s,
+                                diag.ANY_UNICODE_PROPERTY_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_ONLY_AVAILABLE_WHEN_THE_UNICODE_SETS_V__d57d2d650,
+                                prop_start,
+                                s.state.pos - prop_start,
+                            )
+                        } else if is_complement {
+                            scan_error_at(
+                                mut s,
+                                diag.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                                prop_start,
+                                s.state.pos - prop_start,
+                            )
+                        } else {
+                            p.may_contain_strings = true
+                        }
+                    } else if !is_general_category_value(prop_slice) && !is_binary_unicode_property(prop_slice) {
+                        scan_error_at(mut s, diag.UNKNOWN_UNICODE_PROPERTY_NAME_OR_VALUE, prop_start, s.state.pos - prop_start)
+                        let sugg: str = get_spelling_suggestion_for_unicode_prop_or_value(prop_slice)
+                        if sugg.len() > 0 {
+                            scan_error_at_arg(mut s, diag.DID_YOU_MEAN_0, prop_start, s.state.pos - prop_start, move sugg)
+                        }
+                    }
+                }
+                regexp_scan_expected_char(mut s, text, '}')
+                if !p.any_unicode_mode {
+                    scan_error_at(
+                        mut s,
+                        diag.UNICODE_PROPERTY_VALUE_EXPRESSIONS_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET,
+                        start,
+                        s.state.pos - start,
+                    )
+                }
+            } else if p.any_unicode_mode_or_non_annex_b {
+                scan_error_at_arg(
+                    mut s,
+                    diag.X_0_MUST_BE_FOLLOWED_BY_A_UNICODE_PROPERTY_VALUE_EXPRESSION_ENCLOSED_IN_BRACES,
+                    s.state.pos - 2,
+                    2u32,
+                    ascii_byte_to_str(ch.to_u8()),
+                )
+            } else {
+                s.state.pos -= 1
+                return false
+            }
+            return true
+        },
+        _ => false,
+    }
+}
+
+priv fn regexp_scan_source_character(mut p: RegExpParser, mut s: Scanner, text: [u8]) -> Vec<u8> {
+    let pos: u64 = s.state.pos.to_u64()
+    if pos >= p.end {
+        return []
+    }
+    if !p.any_unicode_mode {
+        if p.pending_low_surrogate != 0 {
+            let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+            s.state.pos += d.size.to_u32()
+            let low: u32 = p.pending_low_surrogate
+            p.pending_low_surrogate = 0u32
+            return base.text.encode_js_string_rune(low)
+        }
+        let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+        if d.size == 0 {
+            return []
+        }
+        if d.ch == base.text.RUNE_ERROR && d.size == 1 {
+            s.state.pos += 1
+            return [text[pos]]
+        }
+        if d.ch >= 0x1_0000u32 {
+            let (high, low) = base.text.code_point_to_surrogate_pair(d.ch)
+            p.pending_low_surrogate = low
+            return base.text.encode_js_string_rune(high)
+        }
+        s.state.pos += d.size.to_u32()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.size)
+        base.text.push_utf8_rune(mut out, d.ch)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+    if d.size == 0 {
+        return []
+    }
+    if d.ch == base.text.RUNE_ERROR && d.size == 1 {
+        s.state.pos += 1
+        return []
+    }
+    s.state.pos += d.size.to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.size)
+    base.text.push_utf8_rune(mut out, d.ch)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Levenshtein spelling suggestions (Go: core.GetSpellingSuggestionForStrings) ---
+
+priv fn decode_runes(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let d: base.text.DecodedRune = base.text.decode_rune(bytes, i)
+        out.push(d.ch)
+        i += d.size
+    }
+    out
+}
+
+priv fn levenshtein_with_max(s1: [u32], s2: [u32], max_value: f64) -> f64 {
+    let n1: u64 = s1.len()
+    let n2: u64 = s2.len()
+    let buf_size: u64 = n2 + 1
+    let previous: Vec<f64> = Vec.with_capacity(buf_size)
+    let current: Vec<f64> = Vec.with_capacity(buf_size)
+    for j in 0..buf_size {
+        previous.push(j.to_f64())
+        current.push(0.0)
+    }
+    let big: f64 = max_value + 0.01
+    for i in 1..=n1 {
+        let c1: u32 = s1[i - 1]
+        let fi: f64 = i.to_f64()
+        let min_j_i: i64 = (fi - max_value).ceil().to_i64()
+        let min_j: u64 = if min_j_i < 1 { 1 } else { min_j_i.to_u64() }
+        let max_j_i: i64 = (max_value + fi).floor().to_i64()
+        let max_j: u64 = if max_j_i < 0 { 0 } else { std.num.min(max_j_i.to_u64(), n2) }
+        let col_min: f64 = fi
+        current[0] = col_min
+        let j1: u64 = 1
+        while j1 < min_j && j1 <= n2 {
+            current[j1] = big
+            j1 += 1
+        }
+        let j: u64 = min_j
+        while j <= max_j {
+            let c2: u32 = s2[j - 1]
+            let sub_dist: f64 = if base.text.go_to_lower_rune(c1) == base.text.go_to_lower_rune(c2) {
+                previous[j - 1] + 0.1
+            } else {
+                previous[j - 1] + 2.0
+            }
+            let dist: f64 = if c1 == c2 {
+                previous[j - 1]
+            } else {
+                let d_del: f64 = previous[j] + 1.0
+                let d_ins: f64 = current[j - 1] + 1.0
+                let m1: f64 = if d_ins < sub_dist { d_ins } else { sub_dist }
+                if d_del < m1 { d_del } else { m1 }
+            }
+            current[j] = dist
+            if dist < col_min {
+                col_min = dist
+            }
+            j += 1
+        }
+        let j2: u64 = max_j + 1
+        while j2 <= n2 {
+            current[j2] = big
+            j2 += 1
+        }
+        if col_min > max_value {
+            return -1.0
+        }
+        std.mem.swap(mut previous, mut current)
+    }
+    let res: f64 = previous[n2]
+    if res > max_value {
+        return -1.0
+    }
+    res
+}
+
+priv fn consider_spelling_candidate(
+    name_bytes: [u8],
+    rune_name: [u32],
+    max_len_diff: u64,
+    candidate: str,
+    mut best_dist: f64,
+    mut best_cand: str,
+    mut has_best: bool,
+) {
+    let clen: u64 = candidate.len()
+    let rlen: u64 = rune_name.len()
+    let max_l: u64 = std.num.max(clen, rlen)
+    let min_l: u64 = std.num.min(clen, rlen)
+    if clen == 0 || max_l - min_l > max_len_diff {
+        return
+    }
+    if name_bytes.eq(candidate) {
+        return
+    }
+    if clen < 3 && !base.text.equate_string_case_insensitive(candidate, name_bytes) {
+        return
+    }
+    let cand_runes: Vec<u32> = decode_runes(candidate)
+    let dist: f64 = levenshtein_with_max(rune_name, cand_runes.view_of(), best_dist)
+    if dist < 0.0 {
+        return
+    }
+    if dist < best_dist {
+        best_dist = dist
+        best_cand = candidate.clone()
+        has_best = true
+    } else if !has_best || base.text.compare_strings_case_sensitive(candidate, best_cand) == .Less {
+        best_cand = candidate.clone()
+        has_best = true
+    }
+}
+
+/// Finds the closest spelling suggestion for `name` among `candidates` (Go: `core.GetSpellingSuggestionForStrings`).
+pub fn get_spelling_suggestion_for_strings(name: [u8], candidates: [str]) -> str {
+    let rune_name: Vec<u32> = decode_runes(name)
+    let rn_len: f64 = rune_name.len().to_f64()
+    let max_len_diff: u64 = std.num.max(2u64, (rn_len * 0.34).to_u64())
+    let best_dist: f64 = (rn_len * 0.4).floor() + 0.9
+    let best_cand: str = ""
+    let has_best: bool = false
+    for i in 0..candidates.len() {
+        consider_spelling_candidate(
+            name,
+            rune_name.view_of(),
+            max_len_diff,
+            candidates[i],
+            mut best_dist,
+            mut best_cand,
+            mut has_best,
+        )
+    }
+    best_cand
+}
+
+priv fn get_spelling_suggestion_for_unicode_prop_or_value(name: [u8]) -> str {
+    let rune_name: Vec<u32> = decode_runes(name)
+    let rn_len: f64 = rune_name.len().to_f64()
+    let max_len_diff: u64 = std.num.max(2u64, (rn_len * 0.34).to_u64())
+    let best_dist: f64 = (rn_len * 0.4).floor() + 0.9
+    let best_cand: str = ""
+    let has_best: bool = false
+    for i in 0..GENERAL_CATEGORY_VALUES.len() {
+        consider_spelling_candidate(name, rune_name.view_of(), max_len_diff, GENERAL_CATEGORY_VALUES[i], mut best_dist, mut best_cand, mut has_best)
+    }
+    for i in 0..BINARY_UNICODE_PROPERTIES.len() {
+        consider_spelling_candidate(name, rune_name.view_of(), max_len_diff, BINARY_UNICODE_PROPERTIES[i], mut best_dist, mut best_cand, mut has_best)
+    }
+    for i in 0..BINARY_UNICODE_PROPERTIES_OF_STRINGS.len() {
+        consider_spelling_candidate(name, rune_name.view_of(), max_len_diff, BINARY_UNICODE_PROPERTIES_OF_STRINGS[i], mut best_dist, mut best_cand, mut has_best)
+    }
+    best_cand
+}

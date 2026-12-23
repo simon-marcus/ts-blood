@@ -1,0 +1,822 @@
+/// Scanner utilities: identifier predicates, trivia skipping, conflict markers, shebangs,
+/// line/column conversion, comment ranges, JSDoc normalization, and node error spans.
+/// Ported from Go's `internal/scanner/scanner.go` and `internal/scanner/utilities.go`.
+namespace syntax.scan
+
+pub const MERGE_CONFLICT_MARKER_LENGTH: u32 = 7u32
+priv const MAX_ASCII_CHARACTER: u8 = 127u8
+
+// --- Identifier predicates ---
+
+pub fn token_is_identifier_or_keyword(token: ast.Kind) -> bool {
+    token.value() >= ast.Kind.Identifier.value()
+}
+
+/// Section 6.1.4 word character (`[A-Za-z0-9_]`).
+pub fn is_word_character(ch: u32) -> bool {
+    base.text.is_ascii_letter(ch) || base.text.is_digit(ch) || ch == '_'
+}
+
+pub fn is_identifier_start(ch: u32) -> bool {
+    base.text.is_ascii_letter(ch)
+        || ch == '_'
+        || ch == '$'
+        || (ch >= base.text.RUNE_SELF.to_u32() && base.text.is_unicode_identifier_start(ch))
+}
+
+pub fn is_identifier_part(ch: u32) -> bool {
+    is_identifier_part_ex(ch, LanguageVariant.Standard)
+}
+
+pub fn is_identifier_part_ex(ch: u32, variant: LanguageVariant) -> bool {
+    is_word_character(ch)
+        || ch == '$'
+        || (ch >= base.text.RUNE_SELF.to_u32() && base.text.is_unicode_identifier_part(ch))
+        || (variant == LanguageVariant.JSX && ch == '-')
+}
+
+pub fn is_valid_identifier(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0 {
+        return false
+    }
+    let d0: base.text.DecodedRune = base.text.decode_rune(s, 0)
+    if !is_identifier_start(d0.ch) {
+        return false
+    }
+    let i: u64 = d0.size
+    while i < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(s, i)
+        if !is_identifier_part(d.ch) {
+            return false
+        }
+        i += d.size
+    }
+    true
+}
+
+pub fn is_identifier_text(name: [u8], variant: LanguageVariant) -> bool {
+    let n: u64 = name.len()
+    let d0: base.text.DecodedRune = base.text.decode_rune(name, 0)
+    if d0.size == 0 || !is_identifier_start(d0.ch) {
+        return false
+    }
+    let i: u64 = d0.size
+    while i < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(name, i)
+        if !is_identifier_part_ex(d.ch, variant) {
+            return false
+        }
+        i += d.size
+    }
+    true
+}
+
+pub fn is_intrinsic_jsx_name(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n == 0 {
+        return false
+    }
+    if name[0] >= 'a' && name[0] <= 'z' {
+        return true
+    }
+    std.bytes.find_byte(name, 0, n, '-') < n
+}
+
+// --- Conflict markers and shebangs ---
+
+/// Reports whether a Git merge conflict marker starts at `pos` in `text`.
+pub fn is_conflict_marker_trivia(text: [u8], pos: u32) -> bool {
+    let p: u64 = pos.to_u64()
+    let n: u64 = text.len()
+    // Fast reject: conflict marker is the same byte repeated 7 times.
+    if p + 1 >= n || text[p + 1] != text[p] {
+        return false
+    }
+    // Must be at start of line.
+    let at_line_start: bool = if p == 0 {
+        true
+    } else {
+        let prev_b: u8 = text[p - 1]
+        if prev_b == '\n' || prev_b == '\r' {
+            true
+        } else if prev_b > MAX_ASCII_CHARACTER {
+            let prev: base.text.DecodedRune = base.text.decode_last_rune(text[0..p])
+            base.text.is_line_break(prev.ch)
+        } else {
+            false
+        }
+    }
+    if !at_line_start {
+        return false
+    }
+    let ch: u8 = text[p]
+    let mlen: u64 = MERGE_CONFLICT_MARKER_LENGTH.to_u64()
+    if p + mlen < n {
+        for i in 0..mlen {
+            if text[p + i] != ch {
+                return false
+            }
+        }
+        return ch == '=' || text[p + mlen] == ' '
+    }
+    false
+}
+
+/// Scans past a Git merge conflict marker trivia starting at `pos` (without error reporting).
+pub fn scan_conflict_marker_trivia(text: [u8], pos: u32) -> u32 {
+    let n: u64 = text.len()
+    let p: u64 = pos.to_u64()
+    let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+    if d.ch == '<' || d.ch == '>' {
+        let cur: u64 = p
+        let ch: u32 = d.ch
+        let sz: u64 = d.size
+        while cur < n && !base.text.is_line_break(ch) {
+            cur += sz
+            let d2: base.text.DecodedRune = base.text.decode_rune(text, cur)
+            ch = d2.ch
+            sz = d2.size
+        }
+        return cur.to_u32()
+    }
+    assert d.ch == '|' || d.ch == '='
+    let marker_b: u8 = d.ch.to_u8()
+    let cur: u64 = p
+    while cur < n {
+        let cb: u8 = text[cur]
+        if (cb == '=' || cb == '>') && cb != marker_b && is_conflict_marker_trivia(text, cur.to_u32()) {
+            break
+        }
+        cur += 1
+    }
+    cur.to_u32()
+}
+
+pub fn is_shebang_trivia(text: [u8], pos: u32) -> bool {
+    if text.len() < 2 {
+        return false
+    }
+    assert pos == 0
+    text[0] == '#' && text[1] == '!'
+}
+
+pub fn scan_shebang_trivia(text: [u8], pos: u32) -> u32 {
+    scan_single_line_comment_end(text, pos.to_u64() + 2).to_u32()
+}
+
+pub fn get_shebang(text: [u8]) -> [u8] from { text } {
+    if !is_shebang_trivia(text, 0u32) {
+        return text[0..0]
+    }
+    let end: u64 = scan_shebang_trivia(text, 0u32).to_u64()
+    text[0..end]
+}
+
+// --- Trivia skipping ---
+
+pub fn could_start_trivia(text: [u8], pos: u32) -> bool {
+    let ch: u8 = text[pos.to_u64()]
+    match ch {
+        '\r' | '\n' | '\t' | 0x0Bu8 | 0x0Cu8 | ' ' | '/' | '<' | '|' | '=' | '>' => true,
+        '#' => pos == 0,
+        _ => ch > MAX_ASCII_CHARACTER,
+    }
+}
+
+pub fn skip_trivia(text: [u8], pos: u32) -> u32 {
+    skip_trivia_ex(text, pos, SkipTriviaOptions.default())
+}
+
+pub fn skip_trivia_ex(text: [u8], start_pos: u32, options: SkipTriviaOptions) -> u32 {
+    if start_pos.cast_signed() < 0 {
+        return start_pos
+    }
+    let n: u64 = text.len()
+    let pos: u64 = start_pos.to_u64()
+    let can_consume_star: bool = false
+
+    while true {
+        if pos >= n {
+            return pos.to_u32()
+        }
+        let b: u8 = text[pos]
+        if b < 0x80u8 {
+            match b {
+                '\r' => {
+                    if pos + 1 < n && text[pos + 1] == '\n' {
+                        pos += 1
+                    }
+                    pos += 1
+                    if options.stop_after_line_break {
+                        return pos.to_u32()
+                    }
+                    can_consume_star = options.in_jsdoc
+                    continue
+                },
+                '\n' => {
+                    pos += 1
+                    if options.stop_after_line_break {
+                        return pos.to_u32()
+                    }
+                    can_consume_star = options.in_jsdoc
+                    continue
+                },
+                '\t' | 0x0Bu8 | 0x0Cu8 | ' ' => {
+                    pos = skip_ascii_ws_single_line(text, pos + 1)
+                    continue
+                },
+                '/' => {
+                    if options.stop_at_comments {
+                        return pos.to_u32()
+                    }
+                    if pos + 1 < n {
+                        let b1: u8 = text[pos + 1]
+                        if b1 == '/' {
+                            pos = scan_single_line_comment_end(text, pos + 2)
+                            can_consume_star = false
+                            continue
+                        }
+                        if b1 == '*' {
+                            pos += 2
+                            while pos < n {
+                                let star: u64 = std.bytes.find_byte(text, pos, n, '*')
+                                if star >= n {
+                                    pos = n
+                                    break
+                                }
+                                if star + 1 < n && text[star + 1] == '/' {
+                                    pos = star + 2
+                                    break
+                                }
+                                pos = star + 1
+                            }
+                            can_consume_star = false
+                            continue
+                        }
+                    }
+                    return pos.to_u32()
+                },
+                '<' | '|' | '=' | '>' => {
+                    if is_conflict_marker_trivia(text, pos.to_u32()) {
+                        pos = scan_conflict_marker_trivia(text, pos.to_u32()).to_u64()
+                        can_consume_star = false
+                        continue
+                    }
+                    return pos.to_u32()
+                },
+                '#' => {
+                    if pos == 0 && is_shebang_trivia(text, 0u32) {
+                        pos = scan_shebang_trivia(text, 0u32).to_u64()
+                        can_consume_star = false
+                        continue
+                    }
+                    return pos.to_u32()
+                },
+                '*' => {
+                    if can_consume_star {
+                        pos += 1
+                        can_consume_star = false
+                        continue
+                    }
+                    return pos.to_u32()
+                },
+                _ => {
+                    return pos.to_u32()
+                },
+            }
+        } else {
+            let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+            if base.text.is_white_space_like(d.ch) {
+                pos += d.size
+                continue
+            }
+            return pos.to_u32()
+        }
+    }
+    pos.to_u32()
+}
+
+// --- String literal source offset ---
+
+/// Returns the byte offset in `contents` (the source between literal delimiters) at which the first
+/// `value_offset` bytes of the cooked value end, or `-1` if inside an escape or past the end.
+pub fn get_string_literal_source_offset(contents: [u8], value_offset: u64, is_template: bool) -> i64 {
+    let s: Scanner = Scanner.new()
+    s.record_errors = false
+    let n: u64 = contents.len()
+    let value: u64 = 0
+    while value < value_offset && s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let b: u8 = contents[p]
+        if b == '\\' {
+            let before: u64 = s.cooked.len()
+            scan_escape_sequence_to_cooked(mut s, contents, ESC_STRING | ESC_REPORT_ERRORS)
+            value += s.cooked.len() - before
+            s.cooked.truncate(before)
+        } else if is_template && b == '\r' {
+            s.state.pos = (p + 1).to_u32()
+            if s.state.pos.to_u64() < n && contents[s.state.pos.to_u64()] == '\n' {
+                s.state.pos += 1
+            }
+            value += 1
+        } else {
+            s.state.pos = (p + 1).to_u32()
+            value += 1
+        }
+    }
+    if value != value_offset {
+        return -1
+    }
+    s.state.pos.to_i64()
+}
+
+// --- Single-position token helpers ---
+
+pub fn scan_token_at_position(text: [u8], pos: u32, variant: LanguageVariant) -> ast.Kind {
+    let s: Scanner = Scanner.new()
+    s.record_errors = false
+    s.language_variant = variant
+    s.state.pos = pos
+    s.scan(text)
+}
+
+pub fn get_range_of_token_at_position(text: [u8], pos: u32, variant: LanguageVariant) -> base.text.TextRange {
+    let s: Scanner = Scanner.new()
+    s.record_errors = false
+    s.language_variant = variant
+    s.state.pos = pos
+    let _ = s.scan(text)
+    base.text.TextRange.new(s.state.token_start, s.state.pos)
+}
+
+// --- Line and character/byte position utilities ---
+
+/// Binary search for the 0-based line index of `pos` in `line_starts` (Go: `ComputeLineOfPosition`).
+pub fn compute_line_of_position(line_starts: [u32], pos: u32) -> u32 {
+    let lo: i64 = 0
+    let hi: i64 = line_starts.len().to_i64() - 1
+    while lo <= hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let val: u32 = line_starts[mid.to_u64()]
+        if val < pos {
+            lo = mid + 1
+        } else if val > pos {
+            hi = mid - 1
+        } else {
+            return mid.to_u32()
+        }
+    }
+    (lo - 1).to_u32()
+}
+
+pub fn get_ecma_line_and_utf16_character_of_position(text: [u8], line_starts: [u32], pos: u32) -> (u32, u32) {
+    let line: u32 = compute_line_of_position(line_starts, pos)
+    let ls: u64 = line_starts[line.to_u64()].to_u64()
+    let ch_off: u32 = base.text.utf16_len(text[ls..pos.to_u64()]).to_u32()
+    (line, ch_off)
+}
+
+pub fn get_ecma_line_and_byte_offset_of_position(line_starts: [u32], pos: u32) -> (u32, u32) {
+    let line: u32 = compute_line_of_position(line_starts, pos)
+    (line, pos - line_starts[line.to_u64()])
+}
+
+/// Returns the byte offset of the last non-line-break character on `line`, or `line_start - 1` for an empty line.
+pub fn get_ecma_end_line_position(text: [u8], line_starts: [u32], line: u32) -> i32 {
+    let pos: u64 = line_starts[line.to_u64()].to_u64()
+    let end: u64 = scan_single_line_comment_end(text, pos)
+    end.to_i32() - 1
+}
+
+pub fn compute_position_of_line_and_byte_offset(line_starts: [u32], line: u32, byte_offset: u32) -> u32 {
+    assert line.to_u64() < line_starts.len()
+    line_starts[line.to_u64()] + byte_offset
+}
+
+pub fn compute_position_of_line_and_utf16_character(
+    line_starts: [u32],
+    line_in: i32,
+    character: u32,
+    text: [u8],
+    allow_edits: bool,
+) -> u32 {
+    let line: i32 = line_in
+    let ls_len: i32 = line_starts.len().to_i32()
+    if line < 0 || line >= ls_len {
+        if allow_edits {
+            if line < 0 {
+                line = 0
+            } else {
+                line = ls_len - 1
+            }
+        } else {
+            assert false
+        }
+    }
+    let line_u: u64 = line.to_u64()
+    let line_start: u64 = line_starts[line_u].to_u64()
+    if character > 0 {
+        let line_end: u64 = if line_u + 1 < line_starts.len() {
+            line_starts[line_u + 1].to_u64()
+        } else {
+            text.len()
+        }
+        let utf16_count: u32 = 0
+        let pos: u64 = line_start
+        while pos < line_end {
+            if utf16_count >= character {
+                break
+            }
+            let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+            utf16_count += if d.ch >= 0x1_0000u32 { 2u32 } else { 1u32 }
+            pos += d.size
+        }
+        if !allow_edits {
+            assert !(pos == line_end && utf16_count < character)
+            assert pos <= text.len()
+            return pos.to_u32()
+        }
+        return std.num.min(pos, text.len()).to_u32()
+    }
+    if allow_edits {
+        return std.num.min(line_start, text.len()).to_u32()
+    }
+    assert line_start <= text.len()
+    line_start.to_u32()
+}
+
+// --- Comment ranges ---
+
+pub fn get_leading_comment_ranges(text: [u8], pos: u32) -> Vec<CommentRange> {
+    collect_comment_ranges(text, pos, false)
+}
+
+pub fn get_trailing_comment_ranges(text: [u8], pos: u32) -> Vec<CommentRange> {
+    collect_comment_ranges(text, pos, true)
+}
+
+priv fn collect_comment_ranges(text: [u8], start_pos: u32, trailing: bool) -> Vec<CommentRange> {
+    let out: Vec<CommentRange> = []
+    if start_pos.cast_signed() < 0 {
+        return out
+    }
+    let n: u64 = text.len()
+    let pos: u64 = start_pos.to_u64()
+    let pending_pos: u32 = 0
+    let pending_end: u32 = 0
+    let pending_kind: ast.Kind = ast.Kind.Unknown
+    let pending_has_nl: bool = false
+    let has_pending: bool = false
+    let collecting: bool = trailing
+    if pos == 0 {
+        collecting = true
+        if is_shebang_trivia(text, 0u32) {
+            pos = scan_shebang_trivia(text, 0u32).to_u64()
+        }
+    }
+
+    while pos < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+        if d.ch == '\r' || d.ch == '\n' {
+            if d.ch == '\r' && pos + 1 < n && text[pos + 1] == '\n' {
+                pos += 2
+            } else {
+                pos += 1
+            }
+            if trailing {
+                break
+            }
+            collecting = true
+            if has_pending {
+                pending_has_nl = true
+            }
+            continue
+        }
+        if d.ch == '\t' || d.ch == 0x0Bu32 || d.ch == 0x0Cu32 || d.ch == ' ' {
+            pos += 1
+            continue
+        }
+        if d.ch == '/' {
+            let next_ch: u8 = if pos + 1 < n { text[pos + 1] } else { 0u8 }
+            if next_ch == '/' || next_ch == '*' {
+                let kind: ast.Kind = if next_ch == '/' {
+                    ast.Kind.SingleLineCommentTrivia
+                } else {
+                    ast.Kind.MultiLineCommentTrivia
+                }
+                let has_trailing_nl: bool = false
+                let c_start: u32 = pos.to_u32()
+                pos += 2
+                if next_ch == '/' {
+                    let end_c: u64 = scan_single_line_comment_end(text, pos)
+                    if end_c < n {
+                        has_trailing_nl = true
+                    }
+                    pos = end_c
+                } else {
+                    let closed: bool = false
+                    while pos < n {
+                        let star: u64 = std.bytes.find_byte(text, pos, n, '*')
+                        if star >= n {
+                            pos = n
+                            break
+                        }
+                        if star + 1 < n && text[star + 1] == '/' {
+                            pos = star + 2
+                            closed = true
+                            break
+                        }
+                        pos = star + 1
+                    }
+                    if !closed {
+                        pos = n
+                    }
+                }
+                if collecting {
+                    if has_pending {
+                        out.push(CommentRange {
+                            pos: pending_pos,
+                            end: pending_end,
+                            kind: pending_kind,
+                            has_trailing_new_line: pending_has_nl,
+                        })
+                    }
+                    pending_pos = c_start
+                    pending_end = pos.to_u32()
+                    pending_kind = kind
+                    pending_has_nl = has_trailing_nl
+                    has_pending = true
+                }
+                continue
+            }
+            break
+        }
+        if d.ch > MAX_ASCII_CHARACTER.to_u32() && base.text.is_white_space_like(d.ch) {
+            if has_pending && base.text.is_line_break(d.ch) {
+                pending_has_nl = true
+            }
+            pos += d.size
+            continue
+        }
+        break
+    }
+
+    if has_pending {
+        out.push(CommentRange {
+            pos: pending_pos,
+            end: pending_end,
+            kind: pending_kind,
+            has_trailing_new_line: pending_has_nl,
+        })
+    }
+    out
+}
+
+// --- JSDoc text normalization (Go: utilities.go) ---
+
+pub fn strip_leading_jsdoc_comment(line: [u8]) -> [u8] from { line } {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(line, i)
+        if !base.text.is_white_space_like(d.ch) {
+            break
+        }
+        i += d.size
+    }
+    if i < n && line[i] == '*' {
+        i += 1
+        while i < n {
+            let d: base.text.DecodedRune = base.text.decode_rune(line, i)
+            if !base.text.is_white_space_like(d.ch) {
+                break
+            }
+            i += d.size
+        }
+    }
+    line[i..n]
+}
+
+pub fn normalize_jsdoc_type_source_text(text: [u8]) -> Vec<u8> {
+    let line_starts: Vec<u32> = base.text.compute_ecma_line_starts(text)
+    if line_starts.len() == 1 {
+        let stripped: [u8] = strip_leading_jsdoc_comment(text)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stripped.len())
+        out.push_bytes(stripped)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let n: u64 = text.len()
+    for i in 0..line_starts.len() {
+        if i > 0 {
+            out.push_byte('\n')
+        }
+        let ls: u64 = line_starts[i].to_u64()
+        let le: u64 = if i + 1 < line_starts.len() {
+            line_starts[i + 1].to_u64()
+        } else {
+            n
+        }
+        // Trim trailing line breaks from line slice.
+        let trimmed_end: u64 = le
+        while trimmed_end > ls {
+            let d: base.text.DecodedRune = base.text.decode_last_rune(text[ls..trimmed_end])
+            if !base.text.is_line_break(d.ch) {
+                break
+            }
+            trimmed_end -= d.size
+        }
+        out.push_bytes(strip_leading_jsdoc_comment(text[ls..trimmed_end]))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- AST-tree node helpers (Go: scanner.go & utilities.go) ---
+
+pub fn node_is_missing(tree: ast.Tree, n: ast.Node) -> bool {
+    if n.is_none() {
+        return true
+    }
+    let sp: ast.Span = tree.span(n)
+    sp.pos == sp.end && sp.pos.cast_signed() >= 0 && tree.kind(n) != ast.Kind.EndOfFile
+}
+
+priv fn is_type_node_kind(k: ast.Kind) -> bool {
+    if k.is_type_node() {
+        return true
+    }
+    match k {
+        .AnyKeyword | .UnknownKeyword | .NumberKeyword | .BigIntKeyword
+        | .ObjectKeyword | .BooleanKeyword | .StringKeyword | .SymbolKeyword
+        | .VoidKeyword | .UndefinedKeyword | .NeverKeyword | .IntrinsicKeyword
+        | .JSDocAllType | .JSDocNullableType | .JSDocNonNullableType
+        | .JSDocOptionalType | .JSDocVariadicType => true,
+        _ => false,
+    }
+}
+
+pub fn is_jsdoc_type_expression_or_child(tree: ast.Tree, node: ast.Node) -> bool {
+    if node.is_none() {
+        return false
+    }
+    if tree.kind(node) == ast.Kind.JSDocTypeExpression {
+        return true
+    }
+    if (tree.flags(node) & (ast.NF_JSDOC | ast.NF_REPARSED)) == 0 {
+        return false
+    }
+    let cur: ast.Node = node
+    while !cur.is_none() {
+        if is_type_node_kind(tree.kind(cur)) {
+            return true
+        }
+        cur = tree.parent(cur)
+    }
+    false
+}
+
+pub fn get_token_pos_of_node(tree: ast.Tree, node: ast.Node, source_text: [u8]) -> u32 {
+    let sp: ast.Span = tree.span(node)
+    if node_is_missing(tree, node) {
+        return sp.pos
+    }
+    let k: ast.Kind = tree.kind(node)
+    if k.is_jsdoc_node() || k == ast.Kind.JsxText {
+        return skip_trivia_ex(
+            source_text,
+            sp.pos,
+            SkipTriviaOptions { stop_after_line_break: false, stop_at_comments: true, in_jsdoc: false },
+        )
+    }
+    skip_trivia_ex(
+        source_text,
+        sp.pos,
+        SkipTriviaOptions {
+            stop_after_line_break: false,
+            stop_at_comments: false,
+            in_jsdoc: (tree.flags(node) & ast.NF_JSDOC) != 0,
+        },
+    )
+}
+
+/// Extracts source text for a node (Go: `GetTextOfNodeFromSourceText`, excluding `ReparserTransformedLiteral`
+/// which requires atom text lookup once `ast`'s interner lands).
+pub fn get_text_of_node_from_source_text(tree: ast.Tree, source_text: [u8], node: ast.Node, include_trivia: bool) -> Vec<u8> {
+    if node_is_missing(tree, node) {
+        return []
+    }
+    let sp: ast.Span = tree.span(node)
+    let pos: u32 = if include_trivia { sp.pos } else { skip_trivia(source_text, sp.pos) }
+    let slice: [u8] = source_text[pos.to_u64()..sp.end.to_u64()]
+    if is_jsdoc_type_expression_or_child(tree, node) {
+        return normalize_jsdoc_type_source_text(slice)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    out.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Computes the error highlight range for a node (Go: `GetErrorRangeForNode`).
+pub fn get_error_range_for_node(
+    tree: ast.Tree,
+    source_text: [u8],
+    line_starts: [u32],
+    variant: LanguageVariant,
+    node: ast.Node,
+) -> base.text.TextRange {
+    let k: ast.Kind = tree.kind(node)
+    let sp: ast.Span = tree.span(node)
+    let error_node: ast.Node = node
+    match k {
+        .SourceFile => {
+            let pos: u32 = skip_trivia(source_text, 0u32)
+            if pos.to_u64() == source_text.len() {
+                return base.text.TextRange.new(0u32, 0u32)
+            }
+            return get_range_of_token_at_position(source_text, pos, variant)
+        },
+        .FunctionDeclaration | .MethodDeclaration => {
+            if (tree.flags(node) & ast.NF_REPARSED) == 0 {
+                error_node = tree.name(node)
+            }
+        },
+        .VariableDeclaration | .BindingElement | .ClassDeclaration | .InterfaceDeclaration
+        | .ModuleDeclaration | .EnumDeclaration | .EnumMember | .FunctionExpression
+        | .GetAccessor | .SetAccessor | .TypeAliasDeclaration | .JSTypeAliasDeclaration
+        | .PropertyDeclaration | .PropertySignature | .NamespaceImport | .ClassExpression => {
+            error_node = tree.name(node)
+        },
+        .ArrowFunction => {
+            let pos: u32 = skip_trivia(source_text, sp.pos)
+            let body: ast.Node = tree.arrow_function_body(node)
+            if !body.is_none() && tree.kind(body) == ast.Kind.Block {
+                let bsp: ast.Span = tree.span(body)
+                let start_line: u32 = compute_line_of_position(line_starts, bsp.pos)
+                let end_line: u32 = compute_line_of_position(line_starts, bsp.end)
+                if start_line < end_line {
+                    let end_pos: i32 = get_ecma_end_line_position(source_text, line_starts, start_line) + 1
+                    return base.text.TextRange.new(pos, end_pos.to_u32())
+                }
+            }
+            return base.text.TextRange.new(pos, sp.end)
+        },
+        .CaseClause => {
+            let start: u32 = skip_trivia(source_text, sp.pos)
+            let stmts: ast.List = tree.case_clause_statements(node)
+            let end_p: u32 = if !stmts.is_none() && tree.list_len(stmts) > 0 {
+                tree.span(tree.list_at(stmts, 0)).pos
+            } else {
+                sp.end
+            }
+            return base.text.TextRange.new(start, end_p)
+        },
+        .DefaultClause => {
+            let start: u32 = skip_trivia(source_text, sp.pos)
+            let stmts: ast.List = tree.default_clause_statements(node)
+            let end_p: u32 = if !stmts.is_none() && tree.list_len(stmts) > 0 {
+                tree.span(tree.list_at(stmts, 0)).pos
+            } else {
+                sp.end
+            }
+            return base.text.TextRange.new(start, end_p)
+        },
+        .ReturnStatement | .YieldExpression => {
+            let pos: u32 = skip_trivia(source_text, sp.pos)
+            return get_range_of_token_at_position(source_text, pos, variant)
+        },
+        .SatisfiesExpression => {
+            let expr: ast.Node = tree.satisfies_expression_expression(node)
+            let pos: u32 = skip_trivia(source_text, tree.span(expr).end)
+            return get_range_of_token_at_position(source_text, pos, variant)
+        },
+        .Constructor => {
+            if (tree.flags(node) & ast.NF_REPARSED) == 0 {
+                let sc: Scanner = Scanner.new()
+                sc.record_errors = false
+                sc.language_variant = variant
+                sc.state.pos = sp.pos
+                let _ = sc.scan(source_text)
+                let start: u32 = sc.token_start()
+                while sc.token() != ast.Kind.ConstructorKeyword
+                    && sc.token() != ast.Kind.StringLiteral
+                    && sc.token() != ast.Kind.EndOfFile
+                {
+                    let _ = sc.scan(source_text)
+                }
+                return base.text.TextRange.new(start, sc.token_end())
+            }
+        },
+        _ => {},
+    }
+    if error_node.is_none() {
+        return get_range_of_token_at_position(source_text, sp.pos, variant)
+    }
+    let esp: ast.Span = tree.span(error_node)
+    let pos: u32 = if !node_is_missing(tree, error_node) && tree.kind(error_node) != ast.Kind.JsxText {
+        skip_trivia(source_text, esp.pos)
+    } else {
+        esp.pos
+    }
+    base.text.TextRange.new(pos, esp.end)
+}

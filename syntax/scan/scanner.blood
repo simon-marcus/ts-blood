@@ -1,0 +1,2485 @@
+/// High-performance TypeScript scanner with byte-class dispatch and SIMD fast paths.
+/// Ported from Go's `internal/scanner/scanner.go`.
+namespace syntax.scan
+
+@derive(Copy, Eq)
+priv enum IdentifierVariant {
+    Standard
+    JSX
+    RegExpGroupName
+}
+
+priv const ESC_STRING: u32 = 1u32 << 0
+priv const ESC_REPORT_ERRORS: u32 = 1u32 << 1
+priv const ESC_REGULAR_EXPRESSION: u32 = 1u32 << 2
+priv const ESC_ANNEX_B: u32 = 1u32 << 3
+priv const ESC_ANY_UNICODE_MODE: u32 = 1u32 << 4
+priv const ESC_ATOM_ESCAPE: u32 = 1u32 << 5
+priv const ESC_REPORT_INVALID_ESCAPE_ERRORS: u32 = ESC_REGULAR_EXPRESSION | ESC_REPORT_ERRORS
+priv const ESC_ALLOW_EXTENDED_UNICODE_ESCAPE: u32 = ESC_STRING | ESC_ANY_UNICODE_MODE
+
+// --- SIMD and scalar run scanners ---
+
+/// Skips ASCII single-line whitespace (`' '`, `'\t'`, `'\v'`, `'\f'`).
+priv fn skip_ascii_ws_single_line(text: [u8], start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    // Scalar fast path for short runs (typically 1-4 spaces).
+    let scalar_lim: u64 = std.num.min(i + 8, n)
+    while i < scalar_lim {
+        let b: u8 = text[i]
+        if b != ' ' && b != '\t' && b != 0x0Bu8 && b != 0x0Cu8 {
+            return i
+        }
+        i += 1
+    }
+    if i + 16 <= n {
+        let sp_v: simd<u8, 16> = std.simd.u8x16.splat(' ')
+        let tab_v: simd<u8, 16> = std.simd.u8x16.splat('\t')
+        let vt_v: simd<u8, 16> = std.simd.u8x16.splat(0x0Bu8)
+        let ff_v: simd<u8, 16> = std.simd.u8x16.splat(0x0Cu8)
+        while i + 16 <= n {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+            let ok: simd<bool, 16> = (v == sp_v) | (v == tab_v) | (v == vt_v) | (v == ff_v)
+            if !std.simd.boolx16.all(ok) {
+                let stop: u32 = (~std.simd.boolx16.bitmask(ok)) & 0xFFFFu32
+                return i + stop.trailing_zeros().to_u64()
+            }
+            i += 16
+        }
+    }
+    while i < n {
+        let b: u8 = text[i]
+        if b != ' ' && b != '\t' && b != 0x0Bu8 && b != 0x0Cu8 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// Skips ASCII whitespace including line breaks (`' '` or `'\t'..='\r'`), used after a line break
+/// when `skip_trivia` is true.
+priv fn skip_ascii_ws_after_nl(text: [u8], start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    // Scalar fast path for typical 2-8 space indentation.
+    let scalar_lim: u64 = std.num.min(i + 8, n)
+    while i < scalar_lim {
+        let b: u8 = text[i]
+        if b != ' ' && (b < '\t' || b > '\r') {
+            return i
+        }
+        i += 1
+    }
+    if i + 16 <= n {
+        let sp_v: simd<u8, 16> = std.simd.u8x16.splat(' ')
+        while i + 16 <= n {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+            let ok: simd<bool, 16> = (v == sp_v) | std.simd.u8x16.in_range(v, 9u8, 13u8)
+            if !std.simd.boolx16.all(ok) {
+                let stop: u32 = (~std.simd.boolx16.bitmask(ok)) & 0xFFFFu32
+                return i + stop.trailing_zeros().to_u64()
+            }
+            i += 16
+        }
+    }
+    while i < n {
+        let b: u8 = text[i]
+        if b != ' ' && (b < '\t' || b > '\r') {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// Scans ASCII identifier continuation bytes `[A-Za-z0-9_$]`, using scalar for short names
+/// and 16-byte SIMD for long ones.
+priv fn scan_ascii_ident_rest(text: [u8], start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    let scalar_lim: u64 = std.num.min(i + 8, n)
+    while i < scalar_lim {
+        if ASCII_ID_PART[text[i].to_u64()] == 0 {
+            return i
+        }
+        i += 1
+    }
+    if i + 16 <= n {
+        let case_bit: simd<u8, 16> = std.simd.u8x16.splat(0x20u8)
+        let us_v: simd<u8, 16> = std.simd.u8x16.splat('_')
+        let dol_v: simd<u8, 16> = std.simd.u8x16.splat('$')
+        while i + 16 <= n {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+            let low: simd<u8, 16> = v | case_bit
+            let ok: simd<bool, 16> = std.simd.u8x16.in_range(low, 'a', 'z')
+                | std.simd.u8x16.in_range(v, '0', '9')
+                | (v == us_v)
+                | (v == dol_v)
+            if !std.simd.boolx16.all(ok) {
+                let stop: u32 = (~std.simd.boolx16.bitmask(ok)) & 0xFFFFu32
+                return i + stop.trailing_zeros().to_u64()
+            }
+            i += 16
+        }
+    }
+    while i < n {
+        if ASCII_ID_PART[text[i].to_u64()] == 0 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// Finds the end of a single-line comment (first `\n`, `\r`, U+2028, U+2029, or EOF).
+priv fn scan_single_line_comment_end(text: [u8], start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    let lf_v: simd<u8, 16> = std.simd.u8x16.splat('\n')
+    let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+    let e2_v: simd<u8, 16> = std.simd.u8x16.splat(0xE2u8)
+    while i + 16 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+        let hit: simd<bool, 16> = (v == lf_v) | (v == cr_v) | (v == e2_v)
+        if std.simd.boolx16.any(hit) {
+            let bits: u32 = std.simd.boolx16.bitmask(hit)
+            let b: u32 = bits
+            while b != 0 {
+                let lane: u64 = b.trailing_zeros().to_u64()
+                b = b & (b - 1)
+                let p: u64 = i + lane
+                let c: u8 = text[p]
+                if c == '\n' || c == '\r' {
+                    return p
+                }
+                if p + 2 < n && text[p + 1] == 0x80 && (text[p + 2] == 0xA8 || text[p + 2] == 0xA9) {
+                    return p
+                }
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let c: u8 = text[i]
+        if c == '\n' || c == '\r' {
+            return i
+        }
+        if c == 0xE2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xA8 || text[i + 2] == 0xA9) {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// Scans a multi-line comment body starting immediately after `/*`.
+/// Updates `s.state.pos` and `TOK_PRECEDING_LINE_BREAK`, and returns `(closed, last_line_start)`.
+priv fn scan_multi_line_comment_body(mut s: Scanner, text: [u8], comment_start: u32) -> (bool, u32) {
+    let n: u64 = text.len()
+    let i: u64 = s.state.pos.to_u64()
+    let last_line_start: u32 = comment_start
+    let star_v: simd<u8, 16> = std.simd.u8x16.splat('*')
+    let lf_v: simd<u8, 16> = std.simd.u8x16.splat('\n')
+    let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+    let e2_v: simd<u8, 16> = std.simd.u8x16.splat(0xE2u8)
+
+    while i + 16 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+        let hit: simd<bool, 16> = (v == star_v) | (v == lf_v) | (v == cr_v) | (v == e2_v)
+        if !std.simd.boolx16.any(hit) {
+            i += 16
+            continue
+        }
+        let bits: u32 = std.simd.boolx16.bitmask(hit)
+        while bits != 0 {
+            let lane: u64 = bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            let p: u64 = i + lane
+            let c: u8 = text[p]
+            if c == '*' {
+                if p + 1 < n && text[p + 1] == '/' {
+                    s.state.pos = (p + 2).to_u32()
+                    return (true, last_line_start)
+                }
+            } else if c == '\n' || c == '\r' {
+                last_line_start = (p + 1).to_u32()
+                s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+            } else {
+                // c == 0xE2
+                if p + 2 < n && text[p + 1] == 0x80 && (text[p + 2] == 0xA8 || text[p + 2] == 0xA9) {
+                    last_line_start = (p + 3).to_u32()
+                    s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+                }
+            }
+        }
+        i += 16
+    }
+
+    while i < n {
+        let c: u8 = text[i]
+        if c == '*' {
+            if i + 1 < n && text[i + 1] == '/' {
+                s.state.pos = (i + 2).to_u32()
+                return (true, last_line_start)
+            }
+            i += 1
+        } else if c == '\n' || c == '\r' {
+            i += 1
+            last_line_start = i.to_u32()
+            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+        } else if c == 0xE2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xA8 || text[i + 2] == 0xA9) {
+            i += 3
+            last_line_start = i.to_u32()
+            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+        } else {
+            i += 1
+        }
+    }
+
+    s.state.pos = n.to_u32()
+    (false, last_line_start)
+}
+
+/// Finds the first byte matching `quote`, `'\\'`, `'\n'`, or `'\r'` in `text[start..]`.
+priv fn find_string_stop(text: [u8], start: u64, quote: u8) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    if i + 16 <= n {
+        let q_v: simd<u8, 16> = std.simd.u8x16.splat(quote)
+        let bs_v: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let lf_v: simd<u8, 16> = std.simd.u8x16.splat('\n')
+        let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+        while i + 16 <= n {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+            let hit: simd<bool, 16> = (v == q_v) | (v == bs_v) | (v == lf_v) | (v == cr_v)
+            if std.simd.boolx16.any(hit) {
+                return i + std.simd.boolx16.bitmask(hit).trailing_zeros().to_u64()
+            }
+            i += 16
+        }
+    }
+    while i < n {
+        let b: u8 = text[i]
+        if b == quote || b == '\\' || b == '\n' || b == '\r' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// Finds the first byte matching ``'`'``, `'$'`, `'\\'`, or `'\r'` in `text[start..]`.
+priv fn find_template_stop(text: [u8], start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    if i + 16 <= n {
+        let bt_v: simd<u8, 16> = std.simd.u8x16.splat('`')
+        let dol_v: simd<u8, 16> = std.simd.u8x16.splat('$')
+        let bs_v: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+        while i + 16 <= n {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+            let hit: simd<bool, 16> = (v == bt_v) | (v == dol_v) | (v == bs_v) | (v == cr_v)
+            if std.simd.boolx16.any(hit) {
+                return i + std.simd.boolx16.bitmask(hit).trailing_zeros().to_u64()
+            }
+            i += 16
+        }
+    }
+    while i < n {
+        let b: u8 = text[i]
+        if b == '`' || b == '$' || b == '\\' || b == '\r' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+// --- JSDoc tag and comment directive helpers ---
+
+priv fn has_jsdoc_tag_one(slice: [u8], tag: [u8]) -> bool {
+    let tn: u64 = tag.len()
+    if slice.len() < tn {
+        return false
+    }
+    if !slice[0..tn].eq(tag) {
+        return false
+    }
+    if slice.len() == tn {
+        return true
+    }
+    let ch: u8 = slice[tn]
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '}' || ch == '*'
+}
+
+priv fn scan_jsdoc_comment_for_tags(mut s: Scanner, comment_text: [u8]) {
+    let n: u64 = comment_text.len()
+    let pos: u64 = 0
+    let both: u32 = ast.TOK_PRECEDING_JSDOC_WITH_DEPRECATED | ast.TOK_PRECEDING_JSDOC_WITH_SEE_OR_LINK
+    while pos < n {
+        let at: u64 = std.bytes.find_byte(comment_text, pos, n, '@')
+        if at >= n {
+            return
+        }
+        pos = at + 1
+        let rest: [u8] = comment_text[pos..n]
+        if (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_WITH_DEPRECATED) == 0 && has_jsdoc_tag_one(rest, "deprecated") {
+            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_JSDOC_WITH_DEPRECATED
+        }
+        if (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_WITH_SEE_OR_LINK) == 0 {
+            if has_jsdoc_tag_one(rest, "see")
+                || has_jsdoc_tag_one(rest, "link")
+                || has_jsdoc_tag_one(rest, "linkcode")
+                || has_jsdoc_tag_one(rest, "linkplain")
+            {
+                s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_JSDOC_WITH_SEE_OR_LINK
+            }
+        }
+        if (s.state.token_flags & both) == both {
+            return
+        }
+    }
+}
+
+priv fn process_comment_directive(mut s: Scanner, text: [u8], start: u32, end: u32, multiline: bool) {
+    let pos: u64 = start.to_u64()
+    let end_u: u64 = end.to_u64()
+    if multiline {
+        while pos < end_u && (text[pos] == ' ' || text[pos] == '\t') {
+            pos += 1
+        }
+        while pos < end_u && (text[pos] == '/' || text[pos] == '*') {
+            pos += 1
+        }
+    } else {
+        pos += 2
+        while pos < end_u && text[pos] == '/' {
+            pos += 1
+        }
+    }
+    while pos < end_u && (text[pos] == ' ' || text[pos] == '\t') {
+        pos += 1
+    }
+    if pos >= end_u || text[pos] != '@' {
+        return
+    }
+    pos += 1
+    let rem: [u8] = text[pos..]
+    let kind: CommentDirectiveKind = if rem.len() >= 15 && rem[0..15].eq("ts-expect-error") {
+        CommentDirectiveKind.ExpectError
+    } else if rem.len() >= 9 && rem[0..9].eq("ts-ignore") {
+        CommentDirectiveKind.Ignore
+    } else {
+        return
+    }
+    s.comment_directives.push(CommentDirective {
+        loc: base.text.TextRange.new(start, end),
+        kind,
+    })
+    s.state.comment_directives_len = s.comment_directives.len().to_u32()
+}
+
+// --- Main Scanner.scan ---
+
+/// Scans the next token from `text` starting at `s.state.pos`, returning its `ast.Kind`.
+pub fn Scanner.scan(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let n: u64 = text.len()
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = ast.TOK_NONE
+
+    while true {
+        let pos: u64 = s.state.pos.to_u64()
+        s.state.token_start = s.state.pos
+        if pos >= n {
+            s.state.token = ast.Kind.EndOfFile
+            return ast.Kind.EndOfFile
+        }
+
+        let b: u8 = text[pos]
+        let cls: u8 = BYTE_CLASS[b.to_u64()]
+        match cls {
+            CLS_WS => {
+                let next: u64 = skip_ascii_ws_single_line(text, pos + 1)
+                s.state.pos = next.to_u32()
+                if s.skip_trivia {
+                    continue
+                }
+                // Consume any following non-ASCII single-line whitespace.
+                while s.state.pos.to_u64() < n {
+                    let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+                    if !base.text.is_white_space_single_line(d.ch) {
+                        break
+                    }
+                    s.state.pos += d.size.to_u32()
+                }
+                s.state.token = ast.Kind.WhitespaceTrivia
+                return ast.Kind.WhitespaceTrivia
+            },
+            CLS_NL => {
+                s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+                if s.skip_trivia {
+                    let next: u64 = skip_ascii_ws_after_nl(text, pos + 1)
+                    s.state.pos = next.to_u32()
+                    continue
+                }
+                if b == '\r' && pos + 1 < n && text[pos + 1] == '\n' {
+                    s.state.pos = (pos + 2).to_u32()
+                } else {
+                    s.state.pos = (pos + 1).to_u32()
+                }
+                s.state.token = ast.Kind.NewLineTrivia
+                return ast.Kind.NewLineTrivia
+            },
+            CLS_ID => {
+                // Fast path for ASCII identifiers and keywords.
+                let end_id: u64 = scan_ascii_ident_rest(text, pos + 1)
+                if end_id >= n || (text[end_id] < 0x80u8 && text[end_id] != '\\') {
+                    s.state.pos = end_id.to_u32()
+                    set_value_raw(mut s, pos.to_u32(), end_id.to_u32())
+                    let tok: ast.Kind = get_identifier_token(text[pos..end_id])
+                    s.state.token = tok
+                    return tok
+                }
+                // Non-ASCII or backslash continuation: fall back to full identifier scan.
+                let _ = scan_identifier(mut s, text, 0, IdentifierVariant.Standard)
+                let tok: ast.Kind = get_identifier_token(s.token_value_bytes(text))
+                s.state.token = tok
+                return tok
+            },
+            CLS_SINGLE => {
+                s.state.pos = (pos + 1).to_u32()
+                let tok: ast.Kind = SINGLE_CHAR_KIND[b.to_u64()]
+                s.state.token = tok
+                return tok
+            },
+            CLS_ZERO => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == 'x' || b1 == 'X' {
+                        let tok: ast.Kind = scan_hex_literal(mut s, text)
+                        s.state.token = tok
+                        return tok
+                    }
+                    if b1 == 'b' || b1 == 'B' {
+                        let tok: ast.Kind = scan_bin_or_oct_literal(mut s, text, 2u32)
+                        s.state.token = tok
+                        return tok
+                    }
+                    if b1 == 'o' || b1 == 'O' {
+                        let tok: ast.Kind = scan_bin_or_oct_literal(mut s, text, 8u32)
+                        s.state.token = tok
+                        return tok
+                    }
+                    if b1 < 0x80u8 && ASCII_ID_PART[b1.to_u64()] == 0 && b1 != '.' {
+                        s.state.pos = (pos + 1).to_u32()
+                        set_value_raw(mut s, pos.to_u32(), (pos + 1).to_u32())
+                        s.state.token = ast.Kind.NumericLiteral
+                        return ast.Kind.NumericLiteral
+                    }
+                } else {
+                    s.state.pos = (pos + 1).to_u32()
+                    set_value_raw(mut s, pos.to_u32(), (pos + 1).to_u32())
+                    s.state.token = ast.Kind.NumericLiteral
+                    return ast.Kind.NumericLiteral
+                }
+                let tok: ast.Kind = scan_number(mut s, text)
+                s.state.token = tok
+                return tok
+            },
+            CLS_DIGIT => {
+                // Fast path for canonical base-10 safe integers (1..15 digits, no sep/dot/exp/id).
+                let p: u64 = pos + 1
+                while p < n && text[p] >= '0' && text[p] <= '9' {
+                    p += 1
+                }
+                if p - pos <= 15 && (p >= n || (text[p] < 0x80u8 && ASCII_ID_PART[text[p].to_u64()] == 0 && text[p] != '.')) {
+                    s.state.pos = p.to_u32()
+                    set_value_raw(mut s, pos.to_u32(), p.to_u32())
+                    s.state.token = ast.Kind.NumericLiteral
+                    return ast.Kind.NumericLiteral
+                }
+                let tok: ast.Kind = scan_number(mut s, text)
+                s.state.token = tok
+                return tok
+            },
+            CLS_QUOTE => {
+                scan_string(mut s, text, false)
+                s.state.token = ast.Kind.StringLiteral
+                return ast.Kind.StringLiteral
+            },
+            CLS_BACKTICK => {
+                let tok: ast.Kind = scan_template_and_set_token_value(mut s, text, false)
+                s.state.token = tok
+                return tok
+            },
+            CLS_SLASH => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '/' {
+                        let end_pos: u64 = scan_single_line_comment_end(text, pos + 2)
+                        s.state.pos = end_pos.to_u32()
+                        process_comment_directive(mut s, text, s.state.token_start, s.state.pos, false)
+                        if s.skip_trivia {
+                            continue
+                        }
+                        s.state.token = ast.Kind.SingleLineCommentTrivia
+                        return ast.Kind.SingleLineCommentTrivia
+                    }
+                    if b1 == '*' {
+                        s.state.pos = (pos + 2).to_u32()
+                        let is_jsdoc: bool = pos + 2 < n && text[pos + 2] == '*' && (pos + 3 >= n || text[pos + 3] != '/')
+                        let (comment_closed, last_line_start) = scan_multi_line_comment_body(mut s, text, s.state.token_start)
+                        if is_jsdoc {
+                            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_JSDOC_COMMENT
+                            scan_jsdoc_comment_for_tags(mut s, text[s.state.token_start.to_u64()..s.state.pos.to_u64()])
+                        }
+                        process_comment_directive(mut s, text, last_line_start, s.state.pos, true)
+                        if !comment_closed {
+                            scan_error(mut s, diag.ASTERISK_SLASH_EXPECTED)
+                        }
+                        if s.skip_trivia {
+                            continue
+                        }
+                        if !comment_closed {
+                            s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+                        }
+                        s.state.token = ast.Kind.MultiLineCommentTrivia
+                        return ast.Kind.MultiLineCommentTrivia
+                    }
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.SlashEqualsToken
+                        return ast.Kind.SlashEqualsToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.SlashToken
+                return ast.Kind.SlashToken
+            },
+            CLS_DOT => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 >= '0' && b1 <= '9' {
+                        let tok: ast.Kind = scan_number(mut s, text)
+                        s.state.token = tok
+                        return tok
+                    }
+                    if b1 == '.' && pos + 2 < n && text[pos + 2] == '.' {
+                        s.state.pos = (pos + 3).to_u32()
+                        s.state.token = ast.Kind.DotDotDotToken
+                        return ast.Kind.DotDotDotToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.DotToken
+                return ast.Kind.DotToken
+            },
+            CLS_EQ => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '=' {
+                        if is_conflict_marker_trivia(text, s.state.pos) {
+                            s.state.pos = scan_conflict_marker_trivia_with_errors(mut s, text, s.state.pos)
+                            if s.skip_trivia {
+                                continue
+                            }
+                            s.state.token = ast.Kind.ConflictMarkerTrivia
+                            return ast.Kind.ConflictMarkerTrivia
+                        }
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.EqualsEqualsEqualsToken
+                            return ast.Kind.EqualsEqualsEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.EqualsEqualsToken
+                        return ast.Kind.EqualsEqualsToken
+                    }
+                    if b1 == '>' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.EqualsGreaterThanToken
+                        return ast.Kind.EqualsGreaterThanToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.EqualsToken
+                return ast.Kind.EqualsToken
+            },
+            CLS_LT => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '<' {
+                        if is_conflict_marker_trivia(text, s.state.pos) {
+                            s.state.pos = scan_conflict_marker_trivia_with_errors(mut s, text, s.state.pos)
+                            if s.skip_trivia {
+                                continue
+                            }
+                            s.state.token = ast.Kind.ConflictMarkerTrivia
+                            return ast.Kind.ConflictMarkerTrivia
+                        }
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.LessThanLessThanEqualsToken
+                            return ast.Kind.LessThanLessThanEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.LessThanLessThanToken
+                        return ast.Kind.LessThanLessThanToken
+                    }
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.LessThanEqualsToken
+                        return ast.Kind.LessThanEqualsToken
+                    }
+                    if s.language_variant == LanguageVariant.JSX && b1 == '/' && (pos + 2 >= n || text[pos + 2] != '*') {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.LessThanSlashToken
+                        return ast.Kind.LessThanSlashToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.LessThanToken
+                return ast.Kind.LessThanToken
+            },
+            CLS_GT => {
+                if pos + 1 < n && text[pos + 1] == '>' && is_conflict_marker_trivia(text, s.state.pos) {
+                    s.state.pos = scan_conflict_marker_trivia_with_errors(mut s, text, s.state.pos)
+                    if s.skip_trivia {
+                        continue
+                    }
+                    s.state.token = ast.Kind.ConflictMarkerTrivia
+                    return ast.Kind.ConflictMarkerTrivia
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.GreaterThanToken
+                return ast.Kind.GreaterThanToken
+            },
+            CLS_EXCL => {
+                if pos + 1 < n && text[pos + 1] == '=' {
+                    if pos + 2 < n && text[pos + 2] == '=' {
+                        s.state.pos = (pos + 3).to_u32()
+                        s.state.token = ast.Kind.ExclamationEqualsEqualsToken
+                        return ast.Kind.ExclamationEqualsEqualsToken
+                    }
+                    s.state.pos = (pos + 2).to_u32()
+                    s.state.token = ast.Kind.ExclamationEqualsToken
+                    return ast.Kind.ExclamationEqualsToken
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.ExclamationToken
+                return ast.Kind.ExclamationToken
+            },
+            CLS_PLUS => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.PlusEqualsToken
+                        return ast.Kind.PlusEqualsToken
+                    }
+                    if b1 == '+' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.PlusPlusToken
+                        return ast.Kind.PlusPlusToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.PlusToken
+                return ast.Kind.PlusToken
+            },
+            CLS_MINUS => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.MinusEqualsToken
+                        return ast.Kind.MinusEqualsToken
+                    }
+                    if b1 == '-' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.MinusMinusToken
+                        return ast.Kind.MinusMinusToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.MinusToken
+                return ast.Kind.MinusToken
+            },
+            CLS_STAR => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.AsteriskEqualsToken
+                        return ast.Kind.AsteriskEqualsToken
+                    }
+                    if b1 == '*' {
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.AsteriskAsteriskEqualsToken
+                            return ast.Kind.AsteriskAsteriskEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.AsteriskAsteriskToken
+                        return ast.Kind.AsteriskAsteriskToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                if s.state.skip_jsdoc_leading_asterisks != 0
+                    && (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_LEADING_ASTERISKS) == 0
+                    && (s.state.token_flags & ast.TOK_PRECEDING_LINE_BREAK) != 0
+                {
+                    s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_JSDOC_LEADING_ASTERISKS
+                    continue
+                }
+                s.state.token = ast.Kind.AsteriskToken
+                return ast.Kind.AsteriskToken
+            },
+            CLS_AMP => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '&' {
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.AmpersandAmpersandEqualsToken
+                            return ast.Kind.AmpersandAmpersandEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.AmpersandAmpersandToken
+                        return ast.Kind.AmpersandAmpersandToken
+                    }
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.AmpersandEqualsToken
+                        return ast.Kind.AmpersandEqualsToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.AmpersandToken
+                return ast.Kind.AmpersandToken
+            },
+            CLS_BAR => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '|' {
+                        if is_conflict_marker_trivia(text, s.state.pos) {
+                            s.state.pos = scan_conflict_marker_trivia_with_errors(mut s, text, s.state.pos)
+                            if s.skip_trivia {
+                                continue
+                            }
+                            s.state.token = ast.Kind.ConflictMarkerTrivia
+                            return ast.Kind.ConflictMarkerTrivia
+                        }
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.BarBarEqualsToken
+                            return ast.Kind.BarBarEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.BarBarToken
+                        return ast.Kind.BarBarToken
+                    }
+                    if b1 == '=' {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.BarEqualsToken
+                        return ast.Kind.BarEqualsToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.BarToken
+                return ast.Kind.BarToken
+            },
+            CLS_QUEST => {
+                if pos + 1 < n {
+                    let b1: u8 = text[pos + 1]
+                    if b1 == '.' && (pos + 2 >= n || text[pos + 2] < '0' || text[pos + 2] > '9') {
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.QuestionDotToken
+                        return ast.Kind.QuestionDotToken
+                    }
+                    if b1 == '?' {
+                        if pos + 2 < n && text[pos + 2] == '=' {
+                            s.state.pos = (pos + 3).to_u32()
+                            s.state.token = ast.Kind.QuestionQuestionEqualsToken
+                            return ast.Kind.QuestionQuestionEqualsToken
+                        }
+                        s.state.pos = (pos + 2).to_u32()
+                        s.state.token = ast.Kind.QuestionQuestionToken
+                        return ast.Kind.QuestionQuestionToken
+                    }
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.QuestionToken
+                return ast.Kind.QuestionToken
+            },
+            CLS_PCT => {
+                if pos + 1 < n && text[pos + 1] == '=' {
+                    s.state.pos = (pos + 2).to_u32()
+                    s.state.token = ast.Kind.PercentEqualsToken
+                    return ast.Kind.PercentEqualsToken
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.PercentToken
+                return ast.Kind.PercentToken
+            },
+            CLS_CARET => {
+                if pos + 1 < n && text[pos + 1] == '=' {
+                    s.state.pos = (pos + 2).to_u32()
+                    s.state.token = ast.Kind.CaretEqualsToken
+                    return ast.Kind.CaretEqualsToken
+                }
+                s.state.pos = (pos + 1).to_u32()
+                s.state.token = ast.Kind.CaretToken
+                return ast.Kind.CaretToken
+            },
+            CLS_BSLASH => {
+                if scan_identifier(mut s, text, 0, IdentifierVariant.Standard) {
+                    let tok: ast.Kind = get_identifier_token(s.token_value_bytes(text))
+                    s.state.token = tok
+                    return tok
+                }
+                scan_invalid_character(mut s, text)
+                return ast.Kind.Unknown
+            },
+            CLS_HASH => {
+                if pos + 1 < n && text[pos + 1] == '!' {
+                    if pos == 0 {
+                        s.state.pos = scan_single_line_comment_end(text, 2).to_u32()
+                        continue
+                    }
+                    scan_error_at(mut s, diag.X_CAN_ONLY_BE_USED_AT_THE_START_OF_A_FILE, s.state.pos, 2u32)
+                    s.state.pos = (pos + 2).to_u32()
+                    s.state.token = ast.Kind.Unknown
+                    return ast.Kind.Unknown
+                }
+                if !scan_identifier(mut s, text, 1, IdentifierVariant.Standard) {
+                    scan_error_at(mut s, diag.INVALID_CHARACTER, s.state.pos - 1, 1u32)
+                    set_value_raw(mut s, pos.to_u32(), (pos + 1).to_u32())
+                }
+                s.state.token = ast.Kind.PrivateIdentifier
+                return ast.Kind.PrivateIdentifier
+            },
+            _ => {
+                // CLS_OTHER: non-ASCII or invalid ASCII byte.
+                if scan_identifier(mut s, text, 0, IdentifierVariant.Standard) {
+                    let tok: ast.Kind = get_identifier_token(s.token_value_bytes(text))
+                    s.state.token = tok
+                    return tok
+                }
+                let d: base.text.DecodedRune = base.text.decode_rune(text, pos)
+                if d.ch == base.text.RUNE_ERROR {
+                    scan_error_at(mut s, diag.FILE_APPEARS_TO_BE_BINARY, 0u32, 0u32)
+                    s.state.pos = n.to_u32()
+                    s.state.token = ast.Kind.NonTextFileMarkerTrivia
+                    return ast.Kind.NonTextFileMarkerTrivia
+                }
+                if base.text.is_white_space_single_line(d.ch) {
+                    s.state.pos = (pos + d.size).to_u32()
+                    if d.ch == 0x0085 || s.skip_trivia {
+                        continue
+                    }
+                    while s.state.pos.to_u64() < n {
+                        let d2: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+                        if !base.text.is_white_space_single_line(d2.ch) {
+                            break
+                        }
+                        s.state.pos += d2.size.to_u32()
+                    }
+                    s.state.token = ast.Kind.WhitespaceTrivia
+                    return ast.Kind.WhitespaceTrivia
+                }
+                if base.text.is_line_break(d.ch) {
+                    s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+                    s.state.pos = (pos + d.size).to_u32()
+                    continue
+                }
+                scan_invalid_character(mut s, text)
+                return ast.Kind.Unknown
+            },
+        }
+    }
+    ast.Kind.EndOfFile
+}
+
+// --- Rescans and specialized scanners ---
+
+pub fn Scanner.re_scan_less_than_token(mut s: Scanner) -> ast.Kind {
+    if s.state.token == ast.Kind.LessThanLessThanToken {
+        s.state.pos = s.state.token_start + 1
+        s.state.token = ast.Kind.LessThanToken
+    }
+    s.state.token
+}
+
+pub fn Scanner.re_scan_greater_than_token(mut s: Scanner, text: [u8]) -> ast.Kind {
+    if s.state.token == ast.Kind.GreaterThanToken {
+        let n: u64 = text.len()
+        let p: u64 = s.state.token_start.to_u64() + 1
+        s.state.pos = p.to_u32()
+        if p < n && text[p] == '>' {
+            if p + 1 < n && text[p + 1] == '>' {
+                if p + 2 < n && text[p + 2] == '=' {
+                    s.state.pos = (p + 3).to_u32()
+                    s.state.token = ast.Kind.GreaterThanGreaterThanGreaterThanEqualsToken
+                } else {
+                    s.state.pos = (p + 2).to_u32()
+                    s.state.token = ast.Kind.GreaterThanGreaterThanGreaterThanToken
+                }
+            } else if p + 1 < n && text[p + 1] == '=' {
+                s.state.pos = (p + 2).to_u32()
+                s.state.token = ast.Kind.GreaterThanGreaterThanEqualsToken
+            } else {
+                s.state.pos = (p + 1).to_u32()
+                s.state.token = ast.Kind.GreaterThanGreaterThanToken
+            }
+        } else if p < n && text[p] == '=' {
+            s.state.pos = (p + 1).to_u32()
+            s.state.token = ast.Kind.GreaterThanEqualsToken
+        }
+    }
+    s.state.token
+}
+
+pub fn Scanner.re_scan_template_token(mut s: Scanner, text: [u8], is_tagged_template: bool) -> ast.Kind {
+    s.state.pos = s.state.token_start
+    let tok: ast.Kind = scan_template_and_set_token_value(mut s, text, !is_tagged_template)
+    s.state.token = tok
+    tok
+}
+
+pub fn Scanner.re_scan_asterisk_equals_token(mut s: Scanner) -> ast.Kind {
+    assert s.state.token == ast.Kind.AsteriskEqualsToken
+    s.state.pos = s.state.token_start + 1
+    s.state.token = ast.Kind.EqualsToken
+    ast.Kind.EqualsToken
+}
+
+pub fn Scanner.re_scan_slash_token(mut s: Scanner, text: [u8], report_errors: bool) -> ast.Kind {
+    if s.state.token != ast.Kind.SlashToken && s.state.token != ast.Kind.SlashEqualsToken {
+        return s.state.token
+    }
+    let n: u64 = text.len()
+    let start_of_body: u64 = s.state.token_start.to_u64() + 1
+    let p: u64 = start_of_body
+    let in_escape: bool = false
+    let named_capture_groups: bool = false
+    let in_character_class: bool = false
+
+    while true {
+        if p >= n {
+            s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+            break
+        }
+        let ch: u8 = text[p]
+        if ch == '\n' || ch == '\r' {
+            s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+            break
+        }
+        if in_escape {
+            in_escape = false
+        } else if ch == '/' && !in_character_class {
+            break
+        } else if ch == '[' {
+            in_character_class = true
+        } else if ch == '\\' {
+            in_escape = true
+        } else if ch == ']' {
+            in_character_class = false
+        } else if !in_character_class
+            && ch == '('
+            && p + 1 < n && text[p + 1] == '?'
+            && p + 2 < n && text[p + 2] == '<'
+            && (p + 3 >= n || (text[p + 3] != '=' && text[p + 3] != '!'))
+        {
+            named_capture_groups = true
+        }
+        p += 1
+    }
+
+    let end_of_body: u64 = p
+    if (s.state.token_flags & ast.TOK_UNTERMINATED) != 0 {
+        p = start_of_body
+        in_escape = false
+        let char_class_depth: u64 = 0
+        let in_decimal_quantifier: bool = false
+        let group_depth: u64 = 0
+        while p < end_of_body {
+            let ch: u8 = text[p]
+            if in_escape {
+                in_escape = false
+            } else if ch == '\\' {
+                in_escape = true
+            } else if ch == '[' {
+                char_class_depth += 1
+            } else if ch == ']' && char_class_depth != 0 {
+                char_class_depth -= 1
+            } else if char_class_depth == 0 {
+                if ch == '{' {
+                    in_decimal_quantifier = true
+                } else if ch == '}' && in_decimal_quantifier {
+                    in_decimal_quantifier = false
+                } else if !in_decimal_quantifier {
+                    if ch == '(' {
+                        group_depth += 1
+                    } else if ch == ')' && group_depth != 0 {
+                        group_depth -= 1
+                    } else if ch == ')' || ch == ']' || ch == '}' {
+                        break
+                    }
+                }
+            }
+            p += 1
+        }
+        while p > start_of_body {
+            let d: base.text.DecodedRune = base.text.decode_last_rune(text[0..p])
+            if base.text.is_white_space_like(d.ch) || d.ch == ';' {
+                p -= d.size
+            } else {
+                break
+            }
+        }
+        scan_error_at(
+            mut s,
+            diag.UNTERMINATED_REGULAR_EXPRESSION_LITERAL,
+            s.state.token_start,
+            p.to_u32() - s.state.token_start,
+        )
+    } else {
+        // Consume closing '/'.
+        p += 1
+        let reg_exp_flags: u32 = REGEXP_FLAGS_NONE
+        while p < n {
+            let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+            if d.ch == base.text.RUNE_ERROR || !is_identifier_part(d.ch) {
+                break
+            }
+            if report_errors {
+                let flag: u32 = char_code_to_regexp_flag(d.ch)
+                if flag == 0 {
+                    scan_error_at(mut s, diag.UNKNOWN_REGULAR_EXPRESSION_FLAG, p.to_u32(), d.size.to_u32())
+                } else if (reg_exp_flags & flag) != 0 {
+                    scan_error_at(mut s, diag.DUPLICATE_REGULAR_EXPRESSION_FLAG, p.to_u32(), d.size.to_u32())
+                } else if ((reg_exp_flags | flag) & REGEXP_FLAGS_ANY_UNICODE_MODE) == REGEXP_FLAGS_ANY_UNICODE_MODE {
+                    scan_error_at(
+                        mut s,
+                        diag.THE_UNICODE_U_FLAG_AND_THE_UNICODE_SETS_V_FLAG_CANNOT_BE_SET_SIMULTANEOUSLY,
+                        p.to_u32(),
+                        d.size.to_u32(),
+                    )
+                } else {
+                    reg_exp_flags = reg_exp_flags | flag
+                    check_regexp_flag_availability(mut s, flag, p.to_u32(), d.size.to_u32())
+                }
+            }
+            p += d.size
+        }
+        if report_errors {
+            let save_token_start: u32 = s.state.token_start
+            let save_token_flags: u32 = s.state.token_flags
+            s.state.pos = start_of_body.to_u32()
+            check_regexp_body(mut s, text[0..end_of_body], reg_exp_flags, named_capture_groups)
+            s.state.token_start = save_token_start
+            s.state.token_flags = save_token_flags
+        }
+    }
+
+    s.state.pos = p.to_u32()
+    set_value_raw(mut s, s.state.token_start, s.state.pos)
+    s.state.token = ast.Kind.RegularExpressionLiteral
+    ast.Kind.RegularExpressionLiteral
+}
+
+pub fn Scanner.re_scan_jsx_token(mut s: Scanner, text: [u8], allow_multiline_jsx_text: bool) -> ast.Kind {
+    s.state.pos = s.state.full_start_pos
+    s.state.token_start = s.state.full_start_pos
+    let tok: ast.Kind = s.scan_jsx_token_ex(text, allow_multiline_jsx_text)
+    s.state.token = tok
+    tok
+}
+
+pub fn Scanner.re_scan_hash_token(mut s: Scanner) -> ast.Kind {
+    if s.state.token == ast.Kind.PrivateIdentifier {
+        s.state.pos = s.state.token_start + 1
+        s.state.token = ast.Kind.HashToken
+    }
+    s.state.token
+}
+
+pub fn Scanner.re_scan_question_token(mut s: Scanner) -> ast.Kind {
+    assert s.state.token == ast.Kind.QuestionQuestionToken
+    s.state.pos = s.state.token_start + 1
+    s.state.token = ast.Kind.QuestionToken
+    ast.Kind.QuestionToken
+}
+
+pub fn Scanner.scan_jsx_token(mut s: Scanner, text: [u8]) -> ast.Kind {
+    s.scan_jsx_token_ex(text, true)
+}
+
+pub fn Scanner.scan_jsx_token_ex(mut s: Scanner, text: [u8], allow_multiline_jsx_text: bool) -> ast.Kind {
+    let n: u64 = text.len()
+    s.state.full_start_pos = s.state.pos
+    s.state.token_start = s.state.pos
+    let pos: u64 = s.state.pos.to_u64()
+    if pos >= n {
+        s.state.token = ast.Kind.EndOfFile
+        return ast.Kind.EndOfFile
+    }
+    let b: u8 = text[pos]
+    if b == '<' {
+        if pos + 1 < n && text[pos + 1] == '/' {
+            s.state.pos = (pos + 2).to_u32()
+            s.state.token = ast.Kind.LessThanSlashToken
+        } else {
+            s.state.pos = (pos + 1).to_u32()
+            s.state.token = ast.Kind.LessThanToken
+        }
+        return s.state.token
+    }
+    if b == '{' {
+        s.state.pos = (pos + 1).to_u32()
+        s.state.token = ast.Kind.OpenBraceToken
+        return ast.Kind.OpenBraceToken
+    }
+
+    let first_non_ws: i64 = 0
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+        if d.size == 0 || d.ch == '{' {
+            break
+        }
+        if d.ch == '<' {
+            if is_conflict_marker_trivia(text, s.state.pos) {
+                s.state.pos = scan_conflict_marker_trivia_with_errors(mut s, text, s.state.pos)
+                s.state.token = ast.Kind.ConflictMarkerTrivia
+                return ast.Kind.ConflictMarkerTrivia
+            }
+            break
+        }
+        if d.ch == '>' {
+            scan_error_at(mut s, diag.UNEXPECTED_TOKEN_DID_YOU_MEAN_OR_GT, s.state.pos, 1u32)
+        } else if d.ch == '}' {
+            scan_error_at(mut s, diag.UNEXPECTED_TOKEN_DID_YOU_MEAN_OR_RBRACE, s.state.pos, 1u32)
+        }
+        if base.text.is_line_break(d.ch) && first_non_ws == 0 {
+            first_non_ws = -1
+        } else if !allow_multiline_jsx_text && base.text.is_line_break(d.ch) && first_non_ws > 0 {
+            break
+        } else if !base.text.is_white_space_like(d.ch) {
+            first_non_ws = p.to_i64()
+        }
+        s.state.pos += d.size.to_u32()
+    }
+    set_value_raw(mut s, s.state.full_start_pos, s.state.pos)
+    s.state.token = if first_non_ws == -1 { ast.Kind.JsxTextAllWhiteSpaces } else { ast.Kind.JsxText }
+    s.state.token
+}
+
+pub fn Scanner.scan_jsx_identifier(mut s: Scanner, text: [u8]) -> ast.Kind {
+    if s.state.token != ast.Kind.PrivateIdentifier && token_is_identifier_or_keyword(s.state.token) {
+        let n: u64 = text.len()
+        let p: u64 = s.state.pos.to_u64()
+        if p < n {
+            let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+            if d.ch == '\\' || is_identifier_part_ex(d.ch, LanguageVariant.JSX) {
+                if !s.state.value_is_cooked {
+                    let prev_start: u32 = s.state.value_start
+                    let cooked_start: u32 = s.cooked.len().to_u32()
+                    let used_cooked: bool = scan_identifier_parts_append_opt(
+                        mut s,
+                        text,
+                        IdentifierVariant.JSX,
+                        prev_start,
+                        s.state.value_end,
+                    )
+                    if used_cooked {
+                        set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+                    } else {
+                        set_value_raw(mut s, prev_start, s.state.pos)
+                    }
+                } else {
+                    let cooked_start: u32 = s.cooked.len().to_u32()
+                    let vs: u64 = s.state.value_start.to_u64()
+                    let ve: u64 = s.state.value_end.to_u64()
+                    // Copy existing cooked prefix if not already at tail of `cooked`.
+                    if ve == cooked_start.to_u64() {
+                        scan_identifier_parts_into_cooked(mut s, text, IdentifierVariant.JSX)
+                        set_value_cooked(mut s, s.state.value_start, s.cooked.len().to_u32())
+                    } else {
+                        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ve - vs)
+                        tmp.push_bytes(s.cooked.view_of()[vs..ve])
+                        s.cooked.push_bytes(tmp.view_of())
+                        scan_identifier_parts_into_cooked(mut s, text, IdentifierVariant.JSX)
+                        set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+                    }
+                }
+                s.state.token = get_identifier_token(s.token_value_bytes(text))
+            }
+        }
+    }
+    s.state.token
+}
+
+pub fn Scanner.scan_jsx_attribute_value(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let n: u64 = text.len()
+    s.state.full_start_pos = s.state.pos
+    while s.state.pos.to_u64() < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+        if d.size == 0 || !base.text.is_white_space_like(d.ch) {
+            break
+        }
+        s.state.pos += d.size.to_u32()
+    }
+    s.state.token_start = s.state.pos
+    let p: u64 = s.state.pos.to_u64()
+    if p < n && (text[p] == '"' || text[p] == '\'') {
+        scan_string(mut s, text, true)
+        s.state.token = ast.Kind.StringLiteral
+        return ast.Kind.StringLiteral
+    }
+    s.scan(text)
+}
+
+pub fn Scanner.re_scan_jsx_attribute_value(mut s: Scanner, text: [u8]) -> ast.Kind {
+    s.state.pos = s.state.full_start_pos
+    s.state.token_start = s.state.full_start_pos
+    s.scan_jsx_attribute_value(text)
+}
+
+pub fn Scanner.scan_jsdoc_comment_text_token(mut s: Scanner, text: [u8], in_backticks: bool) -> ast.Kind {
+    let n: u64 = text.len()
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = ast.TOK_NONE
+    if s.state.pos.to_u64() >= n {
+        s.state.token = ast.Kind.EndOfFile
+        return ast.Kind.EndOfFile
+    }
+    s.state.token_start = s.state.pos
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+        if base.text.is_line_break(d.ch) || d.ch == '`' {
+            break
+        }
+        if !in_backticks {
+            if d.ch == '{' {
+                break
+            } else if d.ch == '@' {
+                let prev: base.text.DecodedRune = base.text.decode_last_rune(text[0..p])
+                if base.text.is_white_space_single_line(prev.ch) {
+                    let next: base.text.DecodedRune = base.text.decode_rune(text, p + d.size)
+                    if is_identifier_start(next.ch) {
+                        break
+                    }
+                }
+            }
+        }
+        s.state.pos += d.size.to_u32()
+    }
+    if s.state.pos == s.state.token_start {
+        return s.scan_jsdoc_token(text)
+    }
+    set_value_raw(mut s, s.state.token_start, s.state.pos)
+    s.state.token = ast.Kind.JSDocCommentTextToken
+    ast.Kind.JSDocCommentTextToken
+}
+
+pub fn Scanner.can_follow_jsdoc_at(s: Scanner, text: [u8]) -> bool {
+    let p: u64 = s.state.pos.to_u64()
+    if p >= text.len() {
+        return true
+    }
+    let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+    is_identifier_start(d.ch) || base.text.is_white_space_single_line(d.ch) || base.text.is_line_break(d.ch)
+}
+
+pub fn Scanner.scan_jsdoc_token(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let n: u64 = text.len()
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = ast.TOK_NONE
+    if s.state.pos.to_u64() >= n {
+        s.state.token = ast.Kind.EndOfFile
+        return ast.Kind.EndOfFile
+    }
+    s.state.token_start = s.state.pos
+    let p: u64 = s.state.pos.to_u64()
+    let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+    s.state.pos = (p + d.size).to_u32()
+    match d.ch {
+        '\t' | 0x0Bu32 | 0x0Cu32 | ' ' => {
+            while s.state.pos.to_u64() < n {
+                let d2: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+                if d2.size == 0 || !base.text.is_white_space_single_line(d2.ch) {
+                    break
+                }
+                s.state.pos += d2.size.to_u32()
+            }
+            s.state.token = ast.Kind.WhitespaceTrivia
+            return ast.Kind.WhitespaceTrivia
+        },
+        '@' => { s.state.token = ast.Kind.AtToken; return ast.Kind.AtToken },
+        '\r' => {
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '\n' {
+                s.state.pos += 1
+            }
+            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+            s.state.token = ast.Kind.NewLineTrivia
+            return ast.Kind.NewLineTrivia
+        },
+        '\n' => {
+            s.state.token_flags = s.state.token_flags | ast.TOK_PRECEDING_LINE_BREAK
+            s.state.token = ast.Kind.NewLineTrivia
+            return ast.Kind.NewLineTrivia
+        },
+        '*' => { s.state.token = ast.Kind.AsteriskToken; return ast.Kind.AsteriskToken },
+        '{' => { s.state.token = ast.Kind.OpenBraceToken; return ast.Kind.OpenBraceToken },
+        '}' => { s.state.token = ast.Kind.CloseBraceToken; return ast.Kind.CloseBraceToken },
+        '[' => { s.state.token = ast.Kind.OpenBracketToken; return ast.Kind.OpenBracketToken },
+        ']' => { s.state.token = ast.Kind.CloseBracketToken; return ast.Kind.CloseBracketToken },
+        '(' => { s.state.token = ast.Kind.OpenParenToken; return ast.Kind.OpenParenToken },
+        ')' => { s.state.token = ast.Kind.CloseParenToken; return ast.Kind.CloseParenToken },
+        '<' => { s.state.token = ast.Kind.LessThanToken; return ast.Kind.LessThanToken },
+        '>' => { s.state.token = ast.Kind.GreaterThanToken; return ast.Kind.GreaterThanToken },
+        '=' => { s.state.token = ast.Kind.EqualsToken; return ast.Kind.EqualsToken },
+        ',' => { s.state.token = ast.Kind.CommaToken; return ast.Kind.CommaToken },
+        '.' => { s.state.token = ast.Kind.DotToken; return ast.Kind.DotToken },
+        '`' => { s.state.token = ast.Kind.BacktickToken; return ast.Kind.BacktickToken },
+        '#' => { s.state.token = ast.Kind.HashToken; return ast.Kind.HashToken },
+        _ => {},
+    }
+    s.state.pos = s.state.token_start
+    if scan_identifier(mut s, text, 0, IdentifierVariant.JSX) {
+        let tok: ast.Kind = get_identifier_token(s.token_value_bytes(text))
+        s.state.token = tok
+        return tok
+    }
+    s.state.pos = s.state.token_start + d.size.to_u32()
+    s.state.token = ast.Kind.Unknown
+    ast.Kind.Unknown
+}
+
+// --- Identifier scanning ---
+
+priv fn scan_identifier(mut s: Scanner, text: [u8], prefix_length: u64, variant: IdentifierVariant) -> bool {
+    let n: u64 = text.len()
+    let start: u64 = s.state.pos.to_u64()
+    s.state.pos = (start + prefix_length).to_u32()
+    let id_start: u64 = s.state.pos.to_u64()
+
+    // Fast path for ASCII identifiers.
+    if variant != IdentifierVariant.JSX && id_start < n {
+        let b: u8 = text[id_start]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
+            let end_p: u64 = scan_ascii_ident_rest(text, id_start + 1)
+            if end_p >= n || (text[end_p] < 0x80u8 && text[end_p] != '\\') {
+                s.state.pos = end_p.to_u32()
+                set_value_raw(mut s, start.to_u32(), end_p.to_u32())
+                return true
+            }
+            s.state.pos = id_start.to_u32()
+        }
+    }
+
+    let d: base.text.DecodedRune = base.text.decode_rune(text, id_start)
+    if d.size > 0 && is_identifier_start(d.ch) {
+        let lv: LanguageVariant = if variant == IdentifierVariant.JSX { LanguageVariant.JSX } else { LanguageVariant.Standard }
+        let p: u64 = id_start + d.size
+        while p < n {
+            let d2: base.text.DecodedRune = base.text.decode_rune(text, p)
+            if d2.size == 0 || !is_identifier_part_ex(d2.ch, lv) {
+                break
+            }
+            p += d2.size
+        }
+        s.state.pos = p.to_u32()
+        if p < n && text[p] == '\\' {
+            let cooked_start: u32 = s.cooked.len().to_u32()
+            s.cooked.push_bytes(text[start..p])
+            scan_identifier_parts_into_cooked(mut s, text, variant)
+            set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+        } else {
+            set_value_raw(mut s, start.to_u32(), p.to_u32())
+        }
+        return true
+    }
+
+    if d.size > 0 && d.ch == '\\' {
+        let (escaped, ok) = scan_identifier_escape(mut s, text, true, variant == IdentifierVariant.RegExpGroupName, LanguageVariant.Standard)
+        if ok {
+            let cooked_start: u32 = s.cooked.len().to_u32()
+            if id_start > start {
+                s.cooked.push_bytes(text[start..id_start])
+            }
+            base.text.push_utf8_rune(mut s.cooked, escaped)
+            scan_identifier_parts_into_cooked(mut s, text, variant)
+            set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+            return true
+        }
+    }
+    false
+}
+
+/// Appends identifier continuation parts to `s.cooked`, returning `true` if `s.cooked` was written
+/// (only when a valid escape was encountered) or `false` if all parts were raw contiguous bytes.
+priv fn scan_identifier_parts_append_opt(
+    mut s: Scanner,
+    text: [u8],
+    variant: IdentifierVariant,
+    prefix_start: u32,
+    prefix_end: u32,
+) -> bool {
+    let n: u64 = text.len()
+    let lv: LanguageVariant = if variant == IdentifierVariant.JSX { LanguageVariant.JSX } else { LanguageVariant.Standard }
+    let used_cooked: bool = false
+    let raw_start: u64 = s.state.pos.to_u64()
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+        if d.size > 0 && is_identifier_part_ex(d.ch, lv) {
+            s.state.pos = (p + d.size).to_u32()
+            continue
+        }
+        if d.size > 0 && d.ch == '\\' {
+            let esc_start: u64 = p
+            let (escaped, ok) = scan_identifier_escape(mut s, text, false, variant == IdentifierVariant.RegExpGroupName, lv)
+            if ok {
+                if !used_cooked {
+                    used_cooked = true
+                    s.cooked.push_bytes(text[prefix_start.to_u64()..prefix_end.to_u64()])
+                }
+                s.cooked.push_bytes(text[raw_start..esc_start])
+                base.text.push_utf8_rune(mut s.cooked, escaped)
+                raw_start = s.state.pos.to_u64()
+                continue
+            }
+        }
+        break
+    }
+    if used_cooked {
+        s.cooked.push_bytes(text[raw_start..s.state.pos.to_u64()])
+    }
+    used_cooked
+}
+
+priv fn scan_identifier_parts_into_cooked(mut s: Scanner, text: [u8], variant: IdentifierVariant) {
+    let n: u64 = text.len()
+    let lv: LanguageVariant = if variant == IdentifierVariant.JSX { LanguageVariant.JSX } else { LanguageVariant.Standard }
+    let start: u64 = s.state.pos.to_u64()
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+        if d.size > 0 && is_identifier_part_ex(d.ch, lv) {
+            s.state.pos = (p + d.size).to_u32()
+            continue
+        }
+        if d.size > 0 && d.ch == '\\' {
+            let esc_start: u64 = p
+            let (escaped, ok) = scan_identifier_escape(mut s, text, false, variant == IdentifierVariant.RegExpGroupName, lv)
+            if ok {
+                s.cooked.push_bytes(text[start..esc_start])
+                base.text.push_utf8_rune(mut s.cooked, escaped)
+                start = s.state.pos.to_u64()
+                continue
+            }
+        }
+        break
+    }
+    s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+}
+
+/// Scans identifier parts into a temporary `Bytes` buffer without mutating `s.cooked` or token value.
+priv fn scan_identifier_parts_temp(mut s: Scanner, text: [u8], variant: IdentifierVariant) -> std.bytes.Bytes {
+    let n: u64 = text.len()
+    let lv: LanguageVariant = if variant == IdentifierVariant.JSX { LanguageVariant.JSX } else { LanguageVariant.Standard }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = s.state.pos.to_u64()
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let d: base.text.DecodedRune = base.text.decode_rune(text, p)
+        if d.size > 0 && is_identifier_part_ex(d.ch, lv) {
+            s.state.pos = (p + d.size).to_u32()
+            continue
+        }
+        if d.size > 0 && d.ch == '\\' {
+            let esc_start: u64 = p
+            let (escaped, ok) = scan_identifier_escape(mut s, text, false, variant == IdentifierVariant.RegExpGroupName, lv)
+            if ok {
+                out.push_bytes(text[start..esc_start])
+                base.text.push_utf8_rune(mut out, escaped)
+                start = s.state.pos.to_u64()
+                continue
+            }
+        }
+        break
+    }
+    out.push_bytes(text[start..s.state.pos.to_u64()])
+    out
+}
+
+priv fn is_valid_id_escape_rune(ch: u32, check_start: bool, lv: LanguageVariant) -> bool {
+    if check_start {
+        is_identifier_start(ch)
+    } else {
+        is_identifier_part_ex(ch, lv)
+    }
+}
+
+priv fn scan_identifier_escape(
+    mut s: Scanner,
+    text: [u8],
+    check_start: bool,
+    allow_surrogate_pair_escape: bool,
+    lv: LanguageVariant,
+) -> (u32, bool) {
+    let escaped: i32 = peek_unicode_escape(mut s, text)
+    if escaped >= 0 && is_valid_id_escape_rune(escaped.to_u32(), check_start, lv) {
+        let cp: i32 = scan_unicode_escape(mut s, text, true)
+        return (cp.to_u32(), true)
+    }
+    let p: u64 = s.state.pos.to_u64()
+    if allow_surrogate_pair_escape
+        && (p + 2 >= text.len() || text[p + 2] != '{')
+        && escaped >= 0
+        && base.text.is_high_surrogate(escaped.to_u32())
+    {
+        let saved_pos: u32 = s.state.pos
+        let saved_flags: u32 = s.state.token_flags
+        let _ = scan_unicode_escape(mut s, text, false)
+        let p2: u64 = s.state.pos.to_u64()
+        if p2 + 2 >= text.len() || text[p2 + 2] != '{' {
+            let (combined, ok) = scan_low_surrogate_escape(mut s, text, escaped.to_u32())
+            if ok && is_valid_id_escape_rune(combined, check_start, lv) {
+                return (combined, true)
+            }
+        }
+        s.state.pos = saved_pos
+        s.state.token_flags = saved_flags
+    }
+    (0u32, false)
+}
+
+// --- Strings and templates ---
+
+priv fn scan_string(mut s: Scanner, text: [u8], jsx_attr: bool) {
+    let n: u64 = text.len()
+    let quote: u8 = text[s.state.pos.to_u64()]
+    if quote == '\'' {
+        s.state.token_flags = s.state.token_flags | ast.TOK_SINGLE_QUOTE
+    }
+    s.state.pos += 1
+    let start: u64 = s.state.pos.to_u64()
+
+    // Fast SIMD path for simple strings without escapes or premature line breaks.
+    let stop: u64 = if jsx_attr {
+        std.bytes.find_byte(text, start, n, quote)
+    } else {
+        find_string_stop(text, start, quote)
+    }
+    if stop < n && text[stop] == quote {
+        s.state.pos = (stop + 1).to_u32()
+        set_value_raw(mut s, start.to_u32(), stop.to_u32())
+        return
+    }
+    if stop >= n || text[stop] == '\n' || text[stop] == '\r' {
+        s.state.pos = stop.to_u32()
+        set_value_raw(mut s, start.to_u32(), stop.to_u32())
+        s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+        scan_error(mut s, diag.UNTERMINATED_STRING_LITERAL)
+        return
+    }
+
+    // Slow path: string contains escape sequences -> write into `s.cooked`.
+    let cooked_start: u32 = s.cooked.len().to_u32()
+    s.cooked.push_bytes(text[start..stop])
+    s.state.pos = stop.to_u32()
+    while true {
+        let p: u64 = s.state.pos.to_u64()
+        if p >= n {
+            s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+            scan_error(mut s, diag.UNTERMINATED_STRING_LITERAL)
+            break
+        }
+        let ch: u8 = text[p]
+        if ch == quote {
+            s.state.pos = (p + 1).to_u32()
+            break
+        }
+        if ch == '\\' && !jsx_attr {
+            scan_escape_sequence_to_cooked(mut s, text, ESC_STRING | ESC_REPORT_ERRORS)
+            let next_start: u64 = s.state.pos.to_u64()
+            let next_stop: u64 = find_string_stop(text, next_start, quote)
+            if next_stop > next_start {
+                s.cooked.push_bytes(text[next_start..next_stop])
+                s.state.pos = next_stop.to_u32()
+            }
+            continue
+        }
+        if (ch == '\n' || ch == '\r') && !jsx_attr {
+            s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+            scan_error(mut s, diag.UNTERMINATED_STRING_LITERAL)
+            break
+        }
+        s.cooked.push_byte(ch)
+        s.state.pos = (p + 1).to_u32()
+    }
+    set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+}
+
+priv fn scan_template_and_set_token_value(mut s: Scanner, text: [u8], should_emit_invalid_escape_error: bool) -> ast.Kind {
+    let n: u64 = text.len()
+    let started_with_backtick: bool = s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '`'
+    s.state.pos += 1
+    let start: u64 = s.state.pos.to_u64()
+    let seg_start: u64 = start
+    let used_cooked: bool = false
+    let cooked_start: u32 = s.cooked.len().to_u32()
+    let esc_flags: u32 = ESC_STRING | (if should_emit_invalid_escape_error { ESC_REPORT_ERRORS } else { 0u32 })
+
+    let tok: ast.Kind = ast.Kind.Unknown
+    while true {
+        let stop: u64 = find_template_stop(text, s.state.pos.to_u64())
+        s.state.pos = stop.to_u32()
+        if stop >= n || text[stop] == '`' {
+            if used_cooked {
+                s.cooked.push_bytes(text[seg_start..stop])
+                set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+            } else {
+                set_value_raw(mut s, start.to_u32(), stop.to_u32())
+            }
+            if stop < n && text[stop] == '`' {
+                s.state.pos = (stop + 1).to_u32()
+            } else {
+                s.state.token_flags = s.state.token_flags | ast.TOK_UNTERMINATED
+                scan_error(mut s, diag.UNTERMINATED_TEMPLATE_LITERAL)
+            }
+            tok = if started_with_backtick { ast.Kind.NoSubstitutionTemplateLiteral } else { ast.Kind.TemplateTail }
+            break
+        }
+        let ch: u8 = text[stop]
+        if ch == '$' && stop + 1 < n && text[stop + 1] == '{' {
+            if used_cooked {
+                s.cooked.push_bytes(text[seg_start..stop])
+                set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+            } else {
+                set_value_raw(mut s, start.to_u32(), stop.to_u32())
+            }
+            s.state.pos = (stop + 2).to_u32()
+            tok = if started_with_backtick { ast.Kind.TemplateHead } else { ast.Kind.TemplateMiddle }
+            break
+        }
+        if ch == '\\' {
+            if !used_cooked {
+                used_cooked = true
+                cooked_start = s.cooked.len().to_u32()
+            }
+            s.cooked.push_bytes(text[seg_start..stop])
+            scan_escape_sequence_to_cooked(mut s, text, esc_flags)
+            seg_start = s.state.pos.to_u64()
+            continue
+        }
+        if ch == '\r' {
+            if !used_cooked {
+                used_cooked = true
+                cooked_start = s.cooked.len().to_u32()
+            }
+            s.cooked.push_bytes(text[seg_start..stop])
+            s.state.pos = (stop + 1).to_u32()
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '\n' {
+                s.state.pos += 1
+            }
+            s.cooked.push_byte('\n')
+            seg_start = s.state.pos.to_u64()
+            continue
+        }
+        // Lone '$' not followed by '{'.
+        s.state.pos = (stop + 1).to_u32()
+    }
+    tok
+}
+
+// --- Escape sequences ---
+
+priv const LOWER_HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn format_hex_byte_escape(code: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    b.push_byte('\\')
+    b.push_byte('x')
+    b.push_byte(LOWER_HEX[((code >> 4) & 0x0Fu32).to_u64()])
+    b.push_byte(LOWER_HEX[(code & 0x0Fu32).to_u64()])
+    b.to_str() ?? ""
+}
+
+priv fn parse_octal_u32(slice: [u8]) -> u32 {
+    let acc: u32 = 0
+    for i in 0..slice.len() {
+        acc = (acc << 3) | (slice[i] - '0').to_u32()
+    }
+    acc
+}
+
+priv fn parse_octal_i64_saturating(slice: [u8]) -> i64 {
+    let acc: u64 = 0
+    let max_i64: u64 = 9223372036854775807u64
+    let overflowed: bool = for i in 0..slice.len() {
+        let d: u64 = (slice[i] - '0').to_u64()
+        if acc > (max_i64 - d) / 8 {
+            break true
+        }
+        acc = acc * 8 + d
+    } else {
+        false
+    }
+    if overflowed { max_i64.to_i64() } else { acc.to_i64() }
+}
+
+priv fn push_i64_octal(mut out: std.bytes.Bytes, val: i64) {
+    if val == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 24] = [0u8; 24]
+    let k: u64 = 0
+    let v: u64 = val.to_u64()
+    while v > 0 {
+        digits[k] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3
+        k += 1
+    }
+    while k > 0 {
+        k -= 1
+        out.push_byte(digits[k])
+    }
+}
+
+priv fn parse_hex_u32_saturating(slice: [u8]) -> u32 {
+    let acc: u64 = 0
+    let max_i32: u64 = 0x7FFF_FFFFu64
+    for i in 0..slice.len() {
+        let hv: u8 = ASCII_HEX_VAL[slice[i].to_u64()]
+        if hv == 255u8 {
+            break
+        }
+        acc = (acc << 4) | hv.to_u64()
+        if acc > max_i32 {
+            return 0x7FFF_FFFFu32
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn scan_escape_sequence_to_cooked(mut s: Scanner, text: [u8], flags: u32) {
+    let n: u64 = text.len()
+    let start: u64 = s.state.pos.to_u64()
+    s.state.pos = (start + 1).to_u32()
+    if s.state.pos.to_u64() >= n {
+        scan_error(mut s, diag.UNEXPECTED_END_OF_TEXT)
+        return
+    }
+    let ch: u8 = text[s.state.pos.to_u64()]
+    s.state.pos += 1
+    match ch {
+        '0' => {
+            if s.state.pos.to_u64() >= n || text[s.state.pos.to_u64()] < '0' || text[s.state.pos.to_u64()] > '9' {
+                s.cooked.push_byte(0u8)
+                return
+            }
+            // Fall through to octal '1'..'3' handling (up to 2 more octal digits).
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] >= '0' && text[s.state.pos.to_u64()] <= '7' {
+                s.state.pos += 1
+            }
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] >= '0' && text[s.state.pos.to_u64()] <= '7' {
+                s.state.pos += 1
+            }
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+                let code: u32 = parse_octal_u32(text[start + 1..s.state.pos.to_u64()])
+                let hex_str: str = format_hex_byte_escape(code)
+                scan_error_at_arg(
+                    mut s,
+                    diag.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0,
+                    start.to_u32(),
+                    s.state.pos - start.to_u32(),
+                    move hex_str,
+                )
+                base.text.push_utf8_rune(mut s.cooked, code)
+                return
+            }
+            s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+        },
+        '1' | '2' | '3' => {
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] >= '0' && text[s.state.pos.to_u64()] <= '7' {
+                s.state.pos += 1
+            }
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] >= '0' && text[s.state.pos.to_u64()] <= '7' {
+                s.state.pos += 1
+            }
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+                let code: u32 = parse_octal_u32(text[start + 1..s.state.pos.to_u64()])
+                let hex_str: str = format_hex_byte_escape(code)
+                if (flags & ESC_REGULAR_EXPRESSION) != 0 && (flags & ESC_ATOM_ESCAPE) == 0 {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.OCTAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS_IF_THIS_WAS_INTENDED_AS_AN_ESCAPE_SEQUE_fc0aa9a94,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                        move hex_str,
+                    )
+                } else {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                        move hex_str,
+                    )
+                }
+                base.text.push_utf8_rune(mut s.cooked, code)
+                return
+            }
+            s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+        },
+        '4' | '5' | '6' | '7' => {
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] >= '0' && text[s.state.pos.to_u64()] <= '7' {
+                s.state.pos += 1
+            }
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+                let code: u32 = parse_octal_u32(text[start + 1..s.state.pos.to_u64()])
+                let hex_str: str = format_hex_byte_escape(code)
+                if (flags & ESC_REGULAR_EXPRESSION) != 0 && (flags & ESC_ATOM_ESCAPE) == 0 {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.OCTAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS_IF_THIS_WAS_INTENDED_AS_AN_ESCAPE_SEQUE_fc0aa9a94,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                        move hex_str,
+                    )
+                } else {
+                    scan_error_at_arg(
+                        mut s,
+                        diag.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                        move hex_str,
+                    )
+                }
+                base.text.push_utf8_rune(mut s.cooked, code)
+                return
+            }
+            s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+        },
+        '8' | '9' => {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+                if (flags & ESC_REGULAR_EXPRESSION) != 0 && (flags & ESC_ATOM_ESCAPE) == 0 {
+                    scan_error_at(
+                        mut s,
+                        diag.DECIMAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                    )
+                } else {
+                    let arg: str = std.text.from_utf8_slice(text[start..s.state.pos.to_u64()]) ?? ""
+                    scan_error_at_arg(
+                        mut s,
+                        diag.ESCAPE_SEQUENCE_0_IS_NOT_ALLOWED,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                        move arg,
+                    )
+                }
+                s.cooked.push_byte(ch)
+                return
+            }
+            s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+        },
+        'b' => { s.cooked.push_byte(0x08u8) },
+        't' => { s.cooked.push_byte('\t') },
+        'n' => { s.cooked.push_byte('\n') },
+        'v' => { s.cooked.push_byte(0x0Bu8) },
+        'f' => { s.cooked.push_byte(0x0Cu8) },
+        'r' => { s.cooked.push_byte('\r') },
+        '\'' => { s.cooked.push_byte('\'') },
+        '"' => { s.cooked.push_byte('"') },
+        'u' => {
+            let extended: bool = s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '{'
+            s.state.pos -= 2
+            let report: bool = (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0
+            let code_point: i32 = scan_unicode_escape(mut s, text, report)
+            if extended {
+                if (flags & ESC_ALLOW_EXTENDED_UNICODE_ESCAPE) == 0 {
+                    s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+                    if report {
+                        scan_error_at(
+                            mut s,
+                            diag.UNICODE_ESCAPE_SEQUENCES_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET,
+                            start.to_u32(),
+                            s.state.pos - start.to_u32(),
+                        )
+                    }
+                }
+                if code_point < 0 {
+                    s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+                    return
+                }
+                let cp: u32 = code_point.to_u32()
+                if (flags & ESC_REGULAR_EXPRESSION) == 0 && base.text.is_high_surrogate(cp) {
+                    let (combined, ok) = scan_low_surrogate_escape(mut s, text, cp)
+                    if ok {
+                        base.text.push_utf8_rune(mut s.cooked, combined)
+                        return
+                    }
+                }
+                base.text.push_js_string_rune(mut s.cooked, cp)
+                return
+            }
+            if code_point < 0 {
+                s.cooked.push_bytes(text[start..s.state.pos.to_u64()])
+                return
+            }
+            let cp: u32 = code_point.to_u32()
+            if base.text.is_high_surrogate(cp) {
+                if (flags & ESC_REGULAR_EXPRESSION) == 0 {
+                    let (combined, ok) = scan_low_surrogate_escape(mut s, text, cp)
+                    if ok {
+                        base.text.push_utf8_rune(mut s.cooked, combined)
+                        return
+                    }
+                } else if (flags & ESC_ANY_UNICODE_MODE) != 0 {
+                    let p2: u64 = s.state.pos.to_u64()
+                    if p2 + 1 < n && text[p2] == '\\' && text[p2 + 1] == 'u' && (p2 + 2 >= n || text[p2 + 2] != '{') {
+                        let saved_pos: u32 = s.state.pos
+                        let next_cp: i32 = scan_unicode_escape(mut s, text, report)
+                        if next_cp >= 0 && base.text.is_low_surrogate(next_cp.to_u32()) {
+                            let combined: u32 = base.text.surrogate_pair_to_code_point(cp, next_cp.to_u32())
+                            base.text.push_utf8_rune(mut s.cooked, combined)
+                            return
+                        }
+                        s.state.pos = saved_pos
+                    }
+                }
+            }
+            base.text.push_js_string_rune(mut s.cooked, cp)
+        },
+        'x' => {
+            while s.state.pos.to_u64() < start + 4 {
+                let p: u64 = s.state.pos.to_u64()
+                if p >= n || ASCII_HEX_VAL[text[p].to_u64()] == 255u8 {
+                    s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+                    if (flags & ESC_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+                        scan_error(mut s, diag.HEXADECIMAL_DIGIT_EXPECTED)
+                    }
+                    s.cooked.push_bytes(text[start..p])
+                    return
+                }
+                s.state.pos += 1
+            }
+            s.state.token_flags = s.state.token_flags | ast.TOK_HEX_ESCAPE
+            let hv0: u32 = ASCII_HEX_VAL[text[start + 2].to_u64()].to_u32()
+            let hv1: u32 = ASCII_HEX_VAL[text[start + 3].to_u64()].to_u32()
+            base.text.push_utf8_rune(mut s.cooked, (hv0 << 4) | hv1)
+        },
+        '\r' => {
+            if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '\n' {
+                s.state.pos += 1
+            }
+        },
+        '\n' => {},
+        _ => {
+            let r: u32 = ch.to_u32()
+            if ch >= 0x80u8 {
+                s.state.pos -= 1
+                let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+                r = d.ch
+                s.state.pos += d.size.to_u32()
+            }
+            if r == 0x2028u32 || r == 0x2029u32 {
+                return
+            }
+            if (flags & ESC_ANY_UNICODE_MODE) != 0
+                || ((flags & ESC_REGULAR_EXPRESSION) != 0 && (flags & ESC_ANNEX_B) == 0 && is_identifier_part(r))
+            {
+                scan_error_at(
+                    mut s,
+                    diag.THIS_CHARACTER_CANNOT_BE_ESCAPED_IN_A_REGULAR_EXPRESSION,
+                    start.to_u32(),
+                    s.state.pos - start.to_u32(),
+                )
+            }
+            base.text.push_utf8_rune(mut s.cooked, r)
+        },
+    }
+}
+
+/// Scans `\uXXXX` or `\u{XXXXXX}` assuming `s.state.pos` is at `\u`. Returns code point or `-1`.
+priv fn scan_unicode_escape(mut s: Scanner, text: [u8], should_emit_invalid_escape_error: bool) -> i32 {
+    let n: u64 = text.len()
+    s.state.pos += 2
+    let start: u64 = s.state.pos.to_u64()
+    let extended: bool = start < n && text[start] == '{'
+    let hex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if extended {
+        s.state.pos += 1
+        let ok: bool = scan_hex_digits_into(mut s, text, 1, true, false, mut hex_buf)
+        if !ok {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if should_emit_invalid_escape_error {
+                scan_error(mut s, diag.HEXADECIMAL_DIGIT_EXPECTED)
+            }
+            return -1
+        }
+    } else {
+        s.state.token_flags = s.state.token_flags | ast.TOK_UNICODE_ESCAPE
+        let ok: bool = scan_hex_digits_into(mut s, text, 4, false, false, mut hex_buf)
+        if !ok {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            if should_emit_invalid_escape_error {
+                scan_error(mut s, diag.HEXADECIMAL_DIGIT_EXPECTED)
+            }
+            return -1
+        }
+    }
+    let hex_val: u32 = parse_hex_u32_saturating(hex_buf.view_of())
+    if extended {
+        let is_invalid: bool = false
+        if hex_val > 0x10_FFFFu32 {
+            if should_emit_invalid_escape_error {
+                scan_error_at(
+                    mut s,
+                    diag.AN_EXTENDED_UNICODE_ESCAPE_VALUE_MUST_BE_BETWEEN_0X0_AND_0X10FFFF_INCLUSIVE,
+                    (start + 1).to_u32(),
+                    s.state.pos - (start + 1).to_u32(),
+                )
+            }
+            is_invalid = true
+        }
+        if s.state.pos.to_u64() >= n {
+            if should_emit_invalid_escape_error {
+                scan_error(mut s, diag.UNEXPECTED_END_OF_TEXT)
+            }
+            is_invalid = true
+        } else if text[s.state.pos.to_u64()] == '}' {
+            s.state.pos += 1
+        } else {
+            if should_emit_invalid_escape_error {
+                scan_error(mut s, diag.UNTERMINATED_UNICODE_ESCAPE_SEQUENCE)
+            }
+            is_invalid = true
+        }
+        if is_invalid {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_ESCAPE
+            return -1
+        }
+        s.state.token_flags = s.state.token_flags | ast.TOK_EXTENDED_UNICODE_ESCAPE
+    }
+    hex_val.to_i32()
+}
+
+priv fn scan_low_surrogate_escape(mut s: Scanner, text: [u8], high: u32) -> (u32, bool) {
+    let p: u64 = s.state.pos.to_u64()
+    if p + 1 >= text.len() || text[p] != '\\' || text[p + 1] != 'u' {
+        return (0u32, false)
+    }
+    let saved_pos: u32 = s.state.pos
+    let saved_flags: u32 = s.state.token_flags
+    let low: i32 = scan_unicode_escape(mut s, text, false)
+    if low >= 0 && base.text.is_low_surrogate(low.to_u32()) {
+        return (base.text.surrogate_pair_to_code_point(high, low.to_u32()), true)
+    }
+    s.state.pos = saved_pos
+    s.state.token_flags = saved_flags
+    (0u32, false)
+}
+
+priv fn peek_unicode_escape(mut s: Scanner, text: [u8]) -> i32 {
+    let p: u64 = s.state.pos.to_u64()
+    if p + 1 < text.len() && text[p + 1] == 'u' {
+        let save_pos: u32 = s.state.pos
+        let save_flags: u32 = s.state.token_flags
+        let cp: i32 = scan_unicode_escape(mut s, text, false)
+        s.state.pos = save_pos
+        s.state.token_flags = save_flags
+        return cp
+    }
+    -1
+}
+
+// --- Numeric literals ---
+
+priv fn scan_hex_literal(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let start: u64 = s.state.pos.to_u64()
+    s.state.pos = (start + 2).to_u32()
+    let hex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok: bool = scan_hex_digits_into(mut s, text, 1, true, true, mut hex_buf)
+    if !ok {
+        scan_error(mut s, diag.HEXADECIMAL_DIGIT_EXPECTED)
+        hex_buf.clear()
+        hex_buf.push_byte('0')
+    }
+    let cooked_start: u32 = s.cooked.len().to_u32()
+    s.cooked.push_byte('0')
+    s.cooked.push_byte('x')
+    s.cooked.push_bytes(hex_buf.view_of())
+    set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+    s.state.token_flags = s.state.token_flags | ast.TOK_HEX_SPECIFIER
+    scan_big_int_suffix(mut s, text)
+}
+
+priv fn scan_bin_or_oct_literal(mut s: Scanner, text: [u8], base: u32) -> ast.Kind {
+    s.state.pos += 2
+    let cooked_start: u32 = s.cooked.len().to_u32()
+    s.cooked.push_byte('0')
+    s.cooked.push_byte(if base == 2 { 'b' } else { 'o' })
+    let digits_start: u64 = s.cooked.len()
+    scan_binary_or_octal_digits_to_cooked(mut s, text, base)
+    if s.cooked.len() == digits_start {
+        if base == 2 {
+            scan_error(mut s, diag.BINARY_DIGIT_EXPECTED)
+        } else {
+            scan_error(mut s, diag.OCTAL_DIGIT_EXPECTED)
+        }
+        s.cooked.push_byte('0')
+    }
+    set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+    if base == 2 {
+        s.state.token_flags = s.state.token_flags | ast.TOK_BINARY_SPECIFIER
+    } else {
+        s.state.token_flags = s.state.token_flags | ast.TOK_OCTAL_SPECIFIER
+    }
+    scan_big_int_suffix(mut s, text)
+}
+
+priv fn scan_number(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let n: u64 = text.len()
+    let start: u64 = s.state.pos.to_u64()
+    let fixed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if start < n && text[start] == '0' {
+        s.state.pos = (start + 1).to_u32()
+        if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '_' {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_SEPARATOR | ast.TOK_CONTAINS_INVALID_SEPARATOR
+            scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, s.state.pos, 1u32)
+            s.state.pos = start.to_u32()
+            scan_number_fragment_into(mut s, text, mut fixed_buf)
+        } else {
+            let dig_start: u64 = s.state.pos.to_u64()
+            let is_octal: bool = true
+            while s.state.pos.to_u64() < n {
+                let c: u8 = text[s.state.pos.to_u64()]
+                if c < '0' || c > '9' {
+                    break
+                }
+                if c > '7' {
+                    is_octal = false
+                }
+                s.state.pos += 1
+            }
+            let dig_end: u64 = s.state.pos.to_u64()
+            if dig_end == dig_start {
+                fixed_buf.push_byte('0')
+            } else if !is_octal {
+                s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_LEADING_ZERO
+                fixed_buf.push_bytes(text[dig_start..dig_end])
+            } else {
+                let val: i64 = parse_octal_i64_saturating(text[dig_start..dig_end])
+                let cooked_start: u32 = s.cooked.len().to_u32()
+                s.cooked.push_i64(val)
+                set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+                s.state.token_flags = s.state.token_flags | ast.TOK_OCTAL
+                let with_minus: bool = s.state.token == ast.Kind.MinusToken
+                let lit_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28)
+                if with_minus {
+                    lit_buf.push_byte('-')
+                }
+                lit_buf.push_byte('0')
+                lit_buf.push_byte('o')
+                push_i64_octal(mut lit_buf, val)
+                let lit_str: str = lit_buf.to_str() ?? ""
+                let err_start: u32 = if with_minus { start.to_u32() - 1 } else { start.to_u32() }
+                scan_error_at_arg(
+                    mut s,
+                    diag.OCTAL_LITERALS_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0,
+                    err_start,
+                    s.state.pos - err_start,
+                    move lit_str,
+                )
+                return ast.Kind.NumericLiteral
+            }
+        }
+    } else {
+        scan_number_fragment_into(mut s, text, mut fixed_buf)
+    }
+
+    let fixed_part_end: u32 = s.state.pos
+    let frac_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.state.pos.to_u64() < n && text[s.state.pos.to_u64()] == '.' {
+        s.state.pos += 1
+        scan_number_fragment_into(mut s, text, mut frac_buf)
+    }
+
+    let end_pos: u64 = s.state.pos.to_u64()
+    let exp_preamble_start: u64 = end_pos
+    let exp_preamble_end: u64 = end_pos
+    let exp_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if end_pos < n && (text[end_pos] == 'E' || text[end_pos] == 'e') {
+        s.state.pos = (end_pos + 1).to_u32()
+        s.state.token_flags = s.state.token_flags | ast.TOK_SCIENTIFIC
+        if s.state.pos.to_u64() < n && (text[s.state.pos.to_u64()] == '+' || text[s.state.pos.to_u64()] == '-') {
+            s.state.pos += 1
+        }
+        let start_num_part: u64 = s.state.pos.to_u64()
+        scan_number_fragment_into(mut s, text, mut exp_buf)
+        if exp_buf.is_empty() {
+            scan_error(mut s, diag.DIGIT_EXPECTED)
+        } else {
+            exp_preamble_start = end_pos
+            exp_preamble_end = start_num_part
+            end_pos = s.state.pos.to_u64()
+        }
+    }
+
+    if (s.state.token_flags & ast.TOK_CONTAINS_SEPARATOR) != 0 {
+        let cooked_start: u32 = s.cooked.len().to_u32()
+        s.cooked.push_bytes(fixed_buf.view_of())
+        if !frac_buf.is_empty() {
+            s.cooked.push_byte('.')
+            s.cooked.push_bytes(frac_buf.view_of())
+        }
+        if !exp_buf.is_empty() {
+            s.cooked.push_bytes(text[exp_preamble_start..exp_preamble_end])
+            s.cooked.push_bytes(exp_buf.view_of())
+        }
+        set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+    } else {
+        set_value_raw(mut s, start.to_u32(), end_pos.to_u32())
+    }
+
+    if (s.state.token_flags & ast.TOK_CONTAINS_LEADING_ZERO) != 0 {
+        scan_error_at(
+            mut s,
+            diag.DECIMALS_WITH_LEADING_ZEROS_ARE_NOT_ALLOWED,
+            start.to_u32(),
+            s.state.pos - start.to_u32(),
+        )
+        normalize_number_token_value(mut s, text)
+        return ast.Kind.NumericLiteral
+    }
+
+    let result: ast.Kind = if fixed_part_end == s.state.pos {
+        scan_big_int_suffix(mut s, text)
+    } else {
+        normalize_number_token_value(mut s, text)
+        ast.Kind.NumericLiteral
+    }
+
+    if s.state.pos.to_u64() < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+        if is_identifier_start(d.ch) {
+            let id_start: u32 = s.state.pos
+            let id_buf: std.bytes.Bytes = scan_identifier_parts_temp(mut s, text, IdentifierVariant.Standard)
+            if result != ast.Kind.BigIntLiteral && id_buf.len() == 1 && text[id_start.to_u64()] == 'n' {
+                if (s.state.token_flags & ast.TOK_SCIENTIFIC) != 0 {
+                    scan_error_at(
+                        mut s,
+                        diag.A_BIGINT_LITERAL_CANNOT_USE_EXPONENTIAL_NOTATION,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                    )
+                    return result
+                }
+                if fixed_part_end < id_start {
+                    scan_error_at(
+                        mut s,
+                        diag.A_BIGINT_LITERAL_MUST_BE_AN_INTEGER,
+                        start.to_u32(),
+                        s.state.pos - start.to_u32(),
+                    )
+                    return result
+                }
+            }
+            scan_error_at(
+                mut s,
+                diag.AN_IDENTIFIER_OR_KEYWORD_CANNOT_IMMEDIATELY_FOLLOW_A_NUMERIC_LITERAL,
+                id_start,
+                s.state.pos - id_start,
+            )
+            s.state.pos = id_start
+        }
+    }
+    result
+}
+
+priv fn scan_number_fragment_into(mut s: Scanner, text: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = text.len()
+    let start: u64 = s.state.pos.to_u64()
+    let allow_sep: bool = false
+    let prev_sep: bool = false
+    while true {
+        let before: u64 = s.state.pos.to_u64()
+        let p: u64 = before
+        while p < n && text[p] >= '0' && text[p] <= '9' {
+            p += 1
+        }
+        s.state.pos = p.to_u32()
+        if p > before {
+            allow_sep = true
+            prev_sep = false
+        }
+        if p < n && text[p] == '_' {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_SEPARATOR
+            if allow_sep {
+                allow_sep = false
+                prev_sep = true
+                out.push_bytes(text[start..p])
+            } else {
+                s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_SEPARATOR
+                if prev_sep {
+                    scan_error_at(mut s, diag.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, p.to_u32(), 1u32)
+                } else {
+                    scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, p.to_u32(), 1u32)
+                }
+            }
+            s.state.pos = (p + 1).to_u32()
+            start = p + 1
+            continue
+        }
+        break
+    }
+    if prev_sep {
+        s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_INVALID_SEPARATOR
+        scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, s.state.pos - 1, 1u32)
+    }
+    out.push_bytes(text[start..s.state.pos.to_u64()])
+}
+
+priv fn scan_hex_digits_into(
+    mut s: Scanner,
+    text: [u8],
+    min_count: u64,
+    scan_as_many: bool,
+    can_have_seps: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n: u64 = text.len()
+    let digit_count: u64 = 0
+    let allow_sep: bool = false
+    let prev_sep: bool = false
+    while digit_count < min_count || scan_as_many {
+        let p: u64 = s.state.pos.to_u64()
+        if p >= n {
+            break
+        }
+        let ch: u8 = text[p]
+        if ASCII_HEX_VAL[ch.to_u64()] != 255u8 {
+            allow_sep = can_have_seps
+            prev_sep = false
+            digit_count += 1
+            let lo: u8 = if ch >= 'A' && ch <= 'F' { ch + 32 } else { ch }
+            out.push_byte(lo)
+        } else if can_have_seps && ch == '_' {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_SEPARATOR
+            if allow_sep {
+                allow_sep = false
+                prev_sep = true
+            } else if prev_sep {
+                scan_error_at(mut s, diag.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, p.to_u32(), 1u32)
+            } else {
+                scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, p.to_u32(), 1u32)
+            }
+        } else {
+            break
+        }
+        s.state.pos = (p + 1).to_u32()
+    }
+    if prev_sep {
+        scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, s.state.pos - 1, 1u32)
+    }
+    digit_count >= min_count
+}
+
+priv fn scan_binary_or_octal_digits_to_cooked(mut s: Scanner, text: [u8], base: u32) {
+    let n: u64 = text.len()
+    let max_digit: u8 = (48u32 + base - 1).to_u8()
+    let allow_sep: bool = false
+    let prev_sep: bool = false
+    while s.state.pos.to_u64() < n {
+        let p: u64 = s.state.pos.to_u64()
+        let ch: u8 = text[p]
+        if ch >= '0' && ch <= max_digit {
+            s.cooked.push_byte(ch)
+            allow_sep = true
+            prev_sep = false
+        } else if ch == '_' {
+            s.state.token_flags = s.state.token_flags | ast.TOK_CONTAINS_SEPARATOR
+            if allow_sep {
+                allow_sep = false
+                prev_sep = true
+            } else if prev_sep {
+                scan_error_at(mut s, diag.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, p.to_u32(), 1u32)
+            } else {
+                scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, p.to_u32(), 1u32)
+            }
+        } else {
+            break
+        }
+        s.state.pos = (p + 1).to_u32()
+    }
+    if prev_sep {
+        scan_error_at(mut s, diag.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, s.state.pos - 1, 1u32)
+    }
+}
+
+priv fn normalize_number_token_value(mut s: Scanner, text: [u8]) {
+    let num: base.jsnum.Number = base.jsnum.from_string(s.token_value_bytes(text))
+    let cooked_start: u32 = s.cooked.len().to_u32()
+    base.jsnum.push_number_str(mut s.cooked, num)
+    set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+}
+
+priv fn scan_big_int_suffix(mut s: Scanner, text: [u8]) -> ast.Kind {
+    let p: u64 = s.state.pos.to_u64()
+    if p < text.len() && text[p] == 'n' {
+        if (s.state.token_flags & ast.TOK_BINARY_OR_OCTAL_SPECIFIER) != 0 {
+            let parsed: str = base.jsnum.parse_pseudo_big_int(s.token_value_bytes(text))
+            let cooked_start: u32 = s.cooked.len().to_u32()
+            s.cooked.push_str(parsed)
+            s.cooked.push_byte('n')
+            set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+        } else if s.state.value_is_cooked && s.state.value_end.to_u64() == s.cooked.len() {
+            s.cooked.push_byte('n')
+            set_value_cooked(mut s, s.state.value_start, s.cooked.len().to_u32())
+        } else if !s.state.value_is_cooked && s.state.value_end.to_u64() == p {
+            // Contiguous raw digits followed immediately by 'n' (e.g. `123n`): stay raw!
+            set_value_raw(mut s, s.state.value_start, (p + 1).to_u32())
+        } else {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            tmp.push_bytes(s.token_value_bytes(text))
+            let cooked_start: u32 = s.cooked.len().to_u32()
+            s.cooked.push_bytes(tmp.view_of())
+            s.cooked.push_byte('n')
+            set_value_cooked(mut s, cooked_start, s.cooked.len().to_u32())
+        }
+        s.state.pos = (p + 1).to_u32()
+        return ast.Kind.BigIntLiteral
+    }
+    normalize_number_token_value(mut s, text)
+    ast.Kind.NumericLiteral
+}
+
+priv fn scan_invalid_character(mut s: Scanner, text: [u8]) {
+    let d: base.text.DecodedRune = base.text.decode_rune(text, s.state.pos.to_u64())
+    scan_error_at(mut s, diag.INVALID_CHARACTER, s.state.pos, d.size.to_u32())
+    s.state.pos += d.size.to_u32()
+    s.state.token = ast.Kind.Unknown
+}
+
+priv fn scan_conflict_marker_trivia_with_errors(mut s: Scanner, text: [u8], pos: u32) -> u32 {
+    scan_error_at(mut s, diag.MERGE_CONFLICT_MARKER_ENCOUNTERED, pos, MERGE_CONFLICT_MARKER_LENGTH)
+    scan_conflict_marker_trivia(text, pos)
+}
