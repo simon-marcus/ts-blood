@@ -903,9 +903,247 @@ pub fn Checker.check_function_or_constructor_symbol(mut c: Checker, p: ast.Progr
     }
 }
 
+priv fn get_canonical_overload(c: Checker, p: ast.Program, overloads: Nodes, implementation: ast.Node) -> ast.Node {
+    if implementation.id != 0 && p.parent(implementation) == p.parent(overloads.at(c, p, 0)) {
+        return implementation
+    }
+    overloads.at(c, p, 0)
+}
+
+priv fn Checker.check_flag_agreement_between_overloads(mut c: Checker, p: ast.Program, overloads: Nodes, implementation: ast.Node, flags_to_check: u32, some_overload_flags: u32, all_overload_flags: u32) {
+    let some_but_not_all = some_overload_flags ^ all_overload_flags
+    if some_but_not_all != 0 {
+        let canonical = get_canonical_overload(c, p, overloads, implementation)
+        let canonical_flags = c.get_effective_declaration_flags(p, canonical, flags_to_check)
+        let file_keys: Vec<ast.Node> = []
+        let file_lists: Vec<Vec<ast.Node>> = []
+        for i in 0..overloads.len() {
+            let overload = overloads.at(c, p, i)
+            let file = p.get_source_file_of_node(overload)
+            let at: i64 = -1
+            for k in 0..file_keys.len() { if file_keys[k] == file { at = k.to_i64(); break } }
+            if at < 0 {
+                file_keys.push(file)
+                file_lists.push([overload])
+            } else {
+                file_lists[at.to_u64()].push(overload)
+            }
+        }
+        for g in 0..file_keys.len() {
+            let group_nodes: Vec<ast.Node> = file_lists[g].clone()
+            let group = c.nodes(group_nodes)
+            let canonical_for_file = get_canonical_overload(c, p, group, implementation)
+            let canonical_flags_for_file = c.get_effective_declaration_flags(p, canonical_for_file, flags_to_check)
+            for j in 0..group.len() {
+                let overload = group.at(c, p, j)
+                let flags = c.get_effective_declaration_flags(p, overload, flags_to_check)
+                let deviation = flags ^ canonical_flags
+                let deviation_in_file = flags ^ canonical_flags_for_file
+                let name = p.tree.get_name_of_declaration(overload)
+                if (deviation_in_file & ast.MF_EXPORT) != 0 {
+                    let _ = c.error(p, name, diag.OVERLOAD_SIGNATURES_MUST_ALL_BE_EXPORTED_OR_NON_EXPORTED, [])
+                } else if (deviation_in_file & ast.MF_AMBIENT) != 0 {
+                    let _ = c.error(p, name, diag.OVERLOAD_SIGNATURES_MUST_ALL_BE_AMBIENT_OR_NON_AMBIENT, [])
+                } else if (deviation & (ast.MF_PRIVATE | ast.MF_PROTECTED)) != 0 {
+                    let error_node = if name.id != 0 { name } else { overload }
+                    let _ = c.error(p, error_node, diag.OVERLOAD_SIGNATURES_MUST_ALL_BE_PUBLIC_PRIVATE_OR_PROTECTED, [])
+                } else if (deviation & ast.MF_ABSTRACT) != 0 {
+                    let _ = c.error(p, name, diag.OVERLOAD_SIGNATURES_MUST_ALL_BE_ABSTRACT_OR_NON_ABSTRACT, [])
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.check_question_token_agreement_between_overloads(mut c: Checker, p: ast.Program, overloads: Nodes, implementation: ast.Node, some_have_question_token: bool, all_have_question_token: bool) {
+    if some_have_question_token != all_have_question_token {
+        let canonical = get_canonical_overload(c, p, overloads, implementation)
+        let canonical_has = is_optional_declaration(p, canonical)
+        for i in 0..overloads.len() {
+            let o = overloads.at(c, p, i)
+            if is_optional_declaration(p, o) != canonical_has {
+                let name = p.tree.get_name_of_declaration(o)
+                let _ = c.error(p, name, diag.OVERLOAD_SIGNATURES_MUST_ALL_BE_OPTIONAL_OR_REQUIRED, [])
+            }
+        }
+    }
+}
+
+priv fn Checker.report_implementation_expected_error(mut c: Checker, p: ast.Program, node: ast.Node, is_constructor: bool) {
+    let name = p.name(node)
+    if name.id != 0 && p.tree.node_is_missing(name) { return }
+    let seen = false
+    let subsequent_node = ast.Node {}
+    let children = p.children(p.parent(node))
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { break () }
+        if seen { subsequent_node = child; break () }
+        seen = child == node
+    }
+    if subsequent_node.id != 0 && p.span(subsequent_node).pos == p.span(node).end {
+        if p.kind(subsequent_node) == p.kind(node) {
+            let subsequent_name = p.name(subsequent_node)
+            let error_node = if subsequent_name.id != 0 { subsequent_name } else { subsequent_node }
+            if name.id != 0 && subsequent_name.id != 0 {
+                let same_name = (p.kind(name) == .PrivateIdentifier && p.kind(subsequent_name) == .PrivateIdentifier &&
+                        p.text(name) == p.text(subsequent_name)) ||
+                    (p.kind(name) == .ComputedPropertyName && p.kind(subsequent_name) == .ComputedPropertyName &&
+                        c.is_type_identical_to(p, c.check_computed_property_name(p, name), c.check_computed_property_name(p, subsequent_name))) ||
+                    (p.tree.is_property_name_literal(name) && p.tree.is_property_name_literal(subsequent_name) && p.text(name) == p.text(subsequent_name))
+                if same_name {
+                    let report_error = (p.kind(node) == .MethodDeclaration || p.kind(node) == .MethodSignature) &&
+                        p.tree.is_static(node) != p.tree.is_static(subsequent_node)
+                    if report_error {
+                        let diagnostic = if p.tree.is_static(node) {
+                            diag.FUNCTION_OVERLOAD_MUST_BE_STATIC
+                        } else {
+                            diag.FUNCTION_OVERLOAD_MUST_NOT_BE_STATIC
+                        }
+                        let _ = c.error(p, error_node, diagnostic, [])
+                    }
+                    return
+                }
+            }
+            if p.body(subsequent_node).id != 0 && !p.tree.has_syntactic_modifier(node, ast.MF_ABSTRACT) {
+                let text = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(name).text, name))
+                let _ = c.error(p, error_node, diag.FUNCTION_IMPLEMENTATION_NAME_MUST_BE_0, [.Text(text)])
+                return
+            }
+        }
+    }
+    let error_node = if name.id != 0 { name } else { node }
+    if is_constructor {
+        let _ = c.error(p, error_node, diag.CONSTRUCTOR_IMPLEMENTATION_IS_MISSING, [])
+    } else {
+        if p.tree.has_syntactic_modifier(node, ast.MF_ABSTRACT) {
+            let _ = c.error(p, error_node, diag.ALL_DECLARATIONS_OF_AN_ABSTRACT_METHOD_MUST_BE_CONSECUTIVE, [])
+        } else {
+            let _ = c.error(p, error_node, diag.FUNCTION_IMPLEMENTATION_IS_MISSING_OR_NOT_IMMEDIATELY_FOLLOWING_THE_DECLARATION, [])
+        }
+    }
+}
+
 // checker.go:3539
 pub fn Checker.check_function_or_constructor_symbol_worker(mut c: Checker, p: ast.Program, symbol: ast.Sym) {
-    base.todo("check: checkFunctionOrConstructorSymbolWorker")
+    let flags_to_check = ast.MF_EXPORT | ast.MF_AMBIENT | ast.MF_PRIVATE | ast.MF_PROTECTED | ast.MF_ABSTRACT
+    let some_node_flags: u32 = 0
+    let all_node_flags = flags_to_check
+    let some_have_question_token = false
+    let all_have_question_token = true
+    let has_overloads = false
+    let body_declaration = ast.Node {}
+    let last_seen_non_ambient = ast.Node {}
+    let previous_declaration = ast.Node {}
+    let declarations = c.sym_declarations(p, symbol)
+    let is_constructor = (c.sym_flags(p, symbol) & ast.SF_CONSTRUCTOR) != 0
+    let duplicate_function_declaration = false
+    let multiple_constructor_implementation = false
+    let has_non_ambient_class = false
+    let function_declarations: Vec<ast.Node> = []
+    for i in 0..declarations.len() {
+        let node = declarations.at(c, p, i)
+        let in_ambient_context = (p.flags(node) & ast.NF_AMBIENT) != 0
+        let parent = p.parent(node)
+        let in_ambient_or_interface = in_ambient_context ||
+            (parent.id != 0 && (p.kind(parent) == .InterfaceDeclaration || p.kind(parent) == .TypeLiteral))
+        if in_ambient_or_interface {
+            previous_declaration = ast.Node {}
+        }
+        if p.tree.is_class_like(node) && !in_ambient_context {
+            has_non_ambient_class = true
+        }
+        let kind = p.kind(node)
+        if kind == .FunctionDeclaration || kind == .MethodDeclaration || kind == .MethodSignature || kind == .Constructor {
+            function_declarations.push(node)
+            let current_flags = c.get_effective_declaration_flags(p, node, flags_to_check)
+            some_node_flags |= current_flags
+            all_node_flags &= current_flags
+            let optional = is_optional_declaration(p, node)
+            some_have_question_token = some_have_question_token || optional
+            all_have_question_token = all_have_question_token && optional
+            let body_present = p.body(node).id != 0
+            if body_present && body_declaration.id != 0 {
+                if is_constructor {
+                    multiple_constructor_implementation = true
+                } else {
+                    duplicate_function_declaration = true
+                }
+            } else if previous_declaration.id != 0 && p.parent(previous_declaration) == parent &&
+                p.span(previous_declaration).end != p.span(node).pos && (p.flags(previous_declaration) & ast.NF_REPARSED) == 0 {
+                c.report_implementation_expected_error(p, previous_declaration, is_constructor)
+            }
+            if body_present {
+                if body_declaration.id == 0 { body_declaration = node }
+            } else {
+                has_overloads = true
+            }
+            previous_declaration = node
+            if !in_ambient_or_interface { last_seen_non_ambient = node }
+        }
+    }
+    if multiple_constructor_implementation {
+        for i in 0..function_declarations.len() {
+            let _ = c.error(p, function_declarations[i], diag.MULTIPLE_CONSTRUCTOR_IMPLEMENTATIONS_ARE_NOT_ALLOWED, [])
+        }
+    }
+    if duplicate_function_declaration {
+        for i in 0..function_declarations.len() {
+            let declaration = function_declarations[i]
+            let name = p.tree.get_name_of_declaration(declaration)
+            let error_node = if name.id != 0 { name } else { declaration }
+            let _ = c.error(p, error_node, diag.DUPLICATE_FUNCTION_IMPLEMENTATION, [])
+        }
+    }
+    if has_non_ambient_class && !is_constructor && (c.sym_flags(p, symbol) & ast.SF_FUNCTION) != 0 && declarations.len() != 0 {
+        let related: Vec<Diagnostic> = []
+        for i in 0..declarations.len() {
+            let declaration = declarations.at(c, p, i)
+            if p.kind(declaration) == .ClassDeclaration {
+                related.push(c.new_diagnostic_for_node(p, declaration, diag.CONSIDER_ADDING_A_DECLARE_MODIFIER_TO_THIS_CLASS, []))
+            }
+        }
+        for i in 0..declarations.len() {
+            let declaration = declarations.at(c, p, i)
+            let message = if p.kind(declaration) == .ClassDeclaration {
+                diag.CLASS_DECLARATION_CANNOT_IMPLEMENT_OVERLOAD_LIST_FOR_0
+            } else if p.kind(declaration) == .FunctionDeclaration {
+                diag.FUNCTION_WITH_BODIES_CAN_ONLY_MERGE_WITH_CLASSES_THAT_ARE_AMBIENT
+            } else {
+                diag.Message.none()
+            }
+            if !message.is_none() {
+                let name = p.tree.get_name_of_declaration(declaration)
+                let error_node = if name.id != 0 { name } else { declaration }
+                let symbol_name = c.sym_name(p, symbol)
+                let d = c.error(p, error_node, message, [.Atom(symbol_name)])
+                for j in 0..related.len() { c.add_related_info(d, related[j]) }
+            }
+        }
+    }
+    if last_seen_non_ambient.id != 0 && p.body(last_seen_non_ambient).id == 0 &&
+        !p.tree.has_syntactic_modifier(last_seen_non_ambient, ast.MF_ABSTRACT) &&
+        !is_optional_declaration(p, last_seen_non_ambient) {
+        c.report_implementation_expected_error(p, last_seen_non_ambient, is_constructor)
+    }
+    if has_overloads {
+        c.check_flag_agreement_between_overloads(p, declarations, body_declaration, flags_to_check, some_node_flags, all_node_flags)
+        c.check_question_token_agreement_between_overloads(p, declarations, body_declaration, some_have_question_token, all_have_question_token)
+        if body_declaration.id != 0 {
+            let signatures = c.get_signatures_of_symbol(p, symbol)
+            let body_signature = c.get_signature_from_declaration(p, body_declaration)
+            for i in 0..signatures.len() {
+                let signature = signatures.at(c, i)
+                if !c.is_implementation_compatible_with_overload(p, body_signature, signature) {
+                    let error_node = c.signature(signature).declaration
+                    let d = c.error(p, error_node, diag.THIS_OVERLOAD_SIGNATURE_IS_NOT_COMPATIBLE_WITH_ITS_IMPLEMENTATION_SIGNATURE, [])
+                    let related = c.new_diagnostic_for_node(p, body_declaration, diag.THE_IMPLEMENTATION_SIGNATURE_IS_DECLARED_HERE, [])
+                    c.add_related_info(d, related)
+                    break
+                }
+            }
+        }
+    }
 }
 
 // checker.go:3772

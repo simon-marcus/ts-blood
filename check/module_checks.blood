@@ -3,17 +3,161 @@ namespace check
 
 // checker.go:5202
 pub fn Checker.check_enum_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkEnumDeclaration")
+    let _ = c.check_grammar_modifiers(p, node)
+    c.check_collisions_for_declaration_name(p, node, p.name(node))
+    c.check_exports_on_merged_declarations(p, node)
+    c.check_source_elements(p, nodes_of(p, p.members(node)))
+    if c.should_check_erasable_syntax(p, node) && (p.flags(node) & ast.NF_AMBIENT) == 0 {
+        let _ = c.error(p, node, diag.THIS_SYNTAX_IS_NOT_ALLOWED_WHEN_ERASABLESYNTAXONLY_IS_ENABLED, [])
+    }
+    c.compute_enum_member_values(p, node)
+    let enum_symbol = c.get_symbol_of_declaration(p, node)
+    if !c.declared_type_links.get(enum_symbol.id).enum_checked {
+        c.declared_type_links.rows[c.declared_type_links.place(enum_symbol.id)].enum_checked = true
+        let declarations = c.sym_declarations(p, enum_symbol)
+        if declarations.len() > 1 {
+            let first_enum_declaration = c.get_declaration_of_kind(p, enum_symbol, .EnumDeclaration)
+            let enum_is_const = p.tree.is_enum_const(first_enum_declaration)
+            for i in 0..declarations.len() {
+                let decl = declarations.at(c, p, i)
+                if p.kind(decl) == .EnumDeclaration && p.tree.is_enum_const(decl) != enum_is_const {
+                    let name = p.tree.get_name_of_declaration(decl)
+                    let _ = c.error(p, name, diag.ENUM_DECLARATIONS_MUST_ALL_BE_CONST_OR_NON_CONST, [])
+                }
+            }
+        }
+        let seen_enum_missing_initial_initializer = false
+        for i in 0..declarations.len() {
+            let declaration = declarations.at(c, p, i)
+            if p.kind(declaration) != .EnumDeclaration { continue }
+            let members = p.members(declaration)
+            if p.list_len(members) == 0 { continue }
+            let first_enum_member = p.list_at(members, 0)
+            if p.initializer(first_enum_member).id == 0 {
+                if seen_enum_missing_initial_initializer {
+                    let _ = c.error(p, p.name(first_enum_member), diag.IN_AN_ENUM_WITH_MULTIPLE_DECLARATIONS_ONLY_ONE_DECLARATION_CAN_OMIT_AN_INITIALIZER_FOR_ITS_FIRST_ENUM_ELEMENT, [])
+                } else {
+                    seen_enum_missing_initial_initializer = true
+                }
+            }
+        }
+    }
 }
 
 // checker.go:5254
 pub fn Checker.check_enum_member(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkEnumMember")
+    let name = p.name(node)
+    if p.kind(name) == .PrivateIdentifier {
+        let _ = c.error(p, node, diag.AN_ENUM_MEMBER_CANNOT_BE_NAMED_WITH_A_PRIVATE_IDENTIFIER, [])
+    }
+    if p.kind(name) == .ComputedPropertyName {
+        let _ = c.check_expression(p, p.expression(name))
+    }
+    if p.initializer(node).id != 0 {
+        let _ = c.check_expression(p, p.initializer(node))
+    }
 }
 
 // checker.go:5266
 pub fn Checker.check_module_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkModuleDeclaration")
+    let body = p.body(node)
+    if body.id != 0 {
+        let _ = c.check_source_element(p, body)
+        if !p.tree.is_global_scope_augmentation(node) {
+            c.register_for_unused_identifiers_check(p, node)
+        }
+    }
+    let is_global_augmentation = p.tree.is_global_scope_augmentation(node)
+    let in_ambient_context = (p.flags(node) & ast.NF_AMBIENT) != 0
+    let name = p.name(node)
+    if is_global_augmentation && !in_ambient_context {
+        let _ = c.error(p, name, diag.AUGMENTATIONS_FOR_THE_GLOBAL_SCOPE_SHOULD_HAVE_DECLARE_MODIFIER_UNLESS_THEY_APPEAR_IN_ALREADY_AMBIENT_CONTEXT, [])
+    }
+    let attributes = p.attributes(node)
+    if attributes.id != 0 {
+        c.check_import_attributes_type(p, attributes)
+    }
+    let is_ambient_external_module = p.tree.is_ambient_module(node)
+    let context_error_message = if is_ambient_external_module {
+        diag.AN_AMBIENT_MODULE_DECLARATION_IS_ONLY_ALLOWED_AT_THE_TOP_LEVEL_IN_A_FILE
+    } else {
+        diag.A_NAMESPACE_DECLARATION_IS_ONLY_ALLOWED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+    }
+    if c.check_grammar_module_element_context(p, node, context_error_message) { return }
+    if !c.check_grammar_modifiers(p, node) {
+        if !in_ambient_context && p.kind(name) == .StringLiteral {
+            let _ = c.grammar_error_on_node(p, name, diag.ONLY_AMBIENT_MODULES_CAN_USE_QUOTED_NAMES, [])
+        }
+    }
+    if p.kind(name) == .Identifier {
+        c.check_collisions_for_declaration_name(p, node, name)
+        if p.tree.module_declaration_keyword(node) == .ModuleKeyword {
+            let _ = c.error(p, name, diag.A_NAMESPACE_DECLARATION_SHOULD_NOT_BE_DECLARED_USING_THE_MODULE_KEYWORD_PLEASE_USE_THE_NAMESPACE_KEYWORD_INSTEAD, [])
+        }
+    }
+    c.check_exports_on_merged_declarations(p, node)
+    let symbol = c.get_symbol_of_declaration(p, node)
+    if (c.sym_flags(p, symbol) & ast.SF_VALUE_MODULE) != 0 && !in_ambient_context &&
+        is_instantiated_module(p, node, c.options.should_preserve_const_enums) {
+        if c.should_check_erasable_syntax(p, node) {
+            let _ = c.error(p, node, diag.THIS_SYNTAX_IS_NOT_ALLOWED_WHEN_ERASABLESYNTAXONLY_IS_ENABLED, [])
+        }
+        if c.options.isolated_modules_or_verbatim && p.file_of(node).external_module_indicator.id == 0 {
+            let flag = c.get_isolated_modules_like_flag_name(p)
+            let _ = c.error(p, name, diag.NAMESPACES_ARE_NOT_ALLOWED_IN_GLOBAL_SCRIPT_FILES_WHEN_0_IS_ENABLED_IF_THIS_FILE_IS_NOT_INTENDED_TO_BE_A_GLOBAL_SCRIPT_fea970b09, [.Text(flag)])
+        }
+        let declarations = c.sym_declarations(p, symbol)
+        if declarations.len() > 1 {
+            let first = c.get_first_non_ambient_class_or_function_declaration(p, symbol)
+            if first.id != 0 {
+                if p.get_source_file_of_node(node) != p.get_source_file_of_node(first) {
+                    let _ = c.error(p, name, diag.A_NAMESPACE_DECLARATION_CANNOT_BE_IN_A_DIFFERENT_FILE_FROM_A_CLASS_OR_FUNCTION_WITH_WHICH_IT_IS_MERGED, [])
+                } else if p.span(node).pos < p.span(first).pos {
+                    let _ = c.error(p, name, diag.A_NAMESPACE_DECLARATION_CANNOT_BE_LOCATED_PRIOR_TO_A_CLASS_OR_FUNCTION_WITH_WHICH_IT_IS_MERGED, [])
+                }
+            }
+        }
+        if c.options.verbatim_module_syntax is .True && p.kind(p.parent(node)) == .SourceFile &&
+            (p.tree.modifier_flags(node) & ast.MF_EXPORT) != 0 && emit_module_format_of_node(c, p, node) == .CommonJS {
+            let export_modifier = ast.Node {}
+            let modifiers = p.modifiers(node)
+            for i in 0..p.list_len(modifiers) {
+                let m = p.list_at(modifiers, i)
+                if p.kind(m) == .ExportKeyword { export_modifier = m; break }
+            }
+            let _ = c.error(p, export_modifier, diag.A_TOP_LEVEL_EXPORT_MODIFIER_CANNOT_BE_USED_ON_VALUE_DECLARATIONS_IN_A_COMMONJS_MODULE_WHEN_VERBATIMMODULESYNTAX_IS_ENABLED, [])
+        }
+    }
+    if is_ambient_external_module {
+        if p.is_external_module_augmentation(node) {
+            if attributes.id != 0 {
+                let _ = c.error(p, attributes, diag.IMPORT_ATTRIBUTES_ARE_NOT_ALLOWED_ON_A_MODULE_AUGMENTATION, [])
+            }
+            let check_body = is_global_augmentation || (c.sym_flags(p, c.get_symbol_of_declaration(p, node)) & ast.SF_TRANSIENT) != 0
+            if check_body && body.id != 0 {
+                let statements = p.statements(body)
+                for i in 0..p.list_len(statements) {
+                    c.check_module_augmentation_element(p, p.list_at(statements, i))
+                }
+            }
+        } else if p.is_global_source_file(p.parent(node)) {
+            if is_global_augmentation {
+                let _ = c.error(p, name, diag.AUGMENTATIONS_FOR_THE_GLOBAL_SCOPE_CAN_ONLY_BE_DIRECTLY_NESTED_IN_EXTERNAL_MODULES_OR_AMBIENT_MODULE_DECLARATIONS, [])
+            } else {
+                let bytes = p.atoms.text(p.text(name))
+                let name_text = std.text.from_utf8_lossy(bytes)
+                if base.path.is_external_module_name_relative(name_text) {
+                    let _ = c.error(p, name, diag.AMBIENT_MODULE_DECLARATION_CANNOT_SPECIFY_RELATIVE_MODULE_NAME, [])
+                }
+            }
+        } else {
+            if is_global_augmentation {
+                let _ = c.error(p, name, diag.AUGMENTATIONS_FOR_THE_GLOBAL_SCOPE_CAN_ONLY_BE_DIRECTLY_NESTED_IN_EXTERNAL_MODULES_OR_AMBIENT_MODULE_DECLARATIONS, [])
+            } else {
+                let _ = c.error(p, name, diag.AMBIENT_MODULES_CANNOT_BE_NESTED_IN_OTHER_MODULES_OR_NAMESPACES, [])
+            }
+        }
+    }
 }
 
 // checker.go:5363
@@ -340,32 +484,263 @@ pub fn Checker.get_import_attributes_type_for_module_specifier(mut c: Checker, p
 
 // checker.go:5653
 pub fn Checker.check_import_equals_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkImportEqualsDeclaration")
+    let diagnostic = if p.tree.is_in_js_file(node) {
+        diag.AN_IMPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_MODULE
+    } else {
+        diag.AN_IMPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+    }
+    if c.check_grammar_module_element_context(p, node, diagnostic) {
+        c.check_external_module_name_in_global_scope(p, node)
+        return
+    }
+    let _ = c.check_grammar_modifiers(p, node)
+    if c.should_check_erasable_syntax(p, node) && (p.flags(node) & ast.NF_AMBIENT) == 0 {
+        let _ = c.error(p, node, diag.THIS_SYNTAX_IS_NOT_ALLOWED_WHEN_ERASABLESYNTAXONLY_IS_ENABLED, [])
+    }
+    if p.tree.is_internal_module_import_equals_declaration(node) || c.check_external_import_or_export_declaration(p, node) {
+        c.check_import_binding(p, node)
+        c.mark_linked_references(p, node, .ExportImportEquals, ast.Sym {}, ast.Ty {})
+        let module_reference = p.tree.import_equals_declaration_module_reference(node)
+        if !p.tree.is_external_module_reference(module_reference) {
+            let symbol = c.get_symbol_of_declaration(p, node)
+            let target = c.resolve_alias(p, symbol)
+            if target != c.unknown_symbol {
+                let target_flags = c.get_symbol_flags(p, target)
+                if (target_flags & ast.SF_VALUE) != 0 {
+                    let module_name = p.tree.get_first_identifier(module_reference)
+                    let resolved = c.resolve_entity_name(p, module_name, ast.SF_VALUE | ast.SF_NAMESPACE, false, false, ast.Node {})
+                    if (c.sym_flags(p, resolved) & ast.SF_NAMESPACE) == 0 {
+                        let name_text = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(module_name).text, module_name))
+                        let _ = c.error(p, module_name, diag.MODULE_0_IS_HIDDEN_BY_A_LOCAL_DECLARATION_WITH_THE_SAME_NAME, [.Text(name_text)])
+                    }
+                }
+                if (target_flags & ast.SF_TYPE) != 0 {
+                    c.check_type_name_is_reserved(p, p.name(node), diag.IMPORT_NAME_CANNOT_BE_0)
+                }
+            }
+            if p.tree.is_type_only(node) {
+                let _ = c.grammar_error_on_node(p, node, diag.AN_IMPORT_ALIAS_CANNOT_USE_IMPORT_TYPE, [])
+            }
+        } else {
+            if c.module_kind >= .ES2015 && c.module_kind <= .ESNext && !p.tree.is_type_only(node) && (p.flags(node) & ast.NF_AMBIENT) == 0 {
+                let _ = c.grammar_error_on_node(p, node, diag.IMPORT_ASSIGNMENT_CANNOT_BE_USED_WHEN_TARGETING_ECMASCRIPT_MODULES_CONSIDER_USING_IMPORT_ASTERISK_AS_NS_FROM_MOD_IMPOR_0d3c6e014, [])
+            }
+        }
+    }
 }
 
 // checker.go:5696
 pub fn Checker.check_export_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExportDeclaration")
+    let diagnostic = if p.tree.is_in_js_file(node) {
+        diag.AN_EXPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_MODULE
+    } else {
+        diag.AN_EXPORT_DECLARATION_CAN_ONLY_BE_USED_AT_THE_TOP_LEVEL_OF_A_NAMESPACE_OR_MODULE
+    }
+    if c.check_grammar_module_element_context(p, node, diagnostic) {
+        c.check_external_module_name_in_global_scope(p, node)
+        return
+    }
+    if !c.check_grammar_modifiers(p, node) && p.modifiers(node).id != 0 {
+        let _ = c.grammar_error_on_first_token(p, node, diag.AN_EXPORT_DECLARATION_CANNOT_HAVE_MODIFIERS, [])
+    }
+    let _ = c.check_grammar_export_declaration(p, node)
+    let module_specifier = p.tree.export_declaration_module_specifier(node)
+    if module_specifier.id == 0 || c.check_external_import_or_export_declaration(p, node) {
+        let export_clause = p.tree.export_declaration_export_clause(node)
+        let parent = p.parent(node)
+        if export_clause.id != 0 && p.kind(export_clause) != .NamespaceExport {
+            let elements = p.elements(export_clause)
+            for i in 0..p.list_len(elements) { c.check_export_specifier(p, p.list_at(elements, i)) }
+            let in_ambient_external_module = p.kind(parent) == .ModuleBlock && p.tree.is_ambient_module(p.parent(parent))
+            let in_ambient_namespace = !in_ambient_external_module && p.kind(parent) == .ModuleBlock && module_specifier.id == 0 && (p.flags(node) & ast.NF_AMBIENT) != 0
+            if p.kind(parent) != .SourceFile && !in_ambient_external_module && !in_ambient_namespace {
+                let _ = c.error(p, node, diag.EXPORT_DECLARATIONS_ARE_NOT_PERMITTED_IN_A_NAMESPACE, [])
+            }
+        } else {
+            let attrs = p.tree.get_import_attributes(node)
+            let attrs_type = c.get_type_from_import_attributes(p, attrs)
+            let module_symbol = c.resolve_external_module_name(p, node, module_specifier, false, attrs_type)
+            if module_symbol.id != 0 && c.has_export_assignment_symbol(p, module_symbol) {
+                let symbol_text = c.symbol_to_string(p, module_symbol)
+                let _ = c.error(p, module_specifier, diag.MODULE_0_USES_EXPORT_AND_CANNOT_BE_USED_WITH_EXPORT_ASTERISK, [.Text(symbol_text)])
+            } else if export_clause.id != 0 {
+                c.check_alias_symbol(p, export_clause)
+                c.check_module_export_name(p, p.name(export_clause), true)
+            }
+            if emit_module_format_of_node(c, p, node) == .CommonJS {
+                if export_clause.id != 0 {
+                    c.check_external_emit_helpers(p, node, ast.HELPER_IMPORT_STAR)
+                } else {
+                    c.check_external_emit_helpers(p, node, ast.HELPER_EXPORT_STAR)
+                }
+            }
+        }
+    }
+    c.check_import_attributes(p, node)
 }
 
 // checker.go:5745
 pub fn Checker.check_external_module_name_in_global_scope(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExternalModuleNameInGlobalScope")
+    if p.kind(get_enclosing_container(p, node)) != .SourceFile ||
+        (p.tree.is_import_declaration_or_js_import_declaration(node) && p.import_clause(node).id == 0) { return }
+    let module_name = p.tree.get_external_module_name(node)
+    if module_name.id != 0 {
+        let attributes = if p.tree.has_import_attributes(node) { p.tree.get_import_attributes(node) } else { ast.Node {} }
+        let attrs_type = c.get_type_from_import_attributes(p, attributes)
+        let _ = c.resolve_external_module_name(p, node, module_name, false, attrs_type)
+    }
 }
 
 // checker.go:5759
 pub fn Checker.check_export_specifier(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExportSpecifier")
+    c.check_alias_symbol(p, node)
+    let parent_parent = p.parent(p.parent(node))
+    let has_module_specifier = p.module_specifier(parent_parent).id != 0
+    let property_name = p.tree.export_specifier_property_name(node)
+    c.check_module_export_name(p, property_name, has_module_specifier)
+    c.check_module_export_name(p, p.name(node), true)
+    if !has_module_specifier {
+        let exported_name = if property_name.id != 0 { property_name } else { p.name(node) }
+        if p.kind(exported_name) == .StringLiteral { return }
+        let text = p.text(exported_name)
+        let symbol = c.resolve_name(p, exported_name, text, ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE | ast.SF_ALIAS, diag.Message.none(), true, false)
+        let is_global = false
+        if symbol.id != 0 {
+            if symbol == c.undefined_symbol || symbol == c.global_this_symbol {
+                is_global = true
+            } else {
+                let declarations = c.sym_declarations(p, symbol)
+                if declarations.len() != 0 {
+                    let first = declarations.at(c, p, 0)
+                    if p.is_global_source_file(p.tree.get_declaration_container(first)) { is_global = true }
+                }
+            }
+        }
+        if is_global {
+            let _ = c.error(p, exported_name, diag.CANNOT_EXPORT_0_ONLY_LOCAL_DECLARATIONS_CAN_BE_EXPORTED_FROM_A_MODULE, [.Atom(text)])
+        } else {
+            c.mark_linked_references(p, node, .ExportSpecifier, ast.Sym {}, ast.Ty {})
+        }
+    } else {
+        let property_name_or_name = if property_name.id != 0 { property_name } else { p.name(node) }
+        if emit_module_format_of_node(c, p, node) == .CommonJS && p.tree.module_export_name_is_default(property_name_or_name) {
+            c.check_external_emit_helpers(p, node, ast.HELPER_IMPORT_DEFAULT)
+        }
+    }
 }
 
 // checker.go:5783
 pub fn is_contained_by_namespace(p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isContainedByNamespace")
+    let container = p.parent(node)
+    if p.kind(container) != .SourceFile { container = p.parent(container) }
+    p.kind(container) == .ModuleDeclaration && !p.tree.is_ambient_module(container)
 }
 
 // checker.go:5791
 pub fn Checker.check_export_assignment(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExportAssignment")
+    let is_export_equals = p.tree.export_assignment_is_export_equals(node)
+    let expression = p.expression(node)
+    let _ = c.check_expression_cached(p, expression)
+    let illegal_context_message = if is_export_equals {
+        diag.AN_EXPORT_ASSIGNMENT_MUST_BE_AT_THE_TOP_LEVEL_OF_A_FILE_OR_MODULE_DECLARATION
+    } else {
+        diag.A_DEFAULT_EXPORT_MUST_BE_AT_THE_TOP_LEVEL_OF_A_FILE_OR_MODULE_DECLARATION
+    }
+    if c.check_grammar_module_element_context(p, node, illegal_context_message) { return }
+    if c.should_check_erasable_syntax(p, node) && is_export_equals && (p.flags(node) & ast.NF_AMBIENT) == 0 {
+        let _ = c.error(p, node, diag.THIS_SYNTAX_IS_NOT_ALLOWED_WHEN_ERASABLESYNTAXONLY_IS_ENABLED, [])
+    }
+    if is_contained_by_namespace(p, node) {
+        if is_export_equals {
+            let _ = c.error(p, node, diag.AN_EXPORT_ASSIGNMENT_CANNOT_BE_USED_IN_A_NAMESPACE, [])
+        } else {
+            let _ = c.error(p, node, diag.A_DEFAULT_EXPORT_CAN_ONLY_BE_USED_IN_AN_ECMASCRIPT_STYLE_MODULE, [])
+        }
+        return
+    }
+    if !c.check_grammar_modifiers(p, node) && p.kind(node) == .ExportAssignment && p.modifiers(node).id != 0 {
+        let _ = c.grammar_error_on_first_token(p, node, diag.AN_EXPORT_ASSIGNMENT_CANNOT_HAVE_MODIFIERS, [])
+    }
+    let is_illegal_export_default_in_cjs = !is_export_equals && (p.flags(node) & ast.NF_AMBIENT) == 0 &&
+        c.options.verbatim_module_syntax is .True && emit_module_format_of_node(c, p, node) == .CommonJS
+    if p.kind(expression) == .Identifier {
+        let id = expression
+        let resolved = c.resolve_entity_name(p, id, ast.SF_ALL, true, true, node)
+        let sym = c.get_export_symbol_of_value_symbol_if_exported(p, resolved)
+        if sym.id != 0 {
+            c.mark_linked_references(p, node, .ExportAssignment, ast.Sym {}, ast.Ty {})
+            let type_only_declaration = c.get_type_only_alias_declaration_ex(p, sym, ast.SF_VALUE)
+            let id_text = p.text(id)
+            if (c.get_symbol_flags(p, sym) & ast.SF_VALUE) != 0 {
+                if !is_illegal_export_default_in_cjs && (p.flags(node) & ast.NF_AMBIENT) == 0 &&
+                    c.options.verbatim_module_syntax is .True && type_only_declaration.id != 0 {
+                    let message = if is_export_equals {
+                        diag.AN_EXPORT_DECLARATION_MUST_REFERENCE_A_REAL_VALUE_WHEN_VERBATIMMODULESYNTAX_IS_ENABLED_BUT_0_RESOLVES_TO_A_TYPE_ONLY_DECLARATION
+                    } else {
+                        diag.AN_EXPORT_DEFAULT_MUST_REFERENCE_A_REAL_VALUE_WHEN_VERBATIMMODULESYNTAX_IS_ENABLED_BUT_0_RESOLVES_TO_A_TYPE_ONLY_DECLARATION
+                    }
+                    let _ = c.error(p, id, message, [.Atom(id_text)])
+                }
+            } else if !is_illegal_export_default_in_cjs && (p.flags(node) & ast.NF_AMBIENT) == 0 &&
+                c.options.verbatim_module_syntax is .True {
+                let message = if is_export_equals {
+                    diag.AN_EXPORT_DECLARATION_MUST_REFERENCE_A_VALUE_WHEN_VERBATIMMODULESYNTAX_IS_ENABLED_BUT_0_ONLY_REFERS_TO_A_TYPE
+                } else {
+                    diag.AN_EXPORT_DEFAULT_MUST_REFERENCE_A_VALUE_WHEN_VERBATIMMODULESYNTAX_IS_ENABLED_BUT_0_ONLY_REFERS_TO_A_TYPE
+                }
+                let _ = c.error(p, id, message, [.Atom(id_text)])
+            }
+            if !is_illegal_export_default_in_cjs && (p.flags(node) & ast.NF_AMBIENT) == 0 &&
+                c.options.isolated_modules_or_verbatim && (c.sym_flags(p, sym) & ast.SF_VALUE) == 0 {
+                let non_local_meanings = c.get_symbol_flags_ex(p, sym, false, true)
+                if (c.sym_flags(p, sym) & ast.SF_ALIAS) != 0 && (non_local_meanings & ast.SF_TYPE) != 0 &&
+                    (non_local_meanings & ast.SF_VALUE) == 0 &&
+                    (type_only_declaration.id == 0 || p.get_source_file_of_node(type_only_declaration) != p.get_source_file_of_node(node)) {
+                    let message = if is_export_equals {
+                        diag.X_0_RESOLVES_TO_A_TYPE_AND_MUST_BE_MARKED_TYPE_ONLY_IN_THIS_FILE_BEFORE_RE_EXPORTING_WHEN_1_IS_ENABLED_CONSIDER_USING__b8f5dd402
+                    } else {
+                        diag.X_0_RESOLVES_TO_A_TYPE_AND_MUST_BE_MARKED_TYPE_ONLY_IN_THIS_FILE_BEFORE_RE_EXPORTING_WHEN_1_IS_ENABLED_CONSIDER_USING__e4973de23
+                    }
+                    let flag = c.get_isolated_modules_like_flag_name(p)
+                    let _ = c.error(p, id, message, [.Atom(id_text), .Text(flag)])
+                } else if type_only_declaration.id != 0 && p.get_source_file_of_node(type_only_declaration) != p.get_source_file_of_node(node) {
+                    let message = if is_export_equals {
+                        diag.X_0_RESOLVES_TO_A_TYPE_ONLY_DECLARATION_AND_MUST_BE_MARKED_TYPE_ONLY_IN_THIS_FILE_BEFORE_RE_EXPORTING_WHEN_1_IS_ENABLE_74331cfc7
+                    } else {
+                        diag.X_0_RESOLVES_TO_A_TYPE_ONLY_DECLARATION_AND_MUST_BE_MARKED_TYPE_ONLY_IN_THIS_FILE_BEFORE_RE_EXPORTING_WHEN_1_IS_ENABLE_aa8d5e4e7
+                    }
+                    let flag = c.get_isolated_modules_like_flag_name(p)
+                    let d = c.error(p, id, message, [.Atom(id_text), .Text(flag)])
+                    let _ = c.add_type_only_declaration_related_info(p, d, type_only_declaration, id_text)
+                }
+            }
+        }
+    }
+    if is_illegal_export_default_in_cjs {
+        let _ = c.error(p, node, get_verbatim_module_syntax_error_message(p, node), [])
+    }
+    let container = p.parent(node)
+    let container = if p.kind(container) == .SourceFile { container } else { p.parent(container) }
+    c.check_external_module_exports(p, container)
+    let type_node = p.tree.export_assignment_type(node)
+    if type_node.id != 0 && p.kind(node) == .ExportAssignment {
+        let t = c.get_type_from_type_node(p, type_node)
+        let expr_type = c.check_expression_cached(p, expression)
+        let _ = c.check_type_assignable_to_and_optionally_elaborate(p, expr_type, t, expression, expression, diag.Message.none(), DiagnosticOutput {})
+    }
+    if (p.flags(node) & ast.NF_AMBIENT) != 0 && !p.tree.is_entity_name_expression(expression) {
+        let _ = c.grammar_error_on_node(p, expression, diag.THE_EXPRESSION_OF_AN_EXPORT_ASSIGNMENT_MUST_BE_AN_IDENTIFIER_OR_QUALIFIED_NAME_IN_AN_AMBIENT_CONTEXT, [])
+    }
+    if is_export_equals {
+        let implied_format = c.host.files[p.file_index(p.get_source_file_of_node(node)).to_u64()].implied_node_format_for_emit
+        if c.module_kind >= .ES2015 && c.module_kind != .Preserve &&
+            (((p.flags(node) & ast.NF_AMBIENT) != 0 && implied_format == .ESNext) ||
+             ((p.flags(node) & ast.NF_AMBIENT) == 0 && implied_format != .CommonJS)) {
+            let _ = c.grammar_error_on_node(p, node, diag.EXPORT_ASSIGNMENT_CANNOT_BE_USED_WHEN_TARGETING_ECMASCRIPT_MODULES_CONSIDER_USING_EXPORT_DEFAULT_OR_ANOTHER_MODULE_FOR_8d977fecc, [])
+        } else if c.module_kind == .System && (p.flags(node) & ast.NF_AMBIENT) == 0 {
+            let _ = c.grammar_error_on_node(p, node, diag.EXPORT_ASSIGNMENT_IS_NOT_SUPPORTED_WHEN_MODULE_FLAG_IS_SYSTEM, [])
+        }
+    }
 }
 
 // checker.go:5889
@@ -378,17 +753,73 @@ pub fn get_verbatim_module_syntax_error_message(p: ast.Program, node: ast.Node) 
 
 // checker.go:5901
 pub fn Checker.check_external_module_exports(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExternalModuleExports")
+    let module_symbol = c.get_symbol_of_declaration(p, node)
+    if !c.module_symbol_links.get(module_symbol.id).exports_checked {
+        let exports_table = c.sym_exports(p, module_symbol)
+        let export_equals_symbol = c.table_get(p, exports_table, ast.ATOM_INTERNAL_EXPORT_EQUALS)
+        if export_equals_symbol.id != 0 && (c.has_exported_members_of_kind(p, module_symbol, ast.SF_VALUE) || c.has_shadowed_namespace(p, export_equals_symbol)) {
+            let decl = c.get_declaration_of_alias_symbol(p, export_equals_symbol)
+            let declaration = if decl.id != 0 { decl } else { c.sym_value_declaration(p, export_equals_symbol) }
+            if declaration.id != 0 && !is_top_level_in_external_module_augmentation(p, declaration) {
+                let _ = c.error(p, declaration, diag.AN_EXPORT_ASSIGNMENT_CANNOT_BE_USED_IN_A_MODULE_WITH_OTHER_EXPORTED_ELEMENTS, [])
+            }
+        }
+        let exports = c.get_exports_of_module(p, module_symbol)
+        let count = c.table_len(p, exports)
+        for i in 0..count {
+            let entry = c.table_entry(p, exports, i)
+            let id = entry.key
+            let symbol = entry.symbol
+            if id == ast.ATOM_INTERNAL_EXPORT_STAR { continue }
+            if (c.sym_flags(p, symbol) & (ast.SF_NAMESPACE | ast.SF_ENUM)) != 0 { continue }
+            let declarations = c.sym_declarations(p, symbol)
+            let exported_declarations_count: u32 = 0
+            let all_exports_property = true
+            for j in 0..declarations.len() {
+                let d = declarations.at(c, p, j)
+                if is_not_overload(p, d) && !p.tree.is_accessor(d) && p.kind(d) != .InterfaceDeclaration {
+                    exported_declarations_count += 1
+                }
+                if p.tree.get_assignment_declaration_kind(d) != .ExportsProperty { all_exports_property = false }
+            }
+            if (c.sym_flags(p, symbol) & ast.SF_TYPE_ALIAS) != 0 && exported_declarations_count <= 2 { continue }
+            if exported_declarations_count > 1 && !all_exports_property {
+                for j in 0..declarations.len() {
+                    let declaration = declarations.at(c, p, j)
+                    if is_not_overload(p, declaration) {
+                        let _ = c.error(p, declaration, diag.CANNOT_REDECLARE_EXPORTED_VARIABLE_0, [.Atom(id)])
+                    }
+                }
+            }
+        }
+        c.module_symbol_links.rows[c.module_symbol_links.place(module_symbol.id)].exports_checked = true
+    }
 }
 
 // checker.go:5946
 pub fn Checker.has_exported_members_of_kind(mut c: Checker, p: ast.Program, module_symbol: ast.Sym, kind: u32) -> bool {
-    base.todo("check: hasExportedMembersOfKind")
+    let exports = c.sym_exports(p, module_symbol)
+    let count = c.table_len(p, exports)
+    for i in 0..count {
+        let symbol = c.table_entry(p, exports, i).symbol
+        if c.sym_name(p, symbol) != ast.ATOM_INTERNAL_EXPORT_EQUALS && (c.get_symbol_flags(p, symbol) & kind) != 0 {
+            return true
+        }
+    }
+    false
 }
 
 // checker.go:5955
 pub fn Checker.has_shadowed_namespace(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: hasShadowedNamespace")
+    let flags = c.sym_flags(p, symbol)
+    if (flags & ast.SF_NAMESPACE_MODULE) != 0 && (flags & ast.SF_ALIAS) != 0 {
+        let target = c.resolve_alias(p, symbol)
+        if (c.sym_flags(p, target) & ast.SF_NAMESPACE) != 0 &&
+            c.has_exported_members_of_kind(p, target, ast.SF_TYPE | ast.SF_NAMESPACE) {
+            return true
+        }
+    }
+    false
 }
 
 // checker.go:6961
@@ -398,12 +829,42 @@ pub fn Checker.check_alias_symbol(mut c: Checker, p: ast.Program, node: ast.Node
 
 // checker.go:7091
 pub fn Checker.are_declaration_flags_identical(c: Checker, p: ast.Program, left: ast.Node, right: ast.Node) -> bool {
-    base.todo("check: areDeclarationFlagsIdentical")
+    if (p.kind(left) == .Parameter && p.kind(right) == .VariableDeclaration) ||
+        (p.kind(left) == .VariableDeclaration && p.kind(right) == .Parameter) {
+        return true
+    }
+    if is_optional_declaration(p, left) != is_optional_declaration(p, right) { return false }
+    let interesting_flags = ast.MF_PRIVATE | ast.MF_PROTECTED | ast.MF_ASYNC | ast.MF_ABSTRACT | ast.MF_READONLY | ast.MF_STATIC
+    get_selected_modifier_flags(p, left, interesting_flags) == get_selected_modifier_flags(p, right, interesting_flags)
 }
 
 // checker.go:7103
 pub fn Checker.check_type_alias_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeAliasDeclaration")
+    let _ = c.check_grammar_modifiers(p, node)
+    let name = p.name(node)
+    c.check_type_name_is_reserved(p, name, diag.TYPE_ALIAS_NAME_CANNOT_BE_0)
+    if !c.container_allows_block_scoped_variable(p, p.parent(node)) {
+        let arg = c.atom(p, "type")
+        let _ = c.grammar_error_on_node(p, node, diag.X_0_DECLARATIONS_CAN_ONLY_BE_DECLARED_INSIDE_A_BLOCK, [.Atom(arg)])
+    }
+    c.check_exports_on_merged_declarations(p, node)
+    let type_node = p.type_node(node)
+    let type_parameters = p.type_parameters(node)
+    c.check_type_parameters(p, nodes_of(p, type_parameters))
+    if type_node.id != 0 && p.kind(type_node) == .IntrinsicKeyword {
+        let name_bytes = p.atoms.text(p.text(name))
+        let is_builtin_iterator_return = p.list_len(type_parameters) == 0 && std.bytes.eq(name_bytes, "BuiltinIteratorReturn")
+        let is_intrinsic = p.list_len(type_parameters) == 1 &&
+            (std.bytes.eq(name_bytes, "Uppercase") || std.bytes.eq(name_bytes, "Lowercase") ||
+             std.bytes.eq(name_bytes, "Capitalize") || std.bytes.eq(name_bytes, "Uncapitalize") ||
+             std.bytes.eq(name_bytes, "NoInfer"))
+        if !(is_builtin_iterator_return || is_intrinsic) {
+            let _ = c.error(p, type_node, diag.THE_INTRINSIC_KEYWORD_CAN_ONLY_BE_USED_TO_DECLARE_COMPILER_PROVIDED_INTRINSIC_TYPES, [])
+        }
+        return
+    }
+    let _ = c.check_source_element(p, type_node)
+    c.register_for_unused_identifiers_check(p, node)
 }
 
 // checker.go:7128
@@ -421,20 +882,144 @@ pub fn Checker.check_type_name_is_reserved(mut c: Checker, p: ast.Program, name:
 
 // checker.go:7137
 pub fn Checker.check_exports_on_merged_declarations(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkExportsOnMergedDeclarations")
+    let symbol = p.local_symbol(node)
+    let mut_symbol = symbol
+    if mut_symbol.id == 0 {
+        mut_symbol = c.get_symbol_of_declaration(p, node)
+        if c.sym_export_symbol(p, mut_symbol).id == 0 { return }
+    }
+    let symbol = mut_symbol
+    if c.sym_declarations(p, symbol).len() < 2 || !c.merged_exports_checked.add_if_absent(id_key(symbol.id)) { return }
+    let exported_spaces = DECLARATION_SPACES_NONE
+    let non_exported_spaces = DECLARATION_SPACES_NONE
+    let default_exported_spaces = DECLARATION_SPACES_NONE
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let d = declarations.at(c, p, i)
+        let declaration_spaces = c.get_declaration_spaces(p, d)
+        let effective = c.get_effective_declaration_flags(p, d, ast.MF_EXPORT | ast.MF_DEFAULT)
+        if (effective & ast.MF_EXPORT) != 0 {
+            if (effective & ast.MF_DEFAULT) != 0 {
+                default_exported_spaces |= declaration_spaces
+            } else {
+                exported_spaces |= declaration_spaces
+            }
+        } else {
+            non_exported_spaces |= declaration_spaces
+        }
+    }
+    let non_default_exported = exported_spaces | non_exported_spaces
+    let common_exports_locals = exported_spaces & non_exported_spaces
+    let common_default_non_default = default_exported_spaces & non_default_exported
+    if common_exports_locals != 0 || common_default_non_default != 0 {
+        for i in 0..declarations.len() {
+            let d = declarations.at(c, p, i)
+            let declaration_spaces = c.get_declaration_spaces(p, d)
+            let name = p.tree.get_name_of_declaration(d)
+            let decl_name = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(name).text, name))
+            if (declaration_spaces & common_default_non_default) != 0 {
+                let _ = c.error(p, name, diag.MERGED_DECLARATION_0_CANNOT_INCLUDE_A_DEFAULT_EXPORT_DECLARATION_CONSIDER_ADDING_A_SEPARATE_EXPORT_DEFAULT_0_DECLARATION_INSTEAD, [.Text(decl_name)])
+            } else if (declaration_spaces & common_exports_locals) != 0 {
+                let _ = c.error(p, name, diag.INDIVIDUAL_DECLARATIONS_IN_MERGED_DECLARATION_0_MUST_BE_ALL_EXPORTED_OR_ALL_LOCAL, [.Text(decl_name)])
+            }
+        }
+    }
 }
 
 // checker.go:7187
 pub fn Checker.get_declaration_spaces(mut c: Checker, p: ast.Program, node: ast.Node) -> u32 {
-    base.todo("check: getDeclarationSpaces")
+    let kind = p.kind(node)
+    match kind {
+        .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .JSDocTypedefTag | .JSDocCallbackTag => {
+            return DECLARATION_SPACES_EXPORT_TYPE
+        }
+        .ModuleDeclaration => {
+            if p.tree.is_ambient_module(node) || p.tree.get_module_instance_state(node) != .NonInstantiated {
+                return DECLARATION_SPACES_EXPORT_NAMESPACE | DECLARATION_SPACES_EXPORT_VALUE
+            }
+            return DECLARATION_SPACES_EXPORT_NAMESPACE
+        }
+        .ClassDeclaration | .EnumDeclaration | .EnumMember => {
+            return DECLARATION_SPACES_EXPORT_TYPE | DECLARATION_SPACES_EXPORT_VALUE
+        }
+        .SourceFile => {
+            return DECLARATION_SPACES_EXPORT_TYPE | DECLARATION_SPACES_EXPORT_VALUE | DECLARATION_SPACES_EXPORT_NAMESPACE
+        }
+        .ExportAssignment | .BinaryExpression => {
+            let expression = if kind == .ExportAssignment { p.expression(node) } else { p.tree.binary_expression_right(node) }
+            let symbol = c.get_symbol_of_declaration(p, node)
+            if !p.tree.is_entity_name_expression(expression) || (c.sym_flags(p, symbol) & ast.SF_ALIAS) == 0 {
+                return DECLARATION_SPACES_EXPORT_VALUE
+            }
+            let target = c.resolve_alias(p, symbol)
+            let declarations = c.sym_declarations(p, target)
+            let result = DECLARATION_SPACES_NONE
+            for i in 0..declarations.len() {
+                result |= c.get_declaration_spaces(p, declarations.at(c, p, i))
+            }
+            return result
+        }
+        .ImportEqualsDeclaration | .NamespaceImport | .ImportClause => {
+            let result = DECLARATION_SPACES_NONE
+            let symbol = c.get_symbol_of_declaration(p, node)
+            let target = c.resolve_alias(p, symbol)
+            let declarations = c.sym_declarations(p, target)
+            for i in 0..declarations.len() {
+                result |= c.get_declaration_spaces(p, declarations.at(c, p, i))
+            }
+            return result
+        }
+        .VariableDeclaration | .BindingElement | .FunctionDeclaration | .ImportSpecifier => {
+            return DECLARATION_SPACES_EXPORT_VALUE
+        }
+        .MethodSignature | .PropertySignature => return DECLARATION_SPACES_EXPORT_TYPE,
+        _ => {}
+    }
+    base.todo<u32>("check: getDeclarationSpaces")
 }
 
 // checker.go:7228
 pub fn Checker.check_type_parameters(mut c: Checker, p: ast.Program, type_parameter_declarations: Nodes) {
-    base.todo("check: checkTypeParameters")
+    let seen_default = false
+    for i in 0..type_parameter_declarations.len() {
+        let node = type_parameter_declarations.at(c, p, i)
+        c.check_type_parameter(p, node)
+        let default_type_node = p.type_parameter_default_type(node)
+        if default_type_node.id != 0 {
+            seen_default = true
+            c.check_type_parameters_not_referenced(p, default_type_node, type_parameter_declarations, i)
+        } else if seen_default {
+            let _ = c.error(p, node, diag.REQUIRED_TYPE_PARAMETERS_MAY_NOT_FOLLOW_OPTIONAL_TYPE_PARAMETERS, [])
+        }
+        let node_symbol = c.read(p).symbol(node)
+        for j in 0..i {
+            let other = type_parameter_declarations.at(c, p, j)
+            if c.read(p).symbol(other) == node_symbol {
+                let name = p.name(node)
+                let text = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(name).text, name))
+                let _ = c.error(p, name, diag.DUPLICATE_IDENTIFIER_0, [.Text(text)])
+            }
+        }
+    }
 }
 
 // checker.go:7248
 pub fn Checker.check_type_parameters_not_referenced(mut c: Checker, p: ast.Program, root: ast.Node, type_parameters: Nodes, index: u32) {
-    base.todo("check: checkTypeParametersNotReferenced")
+    let children = p.children(root)
+    if p.kind(root) == .TypeReference {
+        let t = c.get_type_from_type_reference(p, root)
+        if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 {
+            let t_symbol = c.type_symbol(t)
+            for i in index..type_parameters.len() {
+                if t_symbol == c.get_symbol_of_declaration(p, type_parameters.at(c, p, i)) {
+                    let _ = c.error(p, root, diag.TYPE_PARAMETER_DEFAULTS_CAN_ONLY_REFERENCE_PREVIOUSLY_DECLARED_TYPE_PARAMETERS, [])
+                }
+            }
+        }
+    }
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { return }
+        c.check_type_parameters_not_referenced(p, child, type_parameters, index)
+    }
 }

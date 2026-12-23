@@ -321,9 +321,172 @@ pub fn Checker.get_type_without_signatures(mut c: Checker, p: ast.Program, t: as
     t
 }
 
+priv fn Checker.quoted_texts(mut c: Checker, items: Vec<Text>) -> Text {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..items.len() {
+        if i != 0 { out.push_bytes(", ") }
+        out.push_byte(39)
+        out.push_bytes(items[i].view_of(c))
+        out.push_byte(39)
+    }
+    c.text(out)
+}
+
+priv fn error_node_for_declaration(c: Checker, p: ast.Program, declaration: ast.Node) -> ast.Node {
+    if declaration.id == 0 { return ast.Node {} }
+    let n = p.tree.get_name_of_declaration(declaration)
+    if n.id != 0 { n } else { declaration }
+}
+
 // checker.go:4621
 pub fn Checker.check_kinds_of_property_member_overrides(mut c: Checker, p: ast.Program, t: ast.Ty, base_type: ast.Ty) {
-    base.todo("check: checkKindsOfPropertyMemberOverrides")
+    let info_nodes: Vec<ast.Node> = []
+    let info_base_names: Vec<Text> = []
+    let info_type_names: Vec<Text> = []
+    let info_missed: Vec<Vec<Text>> = []
+    let base_properties = c.get_properties_of_type(p, base_type)
+    for bi in 0..base_properties.len() {
+        let base_property = base_properties.at(c, bi)
+        let base = c.get_target_symbol(p, base_property)
+        if (c.sym_flags(p, base) & ast.SF_PROTOTYPE) != 0 { continue }
+        let base_name = c.sym_name(p, base)
+        let base_symbol = c.get_property_of_object_type(p, t, base_name)
+        if base_symbol.id == 0 { continue }
+        let derived = c.get_target_symbol(p, base_symbol)
+        let base_declaration_flags = c.get_declaration_modifier_flags_from_symbol(p, base)
+        if derived == base {
+            if (base_declaration_flags & ast.MF_ABSTRACT) != 0 {
+                let t_symbol = c.type_symbol(t)
+                let derived_class_decl = c.get_class_like_declaration_of_symbol(p, t_symbol)
+                if derived_class_decl.id == 0 || !p.tree.has_syntactic_modifier(derived_class_decl, ast.MF_ABSTRACT) {
+                    let satisfied = false
+                    let other_base_types = c.get_base_types(p, t)
+                    for k in 0..other_base_types.len() {
+                        let other_base_type = other_base_types.at(c, k)
+                        if other_base_type == base_type { continue }
+                        let other_symbol = c.get_property_of_object_type(p, other_base_type, base_name)
+                        if other_symbol.id != 0 && base != c.get_target_symbol(p, other_symbol) {
+                            satisfied = true
+                            break
+                        }
+                    }
+                    if !satisfied {
+                        let base_type_name = c.type_to_string(p, base_type, ast.Node {})
+                        let type_name = c.type_to_string(p, t, ast.Node {})
+                        let missed = c.symbol_to_string(p, base_property)
+                        let at: i64 = -1
+                        for k in 0..info_nodes.len() { if info_nodes[k] == derived_class_decl { at = k.to_i64(); break } }
+                        if at < 0 {
+                            info_nodes.push(derived_class_decl)
+                            info_base_names.push(base_type_name)
+                            info_type_names.push(type_name)
+                            info_missed.push([missed])
+                        } else {
+                            info_missed[at.to_u64()].push(missed)
+                        }
+                    }
+                }
+            }
+        } else {
+            let derived_declaration_flags = c.get_declaration_modifier_flags_from_symbol(p, derived)
+            if (base_declaration_flags & ast.MF_PRIVATE) != 0 || (derived_declaration_flags & ast.MF_PRIVATE) != 0 { continue }
+            let derived_declaration = c.sym_value_declaration(p, derived)
+            let error_node = error_node_for_declaration(c, p, derived_declaration)
+            let base_property_flags = c.sym_flags(p, base) & ast.SF_PROPERTY_OR_ACCESSOR
+            let derived_property_flags = c.sym_flags(p, derived) & ast.SF_PROPERTY_OR_ACCESSOR
+            if base_property_flags != 0 && derived_property_flags != 0 {
+                let derived_is_binary = derived_declaration.id != 0 && p.kind(derived_declaration) == .BinaryExpression
+                if (c.sym_check_flags(base) & ast.CF_MAPPED) != 0 || derived_is_binary ||
+                    c.are_properties_abstract_or_interface(p, base, base_declaration_flags) { continue }
+                let overridden_instance_property = base_property_flags != ast.SF_PROPERTY && derived_property_flags == ast.SF_PROPERTY
+                let overridden_instance_accessor = base_property_flags == ast.SF_PROPERTY && derived_property_flags != ast.SF_PROPERTY
+                if overridden_instance_property || overridden_instance_accessor {
+                    let message = if overridden_instance_property {
+                        diag.X_0_IS_DEFINED_AS_AN_ACCESSOR_IN_CLASS_1_BUT_IS_OVERRIDDEN_HERE_IN_2_AS_AN_INSTANCE_PROPERTY
+                    } else {
+                        diag.X_0_IS_DEFINED_AS_A_PROPERTY_IN_CLASS_1_BUT_IS_OVERRIDDEN_HERE_IN_2_AS_AN_ACCESSOR
+                    }
+                    let base_text = c.symbol_to_string(p, base)
+                    let base_type_text = c.type_to_string(p, base_type, ast.Node {})
+                    let type_text = c.type_to_string(p, t, ast.Node {})
+                    let _ = c.error(p, error_node, message, [.Text(base_text), .Text(base_type_text), .Text(type_text)])
+                } else if c.options.use_define_for_class_fields {
+                    let derived_declarations = c.sym_declarations(p, derived)
+                    let uninitialized = ast.Node {}
+                    let has_ambient = false
+                    for k in 0..derived_declarations.len() {
+                        let d = derived_declarations.at(c, p, k)
+                        if p.kind(d) == .PropertyDeclaration && p.initializer(d).id == 0 && uninitialized.id == 0 { uninitialized = d }
+                        if (p.flags(d) & ast.NF_AMBIENT) != 0 { has_ambient = true }
+                    }
+                    let derived_transient = (c.sym_flags(p, derived) & ast.SF_TRANSIENT) != 0
+                    if uninitialized.id != 0 && !derived_transient && (base_declaration_flags & ast.MF_ABSTRACT) == 0 &&
+                        (derived_declaration_flags & ast.MF_ABSTRACT) == 0 && !has_ambient {
+                        let t_class = c.get_class_like_declaration_of_symbol(p, c.type_symbol(t))
+                        let constructor = p.tree.find_constructor_declaration(t_class)
+                        let prop_name = p.name(uninitialized)
+                        if is_exclamation_token(p, p.postfix_token(uninitialized)) || constructor.id == 0 ||
+                            p.kind(prop_name) != .Identifier || !c.strict_null_checks ||
+                            !c.is_property_initialized_in_constructor(p, prop_name, t, constructor) {
+                            let base_text = c.symbol_to_string(p, base)
+                            let base_type_text = c.type_to_string(p, base_type, ast.Node {})
+                            let _ = c.error(p, error_node, diag.PROPERTY_0_WILL_OVERWRITE_THE_BASE_PROPERTY_IN_1_IF_THIS_IS_INTENTIONAL_ADD_AN_INITIALIZER_OTHERWISE_ADD_A_DECLARE_MOD_e44e10397, [.Text(base_text), .Text(base_type_text)])
+                        }
+                    }
+                }
+                continue
+            } else if c.is_prototype_property(p, base) {
+                if c.is_prototype_property(p, derived) || (c.sym_flags(p, derived) & ast.SF_PROPERTY) != 0 { continue }
+                let base_text = c.type_to_string(p, base_type, ast.Node {})
+                let symbol_text = c.symbol_to_string(p, base)
+                let type_text = c.type_to_string(p, t, ast.Node {})
+                let _ = c.error(p, error_node, diag.CLASS_0_DEFINES_INSTANCE_MEMBER_FUNCTION_1_BUT_EXTENDED_CLASS_2_DEFINES_IT_AS_INSTANCE_MEMBER_ACCESSOR, [.Text(base_text), .Text(symbol_text), .Text(type_text)])
+                continue
+            } else {
+                let message = if (c.sym_flags(p, base) & ast.SF_ACCESSOR) != 0 {
+                    diag.CLASS_0_DEFINES_INSTANCE_MEMBER_ACCESSOR_1_BUT_EXTENDED_CLASS_2_DEFINES_IT_AS_INSTANCE_MEMBER_FUNCTION
+                } else {
+                    diag.CLASS_0_DEFINES_INSTANCE_MEMBER_PROPERTY_1_BUT_EXTENDED_CLASS_2_DEFINES_IT_AS_INSTANCE_MEMBER_FUNCTION
+                }
+                let base_text = c.type_to_string(p, base_type, ast.Node {})
+                let symbol_text = c.symbol_to_string(p, base)
+                let type_text = c.type_to_string(p, t, ast.Node {})
+                let _ = c.error(p, error_node, message, [.Text(base_text), .Text(symbol_text), .Text(type_text)])
+            }
+        }
+    }
+    for i in 0..info_nodes.len() {
+        let error_node = info_nodes[i]
+        let base_name = info_base_names[i]
+        let type_name = info_type_names[i]
+        let missed = info_missed[i]
+        let is_expression = p.kind(error_node) == .ClassExpression
+        if missed.len() == 1 {
+            let m = missed[0]
+            if is_expression {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_EXPRESSION_DOES_NOT_IMPLEMENT_INHERITED_ABSTRACT_MEMBER_0_FROM_CLASS_1, [.Text(m), .Text(base_name)])
+            } else {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_0_DOES_NOT_IMPLEMENT_INHERITED_ABSTRACT_MEMBER_1_FROM_CLASS_2, [.Text(type_name), .Text(m), .Text(base_name)])
+            }
+        } else if missed.len() > 5 {
+            let first_four: Vec<Text> = []
+            for k in 0..4 { first_four.push(missed[k]) }
+            let quoted = c.quoted_texts(first_four)
+            let remaining = (missed.len() - 4).to_i64()
+            if is_expression {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_EXPRESSION_IS_MISSING_IMPLEMENTATIONS_FOR_THE_FOLLOWING_MEMBERS_OF_0_COLON_1_AND_2_MORE, [.Text(base_name), .Text(quoted), .Int(remaining)])
+            } else {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_0_IS_MISSING_IMPLEMENTATIONS_FOR_THE_FOLLOWING_MEMBERS_OF_1_COLON_2_AND_3_MORE, [.Text(type_name), .Text(base_name), .Text(quoted), .Int(remaining)])
+            }
+        } else {
+            let quoted = c.quoted_texts(missed)
+            if is_expression {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_EXPRESSION_IS_MISSING_IMPLEMENTATIONS_FOR_THE_FOLLOWING_MEMBERS_OF_0_COLON_1, [.Text(base_name), .Text(quoted)])
+            } else {
+                let _ = c.error(p, error_node, diag.NON_ABSTRACT_CLASS_0_IS_MISSING_IMPLEMENTATIONS_FOR_THE_FOLLOWING_MEMBERS_OF_1_COLON_2, [.Text(type_name), .Text(base_name), .Text(quoted)])
+            }
+        }
+    }
 }
 
 // checker.go:4777
