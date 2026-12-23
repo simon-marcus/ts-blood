@@ -13,6 +13,11 @@ pub struct Program {
     pub updated_signature_kinds: Map<str, SignatureUpdateKind> = Map.new<str, SignatureUpdateKind>()
     pub nested_emit_ns: u64 = 0
     pub last_emitted_build_info: Option<BuildInfo> = .None
+    pub reverted_mtime_files: Set<str> = Set.new<str>()
+}
+
+pub fn Program.is_reverted_mtime(inc: Program, path: view str) -> bool {
+    inc.reverted_mtime_files.contains_str(path)
 }
 
 /// Go: NewProgram.
@@ -137,17 +142,21 @@ pub fn Program.get_semantic_diagnostics(
 }
 
 priv fn Program.get_semantic_diagnostics_of_file(
-    inc: Program,
+    mut inc: Program,
     p: program.Program,
     mut workers: Vec<check.Checker>,
     file_idx: u32,
 ) -> Vec<ast.FileDiagnostic> {
-    let key = p.syntax.files[file_idx.to_u64()].path_key
+    let key = p.syntax.files[file_idx.to_u64()].path_key.clone()
     let .Some(cached) = inc.snapshot.semantic_diagnostics_per_file.lookup_str(key) else {
         assert false
         return []
     }
+    let from_bi = cached.from_build_info
     let diags = snapshot_diagnostics_to_file_diagnostics(cached, p, mut workers, file_idx)
+    if from_bi {
+        inc.snapshot.semantic_diagnostics_per_file.insert(key.clone(), file_diagnostics_to_snapshot(p, key, diags.view_of()))
+    }
     if !inc.snapshot.options.no_emit.is_true() { return diags }
     let filtered: Vec<ast.FileDiagnostic> = []
     for d in move diags {
@@ -282,7 +291,7 @@ pub fn Program.emit_build_info(
     }
     if !inc.snapshot.build_info_emit_pending { return .None }
     let prog_view = build_info_program_from_live(p, cfg)
-    let .Some(bi) = snapshot_to_build_info(inc.snapshot, prog_view, build_info_file_name.clone()) else {
+    let .Some(bi) = snapshot_to_build_info(inc.snapshot, prog_view, build_info_file_name) else {
         return .None
     }
     let text = build_info_to_json(bi)
@@ -347,23 +356,16 @@ priv fn Program.ensure_has_errors_for_state(
     }
 
     inc.snapshot.has_errors = .TSFalse
-    let has_sem = false
-    for f in p.syntax.files {
+    let has_sem = for f in p.syntax.files {
         match inc.snapshot.semantic_diagnostics_per_file.lookup_str(f.path_key) {
             .None => {
-                if inc.snapshot.options.is_incremental() {
-                    has_sem = true
-                    break
-                }
+                if inc.snapshot.options.is_incremental() { break true }
             },
             .Some(diags) => {
-                if !diags.diagnostics.is_empty() {
-                    has_sem = true
-                    break
-                }
+                if !diags.diagnostics.is_empty() { break true }
             },
         }
-    }
+    } else { false }
     if has_sem {
         inc.snapshot.has_semantic_errors = !inc.snapshot.options.is_incremental()
     }
