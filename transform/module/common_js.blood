@@ -1,0 +1,903 @@
+//! Go: moduletransforms/commonjsmodule.go
+namespace transform.module
+
+struct CommonJS {
+    file: ast.Node
+    options: Options
+    info: ExternalModuleInfo
+    resolver: bind.ReferenceResolver
+    current: ast.Node
+    parent: ast.Node = NONE
+}
+
+@derive(Copy, Eq)
+enum Visit { Top, Nested, Normal, Discarded, Pattern, Target }
+
+pub fn transform_implied_module<H: bind.Hooks>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H, move options: Options) -> ast.Node {
+    if options.format >= transform.MODULE_ES2015 { transform_es_module(mut c, p, file, options) }
+    else { transform_common_js_module(mut c, p, file, mut h, move options) }
+}
+
+pub fn transform_common_js_module<H: bind.Hooks>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H, move options: Options) -> ast.Node {
+    let source = p.file_of(c.most_original(file))
+    if source.is_declaration_file || c.declaration_file(file).is_some() ||
+        (!source.is_effective_external_module(options.kind) && c.reader(p).subtree_facts(file) & ast.SUB_CONTAINS_DYNAMIC_IMPORT == 0) { return file }
+    let names = bind.NameResolver { target: options.target, isolated_modules: options.isolated_modules }
+    let resolver = bind.ReferenceResolver { names }
+    let info = collect_external_module_info(mut c, p, file, mut h, resolver)
+    let tx = CommonJS { file, current: file, options: move options, info: move info, resolver }
+    tx.transform_common_js_module(mut c, p, mut h)
+}
+priv fn CommonJS.push_node(mut tx: CommonJS, move n: ast.Node) -> ast.Node {
+    let saved = tx.parent
+    tx.parent = tx.current
+    tx.current = n
+    saved
+}
+priv fn CommonJS.pop_node(mut tx: CommonJS, move saved: ast.Node) {
+    tx.current = tx.parent
+    tx.parent = saved
+}
+
+priv fn CommonJS.node<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, mode: Visit) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, mut h, child, mode) }
+}
+priv fn CommonJS.nodes<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, list: ast.List, mode: Visit) -> ast.List {
+    c.visit_nodes(p, list) { mut c, child => tx.visit(mut c, p, mut h, child, mode) }
+}
+priv fn CommonJS.each_child<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, mode: Visit) -> ast.Node {
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, mut h, child, mode) }
+}
+priv fn CommonJS.slice<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, list: [ast.Node], mode: Visit) -> Vec<ast.Node> {
+    c.visit_slice(p, list, { mut c, child => tx.visit(mut c, p, mut h, child, mode) }) ?? list.to_vec()
+}
+priv fn CommonJS.visit<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, mode: Visit) -> ast.Node {
+    let saved = tx.push_node(n)
+    let result = match mode {
+        .Top => tx.visit_top_level(mut c, p, mut h, n),
+        .Nested => tx.visit_top_level_nested(mut c, p, mut h, n),
+        .Normal | .Discarded => tx.visit_no_stack(mut c, p, mut h, n, mode == .Discarded),
+        .Pattern => tx.visit_assignment_pattern(mut c, p, mut h, n),
+        .Target => tx.visit_destructuring_assignment_target(mut c, p, mut h, n),
+    }
+    tx.pop_node(saved)
+    result
+}
+priv fn CommonJS.visit_top_level<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .ImportDeclaration => tx.visit_top_level_import_declaration(mut c, p, mut h, n),
+        .ImportEqualsDeclaration => tx.visit_top_level_import_equals_declaration(mut c, p, mut h, n),
+        .ExportDeclaration => tx.visit_top_level_export_declaration(mut c, p, mut h, n),
+        .ExportAssignment => {
+            if r.export_assignment_is_export_equals(n) { return NONE }
+            let name = c.new_identifier(p, "default")
+            let value = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+            create_export_statement(mut c, p, name, value, c.reader(p).span(n), true, false)
+        },
+        .FunctionDeclaration if r.has_syntactic_modifier(n, ast.MF_EXPORT) => {
+            let star = r.asterisk_token(n)
+            let mods = transform.extract_modifiers(mut c, p, r.modifiers(n), ~ast.MF_EXPORT_DEFAULT)
+            let name = c.get_declaration_name(p, n)
+            let params = tx.nodes(mut c, p, mut h, c.reader(p).parameters(n), .Normal)
+            let body = tx.node(mut c, p, mut h, c.reader(p).body(n), .Normal)
+            c.update(p, c.overlay.new_function_declaration(mods, star, name, NO_LIST, params, NONE, NONE, body), n)
+        },
+        .FunctionDeclaration => tx.each_child(mut c, p, mut h, n, .Normal),
+        .ClassDeclaration => {
+            let updated = if r.has_syntactic_modifier(n, ast.MF_EXPORT) {
+                let mods = transform.extract_modifiers(mut c, p, r.modifiers(n), ~ast.MF_EXPORT_DEFAULT)
+                let mods = tx.nodes(mut c, p, mut h, mods, .Normal)
+                let name = c.get_declaration_name(p, n)
+                let heritage = tx.nodes(mut c, p, mut h, c.reader(p).heritage_clauses(n), .Normal)
+                let members = tx.nodes(mut c, p, mut h, c.reader(p).members(n), .Normal)
+                c.update(p, c.overlay.new_class_declaration(mods, name, NO_LIST, heritage, members), n)
+            } else { tx.each_child(mut c, p, mut h, n, .Normal) }
+            let items: Vec<ast.Node> = [updated]
+            tx.append_exports_of_class_or_function_declaration(mut c, p, mut h, mut items, n)
+            transform.single_or_many(mut c, items)
+        },
+        _ => tx.visit_top_level_nested(mut c, p, mut h, n),
+    }
+}
+
+priv fn should_emit_es_module(f: ast.FileRec, info: ExternalModuleInfo) -> bool {
+    if base.path.file_extension_is_one_of(f.file_name, base.path.SUPPORTED_JS_EXTENSIONS_FLAT) && f.common_js_module_indicator.id != 0 &&
+        (!f.is_external_module() || f.external_module_indicator == f.root) { return false }
+    info.export_equals.id == 0 && f.is_external_module()
+}
+
+priv fn property(mut c: emit.EmitContext, key: ast.Node, value: ast.Node) -> ast.Node {
+    c.overlay.new_property_assignment(NO_LIST, key, NONE, NONE, value)
+}
+
+priv fn create_es_module(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let callee = c.new_property_access(c.new_identifier(p, "Object"), c.new_identifier(p, "defineProperty"))
+    let exports = c.new_identifier(p, "exports")
+    let key = c.new_string_literal(p, "__esModule")
+    let prop = property(mut c, c.new_identifier(p, "value"), c.new_true_expression())
+    let obj = c.overlay.new_object_literal_expression(c.overlay.new_node_list([prop]), false)
+    let statement = c.overlay.new_expression_statement(c.new_call(callee, [exports, key, obj]))
+    c.set_emit_flags(statement, emit.EF_CUSTOM_PROLOGUE)
+    statement
+}
+
+priv fn CommonJS.transform_common_js_module<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H) -> ast.Node {
+    let file = tx.file
+    c.start_variable_environment()
+    let items = c.reader(p).list_items(c.reader(p).statements(file))
+    let split = c.standard_prologue_len(p, items)
+    let rest = split + c.custom_prologue_len(p, items[split..])
+    let statements = items.slice(0, split)
+    statements.append_copy(tx.slice(mut c, p, mut h, items[split..rest], .Top))
+    if should_emit_es_module(p.file_of(c.most_original(file)), tx.info) { statements.push(create_es_module(mut c, p)) }
+    let i = 0u64
+    while i < tx.info.exported_names.len() {
+        let right = c.new_void_zero_expression(p)
+        for j in i..std.num.min(i+50, tx.info.exported_names.len()) {
+            let name = tx.info.exported_names[j]
+            let left = if c.reader(p).is_string_literal(name) {
+                c.overlay.new_element_access_expression(c.new_identifier(p, "exports"), NONE, c.new_string_literal_from_node(p, name), 0)
+            } else {
+                let id = c.clone_node(p, name)
+                c.set_emit_flags(id, emit.EF_NO_SOURCE_MAP | emit.EF_NO_COMMENTS)
+                c.new_property_access(c.new_identifier(p, "exports"), id)
+            }
+            right = c.new_assignment_expression(left, right)
+        }
+        let statement = c.overlay.new_expression_statement(right)
+        c.add_emit_flags(statement, emit.EF_CUSTOM_PROLOGUE)
+        statements.push(statement)
+        i += 50
+    }
+    let start = statements.len()
+    for j in 0..tx.info.exported_functions.len() {
+        let f = tx.info.exported_functions.items_view()[j]
+        tx.append_exports_of_class_or_function_declaration(mut c, p, mut h, mut statements, f)
+    }
+    for j in start..statements.len() { c.add_emit_flags(statements[j], emit.EF_CUSTOM_PROLOGUE) }
+    statements.append_copy(tx.slice(mut c, p, mut h, items[rest..], .Top))
+    let export = tx.info.export_equals
+    if export.id != 0 {
+        let saved = tx.push_node(export)
+        let expr = tx.node(mut c, p, mut h, c.reader(p).expression(export), .Normal)
+        tx.pop_node(saved)
+        if expr.id != 0 {
+            let target = c.new_property_access(c.new_identifier(p, "module"), c.new_identifier(p, "exports"))
+            let statement = c.overlay.new_expression_statement(c.new_assignment_expression(target, expr))
+            c.assign_comment_and_source_map_ranges(p, statement, export)
+            c.add_emit_flags(statement, emit.EF_NO_COMMENTS)
+            statements.push(statement)
+        }
+    }
+    if c.end_and_merge_variable_environment(p, statements) is .Some(merged) { statements = move merged }
+    let result = update_file(mut c, p, file, statements)
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(result, helpers)
+    let external = create_external_helpers_import_declaration_if_needed(mut c, p, result, tx.options.kind, tx.options.format, tx.options.import_helpers)
+    if external.id != 0 {
+        let index = c.standard_prologue_len(p, statements)
+        index += c.custom_prologue_len(p, statements[index..])
+        let with_import = statements.slice(0, index)
+        with_import.push(tx.node(mut c, p, mut h, external, .Top))
+        for j in index..statements.len() { with_import.push(statements[j]) }
+        result = update_file(mut c, p, result, with_import)
+    }
+    result
+}
+
+priv fn CommonJS.append_exports_of_import_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, mut items: Vec<ast.Node>, n: ast.Node) {
+    let clause = c.reader(p).import_clause(n)
+    if tx.info.export_equals.id != 0 || clause.id == 0 { return }
+    let seen = Set.new<ast.Atom>()
+    if c.reader(p).name(clause).id != 0 { tx.append_exports_of_declaration(mut c, p, mut h, mut items, clause, mut seen, false) }
+    let bindings = c.reader(p).import_clause_named_bindings(clause)
+    if bindings.id == 0 { return }
+    if c.reader(p).is_namespace_import(bindings) { tx.append_exports_of_declaration(mut c, p, mut h, mut items, bindings, mut seen, false) }
+    else if c.reader(p).is_named_imports(bindings) {
+        let elements = c.reader(p).elements(bindings)
+        for i in 0..c.reader(p).list_len(elements) {
+            tx.append_exports_of_declaration(mut c, p, mut h, mut items, c.reader(p).list_at(elements, i), mut seen, true)
+        }
+    }
+}
+
+priv fn CommonJS.append_exports_of_variable_declaration_list<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, mut items: Vec<ast.Node>, list: ast.Node, for_in: bool) {
+    if tx.info.export_equals.id != 0 { return }
+    let decls = c.reader(p).variable_declaration_list_declarations(list)
+    for i in 0..c.reader(p).list_len(decls) {
+        tx.append_exports_of_binding_element(mut c, p, mut h, mut items, c.reader(p).list_at(decls, i), for_in)
+    }
+}
+priv fn CommonJS.append_exports_of_binding_element<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, mut items: Vec<ast.Node>, n: ast.Node, for_in: bool) {
+    let r = c.reader(p)
+    let name = r.name(n)
+    if tx.info.export_equals.id != 0 || name.id == 0 { return }
+    if r.is_binding_pattern(name) {
+        let elements = r.elements(name)
+        for i in 0..r.list_len(elements) {
+            let e = c.reader(p).list_at(elements, i)
+            if !c.reader(p).is_omitted_expression(e) { tx.append_exports_of_binding_element(mut c, p, mut h, mut items, e, for_in) }
+        }
+    } else if !c.has_auto_generate_info(name) && (!r.is_variable_declaration(n) || r.initializer(n).id != 0 || for_in) {
+        let seen = Set.new<ast.Atom>()
+        tx.append_exports_of_declaration(mut c, p, mut h, mut items, n, mut seen, false)
+    }
+}
+
+priv fn CommonJS.append_exports_of_class_or_function_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, mut items: Vec<ast.Node>, n: ast.Node) {
+    if tx.info.export_equals.id != 0 { return }
+    let seen = Set.new<ast.Atom>()
+    if c.reader(p).has_syntactic_modifier(n, ast.MF_EXPORT) {
+        let name = if c.reader(p).has_syntactic_modifier(n, ast.MF_DEFAULT) { c.new_identifier(p, "default") } else { c.get_declaration_name(p, n) }
+        let value = c.get_local_name(p, n)
+        append_export_statement(mut c, p, mut items, mut seen, name, value, c.reader(p).span(n), false)
+    }
+    if c.reader(p).name(n).id != 0 { tx.append_exports_of_declaration(mut c, p, mut h, mut items, n, mut seen, false) }
+}
+
+priv fn CommonJS.append_exports_of_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, mut items: Vec<ast.Node>, decl: ast.Node, mut seen: Set<ast.Atom>, live: bool) {
+    if tx.info.export_equals.id != 0 || tx.info.export_specifiers.index.len() == 0 || !c.reader(p).is_identifier(c.reader(p).name(decl)) { return }
+    let name = c.get_declaration_name(p, decl)
+    let key = c.reader(p).text(name).id
+    if tx.info.export_specifiers.get(key).len() == 0 { return }
+    let value = tx.visit_expression_identifier(mut c, p, mut h, name)
+    for spec in tx.info.export_specifiers.get(key) {
+        let exported = c.reader(p).name(spec)
+        append_export_statement(mut c, p, mut items, mut seen, exported, value, c.reader(p).span(exported), live)
+    }
+}
+
+priv fn append_export_statement(mut c: emit.EmitContext, p: ast.Program, mut items: Vec<ast.Node>, mut seen: Set<ast.Atom>, name: ast.Node, value: ast.Node, loc: ast.Span, live: bool) {
+    if !c.reader(p).is_string_literal(name) && !seen.insert(c.reader(p).text(name)) { return }
+    items.push(create_export_statement(mut c, p, name, value, loc, false, live))
+}
+priv fn create_export_statement(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, value: ast.Node, loc: ast.Span, comments: bool, live: bool) -> ast.Node {
+    let statement = c.overlay.new_expression_statement(create_export_expression(mut c, p, name, value, .None, live))
+    c.set_comment_range(statement, loc)
+    c.add_emit_flags(statement, emit.EF_START_ON_NEW_LINE)
+    if !comments { c.add_emit_flags(statement, emit.EF_NO_COMMENTS) }
+    statement
+}
+priv fn create_export_expression(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, value: ast.Node, loc: Option<ast.Span>, live: bool) -> ast.Node {
+    let expr = if live {
+        let callee = c.new_property_access(c.new_identifier(p, "Object"), c.new_identifier(p, "defineProperty"))
+        let exports = c.new_identifier(p, "exports")
+        let key = c.new_string_literal_from_node(p, name)
+        let enumerable = property(mut c, c.new_identifier(p, "enumerable"), c.new_true_expression())
+        let get = c.new_identifier(p, "get")
+        let params = c.overlay.new_node_list([])
+        let body = c.overlay.new_block(c.overlay.new_node_list([c.overlay.new_return_statement(value)]), false)
+        let getter = property(mut c, get, c.overlay.new_function_expression(NO_LIST, NONE, NONE, NO_LIST, params, NONE, NONE, body))
+        let obj = c.overlay.new_object_literal_expression(c.overlay.new_node_list([enumerable, getter]), false)
+        c.new_call(callee, [exports, key, obj])
+    } else {
+        let exports = c.new_identifier(p, "exports")
+        let target = if c.reader(p).is_string_literal(name) { c.overlay.new_element_access_expression(exports, NONE, c.new_string_literal_from_node(p, name), 0) }
+            else { c.new_property_access(exports, c.clone_node(p, name)) }
+        c.new_assignment_expression(target, value)
+    }
+    if loc is .Some(span) { c.set_comment_range(expr, span) }
+    expr
+}
+
+priv fn CommonJS.create_require_call(tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let args = require_args(mut c, p, tx.file, n, tx.options)
+    c.new_call(c.new_identifier(p, "require"), args)
+}
+
+priv fn with_original(mut c: emit.EmitContext, p: ast.Program, statement: ast.Node, n: ast.Node) -> ast.Node {
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(p, statement, n)
+    statement
+}
+
+priv fn CommonJS.visit_top_level_import_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.import_clause(n).id == 0 {
+        let statement = c.overlay.new_expression_statement(tx.create_require_call(mut c, p, n))
+        return with_original(mut c, p, statement, n)
+    }
+    let ns = r.get_namespace_declaration_node(n)
+    let default_import = r.is_default_import(n)
+    let local = if ns.id != 0 && !default_import { c.clone_node(p, r.name(ns)) } else { c.new_generated_name_for_node(p, n) }
+    let value = tx.create_require_call(mut c, p, n)
+    if get_import_needs_import_star_helper(c.reader(p), n) { let helper = c.new_import_star_helper(p, value); value = tx.node(mut c, p, mut h, helper, .Normal) }
+    else if get_import_needs_import_default_helper(c.reader(p), n) { let helper = c.new_import_default_helper(p, value); value = tx.node(mut c, p, mut h, helper, .Normal) }
+    let vars: Vec<ast.Node> = [c.overlay.new_variable_declaration(local, NONE, NONE, value)]
+    if ns.id != 0 && default_import {
+        let alias = c.clone_node(p, c.reader(p).name(ns))
+        vars.push(c.overlay.new_variable_declaration(alias, NONE, NONE, c.new_generated_name_for_node(p, n)))
+    }
+    let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list(vars), ast.NF_CONST)
+    let statement = c.overlay.new_variable_statement(NO_LIST, list)
+    let items: Vec<ast.Node> = [with_original(mut c, p, statement, n)]
+    tx.append_exports_of_import_declaration(mut c, p, mut h, mut items, n)
+    transform.single_or_many(mut c, items)
+}
+
+priv fn CommonJS.visit_top_level_import_equals_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    assert c.reader(p).is_external_module_import_equals_declaration(n)
+    let statement = if c.reader(p).has_syntactic_modifier(n, ast.MF_EXPORT) {
+        let value = tx.create_require_call(mut c, p, n)
+        c.overlay.new_expression_statement(create_export_expression(mut c, p, c.reader(p).name(n), value, .Some(c.reader(p).span(n)), false))
+    } else {
+        let name = c.clone_node(p, c.reader(p).name(n))
+        variable_statement(mut c, name, tx.create_require_call(mut c, p, n), ast.NF_CONST)
+    }
+    let items: Vec<ast.Node> = [with_original(mut c, p, statement, n)]
+    let seen = Set.new<ast.Atom>()
+    tx.append_exports_of_declaration(mut c, p, mut h, mut items, n, mut seen, false)
+    transform.single_or_many(mut c, items)
+}
+
+priv fn CommonJS.visit_top_level_export_declaration<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    if c.reader(p).module_specifier(n).id == 0 { return NONE }
+    let generated = c.new_generated_name_for_node(p, n)
+    let clause = c.reader(p).export_declaration_export_clause(n)
+    if clause.id != 0 && c.reader(p).is_named_exports(clause) {
+        let statement = variable_statement(mut c, generated, tx.create_require_call(mut c, p, n), 0)
+        let items: Vec<ast.Node> = [with_original(mut c, p, statement, n)]
+        let elements = c.reader(p).elements(clause)
+        for i in 0..c.reader(p).list_len(elements) {
+            let spec = c.reader(p).list_at(elements, i)
+            let name = c.reader(p).property_name_or_name(spec)
+            let target = if c.reader(p).module_export_name_is_default(name) { c.new_import_default_helper(p, generated) } else { generated }
+            let export = if c.reader(p).is_string_literal(c.reader(p).name(spec)) { c.new_string_literal_from_node(p, c.reader(p).name(spec)) } else { c.get_export_name(p, spec) }
+            let value = if c.reader(p).is_string_literal(name) { c.overlay.new_element_access_expression(target, NONE, name, 0) } else { c.new_property_access(target, name) }
+            let expr = create_export_expression(mut c, p, export, value, .None, true)
+            items.push(with_original(mut c, p, c.overlay.new_expression_statement(expr), spec))
+        }
+        return transform.single_or_many(mut c, items)
+    }
+    let expr = if clause.id != 0 {
+        let name = c.reader(p).name(clause)
+        let export = if c.reader(p).is_string_literal(name) { c.new_string_literal_from_node(p, name) } else { c.clone_node(p, name) }
+        let value = tx.create_require_call(mut c, p, n)
+        if c.reader(p).get_namespace_declaration_node(n).id != 0 { let helper = c.new_import_star_helper(p, value); value = tx.node(mut c, p, mut h, helper, .Normal) }
+        create_export_expression(mut c, p, export, value, .None, false)
+    } else {
+        let value = tx.create_require_call(mut c, p, n)
+        let child = c.new_export_star_helper(p, value, c.new_identifier(p, "exports"))
+        tx.node(mut c, p, mut h, child, .Normal)
+    }
+    with_original(mut c, p, c.overlay.new_expression_statement(expr), n)
+}
+
+struct Pending {
+    items: Vec<ast.Node> = []
+    variables: Vec<ast.Node> = []
+    expressions: Vec<ast.Node> = []
+    mods: ast.List = NO_LIST
+}
+priv fn Pending.commit_variables(mut pending: Pending, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) {
+    if pending.variables.len() == 0 { return }
+    let list = c.overlay.new_node_list(pending.variables)
+    let old = c.reader(p).variable_statement_declaration_list(n)
+    let updated = c.update(p, c.overlay.new_variable_declaration_list(list, c.reader(p).flags(old)), old)
+    let statement = c.update(p, c.overlay.new_variable_statement(pending.mods, updated), n)
+    if pending.items.len() != 0 { c.add_emit_flags(statement, emit.EF_NO_COMMENTS) }
+    pending.items.push(statement)
+    pending.variables.clear()
+}
+priv fn Pending.commit_expressions(mut pending: Pending, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) {
+    if pending.expressions.len() == 0 { return }
+    let statement = c.overlay.new_expression_statement(c.inline_expressions(p, pending.expressions))
+    c.assign_comment_and_source_map_ranges(p, statement, n)
+    if pending.items.len() != 0 { c.add_emit_flags(statement, emit.EF_NO_COMMENTS) }
+    pending.items.push(statement)
+    pending.expressions.clear()
+}
+priv fn CommonJS.visit_top_level_variable_statement<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let list = c.reader(p).variable_statement_declaration_list(n)
+    let pending = Pending {}
+    if c.reader(p).has_syntactic_modifier(n, ast.MF_EXPORT) {
+        let decls = c.reader(p).variable_declaration_list_declarations(list)
+        for i in 0..c.reader(p).list_len(decls) {
+            let r = c.reader(p)
+            let decl = r.list_at(decls, i)
+            let (name, init) = (r.name(decl), r.initializer(decl))
+            if r.is_identifier(name) && transform.is_local_name(c, name) {
+                if pending.mods.id == 0 { pending.mods = transform.extract_modifiers(mut c, p, r.modifiers(n), ~ast.MF_EXPORT_DEFAULT) }
+                let updated = decl
+                if init.id != 0 {
+                    let value = tx.node(mut c, p, mut h, init, .Normal)
+                    let expr = create_export_expression(mut c, p, name, value, .None, false)
+                    updated = c.update(p, c.overlay.new_variable_declaration(name, NONE, NONE, expr), decl)
+                }
+                pending.commit_expressions(mut c, p, n)
+                pending.variables.push(updated)
+                continue
+            }
+            if init.id == 0 { continue }
+            let expr = NONE
+            if !r.is_binding_pattern(name) && (r.kind(init) is .ArrowFunction | .FunctionExpression | .ClassExpression) {
+                let (postfix, ty) = (r.variable_declaration_exclamation_token(decl), r.type_node(decl))
+                let value = tx.node(mut c, p, mut h, init, .Normal)
+                let variable = c.overlay.new_variable_declaration(name, postfix, ty, value)
+                pending.commit_expressions(mut c, p, n)
+                pending.variables.push(variable)
+                let left = c.new_property_access(c.new_identifier(p, "exports"), name)
+                c.assign_comment_and_source_map_ranges(p, left, name)
+                expr = c.new_assignment_expression(left, c.clone_node(p, name))
+            } else if r.is_binding_pattern(name) {
+                let assignment = transform.convert_variable_declaration_to_assignment_expression(mut c, p, decl)
+                let saved = tx.push_node(assignment)
+                expr = tx.visit_destructuring_assignment(mut c, p, mut h, assignment, true)
+                tx.pop_node(saved)
+            } else if r.is_identifier(name) {
+                let left = c.new_property_access(c.new_identifier(p, "exports"), name)
+                c.assign_comment_and_source_map_ranges(p, left, name)
+                let child = c.new_assignment_expression(left, init)
+                expr = tx.node(mut c, p, mut h, child, .Normal)
+            } else {
+                let assignment = transform.convert_variable_declaration_to_assignment_expression(mut c, p, decl)
+                if assignment.id != 0 { expr = tx.node(mut c, p, mut h, assignment, .Normal) }
+            }
+            if expr.id != 0 {
+                pending.commit_variables(mut c, p, n)
+                pending.expressions.push(expr)
+            }
+        }
+        pending.commit_variables(mut c, p, n)
+        pending.commit_expressions(mut c, p, n)
+    } else { pending.items.push(tx.each_child(mut c, p, mut h, n, .Normal)) }
+    tx.append_exports_of_variable_declaration_list(mut c, p, mut h, mut pending.items, list, false)
+    transform.single_or_many(mut c, pending.items)
+}
+
+priv fn CommonJS.iteration_body<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, mode: Visit) -> ast.Node {
+    c.visit_iteration_body(p, n) { mut c, child => tx.visit(mut c, p, mut h, child, mode) }
+}
+priv fn CommonJS.embedded<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    // Go calls NodeVisitor.VisitEmbeddedStatement directly. Its caller chooses
+    // the replacement for a removed statement (a block for the then branch).
+    if n.id == 0 { return n }
+    let result = tx.visit(mut c, p, mut h, n, .Nested)
+    if result.id == 0 { NONE } else { c.lift_to_block(p, result) }
+}
+
+priv fn CommonJS.visit_top_level_nested<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let kind = c.reader(p).kind(n)
+    let updated = match kind {
+        .VariableStatement => { return tx.visit_top_level_variable_statement(mut c, p, mut h, n) },
+        .ForStatement | .ForInStatement | .ForOfStatement => { return tx.visit_for(mut c, p, mut h, n, .Nested) },
+        .DoStatement | .WhileStatement => {
+            let body = NONE
+            if kind is .DoStatement { body = tx.iteration_body(mut c, p, mut h, c.reader(p).statement(n), .Nested) }
+            let value = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+            if kind is .WhileStatement { body = tx.iteration_body(mut c, p, mut h, c.reader(p).statement(n), .Nested) }
+            if body == c.reader(p).statement(n) && value == c.reader(p).expression(n) { return n }
+            if kind is .DoStatement { c.overlay.new_do_statement(body, value) } else { c.overlay.new_while_statement(value, body) }
+        },
+        .LabeledStatement | .WithStatement => {
+            let body = tx.embedded(mut c, p, mut h, c.reader(p).statement(n))
+            if body.id == 0 { body = c.overlay.new_empty_statement() }
+            if kind is .LabeledStatement {
+                if body == c.reader(p).statement(n) { return n }
+                c.overlay.new_labeled_statement(c.reader(p).labeled_statement_label(n), body)
+            } else {
+                let expr = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+                if body == c.reader(p).statement(n) && expr == c.reader(p).expression(n) { return n }
+                c.overlay.new_with_statement(expr, body)
+            }
+        },
+        .IfStatement => {
+            let expr = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+            let yes = tx.embedded(mut c, p, mut h, c.reader(p).if_statement_then_statement(n))
+            if yes.id == 0 { yes = c.overlay.new_block(c.overlay.new_node_list([]), false) }
+            let no = tx.embedded(mut c, p, mut h, c.reader(p).if_statement_else_statement(n))
+            let r = c.reader(p)
+            if expr == r.expression(n) && yes == r.if_statement_then_statement(n) && no == r.if_statement_else_statement(n) { return n }
+            c.overlay.new_if_statement(expr, yes, no)
+        },
+        .SwitchStatement => {
+            let expr = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+            let block = tx.node(mut c, p, mut h, c.reader(p).switch_statement_case_block(n), .Nested)
+            if expr == c.reader(p).expression(n) && block == c.reader(p).switch_statement_case_block(n) { return n }
+            c.overlay.new_switch_statement(expr, block)
+        },
+        .CaseBlock | .TryStatement | .Block => { return tx.each_child(mut c, p, mut h, n, .Nested) },
+        .CaseClause | .DefaultClause => {
+            let expr = if kind is .CaseClause { tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal) } else { NONE }
+            let list = tx.nodes(mut c, p, mut h, c.reader(p).statements(n), .Nested)
+            if list == c.reader(p).statements(n) && (kind is .DefaultClause || expr == c.reader(p).expression(n)) { return n }
+            if kind is .CaseClause { c.overlay.new_case_clause(expr, list) } else { c.overlay.new_default_clause(list) }
+        },
+        .CatchClause => {
+            let variable = tx.node(mut c, p, mut h, c.reader(p).catch_clause_variable_declaration(n), .Normal)
+            let block = tx.node(mut c, p, mut h, c.reader(p).catch_clause_block(n), .Nested)
+            if variable == c.reader(p).catch_clause_variable_declaration(n) && block == c.reader(p).catch_clause_block(n) { return n }
+            c.overlay.new_catch_clause(variable, block)
+        },
+        _ => { return tx.visit_no_stack(mut c, p, mut h, n, false) },
+    }
+    c.update(p, updated, n)
+}
+
+priv fn CommonJS.visit_for<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, mode: Visit) -> ast.Node {
+    let r = c.reader(p)
+    let kind = r.kind(n)
+    let old = r.initializer(n)
+    let exports: Vec<ast.Node> = []
+    if mode == .Nested && old.id != 0 && r.is_variable_declaration_list(old) && r.flags(old) & ast.NF_BLOCK_SCOPED == 0 {
+        tx.append_exports_of_variable_declaration_list(mut c, p, mut h, mut exports, old, !(kind is .ForStatement))
+    }
+    let init = tx.node(mut c, p, mut h, old, .Discarded)
+    if kind is .ForStatement {
+        let items: Vec<ast.Node> = []
+        if exports.len() != 0 {
+            items.push(c.overlay.new_variable_statement(NO_LIST, init))
+            items.append_copy(exports)
+            init = NONE
+        }
+        let cond = tx.node(mut c, p, mut h, c.reader(p).for_statement_condition(n), .Normal)
+        let incr = tx.node(mut c, p, mut h, c.reader(p).for_statement_incrementor(n), .Discarded)
+        let body = tx.iteration_body(mut c, p, mut h, c.reader(p).statement(n), mode)
+        let r = c.reader(p)
+        let result = if init == old && cond == r.for_statement_condition(n) && incr == r.for_statement_incrementor(n) && body == r.statement(n) { n }
+            else { c.update(p, c.overlay.new_for_statement(init, cond, incr, body), n) }
+        if items.len() == 0 { return result }
+        items.push(result)
+        return transform.single_or_many(mut c, items)
+    }
+    let expr = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+    let body = tx.iteration_body(mut c, p, mut h, c.reader(p).statement(n), mode)
+    if exports.len() > 0 {
+        if c.reader(p).is_block(body) {
+            let list = c.reader(p).statements(body)
+            exports.append_copy(c.reader(p).list_items(list))
+            let items = c.overlay.new_list(exports, c.reader(p).list_span(list), false)
+            body = c.update(p, c.overlay.new_block(items, c.reader(p).block_multi_line(body)), body)
+        } else {
+            exports.push(body)
+            body = c.overlay.new_block(c.overlay.new_node_list(exports), true)
+        }
+    }
+    if init == old && expr == c.reader(p).expression(n) && body == c.reader(p).statement(n) { return n }
+    let updated = if kind is .ForInStatement { c.overlay.new_for_in_statement(c.reader(p).for_in_statement_await_modifier(n), init, expr, body) }
+        else { c.overlay.new_for_of_statement(c.reader(p).for_of_statement_await_modifier(n), init, expr, body) }
+    c.update(p, updated, n)
+}
+
+priv fn CommonJS.visit_no_stack<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    if r.subtree_facts(n) & (ast.SUB_CONTAINS_DYNAMIC_IMPORT | ast.SUB_CONTAINS_IDENTIFIER) == 0 { return n }
+    match r.kind(n) {
+        .ForStatement | .ForInStatement | .ForOfStatement => tx.visit_for(mut c, p, mut h, n, .Normal),
+        .ExpressionStatement | .VoidExpression => tx.each_child(mut c, p, mut h, n, .Discarded),
+        .ParenthesizedExpression | .PartiallyEmittedExpression => tx.each_child(mut c, p, mut h, n, if discarded { .Discarded } else { .Normal }),
+        .CallExpression => tx.visit_call_expression(mut c, p, mut h, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, p, mut h, n),
+        .BinaryExpression if r.is_destructuring_assignment(n) => tx.visit_destructuring_assignment(mut c, p, mut h, n, discarded),
+        .BinaryExpression if r.is_assignment_expression(n, false) => tx.visit_assignment_expression(mut c, p, mut h, n),
+        .BinaryExpression if r.is_comma_expression(n) => tx.visit_comma_expression(mut c, p, mut h, n, discarded),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_unary_expression(mut c, p, mut h, n, discarded),
+        .ShorthandPropertyAssignment => tx.visit_shorthand(mut c, p, mut h, n, false),
+        .Identifier if transform.is_identifier_reference(r, n, tx.parent) => tx.visit_expression_identifier(mut c, p, mut h, n),
+        _ => tx.each_child(mut c, p, mut h, n, .Normal),
+    }
+}
+
+priv fn reserved(c: emit.EmitContext, name: ast.Node) -> bool {
+    let mask = emit.GEN_FILE_LEVEL | emit.GEN_OPTIMISTIC | emit.GEN_RESERVED_IN_NESTED_SCOPES
+    if c.get_auto_generate_info(name) is .Some(info) { return info.flags & mask == mask }
+    false
+}
+
+priv fn CommonJS.visit_assignment_expression<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let left = c.reader(p).binary_expression_left(n)
+    if c.reader(p).is_identifier(left) && (!c.has_auto_generate_info(left) || reserved(c, left)) && !transform.is_local_name(c, left) {
+        let names = tx.get_exports(mut c, p, mut h, left)
+        if names.len() != 0 {
+            let expr = tx.each_child(mut c, p, mut h, n, .Normal)
+            for name in names { expr = create_export_expression(mut c, p, name, expr, .Some(c.reader(p).span(n)), false) }
+            return expr
+        }
+    }
+    tx.each_child(mut c, p, mut h, n, .Normal)
+}
+
+priv fn CommonJS.visit_destructuring_assignment<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, discarded: bool) -> ast.Node {
+    if tx.destructuring_needs_flattening(mut c, p, mut h, c.reader(p).binary_expression_left(n)) {
+        let _ = discarded
+        return base.todo("transform: CommonJS export destructuring")
+    }
+    tx.each_child(mut c, p, mut h, n, .Normal)
+}
+
+priv fn CommonJS.destructuring_needs_flattening<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> bool {
+    let r = c.reader(p)
+    if r.is_object_literal_expression(n) {
+        let props = r.properties(n)
+        for i in 0..r.list_len(props) {
+            let e = c.reader(p).list_at(props, i)
+            let value = match c.reader(p).kind(e) {
+                .PropertyAssignment => c.reader(p).initializer(e),
+                .ShorthandPropertyAssignment => c.reader(p).name(e),
+                .SpreadAssignment => c.reader(p).expression(e),
+                .MethodDeclaration | .GetAccessor | .SetAccessor => { return false },
+                _ => { continue },
+            }
+            if tx.destructuring_needs_flattening(mut c, p, mut h, value) { return true }
+        }
+    } else if r.is_array_literal_expression(n) {
+        let items = r.elements(n)
+        for i in 0..r.list_len(items) {
+            let e = c.reader(p).list_at(items, i)
+            let value = if c.reader(p).is_spread_element(e) { c.reader(p).expression(e) } else { e }
+            if tx.destructuring_needs_flattening(mut c, p, mut h, value) { return true }
+        }
+    } else if r.is_identifier(n) {
+        let names = tx.get_exports(mut c, p, mut h, n)
+        if transform.is_export_name(c, n) { return names.len() > 1 }
+        if names.len() == 0 { return false }
+        if names.len() == 1 && tx.is_direct_export(mut c, p, mut h, n) && c.reader(p).text(names[0]) == c.reader(p).text(n) { return false }
+        return true
+    }
+    false
+}
+
+priv fn CommonJS.create_all_export_expressions<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, name: ast.Node, value: ast.Node, loc: Option<ast.Span>) -> ast.Node {
+    let names = tx.get_exports(mut c, p, mut h, name)
+    let expr = if tx.is_direct_export(mut c, p, mut h, name) {
+        let export = c.clone_node(p, name)
+        c.add_emit_flags(export, emit.EF_NO_COMMENTS | emit.EF_NO_SOURCE_MAP)
+        let access = c.new_property_access(c.new_identifier(p, "exports"), export)
+        c.add_emit_flags(access, emit.EF_NO_COMMENTS)
+        let result = c.new_assignment_expression(access, value)
+        c.assign_comment_and_source_map_ranges(p, result, name)
+        result
+    } else { c.new_assignment_expression(name, value) }
+    for export in names { expr = create_export_expression(mut c, p, export, expr, loc, false) }
+    expr
+}
+
+priv fn CommonJS.is_direct_export<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, name: ast.Node) -> bool {
+    let original = c.most_original(name)
+    if c.overlay.index_of(original) != 0 { return false }
+    let container = tx.resolver.get_referenced_export_container(mut h, p, original, false)
+    container.id != 0 && p.kind(container) is .SourceFile
+}
+
+priv fn CommonJS.visit_assignment_pattern<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .ObjectLiteralExpression | .ArrayLiteralExpression => tx.each_child(mut c, p, mut h, n, .Pattern),
+        .PropertyAssignment => {
+            let name = tx.node(mut c, p, mut h, r.name(n), .Normal)
+            let init = tx.node(mut c, p, mut h, c.reader(p).initializer(n), .Pattern)
+            let r = c.reader(p)
+            if name == r.name(n) && init == r.initializer(n) && r.modifiers(n).id == 0 && r.postfix_token(n).id == 0 && r.type_node(n).id == 0 { return n }
+            c.update(p, property(mut c, name, init), n)
+        },
+        .ShorthandPropertyAssignment => tx.visit_shorthand(mut c, p, mut h, n, true),
+        .SpreadAssignment | .SpreadElement => tx.each_child(mut c, p, mut h, n, .Target),
+        .BinaryExpression if r.kind(r.binary_expression_operator_token(n)) is .EqualsToken => {
+            let left = tx.node(mut c, p, mut h, r.binary_expression_left(n), .Target)
+            let right = tx.node(mut c, p, mut h, c.reader(p).binary_expression_right(n), .Normal)
+            update_binary(mut c, p, n, left, right)
+        },
+        _ if r.is_expression(n) => tx.visit_destructuring_assignment_target(mut c, p, mut h, n),
+        _ => tx.visit_no_stack(mut c, p, mut h, n, false),
+    }
+}
+
+priv fn CommonJS.visit_destructuring_assignment_target<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    if c.reader(p).kind(n) is .ArrayLiteralExpression | .ObjectLiteralExpression { return tx.visit_assignment_pattern(mut c, p, mut h, n) }
+    if !c.reader(p).is_identifier(n) || (c.has_auto_generate_info(n) && !reserved(c, n)) || transform.is_local_name(c, n) { return tx.visit_no_stack(mut c, p, mut h, n, false) }
+    let expr = tx.visit_expression_identifier(mut c, p, mut h, n)
+    let names = tx.get_exports(mut c, p, mut h, n)
+    if names.len() == 0 { return expr }
+    let value = c.new_unique_name_ex(p, "value", emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC })
+    expr = c.new_assignment_expression(expr, value)
+    for name in names { expr = create_export_expression(mut c, p, name, expr, .None, false) }
+    let statements = c.overlay.new_node_list([c.overlay.new_expression_statement(expr)])
+    let param = c.overlay.new_parameter(NO_LIST, NONE, value, NONE, NONE, NONE)
+    let setter = c.overlay.new_set_accessor(NO_LIST, c.new_identifier(p, "value"), NO_LIST, c.overlay.new_node_list([param]), NONE, NONE, c.overlay.new_block(statements, false))
+    let object = c.overlay.new_object_literal_expression(c.overlay.new_node_list([setter]), false)
+    c.new_property_access(object, c.new_identifier(p, "value"))
+}
+
+priv fn update_binary(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, left: ast.Node, right: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if left == r.binary_expression_left(n) && right == r.binary_expression_right(n) && r.type_node(n).id == 0 && r.modifiers(n).id == 0 { return n }
+    c.update(p, c.overlay.new_binary_expression(NO_LIST, left, NONE, r.binary_expression_operator_token(n), right), n)
+}
+
+priv fn CommonJS.visit_comma_expression<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, discarded: bool) -> ast.Node {
+    let left = tx.node(mut c, p, mut h, c.reader(p).binary_expression_left(n), .Discarded)
+    let right = tx.node(mut c, p, mut h, c.reader(p).binary_expression_right(n), if discarded { .Discarded } else { .Normal })
+    update_binary(mut c, p, n, left, right)
+}
+
+priv fn CommonJS.visit_unary_expression<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    let post = r.kind(n) is .PostfixUnaryExpression
+    let operand = if post { r.postfix_unary_expression_operand(n) } else { r.prefix_unary_expression_operand(n) }
+    let op = if post { r.postfix_unary_expression_operator(n) } else { r.prefix_unary_expression_operator(n) }
+    if !(op is .PlusPlusToken | .MinusMinusToken) || !r.is_identifier(operand) || transform.is_local_name(c, operand) { return tx.each_child(mut c, p, mut h, n, .Normal) }
+    let names = tx.get_exports(mut c, p, mut h, operand)
+    if names.len() == 0 { return tx.each_child(mut c, p, mut h, n, .Normal) }
+    let visited = tx.node(mut c, p, mut h, operand, .Normal)
+    let expr = if visited == operand { n } else if post { c.update(p, c.overlay.new_postfix_unary_expression(visited, op), n) }
+        else { c.update(p, c.overlay.new_prefix_unary_expression(op, visited), n) }
+    let temp = NONE
+    if post {
+        if !discarded {
+            temp = c.new_temp_variable(p)
+            c.add_variable_declaration(temp)
+            expr = c.new_assignment_expression(temp, expr)
+            c.assign_comment_and_source_map_ranges(p, expr, n)
+        }
+        let child = c.clone_node(p, operand)
+        let next = tx.node(mut c, p, mut h, child, .Normal)
+        expr = c.new_comma_expression(expr, next)
+        c.assign_comment_and_source_map_ranges(p, expr, n)
+    }
+    for name in names {
+        expr = create_export_expression(mut c, p, name, expr, .None, false)
+        c.assign_comment_and_source_map_ranges(p, expr, n)
+    }
+    if temp.id != 0 {
+        expr = c.new_comma_expression(expr, temp)
+        c.assign_comment_and_source_map_ranges(p, expr, n)
+    }
+    expr
+}
+
+priv fn CommonJS.visit_call_expression<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let old = r.expression(n)
+    let args = r.arguments(n)
+    let first = r.first_or_none(args)
+    let rewrite = tx.options.rewrite && (!tx.options.disable_dynamic_rewriting || (first.id != 0 && r.is_string_literal_like(first))) &&
+        ((r.is_import_call(n) && first.id != 0) || (r.is_in_js_file(n) && r.is_require_call(n, false)))
+    if r.kind(old) is .ImportKeyword && ast.should_transform_import_call(tx.options.kind, tx.options.format) {
+        if tx.options.kind == transform.MODULE_NONE && tx.options.target >= 7 { return tx.each_child(mut c, p, mut h, n, .Normal) }
+        let module_name = get_external_module_name_literal(mut c, p, n)
+        let arg = tx.node(mut c, p, mut h, first, .Normal)
+        let r = c.reader(p)
+        if module_name.id != 0 && (arg.id == 0 || !r.is_string_literal(arg) || r.text(arg) != r.text(module_name)) { arg = module_name }
+        else if arg.id != 0 && rewrite { arg = rewrite_argument(mut c, p, tx.file, arg, tx.options) }
+        return create_import_call_expression_common_js(mut c, p, arg)
+    }
+    if rewrite { return tx.shim_or_rewrite_import_or_require_call(mut c, p, mut h, n) }
+    if !r.is_identifier(old) { return tx.each_child(mut c, p, mut h, n, .Normal) }
+    let callee = tx.visit_expression_identifier(mut c, p, mut h, old)
+    let arguments = tx.nodes(mut c, p, mut h, args, .Normal)
+    let updated = update_call(mut c, p, n, callee, arguments)
+    if !c.reader(p).is_identifier(callee) && !transform.is_helper_name(c, old) { c.add_emit_flags(updated, emit.EF_INDIRECT_CALL) }
+    updated
+}
+
+priv fn create_import_call_expression_common_js(mut c: emit.EmitContext, p: ast.Program, arg: ast.Node) -> ast.Node {
+    let sync = arg.id != 0 && !transform.is_simple_inlineable_expression(c.reader(p), arg)
+    let resolve_args: Vec<ast.Node> = []
+    if sync {
+        let empty = c.overlay.intern(p, "")
+        let head = c.overlay.new_template_head(empty, empty, 0)
+        let span = c.overlay.new_template_span(arg, c.overlay.new_template_tail(empty, empty, 0))
+        resolve_args.push(c.overlay.new_template_expression(head, c.overlay.new_node_list([span])))
+    }
+    let resolve = c.new_property_access(c.new_identifier(p, "Promise"), c.new_identifier(p, "resolve"))
+    let promise = c.new_call(resolve, resolve_args)
+    let args: Vec<ast.Node> = []
+    if sync { args.push(c.new_identifier(p, "s")) } else if arg.id != 0 { args.push(arg) }
+    let call = c.new_import_star_helper(p, c.new_call(c.new_identifier(p, "require"), args))
+    let params: Vec<ast.Node> = []
+    if sync { params.push(c.overlay.new_parameter(NO_LIST, NONE, c.new_identifier(p, "s"), NONE, NONE, NONE)) }
+    let function = c.overlay.new_arrow_function(NO_LIST, NO_LIST, c.overlay.new_node_list(params), NONE, NONE, c.overlay.new_token(.EqualsGreaterThanToken), call)
+    c.new_call(c.new_property_access(promise, c.new_identifier(p, "then")), [function])
+}
+
+priv fn update_call(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, callee: ast.Node, args: ast.List) -> ast.Node {
+    let r = c.reader(p)
+    if r.expression(n) == callee && r.arguments(n) == args && r.type_arguments(n).id == 0 { return n }
+    c.update(p, c.overlay.new_call_expression(callee, r.question_dot_token(n), NO_LIST, args, r.flags(n)), n)
+}
+
+priv fn CommonJS.shim_or_rewrite_import_or_require_call<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let expr = tx.node(mut c, p, mut h, c.reader(p).expression(n), .Normal)
+    let args = c.reader(p).arguments(n)
+    if c.reader(p).list_len(args) != 0 {
+        let old = c.reader(p).list_items(args)
+        let first = tx.node(mut c, p, mut h, old[0], .Normal)
+        let rewritten = rewrite_argument(mut c, p, tx.file, first, tx.options)
+        let rest = c.visit_slice(p, old[1..]) { mut c, child => tx.visit(mut c, p, mut h, child, .Normal) }
+        if rewritten != first || rest.is_some() {
+            let items: Vec<ast.Node> = [rewritten]
+            if rest is .Some(nodes) { items.append_copy(nodes) } else { for i in 1..old.len() { items.push(old[i]) } }
+            args = c.overlay.new_list(items, c.reader(p).list_span(args), false)
+        }
+    }
+    update_call(mut c, p, n, expr, args)
+}
+
+priv fn CommonJS.visit_tagged_template_expression<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let tag = c.reader(p).tagged_template_expression_tag(n)
+    if !c.reader(p).is_identifier(tag) { return tx.each_child(mut c, p, mut h, n, .Normal) }
+    let expr = tx.visit_expression_identifier(mut c, p, mut h, tag)
+    let old = c.reader(p).tagged_template_expression_template(n)
+    let template = tx.node(mut c, p, mut h, old, .Normal)
+    if expr == tag && template == old && c.reader(p).type_arguments(n).id == 0 && c.reader(p).question_dot_token(n).id == 0 { return n }
+    let updated = c.update(p, c.overlay.new_tagged_template_expression(expr, NONE, NO_LIST, template, c.reader(p).flags(n)), n)
+    if !c.reader(p).is_identifier(expr) && !transform.is_helper_name(c, tag) { c.add_emit_flags(updated, emit.EF_INDIRECT_CALL) }
+    updated
+}
+
+priv fn CommonJS.visit_shorthand<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, pattern: bool) -> ast.Node {
+    let name = c.reader(p).name(n)
+    let target = if pattern { tx.visit_destructuring_assignment_target(mut c, p, mut h, name) } else { tx.visit_expression_identifier(mut c, p, mut h, name) }
+    let init = c.reader(p).shorthand_property_assignment_object_assignment_initializer(n)
+    let equals = c.reader(p).shorthand_property_assignment_equals_token(n)
+    if (pattern && !c.reader(p).is_identifier(target)) || (!pattern && target != name) {
+        if init.id != 0 {
+            if pattern && equals.id == 0 { equals = c.overlay.new_token(.EqualsToken) }
+            let value = tx.node(mut c, p, mut h, init, .Normal)
+            target = if pattern { c.overlay.new_binary_expression(NO_LIST, target, NONE, equals, value) } else { c.new_assignment_expression(target, value) }
+        }
+        let updated = property(mut c, name, target)
+        if pattern { c.set_original(updated, n) } else { c.overlay.set_span(updated, c.reader(p).span(n)) }
+        c.assign_comment_and_source_map_ranges(p, updated, n)
+        return updated
+    }
+    let value = tx.node(mut c, p, mut h, init, .Normal)
+    let r = c.reader(p)
+    if target == name && value == init && r.modifiers(n).id == 0 && r.postfix_token(n).id == 0 && r.type_node(n).id == 0 { return n }
+    c.update(p, c.overlay.new_shorthand_property_assignment(NO_LIST, target, NONE, NONE, equals, value), n)
+}
+
+priv fn CommonJS.visit_expression_identifier<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    if c.get_auto_generate_info(n) is .Some(info) && info.flags & emit.GEN_ALLOW_NAME_SUBSTITUTION == 0 { return n }
+    if transform.is_helper_name(c, n) || transform.is_local_name(c, n) { return n }
+    let original = c.most_original(n)
+    if c.overlay.index_of(original) != 0 { return n }
+    let parent = p.parent(original)
+    if parent.id != 0 && (p.kind(parent) is .EnumDeclaration | .ModuleDeclaration) && p.name(parent) == original { return n }
+    let export = tx.resolver.get_referenced_export_container(mut h, p, original, transform.is_export_name(c, n))
+    let reference = NONE
+    if export.id != 0 && p.kind(export) is .SourceFile {
+        reference = c.new_property_access(c.new_identifier(p, "exports"), c.clone_node(p, n))
+    } else {
+        let decl = tx.resolver.get_referenced_import_declaration(mut h, p, original)
+        if decl.id == 0 { return n }
+        if p.kind(decl) is .ImportClause {
+            reference = c.new_property_access(c.new_generated_name_for_node(p, p.parent(decl)), c.new_identifier(p, "default"))
+        } else if p.kind(decl) is .ImportSpecifier {
+            let name = p.tree.property_name_or_name(decl)
+            let owner = decl
+            while owner.id != 0 && !(p.kind(owner) is .ImportDeclaration) { owner = p.parent(owner) }
+            let object = c.new_generated_name_for_node(p, if owner.id != 0 { owner } else { decl })
+            if p.kind(name) is .StringLiteral {
+                reference = c.overlay.new_element_access_expression(object, NONE, c.new_string_literal_from_node(p, name), 0)
+            } else {
+                let key = c.clone_node(p, name)
+                c.add_emit_flags(key, emit.EF_NO_SOURCE_MAP | emit.EF_NO_COMMENTS)
+                reference = c.new_property_access(object, key)
+            }
+        } else { return n }
+    }
+    c.assign_comment_and_source_map_ranges(p, reference, n)
+    c.overlay.set_span(reference, c.reader(p).span(n))
+    reference
+}
+
+priv fn CommonJS.get_exports<H: bind.Hooks>(mut tx: CommonJS, mut c: emit.EmitContext, p: ast.Program, mut h: H, name: ast.Node) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    if !c.has_auto_generate_info(name) {
+        let original = c.most_original(name)
+        if c.overlay.index_of(original) != 0 { return [] }
+        let decl = tx.resolver.get_referenced_import_declaration(mut h, p, original)
+        if decl.id != 0 { return tx.info.exported_bindings.get(decl.id).to_vec() }
+        let seen = Set.new<ast.Node>()
+        for declaration in tx.resolver.get_referenced_value_declarations(mut h, p, original) {
+            for binding in tx.info.exported_bindings.get(declaration.id) {
+                if seen.insert(binding) { result.push(binding) }
+            }
+        }
+    } else if reserved(c, name) {
+        for spec in tx.info.export_specifiers.get(c.reader(p).text(name).id) { result.push(c.reader(p).name(spec)) }
+    }
+    result
+}
