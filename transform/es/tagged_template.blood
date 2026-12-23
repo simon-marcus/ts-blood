@@ -1,6 +1,160 @@
-//! Go: transformers/estransforms/tagged_template.go.
+//! Go: transformers/estransforms/taggedtemplate.go.
 namespace transform.es
 
-pub fn tagged_template(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: tagged template")
+
+struct TaggedTemplate {
+    current_source_file: ast.Node = ast.Node {}
+    tagged_template_string_declarations: Vec<ast.Node> = []
+}
+
+pub fn tagged_template(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = TaggedTemplate {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn TaggedTemplate.visit(mut tx: TaggedTemplate, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_INVALID_TEMPLATE_ESCAPE == 0 { return n }
+    match c.reader(p).kind(n) {
+        .SourceFile => tx.visit_source_file(mut c, p, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, p, n),
+        _ => c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn TaggedTemplate.visit_source_file(mut tx: TaggedTemplate, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.current_source_file = n
+    tx.tagged_template_string_declarations = []
+    let visited = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    let result = visited
+    if tx.tagged_template_string_declarations.len() > 0 {
+        let old_statements = c.reader(p).source_file_statements(visited)
+        let statements: Vec<ast.Node> = c.reader(p).list_items(old_statements).clone()
+        let declaration_list = c.overlay.new_node_list(tx.tagged_template_string_declarations)
+        let decl_list = c.overlay.new_variable_declaration_list(declaration_list, ast.NF_NONE)
+        let variable_statement = c.overlay.new_variable_statement(transform.NO_LIST, decl_list)
+        statements.push(variable_statement)
+        let span = c.reader(p).list_span(old_statements)
+        let stmt_list = c.overlay.new_list(statements, span, false)
+        let eof = c.reader(p).source_file_end_of_file_token(visited)
+        result = c.update(p, c.overlay.new_source_file(stmt_list, eof), visited)
+    }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(result, helpers)
+    result
+}
+
+priv fn TaggedTemplate.visit_tagged_template_expression(mut tx: TaggedTemplate, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.process_tagged_template_expression(mut c, p, n)
+}
+
+priv fn TaggedTemplate.process_tagged_template_expression(mut tx: TaggedTemplate, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old_tag = c.reader(p).tagged_template_expression_tag(n)
+    let template = c.reader(p).tagged_template_expression_template(n)
+    let tag = tx.visit(mut c, p, old_tag)
+    if !has_invalid_escape(c.reader(p), template) {
+        return c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+    // Build up the template arguments and the raw and cooked strings for the template.
+    let template_arguments: Vec<ast.Node> = [transform.NONE]
+    let cooked_strings: Vec<ast.Node> = []
+    let raw_strings: Vec<ast.Node> = []
+    if c.reader(p).is_no_substitution_template_literal(template) {
+        cooked_strings.push(create_template_cooked(mut c, p, template))
+        raw_strings.push(get_raw_literal(mut c, p, template))
+    } else {
+        let head = c.reader(p).template_expression_head(template)
+        cooked_strings.push(create_template_cooked(mut c, p, head))
+        raw_strings.push(get_raw_literal(mut c, p, head))
+        let spans = c.reader(p).template_expression_template_spans(template)
+        for i in 0..c.reader(p).list_len(spans) {
+            let span_node = c.reader(p).list_at(spans, i)
+            let literal = c.reader(p).template_span_literal(span_node)
+            let expression = c.reader(p).template_span_expression(span_node)
+            cooked_strings.push(create_template_cooked(mut c, p, literal))
+            raw_strings.push(get_raw_literal(mut c, p, literal))
+            template_arguments.push(tx.visit(mut c, p, expression))
+        }
+    }
+    let cooked_list = c.overlay.new_node_list(cooked_strings)
+    let cooked_array = c.overlay.new_array_literal_expression(cooked_list, false)
+    let raw_list = c.overlay.new_node_list(raw_strings)
+    let raw_array = c.overlay.new_array_literal_expression(raw_list, false)
+    let helper_call = c.new_template_object_helper(p, cooked_array, raw_array)
+    // Create a variable to cache the template object if we're in a module.
+    // Do not do this in the global scope, as any variable we currently generate could conflict with
+    // variables from outside of the current compilation.
+    if p.file_of(tx.current_source_file).is_external_module() {
+        let temp_var = c.new_unique_name(p, "templateObject")
+        let declaration = c.overlay.new_variable_declaration(temp_var, transform.NONE, transform.NONE, transform.NONE)
+        tx.tagged_template_string_declarations.push(declaration)
+        let assignment = c.new_assignment_expression(temp_var, helper_call)
+        template_arguments[0] = c.new_logical_or_expression(temp_var, assignment)
+    } else {
+        template_arguments[0] = helper_call
+    }
+    let args = c.overlay.new_node_list(template_arguments)
+    let call = c.overlay.new_call_expression(tag, transform.NONE, transform.NO_LIST, args, ast.NF_NONE)
+    c.overlay.set_span(call, c.reader(p).span(n))
+    call
+}
+
+fn create_template_cooked(mut c: emit.EmitContext, p: ast.Program, template: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.template_flags(template) & ast.TOK_CONTAINS_INVALID_ESCAPE != 0 { return c.new_void_zero_expression(p) }
+    let text = r.text(template)
+    c.overlay.new_string_literal(text, 0)
+}
+
+fn get_raw_literal(mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let raw = r.raw_text(node)
+    let normalized = std.bytes.Bytes.new()
+    if raw.id != 0 {
+        let text = r.atom_text(raw)
+        normalize_newlines(text, mut normalized)
+    } else {
+        let span = r.span(node)
+        let kind = r.kind(node)
+        let is_last = kind is .NoSubstitutionTemplateLiteral | .TemplateTail
+        let end_len: u64 = if is_last { 1 } else { 2 }
+        let file = p.file_of(node)
+        let source = file.text[span.pos.to_u64()..span.end.to_u64()]
+        if source.len() >= 1 + end_len {
+            normalize_newlines(source[1..source.len() - end_len], mut normalized)
+        }
+        let _ = r
+    }
+    let result = c.new_string_literal(p, normalized.view_of())
+    c.overlay.set_span(result, c.reader(p).span(node))
+    result
+}
+
+/// Go: newlineNormalizer: CRLF and CR become LF.
+fn normalize_newlines(text: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == 0x0D {
+            out.push_byte(0x0A)
+            i += 1
+            if i < text.len() && text[i] == 0x0A { i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+fn has_invalid_escape(r: ast.Reader, template: ast.Node) -> bool {
+    if r.is_no_substitution_template_literal(template) {
+        return (r.template_flags(template) & ast.TOK_CONTAINS_INVALID_ESCAPE) != 0
+    }
+    let head = r.template_expression_head(template)
+    if (r.template_flags(head) & ast.TOK_CONTAINS_INVALID_ESCAPE) != 0 { return true }
+    let spans = r.template_expression_template_spans(template)
+    for i in 0..r.list_len(spans) {
+        let literal = r.template_span_literal(r.list_at(spans, i))
+        if (r.template_flags(literal) & ast.TOK_CONTAINS_INVALID_ESCAPE) != 0 { return true }
+    }
+    false
 }

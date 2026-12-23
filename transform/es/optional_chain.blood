@@ -1,6 +1,229 @@
-//! Go: transformers/estransforms/optional_chain.go.
+//! Go: transformers/estransforms/optionalchain.go.
 namespace transform.es
 
-pub fn optional_chain(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: optional chain")
+
+struct OptionalChain {}
+
+pub fn optional_chain(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = OptionalChain {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn OptionalChain.visit(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_OPTIONAL_CHAINING == 0 { return n }
+    match c.reader(p).kind(n) {
+        .CallExpression => tx.visit_call_expression(mut c, p, n, false),
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if (c.reader(p).flags(n) & ast.NF_OPTIONAL_CHAIN) != 0 {
+                return tx.visit_optional_expression(mut c, p, n, false, false)
+            }
+            c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+        },
+        .DeleteExpression => tx.visit_delete_expression(mut c, p, n),
+        _ => c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn OptionalChain.visit_call_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, capture_this_arg: bool) -> ast.Node {
+    if (c.reader(p).flags(n) & ast.NF_OPTIONAL_CHAIN) != 0 {
+        // If `n` is an optional chain, then it is the outermost chain of an optional expression.
+        return tx.visit_optional_expression(mut c, p, n, capture_this_arg, false)
+    }
+    let expression = c.reader(p).expression(n)
+    if c.reader(p).is_parenthesized_expression(expression) {
+        let unwrapped = c.reader(p).skip_parentheses(expression)
+        if (c.reader(p).flags(unwrapped) & ast.NF_OPTIONAL_CHAIN) != 0 {
+            // capture thisArg for calls of parenthesized optional chains like `(foo?.bar)()`
+            let visited_expression = tx.visit_parenthesized_expression(mut c, p, expression, true, false)
+            let args = c.visit_nodes(p, c.reader(p).arguments(n), { mut c, child => tx.visit(mut c, p, child) })
+            if c.reader(p).is_synthetic_reference_expression(visited_expression) {
+                let inner = c.reader(p).synthetic_reference_expression_expression(visited_expression)
+                let this_arg = c.reader(p).synthetic_reference_expression_this_arg(visited_expression)
+                let items = c.reader(p).list_items(args)
+                let result = c.new_function_call_call(p, inner, this_arg, items)
+                let span = c.reader(p).span(n)
+                c.overlay.set_span(result, span)
+                c.set_original(result, n)
+                return result
+            }
+            let flags = c.reader(p).flags(n)
+            return c.update(p, c.overlay.new_call_expression(visited_expression, transform.NONE, transform.NO_LIST, args, flags), n)
+        }
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn OptionalChain.visit_parenthesized_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, capture_this_arg: bool, is_delete: bool) -> ast.Node {
+    let inner = tx.visit_non_optional_expression(mut c, p, c.reader(p).expression(n), capture_this_arg, is_delete)
+    if c.reader(p).is_synthetic_reference_expression(inner) {
+        // `(a.b)` -> { expression `((_a = a).b)`, thisArg: `_a` }
+        // `(a[b])` -> { expression `((_a = a)[b])`, thisArg: `_a` }
+        let synth_expression = c.reader(p).synthetic_reference_expression_expression(inner)
+        let this_arg = c.reader(p).synthetic_reference_expression_this_arg(inner)
+        let updated = c.update(p, c.overlay.new_parenthesized_expression(synth_expression), n)
+        let result = c.overlay.new_synthetic_reference_expression(updated, this_arg)
+        c.set_original(result, n)
+        return result
+    }
+    c.update(p, c.overlay.new_parenthesized_expression(inner), n)
+}
+
+priv fn OptionalChain.visit_property_or_element_access_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, capture_this_arg: bool, is_delete: bool) -> ast.Node {
+    if (c.reader(p).flags(n) & ast.NF_OPTIONAL_CHAIN) != 0 {
+        // If `n` is an optional chain, then it is the outermost chain of an optional expression.
+        return tx.visit_optional_expression(mut c, p, n, capture_this_arg, is_delete)
+    }
+    let kind = c.reader(p).kind(n)
+    let flags = c.reader(p).flags(n)
+    let expression = tx.visit(mut c, p, c.reader(p).expression(n))
+    assert !c.reader(p).is_synthetic_reference_expression(expression)
+    let this_arg = transform.NONE
+    if capture_this_arg {
+        if !transform.is_simple_copiable_expression(c.reader(p), expression) {
+            let temp = c.new_temp_variable(p)
+            c.add_variable_declaration(temp)
+            this_arg = temp
+            expression = c.new_assignment_expression(temp, expression)
+        } else {
+            this_arg = expression
+        }
+    }
+    if kind is .PropertyAccessExpression {
+        let name = tx.visit(mut c, p, c.reader(p).name(n))
+        expression = c.update(p, c.overlay.new_property_access_expression(expression, transform.NONE, name, flags), n)
+    } else {
+        let argument = tx.visit(mut c, p, c.reader(p).element_access_expression_argument_expression(n))
+        expression = c.update(p, c.overlay.new_element_access_expression(expression, transform.NONE, argument, flags), n)
+    }
+    if this_arg.id != 0 {
+        let result = c.overlay.new_synthetic_reference_expression(expression, this_arg)
+        c.set_original(result, n)
+        return result
+    }
+    expression
+}
+
+priv fn OptionalChain.visit_delete_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let expression = c.reader(p).expression(n)
+    let unwrapped = c.reader(p).skip_parentheses(expression)
+    if (c.reader(p).flags(unwrapped) & ast.NF_OPTIONAL_CHAIN) != 0 {
+        return tx.visit_non_optional_expression(mut c, p, expression, false, true)
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn OptionalChain.visit_non_optional_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, capture_this_arg: bool, is_delete: bool) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut c, p, n, capture_this_arg, is_delete),
+        .ElementAccessExpression | .PropertyAccessExpression => tx.visit_property_or_element_access_expression(mut c, p, n, capture_this_arg, is_delete),
+        .CallExpression => tx.visit_call_expression(mut c, p, n, capture_this_arg),
+        _ => tx.visit(mut c, p, n)
+    }
+}
+
+fn is_non_null_chain(r: ast.Reader, n: ast.Node) -> bool {
+    r.is_non_null_expression(n) && (r.flags(n) & ast.NF_OPTIONAL_CHAIN) != 0
+}
+
+/// Go: flattenChain. Returns the base expression and the links from the inside out.
+fn flatten_chain(r: ast.Reader, node: ast.Node) -> (ast.Node, Vec<ast.Node>) {
+    assert !is_non_null_chain(r, node)
+    let links: Vec<ast.Node> = [node]
+    let mut_chain = node
+    while !r.is_tagged_template_expression(mut_chain) && r.question_dot_token(mut_chain).id == 0 {
+        mut_chain = r.skip_partially_emitted_expressions(r.expression(mut_chain))
+        assert !is_non_null_chain(r, mut_chain)
+        let next: Vec<ast.Node> = [mut_chain]
+        for link in links { next.push(link) }
+        links = next
+    }
+    (r.expression(mut_chain), links)
+}
+
+fn is_call_chain(r: ast.Reader, n: ast.Node) -> bool {
+    r.is_call_expression(n) && (r.flags(n) & ast.NF_OPTIONAL_CHAIN) != 0
+}
+
+priv fn OptionalChain.visit_optional_expression(mut tx: OptionalChain, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, capture_this_arg: bool, is_delete: bool) -> ast.Node {
+    let flattened = flatten_chain(c.reader(p), n)
+    let expression = flattened.0
+    let chain = flattened.1
+    let is_call = is_call_chain(c.reader(p), chain[0])
+    let base = c.reader(p).skip_partially_emitted_expressions(expression)
+    let left = tx.visit_non_optional_expression(mut c, p, base, is_call, false)
+    let left_this_arg = transform.NONE
+    let captured_left = left
+    if c.reader(p).is_synthetic_reference_expression(left) {
+        left_this_arg = c.reader(p).synthetic_reference_expression_this_arg(left)
+        captured_left = c.reader(p).synthetic_reference_expression_expression(left)
+    }
+    let left_expression = c.restore_outer_expressions(p, expression, captured_left, ast.OEK_PARTIALLY_EMITTED_EXPRESSIONS)
+    if !transform.is_simple_copiable_expression(c.reader(p), captured_left) {
+        let temp = c.new_temp_variable(p)
+        c.add_variable_declaration(temp)
+        left_expression = c.new_assignment_expression(temp, left_expression)
+        captured_left = temp
+    }
+    let right_expression = captured_left
+    let this_arg = transform.NONE
+    for i in 0..chain.len() {
+        let segment = chain[i]
+        let kind = c.reader(p).kind(segment)
+        if kind is .ElementAccessExpression | .PropertyAccessExpression {
+            if i == chain.len() - 1 && capture_this_arg {
+                if !transform.is_simple_copiable_expression(c.reader(p), right_expression) {
+                    let temp = c.new_temp_variable(p)
+                    c.add_variable_declaration(temp)
+                    this_arg = temp
+                    right_expression = c.new_assignment_expression(temp, right_expression)
+                } else {
+                    this_arg = right_expression
+                }
+            }
+            if kind is .ElementAccessExpression {
+                let argument = tx.visit(mut c, p, c.reader(p).element_access_expression_argument_expression(segment))
+                right_expression = c.overlay.new_element_access_expression(right_expression, transform.NONE, argument, ast.NF_NONE)
+            } else {
+                let name = tx.visit(mut c, p, c.reader(p).name(segment))
+                right_expression = c.overlay.new_property_access_expression(right_expression, transform.NONE, name, ast.NF_NONE)
+            }
+        } else if kind is .CallExpression {
+            if i == 0 && left_this_arg.id != 0 {
+                if !c.has_auto_generate_info(left_this_arg) {
+                    left_this_arg = c.clone_node(p, left_this_arg)
+                    c.add_emit_flags(left_this_arg, emit.EF_NO_COMMENTS)
+                }
+                let call_this_arg = left_this_arg
+                if c.reader(p).kind(left_this_arg) is .SuperKeyword { call_this_arg = c.new_this_expression() }
+                let arguments = c.visit_nodes(p, c.reader(p).arguments(segment), { mut c, child => tx.visit(mut c, p, child) })
+                let items = c.reader(p).list_items(arguments)
+                right_expression = c.new_function_call_call(p, right_expression, call_this_arg, items)
+            } else {
+                let arguments = c.visit_nodes(p, c.reader(p).arguments(segment), { mut c, child => tx.visit(mut c, p, child) })
+                right_expression = c.overlay.new_call_expression(right_expression, transform.NONE, transform.NO_LIST, arguments, ast.NF_NONE)
+            }
+        }
+        c.set_original(right_expression, segment)
+    }
+    let target = transform.NONE
+    if is_delete {
+        let condition = create_not_null_condition(mut c, p, left_expression, captured_left, true)
+        let question = c.overlay.new_token(.QuestionToken)
+        let when_true = c.new_true_expression()
+        let colon = c.overlay.new_token(.ColonToken)
+        let when_false = c.overlay.new_delete_expression(right_expression)
+        target = c.overlay.new_conditional_expression(condition, question, when_true, colon, when_false)
+    } else {
+        let condition = create_not_null_condition(mut c, p, left_expression, captured_left, true)
+        let question = c.overlay.new_token(.QuestionToken)
+        let when_true = c.new_void_zero_expression(p)
+        let colon = c.overlay.new_token(.ColonToken)
+        target = c.overlay.new_conditional_expression(condition, question, when_true, colon, right_expression)
+    }
+    c.overlay.set_span(target, c.reader(p).span(n))
+    if this_arg.id != 0 {
+        target = c.overlay.new_synthetic_reference_expression(target, this_arg)
+    }
+    c.set_original(target, n)
+    target
 }

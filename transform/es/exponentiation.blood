@@ -1,6 +1,90 @@
 //! Go: transformers/estransforms/exponentiation.go.
 namespace transform.es
 
-pub fn exponentiation(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: exponentiation")
+
+struct Exponentiation {}
+
+pub fn exponentiation(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = Exponentiation {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn Exponentiation.visit(mut tx: Exponentiation, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_EXPONENTIATION_OPERATOR == 0 { return n }
+    if c.reader(p).is_binary_expression(n) { return tx.visit_binary_expression(mut c, p, n) }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn Exponentiation.visit_binary_expression(mut tx: Exponentiation, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let operator = c.reader(p).kind(c.reader(p).binary_expression_operator_token(n))
+    match operator {
+        .AsteriskAsteriskEqualsToken => tx.visit_exponentiation_assignment_expression(mut c, p, n),
+        .AsteriskAsteriskToken => tx.visit_exponentiation_expression(mut c, p, n),
+        _ => c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn Exponentiation.visit_exponentiation_assignment_expression(mut tx: Exponentiation, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old_left = c.reader(p).binary_expression_left(n)
+    let old_right = c.reader(p).binary_expression_right(n)
+    let visited_left = tx.visit(mut c, p, old_left)
+    let visited_right = tx.visit(mut c, p, old_right)
+    let left = c.reader(p).skip_outer_expressions(visited_left, ast.OEK_PARENTHESES | ast.OEK_PARTIALLY_EMITTED_EXPRESSIONS)
+    let right = visited_right
+    let target = left
+    let value = left
+    let obj_expr = left
+    let expression_temp = left
+    let is_access = c.reader(p).kind(left) is .PropertyAccessExpression | .ElementAccessExpression
+    if is_access {
+        let old_expression = c.reader(p).expression(left)
+        let expression_loc = c.reader(p).span(old_expression)
+        if c.reader(p).kind(old_expression) != .SuperKeyword {
+            let temp = c.new_temp_variable(p)
+            c.add_variable_declaration(temp)
+            let assignment = c.new_assignment_expression(temp, old_expression)
+            c.overlay.set_span(assignment, expression_loc)
+            obj_expr = assignment
+            expression_temp = temp
+        } else {
+            obj_expr = old_expression
+            expression_temp = old_expression
+        }
+    }
+    let left_kind = c.reader(p).kind(left)
+    if is_access && left_kind == .ElementAccessExpression {
+        // Transforms `a[x] **= b` into `(_a = a)[_x = x] = Math.pow(_a[_x], b)`
+        let old_argument = c.reader(p).element_access_expression_argument_expression(left)
+        let argument_loc = c.reader(p).span(old_argument)
+        let left_loc = c.reader(p).span(left)
+        let argument_temp = c.new_temp_variable(p)
+        c.add_variable_declaration(argument_temp)
+        let access_expr = c.new_assignment_expression(argument_temp, old_argument)
+        c.overlay.set_span(access_expr, argument_loc)
+        target = c.overlay.new_element_access_expression(obj_expr, transform.NONE, access_expr, ast.NF_NONE)
+        value = c.overlay.new_element_access_expression(expression_temp, transform.NONE, argument_temp, ast.NF_NONE)
+        c.overlay.set_span(value, left_loc)
+    } else if is_access && left_kind == .PropertyAccessExpression {
+        // Transforms `a.x **= b` into `(_a = a).x = Math.pow(_a.x, b)`
+        let left_name = c.reader(p).name(left)
+        let left_loc = c.reader(p).span(left)
+        target = c.overlay.new_property_access_expression(obj_expr, transform.NONE, left_name, ast.NF_NONE)
+        c.overlay.set_span(target, left_loc)
+        value = c.overlay.new_property_access_expression(expression_temp, transform.NONE, left_name, ast.NF_NONE)
+        c.overlay.set_span(value, left_loc)
+    }
+    let rhs = c.new_global_method_call(p, "Math", "pow", [value, right])
+    let span = c.reader(p).span(n)
+    c.overlay.set_span(rhs, span)
+    let result = c.new_assignment_expression(target, rhs)
+    c.overlay.set_span(result, span)
+    result
+}
+
+priv fn Exponentiation.visit_exponentiation_expression(mut tx: Exponentiation, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let left = tx.visit(mut c, p, c.reader(p).binary_expression_left(n))
+    let right = tx.visit(mut c, p, c.reader(p).binary_expression_right(n))
+    let result = c.new_global_method_call(p, "Math", "pow", [left, right])
+    c.overlay.set_span(result, c.reader(p).span(n))
+    result
 }
