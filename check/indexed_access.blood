@@ -250,62 +250,276 @@ pub fn Checker.get_indexed_access_type_or_undefined(mut c: Checker, p: ast.Progr
 
 // checker.go:28104
 pub fn Checker.get_property_type_for_index_type(mut c: Checker, p: ast.Program, move original_object_type: ast.Ty, move object_type: ast.Ty, move index_type: ast.Ty, move full_index_type: ast.Ty, move access_node: ast.Node, access_flags: u32) -> ast.Ty {
-    base.todo("check: getPropertyTypeForIndexType")
+    let expr = if access_node.id != 0 && c.read(p).is_element_access_expression(access_node) { access_node } else { ast.Node {} }
+    let name = if access_node.id != 0 && c.read(p).is_private_identifier(access_node) { ast.ATOM_INTERNAL_MISSING } else { c.get_property_name_from_index(p, index_type, access_node) }
+    if name != ast.ATOM_INTERNAL_MISSING {
+        if (access_flags & ast.ACCESS_CONTEXTUAL) != 0 {
+            let contextual = c.get_type_of_property_of_contextual_type(p, object_type, name)
+            return if contextual.id == 0 { c.any_type } else { contextual }
+        }
+        let prop = c.get_property_of_type(p, object_type, name)
+        if prop.id != 0 {
+            if (access_flags & ast.ACCESS_REPORT_DEPRECATED) != 0 && access_node.id != 0 && c.sym_declarations(p, prop).len() != 0 && c.is_deprecated_symbol(p, prop) && c.is_uncalled_function_reference(p, access_node, prop) {
+                let deprecated = if expr.id != 0 || c.read(p).is_indexed_access_type_node(access_node) { c.get_index_node_for_access_expression(p, access_node) } else { access_node }
+                let _ = c.add_deprecated_suggestion(p, deprecated, c.sym_declarations(p, prop), name)
+            }
+            if expr.id != 0 {
+                c.mark_property_as_referenced(p, prop, expr, c.is_self_type_access(p, c.read(p).expression(expr), c.type_symbol(object_type)))
+                if c.is_assignment_to_readonly_entity(p, expr, prop, get_assignment_target_kind(p, expr)) {
+                    let _ = c.error(p, c.read(p).element_access_expression_argument_expression(expr), diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY, [.Text(c.symbol_to_string(p, prop))])
+                    return ast.Ty {}
+                }
+                if (access_flags & ast.ACCESS_CACHE_SYMBOL) != 0 {
+                    c.symbol_node_links.set(access_node.id, prop)
+                }
+                if c.is_this_property_access_in_constructor(p, expr, prop) { return c.auto_type }
+            }
+            let t = if (access_flags & ast.ACCESS_WRITING) != 0 { c.get_write_type_of_symbol(p, prop) } else { c.get_type_of_symbol(p, prop) }
+            if expr.id != 0 && get_assignment_target_kind(p, expr) != .Definite { return c.get_flow_type_of_reference(p, expr, t) }
+            if access_node.id != 0 && c.read(p).is_indexed_access_type_node(access_node) && c.contains_missing_type(p, t) {
+                return c.get_union_type(p, [t, c.undefined_type])
+            }
+            return t
+        }
+        if c.every_type(p, object_type, { c, p, t => c.is_tuple_type(p, t) }) && base.jsnum.is_numeric_literal_name(c.atom_text(p, name)) {
+            let index = base.jsnum.from_string(c.atom_text(p, name)).value
+            if access_node.id != 0 && c.every_type(p, object_type, { c, _, t => (c.target_tuple(t).combined_flags & ast.EF_VARIABLE) == 0 }) && (access_flags & ast.ACCESS_ALLOW_MISSING) == 0 {
+                let node = c.get_index_node_for_access_expression(p, access_node)
+                if c.is_tuple_type(p, object_type) {
+                    if index < 0.0 {
+                        let _ = c.error(p, node, diag.A_TUPLE_TYPE_CANNOT_BE_INDEXED_WITH_A_NEGATIVE_VALUE, [])
+                        return c.undefined_type
+                    }
+                    let _ = c.error(p, node, diag.TUPLE_TYPE_0_OF_LENGTH_1_HAS_NO_ELEMENT_AT_INDEX_2, [.Text(c.type_to_string(p, object_type, ast.Node {})), .Int(c.get_type_reference_arity(p, object_type).to_i64()), .Atom(name)])
+                } else {
+                    let _ = c.error(p, node, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Atom(name), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+                }
+            }
+            if index >= 0.0 {
+                c.error_if_writing_to_readonly_index(p, c.get_index_info_of_type(p, object_type, c.number_type), object_type, expr)
+                let missing = if (access_flags & ast.ACCESS_INCLUDE_UNDEFINED) != 0 { c.missing_type } else { ast.Ty {} }
+                return c.get_tuple_element_type_out_of_start_count(p, object_type, index, missing)
+            }
+        }
+    }
+    let flags = c.flags(index_type)
+    if (flags & ast.TF_NULLABLE) == 0 && c.is_type_assignable_to_kind(p, index_type, ast.TF_STRING_LIKE | ast.TF_NUMBER_LIKE | ast.TF_ES_SYMBOL_LIKE) {
+        if (c.flags(object_type) & (ast.TF_ANY | ast.TF_NEVER)) != 0 { return object_type }
+        let info = c.get_applicable_index_info(p, object_type, index_type)
+        if info.id == 0 { info = c.get_index_info_of_type(p, object_type, c.string_type) }
+        if info.id != 0 {
+            let key = c.index_info(info).key_type
+            let value = c.index_info(info).value_type
+            if (access_flags & ast.ACCESS_NO_INDEX_SIGNATURES) != 0 && key != c.number_type {
+                if expr.id != 0 {
+                    if (access_flags & ast.ACCESS_WRITING) != 0 {
+                        let _ = c.error(p, expr, diag.TYPE_0_IS_GENERIC_AND_CAN_ONLY_BE_INDEXED_FOR_READING, [.Text(c.type_to_string(p, original_object_type, ast.Node {}))])
+                    } else {
+                        let _ = c.error(p, expr, diag.TYPE_0_CANNOT_BE_USED_TO_INDEX_TYPE_1, [.Text(c.type_to_string(p, index_type, ast.Node {})), .Text(c.type_to_string(p, original_object_type, ast.Node {}))])
+                    }
+                }
+                return ast.Ty {}
+            }
+            if access_node.id != 0 && key == c.string_type && !c.is_type_assignable_to_kind(p, index_type, ast.TF_STRING | ast.TF_NUMBER) {
+                let node = c.get_index_node_for_access_expression(p, access_node)
+                let _ = c.error(p, node, diag.TYPE_0_CANNOT_BE_USED_AS_AN_INDEX_TYPE, [.Text(c.type_to_string(p, index_type, ast.Node {}))])
+                if (access_flags & ast.ACCESS_INCLUDE_UNDEFINED) != 0 { return c.get_union_type(p, [value, c.missing_type]) }
+                return value
+            }
+            c.error_if_writing_to_readonly_index(p, info, object_type, expr)
+            let owner = c.type_symbol(object_type)
+            if (access_flags & ast.ACCESS_INCLUDE_UNDEFINED) != 0 && !(owner.id != 0 && (c.sym_flags(p, owner) & (ast.SF_REGULAR_ENUM | ast.SF_CONST_ENUM)) != 0 && c.type_symbol(index_type).id != 0 && (flags & ast.TF_ENUM_LITERAL) != 0 && c.get_parent_of_symbol(p, c.type_symbol(index_type)) == owner) {
+                return c.get_union_type(p, [value, c.missing_type])
+            }
+            return value
+        }
+        if (flags & ast.TF_NEVER) != 0 { return c.never_type }
+        if c.is_js_literal_type(p, object_type) { return c.any_type }
+        if expr.id != 0 && !c.is_const_enum_object_type(p, object_type) {
+            if c.is_object_literal_type(p, object_type) {
+                if c.no_implicit_any && (flags & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+                    let literal = c.text(c.any_to_string(p, c.literal(index_type).value))
+                    let diagnostic = c.new_diagnostic_for_node(p, expr, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Text(literal), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+                    let _ = c.add_diagnostic(p, diagnostic)
+                    return c.undefined_type
+                } else if (flags & (ast.TF_NUMBER | ast.TF_STRING)) != 0 {
+                    let properties = c.structured_get_properties(p, object_type)
+                    let types: Vec<ast.Ty> = Vec.with_capacity(properties.len().to_u64() + 1)
+                    for i in 0..properties.len() { types.push(c.get_type_of_symbol(p, properties.at(c, i))) }
+                    types.push(c.undefined_type)
+                    return c.get_union_type(p, types)
+                }
+            }
+            c.report_missing_index(p, object_type, index_type, full_index_type, expr, name, access_flags)
+            return ast.Ty {}
+        }
+    }
+    if (access_flags & ast.ACCESS_ALLOW_MISSING) != 0 && c.is_object_literal_type(p, object_type) { return c.undefined_type }
+    if c.is_js_literal_type(p, object_type) { return c.any_type }
+    if access_node.id != 0 {
+        let node = c.get_index_node_for_access_expression(p, access_node)
+        let bigint = c.read(p).kind(node) == .BigIntLiteral
+        if !bigint && (flags & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+            let literal = c.text(c.any_to_string(p, c.literal(index_type).value))
+            let _ = c.error(p, node, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Text(literal), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+        } else if (flags & (ast.TF_STRING | ast.TF_NUMBER)) != 0 {
+            let _ = c.error(p, node, diag.TYPE_0_HAS_NO_MATCHING_INDEX_SIGNATURE_FOR_TYPE_1, [.Text(c.type_to_string(p, object_type, ast.Node {})), .Text(c.type_to_string(p, index_type, ast.Node {}))])
+        } else {
+            let text = if bigint { c.text("bigint") } else { c.type_to_string(p, index_type, ast.Node {}) }
+            let _ = c.error(p, node, diag.TYPE_0_CANNOT_BE_USED_AS_AN_INDEX_TYPE, [.Text(text)])
+        }
+    }
+    if c.is_type_any(p, index_type) { index_type } else { ast.Ty {} }
 }
 
 // checker.go:28318
 pub fn Checker.type_has_static_property(mut c: Checker, p: ast.Program, move prop_name: ast.Atom, move containing_type: ast.Ty) -> bool {
-    base.todo("check: typeHasStaticProperty")
+    let symbol = c.type_symbol(containing_type)
+    if symbol.id == 0 { return false }
+    let prop = c.get_property_of_type(p, c.get_type_of_symbol(p, symbol), prop_name)
+    if prop.id == 0 { return false }
+    let decl = c.sym_value_declaration(p, prop)
+    decl.id != 0 && c.read(p).is_static(decl)
 }
 
 // checker.go:28326
 pub fn Checker.get_suggestion_for_nonexistent_property(mut c: Checker, p: ast.Program, move name: ast.Atom, move containing_type: ast.Ty) -> ast.Atom {
-    base.todo("check: getSuggestionForNonexistentProperty")
+    let symbol = c.get_spelling_suggestion_for_name(p, name, c.get_properties_of_type(p, containing_type), ast.SF_VALUE)
+    if symbol.id != 0 { c.sym_name(p, symbol) } else { c.atom(p, "") }
 }
 
 // checker.go:28334
 pub fn Checker.get_suggestion_for_nonexistent_index_signature(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move expr: ast.Node, move keyed_type: ast.Ty) -> ast.Atom {
-    base.todo("check: getSuggestionForNonexistentIndexSignature")
+    let method = c.atom(p, if c.read(p).is_assignment_target(expr) { "set" } else { "get" })
+    let prop = c.get_property_of_object_type(p, object_type, method)
+    if prop.id == 0 { return c.atom(p, "") }
+    let sig = c.get_single_call_signature(p, c.get_type_of_symbol(p, prop))
+    if sig.id == 0 || c.get_min_argument_count(p, sig) < 1 || !c.is_type_assignable_to(p, keyed_type, c.get_type_at_position(p, sig, 0)) {
+        return c.atom(p, "")
+    }
+    let suggestion = c.try_get_property_access_or_identifier_to_string(p, c.read(p).expression(expr))
+    if c.atom_text(p, suggestion).len() == 0 { return method }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes(c.atom_text(p, suggestion))
+    out.push_byte('.')
+    out.push_bytes(c.atom_text(p, method))
+    c.atom(p, out)
 }
 
 // checker.go:28355
 pub fn Checker.get_suggested_type_for_nonexistent_string_literal_type(c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> ast.Ty {
-    base.todo("check: getSuggestedTypeForNonexistentStringLiteralType")
+    let name = c.atom_text(p, c.string_literal_value(source))
+    let runes = syntax.scan.decode_runes(name)
+    let max_diff = std.num.max(2u64, (runes.len().to_f64() * 0.34).to_u64())
+    let best_distance = (runes.len().to_f64() * 0.4).floor() + 0.9
+    let best = ast.Ty {}
+    let checked = 0u32
+    for candidate in c.types_of(target).view_of(c) {
+        if (c.flags(candidate) & ast.TF_STRING_LITERAL) == 0 { continue }
+        checked += 1
+        if checked > 1000 { return ast.Ty {} }
+        let text = c.atom_text(p, c.string_literal_value(candidate))
+        // Go compares the byte length of the candidate against the rune count of the name.
+        if text.len() == 0 || std.num.max(text.len(), runes.len()) - std.num.min(text.len(), runes.len()) > max_diff { continue }
+        if text.eq(name) || text.len() < 3 && !base.text.equate_string_case_insensitive(text, name) { continue }
+        let other = syntax.scan.decode_runes(text)
+        let distance = syntax.scan.levenshtein_with_max(runes.view_of(), other.view_of(), best_distance)
+        if distance < 0.0 { continue }
+        if distance < best_distance || best.id == 0 || c.compare_types(p, candidate, best) == .Less {
+            best_distance = distance
+            best = candidate
+        }
+    }
+    best
 }
 
 // checker.go:28360
 pub fn Checker.get_index_node_for_access_expression(c: Checker, p: ast.Program, access_node: ast.Node) -> ast.Node {
-    base.todo("check: getIndexNodeForAccessExpression")
+    match c.read(p).kind(access_node) {
+        .ElementAccessExpression => c.read(p).element_access_expression_argument_expression(access_node),
+        .IndexedAccessType => c.read(p).indexed_access_type_index_type(access_node),
+        .ComputedPropertyName => c.read(p).expression(access_node),
+        _ => access_node
+    }
 }
 
 // checker.go:28372
 pub fn Checker.error_if_writing_to_readonly_index(mut c: Checker, p: ast.Program, index_info: IndexInfo, move object_type: ast.Ty, move access_expression: ast.Node) {
-    base.todo("check: errorIfWritingToReadonlyIndex")
+    if index_info.id != 0 && c.index_info(index_info).is_readonly && access_expression.id != 0 && (c.read(p).is_assignment_target(access_expression) || is_delete_target(p, access_expression)) {
+        let _ = c.error(p, access_expression, diag.INDEX_SIGNATURE_IN_TYPE_0_ONLY_PERMITS_READING, [.Text(c.type_to_string(p, object_type, ast.Node {}))])
+    }
 }
 
 // checker.go:28378
 pub fn Checker.is_self_type_access(mut c: Checker, p: ast.Program, move name: ast.Node, move parent: ast.Sym) -> bool {
-    base.todo("check: isSelfTypeAccess")
+    c.read(p).kind(name) == .ThisKeyword || parent.id != 0 && c.read(p).is_entity_name_expression(name) && parent == c.get_resolved_symbol(p, c.read(p).get_first_identifier(name))
 }
 
 // checker.go:28382
 pub fn Checker.is_assignment_to_readonly_entity(mut c: Checker, p: ast.Program, move expr: ast.Node, move symbol: ast.Sym, assignment_kind: AssignmentKind) -> bool {
-    base.todo("check: isAssignmentToReadonlyEntity")
+    if assignment_kind == .None { return false }
+    if c.read(p).is_access_expression(expr) {
+        let node = c.read(p).skip_parentheses(c.read(p).expression(expr))
+        if c.read(p).is_identifier(node) {
+            let expression_symbol = c.get_resolved_symbol(p, node)
+            if (c.sym_flags(p, expression_symbol) & ast.SF_MODULE_EXPORTS) != 0 { return false }
+        }
+    }
+    if c.is_readonly_symbol(p, symbol) {
+        if (c.sym_flags(p, symbol) & ast.SF_PROPERTY) != 0 && c.read(p).is_access_expression(expr) && c.read(p).kind(c.read(p).expression(expr)) == .ThisKeyword {
+            let ctor = c.get_control_flow_container(p, expr)
+            if ctor.id == 0 || !c.read(p).is_constructor_declaration(ctor) { return true }
+            let decl = c.sym_value_declaration(p, symbol)
+            if decl.id != 0 {
+                let owner = c.read(p).parent(ctor)
+                if owner == c.read(p).parent(decl) || ctor == c.read(p).parent(decl) { return false }
+                if c.read(p).is_binary_expression(decl) {
+                    let parent = c.sym_value_declaration(p, c.sym_parent(p, symbol))
+                    if parent == owner || parent == ctor { return false }
+                }
+            }
+        }
+        return true
+    }
+    if c.read(p).is_access_expression(expr) {
+        let node = c.read(p).skip_parentheses(c.read(p).expression(expr))
+        if c.read(p).is_identifier(node) {
+            let expression_symbol = c.get_resolved_symbol(p, node)
+            if (c.sym_flags(p, expression_symbol) & ast.SF_ALIAS) != 0 {
+                let decl = c.get_declaration_of_alias_symbol(p, expression_symbol)
+                return decl.id != 0 && c.read(p).is_namespace_import(decl)
+            }
+        }
+    }
+    false
 }
 
 // checker.go:28431
 pub fn Checker.is_this_property_access_in_constructor(mut c: Checker, p: ast.Program, move node: ast.Node, move prop: ast.Sym) -> bool {
-    base.todo("check: isThisPropertyAccessInConstructor")
+    let constructor = ast.Node {}
+    let (kind, location) = c.is_constructor_declared_this_property(p, prop)
+    if kind == 2 {
+        constructor = location
+    } else if is_this_property(p, node) && c.is_auto_typed_property(p, prop) {
+        constructor = c.get_declaring_constructor(p, prop)
+    }
+    c.read(p).get_this_container(node, ast.ThisOptions { include_arrow_functions: true }) == constructor
 }
 
 // checker.go:28441
 pub fn Checker.is_auto_typed_property(c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isAutoTypedProperty")
+    let decl = c.sym_value_declaration(p, symbol)
+    decl.id != 0 && c.read(p).is_property_declaration(decl) && c.read(p).type_node(decl).id == 0 && c.read(p).initializer(decl).id == 0 && c.no_implicit_any
 }
 
 // checker.go:28448
 pub fn Checker.get_declaring_constructor(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Node {
-    base.todo("check: getDeclaringConstructor")
+    let decls = c.sym_declarations(p, symbol)
+    for i in 0..decls.len() {
+        let container = c.read(p).get_this_container(decls.at(c, p, i), ast.ThisOptions {})
+        if container.id != 0 && c.read(p).is_constructor_declaration(container) { return container }
+    }
+    ast.Node {}
 }
 
 // checker.go:28458
@@ -399,4 +613,61 @@ priv fn Checker.mapped_index_key(mut c: Checker, p: ast.Program, t: ast.Ty, name
         prop = c.instantiate_type(p, name, mapper)
     }
     if prop == c.string_type { c.string_or_number_type } else { prop }
+}
+
+// checker.go:28241, the diagnostic path after exhausting properties and index signatures.
+priv fn Checker.report_missing_index(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move index_type: ast.Ty, move full_index_type: ast.Ty, move expr: ast.Node, move name: ast.Atom, access_flags: u32) {
+    let named = name != ast.ATOM_INTERNAL_MISSING
+    if c.type_symbol(object_type) == c.global_this_symbol && named {
+        let exported = c.table_get(p, c.sym_exports(p, c.global_this_symbol), name)
+        if exported.id != 0 && (c.sym_flags(p, exported) & ast.SF_BLOCK_SCOPED) != 0 {
+            let _ = c.error(p, expr, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Atom(name), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+            return
+        }
+    }
+    if !c.no_implicit_any || (access_flags & ast.ACCESS_SUPPRESS_NO_IMPLICIT_ANY_ERROR) != 0 { return }
+    let arg = c.read(p).element_access_expression_argument_expression(expr)
+    if named && c.type_has_static_property(p, name, object_type) {
+        let type_name = c.type_to_string(p, object_type, ast.Node {})
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_bytes(type_name.view_of(c))
+        out.push_byte('[')
+        out.push_bytes(syntax.scan.get_text_of_node_from_source_file(p.tree, p.atoms, p.file_of(arg).text, arg, false))
+        out.push_byte(']')
+        let _ = c.error(p, expr, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1_DID_YOU_MEAN_TO_ACCESS_THE_STATIC_MEMBER_2_INSTEAD, [.Atom(name), .Text(type_name), .Text(c.text(out))])
+        return
+    }
+    if c.get_index_type_of_type(p, object_type, c.number_type).id != 0 {
+        let _ = c.error(p, arg, diag.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_INDEX_EXPRESSION_IS_NOT_OF_TYPE_NUMBER, [])
+        return
+    }
+    if named {
+        let suggestion = c.get_suggestion_for_nonexistent_property(p, name, object_type)
+        if c.atom_text(p, suggestion).len() != 0 {
+            let _ = c.error(p, arg, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1_DID_YOU_MEAN_2, [.Atom(name), .Text(c.type_to_string(p, object_type, ast.Node {})), .Atom(suggestion)])
+            return
+        }
+    }
+    let method = c.get_suggestion_for_nonexistent_index_signature(p, object_type, expr, index_type)
+    if c.atom_text(p, method).len() != 0 {
+        let _ = c.error(p, expr, diag.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_TYPE_0_HAS_NO_INDEX_SIGNATURE_DID_YOU_MEAN_TO_CALL_1, [.Text(c.type_to_string(p, object_type, ast.Node {})), .Atom(method)])
+        return
+    }
+    let diagnostic = Diagnostic {}
+    let flags = c.flags(index_type)
+    if (flags & (ast.TF_ENUM_LITERAL | ast.TF_UNIQUE_ES_SYMBOL)) != 0 {
+        let text = if (flags & ast.TF_ENUM_LITERAL) != 0 { c.type_to_string(p, index_type, ast.Node {}) } else { c.get_fully_qualified_name(p, c.type_symbol(index_type), expr) }
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_byte('[')
+        out.push_bytes(text.view_of(c))
+        out.push_byte(']')
+        diagnostic = c.new_diagnostic_for_node(p, expr, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Text(c.text(out)), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+    } else if (flags & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+        let literal = c.text(c.any_to_string(p, c.literal(index_type).value))
+        diagnostic = c.new_diagnostic_for_node(p, expr, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Text(literal), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+    } else if (flags & (ast.TF_NUMBER | ast.TF_STRING)) != 0 {
+        diagnostic = c.new_diagnostic_for_node(p, expr, diag.NO_INDEX_SIGNATURE_WITH_A_PARAMETER_OF_TYPE_0_WAS_FOUND_ON_TYPE_1, [.Text(c.type_to_string(p, index_type, ast.Node {})), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+    }
+    let chain = c.new_diagnostic_chain_for_node(p, diagnostic, expr, diag.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_EXPRESSION_OF_TYPE_0_CAN_T_BE_USED_TO_INDEX_TYPE_1, [.Text(c.type_to_string(p, full_index_type, ast.Node {})), .Text(c.type_to_string(p, object_type, ast.Node {}))])
+    let _ = c.add_diagnostic(p, chain)
 }
