@@ -105,7 +105,7 @@ program's table first and keeps new names in its own. The order of atoms means n
 - Relations: one packed table per relation, `source 26 bits | target 26 bits | state | result`, with a map for what doesn't fit. Counts and limits are Go's.
 - Keys of caches have the same parts in the same order as Go's, hashed to 128 bits by us: only equality can be seen.
 - Mappers are a `Copy` enum in an array. Active mapper caches live as long as in Go, not longer: a longer life changes what is reported.
-- Everything recurses as Go does. The program runs on threads with 1 GB of reserved stack (`cli/stack.c`, the only C code). Go's own limits decide
+- Everything recurses as Go does. The program runs on threads with 1 GB of reserved stack (`cmd/tsc/stack.c`). Go's own limits decide
   when TypeScript gives up, never ours.
 - `--fast` (last): more checkers, a frozen base of types that all share, and a shared table of relations between them.
 
@@ -150,3 +150,16 @@ The CLI uses Blood's native inotify and FSEvents primitives. For small
 macOS watch sets the executable uses Blood's KqueueSys and Libc directly
 to subscribe to EVFILT_VNODE, avoiding FSEvents queue latency. The CLI
 owns descriptor cleanup and falls back to FSEvents on descriptor pressure.
+
+## Native CLI content mappers
+
+The CLI creates a mapper session for one command. It retains connections
+by package identity and project handles across builds and watch cycles.
+An explicit command-line grant and the executable host are both required
+to start a process. Replay provides its own in-memory mapper host.
+
+Blood handles spawning, I/O, framing, dispatch, diagnostics and normal
+teardown. The executable's stack shim also registers mapper PIDs for
+SIGINT and SIGTERM. A single worker can be blocked in either pipe while
+the mapper ignores input, so signal cleanup must work without scheduling
+another Blood task or taking a lock held by the interrupted worker.

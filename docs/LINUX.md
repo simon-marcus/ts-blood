@@ -44,6 +44,7 @@ mkdir -p out/cli-live
 blood build --dev tsc.main -o out/cli-live/tsc
 python3 tools/execute/live_watch.py out/cli-live/tsc
 python3 tools/execute/live_mappers.py out/cli-live/tsc
+python3 tools/execute/live_interrupt.py out/cli-live/tsc
 ```
 
 The watch test runs 32 changes through each executable, including moves,

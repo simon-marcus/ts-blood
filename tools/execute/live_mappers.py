@@ -49,7 +49,16 @@ def setup(cwd, case):
 
 
 def invoke(exe, cwd, case, mode):
-    args = setup(cwd, case)
+    # Install a complete project by rename so late events from writing
+    # package.json during setup cannot look like a live manifest edit.
+    stage = cwd.with_name('setup')
+    args = setup(stage, case)
+    if mode in ('edits', 'build-watch'):
+        config = stage / 'tsconfig.json'
+        settings = json.loads(config.read_text())
+        settings['files'] = ['lib.d.ts', 'a.widget']
+        config.write_text(json.dumps(settings))
+    stage.rename(cwd)
     env = ENV.copy()
     if case == 'debug':
         env['TS_CONTENT_MAPPER_DEBUG'] = '1'
@@ -71,18 +80,30 @@ def invoke(exe, cwd, case, mode):
                         raise
                     _, output = e.args[0]
                 if mode in ('edits', 'build-watch'):
-                    for file, content in [('a.widget', 'export const a: number = 1;'),
-                                          ('mapper.txt' if case == 'dynamic' else 'a.widget',
-                                           '2' if case == 'dynamic' else 'export const a: string = 2;')]:
+                    edits = [('mapper.txt', '2')] if case == 'dynamic' else [
+                        ('a.widget', 'export const a: number = 1;'),
+                        ('a.widget', 'export const a: string = 2;')]
+                    for file, content in edits:
                         time.sleep(.6)
-                        (cwd / file).write_text(content)
-                        output += cycle(p)
                         if file == 'mapper.txt':
-                            # Wait for the declared dependency to take effect.
-                            # Keep every intervening cycle in the transcript.
-                            target = cwd / 'dist/a.d.widget.ts'
-                            while b'a = 2;' not in target.read_bytes():
-                                output += cycle(p)
+                            (cwd / file).write_text(content)
+                        else:
+                            staged = cwd.parent / 'staged'
+                            staged.write_text(content)
+                            staged.replace(cwd / file)
+                        # Retain every intervening cycle, including earlier
+                        # events queued by the operating system. Advance only
+                        # once the output actually reflects the requested edit.
+                        target = cwd / 'dist/a.d.widget.ts'
+                        expected = (b'a = 2;' if file == 'mapper.txt' else
+                                    b'a: number;' if 'number' in content else b'a: string;')
+                        deadline = time.monotonic() + 90
+                        while True:
+                            output += cycle(p, timeout=deadline - time.monotonic())
+                            if expected in target.read_bytes():
+                                break
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(output)
             finally:
                 p.terminate()
                 try:
@@ -117,16 +138,22 @@ def invoke(exe, cwd, case, mode):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('exe', type=Path)
-    parser.add_argument('--mode', nargs='+', default=['compile', 'build', 'watch', 'edits'])
+    parser.add_argument('--mode', nargs='+', default=['compile', 'build', 'watch', 'rebuild', 'edits'])
     parser.add_argument('--cases', nargs='+', default=CASES)
     args = parser.parse_args()
     total = bad = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        cwd = Path(tmp).resolve() / 'project'
+    # Keep the parent outside Go's eligible watch roots. Otherwise
+    # activity elsewhere in a deep shared temp folder can trigger a cycle.
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        parent = Path(tmp).resolve()
+        if len(parent.parts) < 4:
+            parent /= 'work'
+            parent.mkdir()
         for mode in args.mode:
             for case in args.cases:
                 if mode in ('edits', 'build-watch', 'rebuild') and case not in ('verbatim', 'dynamic'):
                     continue
+                cwd = parent / f'project-{total}'
                 total += 1
                 expected = invoke(GO, cwd, case, mode)
                 actual = invoke(args.exe.resolve(), cwd, case, mode)

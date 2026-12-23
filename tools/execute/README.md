@@ -42,12 +42,13 @@ matching Go compiler in `.ref/bin/tsc-go`.
 mkdir -p out/cli-live
 python3 tools/execute/live_mappers.py out/execute/tsc
 python3 tools/execute/live_watch.py out/execute/tsc
+python3 tools/execute/live_interrupt.py out/execute/tsc
 ```
 
 The mapper tests create disposable projects and use only the Node scripts
 in this directory. They compare status, stdout, stderr, the mapper call
 journal and every file, including incremental build info. Watch timestamps
-are removed from both transcripts. Use `--mode compile build watch edits`
+are removed from both transcripts. Use `--mode compile build watch rebuild edits`
 and `--cases verbatim dynamic` to select runs. The concurrent mapper
 withholds its first response until it receives a second request, then
 answers in reverse order. The timeout scenario takes five seconds on each
@@ -58,3 +59,8 @@ The watch test times 32 live edits, checks diagnostics and current outputs
 against a fresh Go compile after each edit, then compares all retained files
 across the two live runs. A watcher can leave older outputs after a rename
 or deletion. Idle CPU is sampled with `ps` at the available resolution.
+
+
+The interrupt test sends SIGINT and SIGTERM with one compiler worker and
+a child blocked during initialization. It checks signal status, both
+output streams and the disappearance of the child PID.

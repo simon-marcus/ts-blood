@@ -1,5 +1,16 @@
 namespace cli
 
+// The executable also owns teardown when interrupted during blocked I/O.
+pub shareable service MapperSignals {
+    fn track(pid: i32)
+    fn forget(pid: i32)
+}
+
+layer EmbeddedSignals: MapperSignals {
+    fn track(pid: i32) {}
+    fn forget(pid: i32) {}
+}
+
 // One pool per invocation, including all projects of a solution and all
 // cycles of a watch. The test and embedded entry points never authorize it.
 pub struct MapperSession {
@@ -53,15 +64,18 @@ priv fn close_project(mut pool: MapperPool, i: u64) needs { std.sys.Stdio } {
     pool.projects[i].opened = false
 }
 
-pub fn MapperSession.close(move session: MapperSession) needs { std.sys.Process, std.sys.Stdio } {
+pub fn MapperSession.close(move session: MapperSession) needs { MapperSignals, std.sys.Process, std.sys.Stdio } {
     release_pool(move session.pool)
 }
 
-priv fn release_pool(move handle: std.sync.Shared<std.sync.Mutex<MapperPool>>) needs { std.sys.Process, std.sys.Stdio } {
+priv fn release_pool(move handle: std.sync.Shared<std.sync.Mutex<MapperPool>>) needs { MapperSignals, std.sys.Process, std.sys.Stdio } {
     std.sync.Shared.release_mutex_with<MapperPool>(move handle) { move pool =>
         pool.connections.drain_with { move c =>
             c.read_log(true)
-            c.children.drain_with { move child => std.sys.IoChild.abort(move child) }
+            c.children.drain_with { move child =>
+                MapperSignals.forget(c.pid)
+                std.sys.IoChild.abort(move child)
+            }
         }
     }
 }
@@ -78,7 +92,7 @@ priv fn json_kind(v: base.json.Value) -> str {
     "boolean"
 }
 
-priv fn initialize(mut c: MapperConnection, m: options.ContentMapper, locale: str) -> Option<ast.FileDiagnostic> needs { std.sys.Process, std.sys.Stdio } {
+priv fn initialize(mut c: MapperConnection, m: options.ContentMapper, locale: str) -> Option<ast.FileDiagnostic> needs { MapperSignals, std.sys.Process, std.sys.Stdio } {
     if m.exec.is_empty() { return .Some(mapper_error(diag.THE_CONTENT_MAPPER_PROCESS_COULD_NOT_BE_STARTED_OR_INITIALIZED,[])) }
     let cmd = std.sys.command(m.exec[0])
     cmd.cwd = m.package_directory.clone()
@@ -95,6 +109,8 @@ priv fn initialize(mut c: MapperConnection, m: options.ContentMapper, locale: st
             return .Some(mapper_error(diag.THE_CONTENT_MAPPER_COMMAND_0_COULD_NOT_BE_STARTED_COLON_1,[name.clone(),move detail]))
         }
     }
+    c.pid = child.pid().to_i32()
+    MapperSignals.track(c.pid)
     c.children.push_linear(move child)
     let w = base.json.Writer.new()
     w.begin_object()
@@ -170,7 +186,7 @@ priv fn project_result(mut project: MapperProject, v: base.json.Value, m: option
     .None
 }
 
-priv fn open_project(mut pool: MapperPool, i: u64) -> Option<ast.FileDiagnostic> needs { std.sys.Process, std.sys.Stdio, base.vfs.Files } {
+priv fn open_project(mut pool: MapperPool, i: u64) -> Option<ast.FileDiagnostic> needs { MapperSignals, std.sys.Process, std.sys.Stdio, base.vfs.Files } {
     if pool.projects[i].opened { return .None }
     let m = pool.projects[i].mapper.clone()
     let identity = if m.version == "" { m.name.clone() } else { "${m.name}@${m.version}" }
@@ -202,7 +218,7 @@ priv fn open_project(mut pool: MapperPool, i: u64) -> Option<ast.FileDiagnostic>
     project_result(mut pool.projects[i],response.value,m) ?? .Some(mapper_error(diag.THE_CONTENT_MAPPER_RETURNED_A_PROJECT_RESPONSE_THAT_COULD_NOT_BE_DECODED,[]))
 }
 
-fn prepare_mappers(session: MapperSession, mut cfg: program.Config, parsed: options.ParsedCommandLine) -> Vec<u64> needs { std.sys.Process, std.sys.Stdio, base.vfs.Files } {
+fn prepare_mappers(session: MapperSession, mut cfg: program.Config, parsed: options.ParsedCommandLine) -> Vec<u64> needs { MapperSignals, std.sys.Process, std.sys.Stdio, base.vfs.Files } {
     let .Some(mappers) = parsed.parsed_config.content_mappers else { return [] }
     if !cfg.run_external_code { return [] }
     let entries: Vec<u64> = []
@@ -248,7 +264,7 @@ fn prepare_mappers(session: MapperSession, mut cfg: program.Config, parsed: opti
         }
         entries.push(index)
         cfg.mapper_ids[j] = move id
-        cfg.mapper_names[j] = m.name.clone()
+        if m.name != "" { cfg.mapper_names[j] = m.name.clone() }
     }
     std.sync.Shared.with_mutex<MapperPool,()>(session.pool) { mut pool => pool.active = entries.clone() }
     entries
@@ -256,7 +272,7 @@ fn prepare_mappers(session: MapperSession, mut cfg: program.Config, parsed: opti
 
 // Drop obsolete project handles after a watch cycle. Several projects can
 // still share the same process, including projects skipped by --build.
-fn retire_mappers(session: MapperSession) needs { std.sys.Process, std.sys.Stdio } {
+fn retire_mappers(session: MapperSession) needs { MapperSignals, std.sys.Process, std.sys.Stdio } {
     std.sync.Shared.with_mutex<MapperPool,()>(session.pool) { mut pool =>
         let live = Set.new<str>()
         for i in 0..pool.projects.len() {
@@ -298,7 +314,7 @@ struct Ticket {
     identity: str = ""
 }
 
-layer Live(move handle: std.sync.Shared<std.sync.Mutex<MapperPool>>): program.ExternalMapper needs { std.sys.Process, std.sys.Stdio, base.vfs.Files } {
+layer Live(move handle: std.sync.Shared<std.sync.Mutex<MapperPool>>): program.ExternalMapper needs { MapperSignals, std.sys.Process, std.sys.Stdio, base.vfs.Files } {
     defer release_pool(move handle)
     fn active() -> bool { true }
     fn transform(index: u64, path: str, text: [u8]) -> program.Transform {
@@ -339,7 +355,7 @@ layer Live(move handle: std.sync.Shared<std.sync.Mutex<MapperPool>>): program.Ex
 
 // Dynamic identities are consulted again when installing watches and
 // serializing build info. A failed open is retried, unlike a failed dial.
-priv fn project_problem(session: MapperSession, i: u64, mut sink: diag.Diagnostics) -> Option<diag.Diag> needs { std.sys.Process, std.sys.Stdio, base.vfs.Files } {
+priv fn project_problem(session: MapperSession, i: u64, mut sink: diag.Diagnostics) -> Option<diag.Diag> needs { MapperSignals, std.sys.Process, std.sys.Stdio, base.vfs.Files } {
     let problem = std.sync.Shared.with_mutex<MapperPool,Option<ast.FileDiagnostic>>(session.pool) { mut pool =>
         let failure = open_project(mut pool,i)
         let p = pool.projects[i]
@@ -353,7 +369,7 @@ priv fn project_problem(session: MapperSession, i: u64, mut sink: diag.Diagnosti
     .Some(program.add_file_diagnostic(mut sink,0,item))
 }
 
-fn mapper_results(session: MapperSession, entries: [u64], mut sys: System, mut ds: program.Diagnostics, parsed: options.ParsedCommandLine, fmt: diag.FormattingOptions) needs { std.sys.Process, std.sys.Stdio, base.vfs.Files } {
+fn mapper_results(session: MapperSession, entries: [u64], mut sys: System, mut ds: program.Diagnostics, parsed: options.ParsedCommandLine, fmt: diag.FormattingOptions) needs { MapperSignals, std.sys.Process, std.sys.Stdio, base.vfs.Files } {
     watch_mapper_files(session,entries,mut sys.watch,parsed)
     let .Some(mappers) = parsed.parsed_config.content_mappers else { return }
     for j in 0..entries.len() {
