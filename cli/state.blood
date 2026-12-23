@@ -12,7 +12,7 @@ priv fn global_scope(t: ast.Tree, f: ast.FileRec) -> bool {
     false
 }
 
-priv fn snapshot_issue(d: ast.FileDiagnostic, g: program.Graph) -> incremental.SnapshotDiagnostic {
+priv fn snapshot_issue(d: ast.FileDiagnostic, g: program.Graph, owner: str) -> incremental.SnapshotDiagnostic {
     let cat: u8 = match d.category ?? d.message.category() { .Warning => 0, .Error => 1, .Suggestion => 2, .Message => 3 }
     let result = incremental.SnapshotDiagnostic {
         pos: d.span.pos.to_i64(), end: d.span.end.to_i64(), code: d.message.code(), category: cat,
@@ -21,10 +21,10 @@ priv fn snapshot_issue(d: ast.FileDiagnostic, g: program.Graph) -> incremental.S
     }
     if d.file is .Some(id) {
         if id == 0 { result.no_file = true }
-        else if id.to_u64() <= g.files.len() { result.file = g.files[id.to_u64()-1].key.clone() }
+        else if id.to_u64() <= g.files.len() && g.files[id.to_u64()-1].key != owner { result.file = g.files[id.to_u64()-1].key.clone() }
     }
-    for c in d.chain { result.message_chain.push(snapshot_issue(c,g)) }
-    for c in d.related { result.related_information.push(snapshot_issue(c,g)) }
+    for c in d.chain { result.message_chain.push(snapshot_issue(c,g,owner)) }
+    for c in d.related { result.related_information.push(snapshot_issue(c,g,owner)) }
     result
 }
 
@@ -47,7 +47,7 @@ priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerO
 
 /// An exact match of the current graph against a successful record can
 /// reuse the entire semantic cache. Any difference takes the normal path.
-enum StateAction { Compare, Write }
+enum StateAction { Compare, Write, List }
 
 fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCommandLine, p: program.Program, cfg: program.Config, ds: program.Diagnostics,
     checks: program.CheckerDiagnostics, previous: PreviousOutputs, mut result: program.EmitResult) -> bool needs { base.vfs.Files } {
@@ -57,16 +57,20 @@ fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCom
     let comparing = action is .Compare
     let prior: Vec<u8> = []
     if comparing {
-        if path == "" || !o.is_incremental() || sys.force || o.no_check.is_true() || o.list_files_only.is_true() ||
+        if path == "" || !o.is_incremental() || sys.force || o.no_check.is_true() ||
             !cfg.mapper_names.is_empty() || !ds.bind_errors.is_empty() || !ds.config.is_empty() || !ds.include.is_empty() ||
             !ds.program_errors.is_empty() || !ds.options.is_empty() || !ds.syntactic.is_empty() { return false }
         prior = base.vfs.Files.read_file(path) ?? { return false }
     }
     let s = incremental.Snapshot { latest_changed_dts_file: previous.latest.clone(), options: o.to_owned(), check_pending: o.no_check.is_true(), hash_with_text: sys.testing }
+    if comparing && previous.map_changed { s.options.declaration_map = previous.old_map }
     let model = incremental.BuildInfoProgram { case_sensitivity: p.graph.cs, command_line_file_names: parsed.file_names() }
     let errors = !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty() ||
         !ds.include.is_empty() || !ds.options.is_empty() || !checks.globals.is_empty() || !checks.deferred_globals.is_empty()
-    s.has_errors = if errors || (!o.is_incremental() && !result.diagnostics.is_empty()) { .TSTrue } else { .TSFalse }
+    let declaration_errors = for file in checks.declarations {
+        if !file.is_empty() { break true }
+    } else { false }
+    s.has_errors = if errors || (!o.is_incremental() && (!result.diagnostics.is_empty() || declaration_errors)) { .TSTrue } else { .TSFalse }
     let stored: Vec<str> = []
     let written = Set.new<str>()
     for name in result.emitted_files {
@@ -81,7 +85,7 @@ fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCom
             s.semantic_diagnostics_per_file.insert(meta.key.clone(),incremental.SnapshotDiagnostics {})
         } else if i < checks.files.len() {
             let issues = incremental.SnapshotDiagnostics {}
-            for d in checks.files[i] { issues.diagnostics.push(snapshot_issue(d,p.graph)) }
+            for d in checks.files[i] { issues.diagnostics.push(snapshot_issue(d,p.graph,meta.key)) }
             if !issues.diagnostics.is_empty() && !o.is_incremental() && !s.has_errors.is_true() { s.has_semantic_errors = true }
             s.semantic_diagnostics_per_file.insert(meta.key.clone(),move issues)
         }
@@ -119,10 +123,10 @@ fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCom
                     if end < marker.len() { end = data.len() }
                 }
                 signature = incremental.compute_hash_of_bytes(data[..end],sys.testing)
-                if signature != version { stored.push(meta.name.clone()) }
+                if signature != version && !previous.maps_only { stored.push(meta.name.clone()) }
                 if o.composite.is_true() {
                     s.emit_signatures.insert(meta.key.clone(),incremental.EmitSignature { signature: signature.clone() })
-                    s.latest_changed_dts_file = dts.clone()
+                    if previous.declarations.get_cloned(i.to_u32()) != .Some(signature.clone()) { s.latest_changed_dts_file = dts.clone() }
                 }
             }
         }
@@ -140,11 +144,12 @@ fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCom
         if issue.file is .Some(i) {
             let key = p.graph.files[i.to_u64()].key
             let items = s.emit_diagnostics_per_file.remove(key) ?? incremental.SnapshotDiagnostics {}
-            items.diagnostics.push(snapshot_issue(issue.diagnostic,p.graph))
+            items.diagnostics.push(snapshot_issue(issue.diagnostic,p.graph,key))
             s.emit_diagnostics_per_file.insert(key.clone(),move items)
         }
     }
-    if sys.testing && !comparing { program_report(mut sys,p,o,s,stored,false) }
+    if sys.testing && !comparing { program_report(mut sys,p,o,s,stored,previous.maps_only) }
+    if action is .List { return false }
     if path == "" || ds.blocked.contains(p.graph.cs.canonicalize(path)) { return false }
     if o.config_file_path != "" {
         let seen = Set.new<str>()
@@ -166,7 +171,7 @@ fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCom
     let text = incremental.build_info_to_json(info)
     if comparing {
         if !prior.view_of().eq(text) { return false }
-        if sys.testing { program_report(mut sys,p,o,s,[],true) }
+        if sys.testing && (!previous.map_changed || o.list_files_only.is_true()) { program_report(mut sys,p,o,s,[],true) }
         return true
     }
     if base.vfs.Files.write_file(path,text) { result.emitted_files.push(path.clone()) }
@@ -184,6 +189,10 @@ struct PreviousOutputs {
     declarations: Map<u32,str> = Map.new<u32,str>()
     latest: str = ""
     testing: bool = false
+    map_changed: bool = false
+    old_map: options.Tristate = .TSUnknown
+    maps_only: bool = false
+    times: Map<str,i64> = Map.new<str,i64>()
 }
 
 fn previous_outputs(sys: System, parsed: options.ParsedCommandLine, p: program.Program) -> PreviousOutputs needs { base.vfs.Files } {
@@ -197,8 +206,9 @@ fn previous_outputs(sys: System, parsed: options.ParsedCommandLine, p: program.P
     if !info.is_valid_version() || !info.is_incremental() { return out }
     let dir = base.path.rooted_file_path_directory(path)
     let old = info.get_compiler_options(dir)
-    if !old.composite.is_true() || options.compiler_options_affect_declaration_path(old,o) ||
-        old.declaration_map.is_true() != o.declaration_map.is_true() { return out }
+    if !old.composite.is_true() || options.compiler_options_affect_declaration_path(old,o) { return out }
+    out.old_map = old.declaration_map
+    out.map_changed = old.declaration_map.is_true() != o.declaration_map.is_true()
     if info.latest_changed_dts_file != "" {
         out.latest = incremental.resolve_build_info_file_name(info.latest_changed_dts_file,dir,sys.default_library_path)
     }
@@ -216,9 +226,26 @@ fn previous_outputs(sys: System, parsed: options.ParsedCommandLine, p: program.P
     out
 }
 
+/// A map-only edit changes the terminal sourceMappingURL comment but
+/// leaves the public declarations consumed by dependent projects intact.
+fn PreviousOutputs.save_times(mut prev: PreviousOutputs, p: program.Program, cfg: program.Config) needs { base.vfs.Files } {
+    let paths = cfg.output_options()
+    let host = incremental.Host {}
+    for i in 0..p.graph.files.len() {
+        if !p.graph.files[i].emit { continue }
+        let f = p.syntax.files[i]
+        let target = emit.sourcemap.get_output_paths_for(f.file_name,f.is_json_source_file(),f.content_mapper(),paths,p.graph,emit.sourcemap.ForceEmitPaths {})
+        let file = target.declaration_file_path
+        let stamp = host.get_m_time(file)
+        if stamp != 0 { prev.times.insert(file.clone(),stamp) }
+    }
+}
+
 impl program.WriteFile for PreviousOutputs {
     fn write_file(w: PreviousOutputs, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
-        if base.path.is_declaration_file_name(path) && w.declarations.get_view(data.source_file) is .Some(hash) {
+        if w.maps_only && !base.path.is_declaration_file_name(path) && !path.ends_with(".d.ts.map") &&
+            !path.ends_with(".d.mts.map") && !path.ends_with(".d.cts.map") { return .SkippedDts }
+        if !w.map_changed && base.path.is_declaration_file_name(path) && w.declarations.get_view(data.source_file) is .Some(hash) {
             let end = if data.source_map_url_pos < 0 { text.len() } else { data.source_map_url_pos.to_u64() }
             if incremental.compute_hash_of_bytes(text[..end],w.testing) == hash { return .SkippedDts }
         }
