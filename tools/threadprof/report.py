@@ -14,6 +14,7 @@ a.add_argument("--callers", metavar="REGEX", help="who calls it: cycles of sampl
 a.add_argument("--groups", metavar="FILE", help="lines of NAME<tab>REGEX: a sample belongs to the first name whose regex matches its innermost frame that matches any")
 a.add_argument("--threads", action="store_true", help="cycles per thread")
 a.add_argument("--critical", metavar="REGEX", help="cycles below such a function per thread: the sum, the largest, the mean of the threads that did a tenth of the largest")
+a.add_argument("--ticks", metavar="A:B", help="only samples of these ticks of the sampler, as --timeline prints them")
 a.add_argument("--timeline", type=int, metavar="N", help="N slices of time, with the threads that ran")
 a.add_argument("--phases", metavar="FILE", help="lines of NAME<tab>REGEX: a sample belongs to the first name found on its stack")
 args = a.parse_args()
@@ -58,6 +59,9 @@ for run, path in enumerate(args.profile):
         stack += [symbol(x, True) for x in pcs[2:]]
         samples.append((tick, tid, cyc, ins, user, system, stack, pcs[0] - base + VM))
 
+if args.ticks:
+    lo, hi = map(int, args.ticks.split(":"))
+    samples = [s for s in samples if lo <= s[0] < hi]
 if args.under:
     r = re.compile(args.under)
     samples = [s for s in samples if any(r.search(f) for f in s[6])]
