@@ -1,0 +1,238 @@
+//! Go: tstransforms/typeserializer.go. Metadata.parent is the name scope.
+namespace transform.ts
+
+pub fn get_set_accessor_value_parameter(r: ast.Reader, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return NONE }
+    let params = r.parameters(node)
+    let first = r.first_or_none(params)
+    if r.list_len(params) >= 2 && r.is_this_parameter(first) { r.list_at(params, 1) } else { first }
+}
+
+priv fn get_accessor_type_node(r: ast.Reader, n: ast.Node, container: ast.Node) -> ast.Node {
+    let pair = r.get_all_accessor_declarations(r.members(container), n)
+    let param = get_set_accessor_value_parameter(r, pair.set_accessor)
+    if param.id != 0 && r.type_node(param).id != 0 { return r.type_node(param) }
+    if pair.get_accessor.id != 0 { r.type_node(pair.get_accessor) } else { NONE }
+}
+
+fn Metadata.serialize_type_of_node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .PropertyDeclaration | .Parameter => tx.serialize_type_node(mut c, p, mut resolver, r.type_node(n)),
+        .GetAccessor | .SetAccessor => {
+            let ty = get_accessor_type_node(r, n, tx.parent)
+            tx.serialize_type_node(mut c, p, mut resolver, ty)
+        },
+        .ClassDeclaration | .ClassExpression | .MethodDeclaration => c.new_identifier(p, "Function"),
+        _ => c.new_void_zero_expression(p),
+    }
+}
+
+fn Metadata.serialize_parameter_types_of_node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let decl = if r.is_class_like(n) { r.get_first_constructor_with_body(n) }
+        else if r.is_function_like(n) && r.node_is_present(r.body(n)) { n } else { NONE }
+    let items: Vec<ast.Node> = []
+    if decl.id != 0 {
+        if tx.parent.id != 0 && r.kind(decl) is .GetAccessor {
+            let setter = r.get_all_accessor_declarations(r.members(tx.parent), decl).set_accessor
+            if setter.id != 0 { decl = setter }
+        }
+        let params = r.parameters(decl)
+        for i in 0..r.list_len(params) {
+            let r = c.reader(p)
+            let param = r.list_at(params, i)
+            if i == 0 && r.is_this_parameter(param) { continue }
+            if r.dot_dot_dot_token(param).id != 0 {
+                items.push(tx.serialize_type_node(mut c, p, mut resolver, r.get_rest_parameter_element_type(r.type_node(param))))
+            } else { items.push(tx.serialize_type_of_node(mut c, p, mut resolver, param)) }
+        }
+    }
+    c.overlay.new_array_literal_expression(c.overlay.new_node_list(items), false)
+}
+
+fn Metadata.serialize_return_type_of_node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_function_like(n) && r.type_node(n).id != 0 { return tx.serialize_type_node(mut c, p, mut resolver, r.type_node(n)) }
+    if r.is_async_function(n) { c.new_identifier(p, "Promise") } else { c.new_void_zero_expression(p) }
+}
+
+priv fn Metadata.serialize_type_node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return c.new_identifier(p, "Object") }
+    let r = c.reader(p)
+    let n = r.skip_type_parentheses(node)
+    match r.kind(n) {
+        .VoidKeyword | .UndefinedKeyword | .NeverKeyword => c.new_void_zero_expression(p),
+        .FunctionType | .ConstructorType => c.new_identifier(p, "Function"),
+        .ArrayType | .TupleType => c.new_identifier(p, "Array"),
+        .TypePredicate if r.type_predicate_asserts_modifier(n).id != 0 => c.new_void_zero_expression(p),
+        .BooleanKeyword | .TypePredicate => c.new_identifier(p, "Boolean"),
+        .TemplateLiteralType | .StringKeyword => c.new_identifier(p, "String"),
+        .NumberKeyword => c.new_identifier(p, "Number"),
+        .BigIntKeyword => tx.serialize_big_int_constructor(mut c, p),
+        .SymbolKeyword => c.new_identifier(p, "Symbol"),
+        .LiteralType => tx.serialize_literal_of_literal_type_node(mut c, p, r.literal_type_literal(n)),
+        .TypeReference => tx.serialize_type_reference_node(mut c, p, mut resolver, r.type_reference_type_name(n)),
+        .IntersectionType | .UnionType => {
+            let intersection = r.is_intersection_type_node(n)
+            let list = if intersection { r.intersection_type_types(n) } else { r.union_type_types(n) }
+            let types = r.list_items(list)
+            tx.serialize_union_or_intersection_constituents(mut c, p, mut resolver, types, intersection)
+        },
+        .ConditionalType => {
+            let old = tx.conditional
+            tx.conditional = true
+            let result = tx.serialize_union_or_intersection_constituents(mut c, p, mut resolver, [r.conditional_type_true_type(n), r.conditional_type_false_type(n)], false)
+            tx.conditional = old
+            result
+        },
+        .TypeOperator if r.type_operator_operator(n) is .ReadonlyKeyword => tx.serialize_type_node(mut c, p, mut resolver, r.type_node(n)),
+        .JSDocNullableType | .JSDocNonNullableType | .JSDocOptionalType => tx.serialize_type_node(mut c, p, mut resolver, r.type_node(n)),
+        .TypeOperator | .ObjectKeyword | .TypeQuery | .IndexedAccessType | .MappedType | .TypeLiteral |
+            .AnyKeyword | .UnknownKeyword | .ThisType | .ImportType | .JSDocAllType | .JSDocVariadicType => c.new_identifier(p, "Object"),
+        _ => { assert false; NONE },
+    }
+}
+
+priv fn Metadata.serialize_union_or_intersection_constituents<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, types: [ast.Node], intersection: bool) -> ast.Node {
+    let result = NONE
+    for item in types {
+        let r = c.reader(p)
+        let n = r.skip_type_parentheses(item)
+        match r.kind(n) {
+            .NeverKeyword => { if intersection { return c.new_void_zero_expression(p) }; continue },
+            .UnknownKeyword => { if !intersection { return c.new_identifier(p, "Object") }; continue },
+            .AnyKeyword => { return c.new_identifier(p, "Object") },
+            .LiteralType if !tx.strict_null_checks && r.kind(r.literal_type_literal(n)) is .NullKeyword => { continue },
+            .UndefinedKeyword if !tx.strict_null_checks => { continue },
+            _ => {},
+        }
+        let serialized = tx.serialize_type_node(mut c, p, mut resolver, n)
+        let r = c.reader(p)
+        if r.is_identifier(serialized) && r.atom_text(r.text(serialized)).eq("Object") { return serialized }
+        if result.id == 0 { result = serialized }
+        else if !equate_serialized_type_nodes(c, p, result, serialized) { return c.new_identifier(p, "Object") }
+    }
+    if result.id != 0 { result } else { c.new_void_zero_expression(p) }
+}
+
+priv fn Metadata.serialize_literal_of_literal_type_node(tx: Metadata, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .StringLiteral | .NoSubstitutionTemplateLiteral => c.new_identifier(p, "String"),
+        .PrefixUnaryExpression => {
+            let operand = r.prefix_unary_expression_operand(n)
+            assert r.kind(operand) is .NumericLiteral | .BigIntLiteral
+            tx.serialize_literal_of_literal_type_node(mut c, p, operand)
+        },
+        .NumericLiteral => c.new_identifier(p, "Number"),
+        .BigIntLiteral => tx.serialize_big_int_constructor(mut c, p),
+        .TrueKeyword | .FalseKeyword => c.new_identifier(p, "Boolean"),
+        .NullKeyword => c.new_void_zero_expression(p),
+        _ => { assert false; NONE },
+    }
+}
+
+priv fn Metadata.serialize_type_reference_node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, name: ast.Node) -> ast.Node {
+    let scope = if tx.parent.id != 0 { tx.parent } else { tx.lexical_scope }
+    match resolver.serialization_kind(p, c.parse_node(p, name), c.parse_node(p, scope)) {
+        .Unknown => {
+            if tx.conditional { return c.new_identifier(p, "Object") }
+            let serialized = tx.serialize_entity_name_as_expression_fallback(mut c, p, name)
+            let temp = c.new_temp_variable(p)
+            c.add_variable_declaration(temp)
+            let condition = c.new_type_check(p, c.new_assignment_expression(temp, serialized), "function")
+            let question = c.overlay.new_token(.QuestionToken)
+            let colon = c.overlay.new_token(.ColonToken)
+            c.overlay.new_conditional_expression(condition, question, temp, colon, c.new_identifier(p, "Object"))
+        },
+        .TypeWithConstructSignatureAndValue => tx.serialize_entity_name_as_expression(mut c, p, name),
+        .VoidNullableOrNeverType => c.new_void_zero_expression(p),
+        .BigIntLikeType => tx.serialize_big_int_constructor(mut c, p),
+        .BooleanType => c.new_identifier(p, "Boolean"),
+        .NumberLikeType => c.new_identifier(p, "Number"),
+        .StringLikeType => c.new_identifier(p, "String"),
+        .ArrayLikeType => c.new_identifier(p, "Array"),
+        .ESSymbolType => c.new_identifier(p, "Symbol"),
+        .TypeWithCallSignature => c.new_identifier(p, "Function"),
+        .Promise => c.new_identifier(p, "Promise"),
+        .ObjectType => c.new_identifier(p, "Object"),
+    }
+}
+
+priv fn Metadata.serialize_big_int_constructor(tx: Metadata, mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let name = c.new_identifier(p, "BigInt")
+    if tx.target >= 7 { return name }
+    let condition = c.new_type_check(p, name, "function")
+    let question = c.overlay.new_token(.QuestionToken)
+    let value = c.new_identifier(p, "BigInt")
+    let colon = c.overlay.new_token(.ColonToken)
+    c.overlay.new_conditional_expression(condition, question, value, colon, c.new_identifier(p, "Object"))
+}
+
+priv fn Metadata.serialize_entity_name_as_expression(tx: Metadata, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .Identifier => {
+            let name = c.clone_node(p, n)
+            c.overlay.set_span(name, c.reader(p).span(n))
+            c.unset_original(name)
+            c.overlay.set_parent(name, c.parse_node(p, tx.lexical_scope))
+            name
+        },
+        .QualifiedName => {
+            let right = r.qualified_name_right(n)
+            c.new_property_access(tx.serialize_entity_name_as_expression(mut c, p, r.qualified_name_left(n)), right)
+        },
+        _ => NONE,
+    }
+}
+
+priv fn Metadata.serialize_entity_name_as_expression_fallback(tx: Metadata, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_identifier(n) {
+        let copied = tx.serialize_entity_name_as_expression(mut c, p, n)
+        return create_checked_value(mut c, p, copied, copied)
+    }
+    let left = r.qualified_name_left(n)
+    if r.is_identifier(left) {
+        let first = tx.serialize_entity_name_as_expression(mut c, p, left)
+        let second = tx.serialize_entity_name_as_expression(mut c, p, n)
+        return create_checked_value(mut c, p, first, second)
+    }
+    let right = r.qualified_name_right(n)
+    let inner = tx.serialize_entity_name_as_expression_fallback(mut c, p, left)
+    let temp = c.new_temp_variable(p)
+    c.add_variable_declaration(temp)
+    let condition = c.reader(p).binary_expression_left(inner)
+    let value = c.new_assignment_expression(temp, c.reader(p).binary_expression_right(inner))
+    let defined = c.new_strict_inequality_expression(value, c.new_void_zero_expression(p))
+    c.new_logical_and_expression(c.new_logical_and_expression(condition, defined), c.new_property_access(temp, right))
+}
+
+priv fn create_checked_value(mut c: emit.EmitContext, p: ast.Program, left: ast.Node, right: ast.Node) -> ast.Node {
+    let checked = c.new_strict_inequality_expression(c.overlay.new_type_of_expression(left), c.new_string_literal(p, "undefined"))
+    c.new_logical_and_expression(checked, right)
+}
+
+priv fn equate_serialized_type_nodes(c: emit.EmitContext, p: ast.Program, a: ast.Node, b: ast.Node) -> bool {
+    if c.has_auto_generate_info(a) { return c.has_auto_generate_info(b) }
+    let r = c.reader(p)
+    if r.kind(a) != r.kind(b) { return false }
+    match r.kind(a) {
+        .Identifier | .StringLiteral => r.text(a) == r.text(b),
+        .PropertyAccessExpression => equate_serialized_type_nodes(c, p, r.expression(a), r.expression(b)) && equate_serialized_type_nodes(c, p, r.name(a), r.name(b)),
+        .VoidExpression => {
+            let (x, y) = (r.expression(a), r.expression(b))
+            r.is_numeric_literal(x) && r.is_numeric_literal(y) && r.atom_text(r.text(x)).eq("0") && r.atom_text(r.text(y)).eq("0")
+        },
+        .TypeOfExpression | .ParenthesizedExpression => equate_serialized_type_nodes(c, p, r.expression(a), r.expression(b)),
+        .ConditionalExpression => equate_serialized_type_nodes(c, p, r.conditional_expression_condition(a), r.conditional_expression_condition(b)) &&
+            equate_serialized_type_nodes(c, p, r.conditional_expression_when_true(a), r.conditional_expression_when_true(b)) &&
+            equate_serialized_type_nodes(c, p, r.conditional_expression_when_false(a), r.conditional_expression_when_false(b)),
+        .BinaryExpression => r.kind(r.binary_expression_operator_token(a)) == r.kind(r.binary_expression_operator_token(b)) &&
+            equate_serialized_type_nodes(c, p, r.binary_expression_left(a), r.binary_expression_left(b)) &&
+            equate_serialized_type_nodes(c, p, r.binary_expression_right(a), r.binary_expression_right(b)),
+        _ => false,
+    }
+}

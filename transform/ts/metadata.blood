@@ -1,0 +1,162 @@
+//! Go: tstransforms/metadata.go. Type annotations must still be present.
+namespace transform.ts
+
+pub trait MetadataResolver {
+    fn serialization_kind(mut h: Self, p: ast.Program, name: ast.Node, scope: ast.Node) -> check.TypeReferenceSerializationKind
+}
+
+impl MetadataResolver for check.Checker {
+    fn serialization_kind(mut h: check.Checker, p: ast.Program, name: ast.Node, scope: ast.Node) -> check.TypeReferenceSerializationKind {
+        h.resolver_get_type_reference_serialization_kind(p, name, scope)
+    }
+}
+
+@derive(Copy)
+struct Metadata {
+    legacy: bool
+    target: u32
+    strict_null_checks: bool
+    parent: ast.Node = NONE
+    lexical_scope: ast.Node = NONE
+    conditional: bool = false
+}
+
+pub fn transform_metadata<H: MetadataResolver>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut resolver: H, options: transform.Options, strict_null_checks: bool) -> ast.Node {
+    let tx = Metadata { legacy: options.experimental_decorators, target: options.target.rank(), strict_null_checks }
+    tx.visit(mut c, p, mut resolver, file)
+}
+
+priv fn Metadata.node<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, mut resolver, child) }
+}
+priv fn Metadata.nodes<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, l: ast.List) -> ast.List {
+    c.visit_nodes(p, l) { mut c, child => tx.visit(mut c, p, mut resolver, child) }
+}
+priv fn Metadata.each_child<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, mut resolver, child) }
+}
+priv fn Metadata.visit<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.subtree_facts(n) & ast.SUB_CONTAINS_DECORATORS == 0 { return n }
+    let kind = r.kind(n)
+    match kind {
+        .SourceFile => {
+            tx.lexical_scope = n
+            let result = tx.each_child(mut c, p, mut resolver, n)
+            let helpers = c.read_emit_helpers()
+            c.add_emit_helper(result, helpers)
+            result
+        },
+        .ModuleBlock | .Block | .CaseBlock => {
+            let old = tx.lexical_scope
+            tx.lexical_scope = n
+            let result = tx.each_child(mut c, p, mut resolver, n)
+            tx.lexical_scope = old
+            result
+        },
+        .ClassDeclaration | .ClassExpression | .ObjectLiteralExpression => {
+            let old = tx.parent
+            tx.parent = n
+            let result = if r.is_class_like(n) && r.class_or_constructor_parameter_is_decorated(tx.legacy, n) {
+                tx.visit_decorated(mut c, p, mut resolver, n)
+            } else { tx.each_child(mut c, p, mut resolver, n) }
+            tx.parent = old
+            result
+        },
+        .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            if r.has_decorators(n) || ((kind is .MethodDeclaration | .SetAccessor) && get_decorators_of_parameters(r, n).len() > 0) {
+                tx.visit_decorated(mut c, p, mut resolver, n)
+            } else { tx.each_child(mut c, p, mut resolver, n) }
+        },
+        _ => tx.each_child(mut c, p, mut resolver, n),
+    }
+}
+
+priv fn Metadata.visit_decorated<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> ast.Node {
+    let kind = c.reader(p).kind(n)
+    let mods = tx.nodes(mut c, p, mut resolver, c.reader(p).modifiers(n))
+    let mods = tx.inject_metadata(mut c, p, mut resolver, n, mods)
+    let star = if kind is .MethodDeclaration { tx.node(mut c, p, mut resolver, c.reader(p).asterisk_token(n)) } else { NONE }
+    let name = tx.node(mut c, p, mut resolver, c.reader(p).name(n))
+    let updated = if kind is .ClassDeclaration | .ClassExpression {
+        let types = tx.nodes(mut c, p, mut resolver, c.reader(p).type_parameters(n))
+        let heritage = tx.nodes(mut c, p, mut resolver, c.reader(p).heritage_clauses(n))
+        let members = tx.nodes(mut c, p, mut resolver, c.reader(p).members(n))
+        let r = c.reader(p)
+        if mods == r.modifiers(n) && name == r.name(n) && types == r.type_parameters(n) && heritage == r.heritage_clauses(n) && members == r.members(n) { return n }
+        if kind is .ClassDeclaration { c.overlay.new_class_declaration(mods, name, types, heritage, members) }
+        else { c.overlay.new_class_expression(mods, name, types, heritage, members) }
+    } else if kind is .PropertyDeclaration {
+        let postfix = tx.node(mut c, p, mut resolver, c.reader(p).postfix_token(n))
+        let ty = tx.node(mut c, p, mut resolver, c.reader(p).type_node(n))
+        let init = tx.node(mut c, p, mut resolver, c.reader(p).initializer(n))
+        let r = c.reader(p)
+        if mods == r.modifiers(n) && name == r.name(n) && postfix == r.postfix_token(n) && ty == r.type_node(n) && init == r.initializer(n) { return n }
+        c.overlay.new_property_declaration(mods, name, postfix, ty, init)
+    } else {
+        let postfix = if kind is .MethodDeclaration { tx.node(mut c, p, mut resolver, c.reader(p).postfix_token(n)) } else { NONE }
+        let types = tx.nodes(mut c, p, mut resolver, c.reader(p).type_parameters(n))
+        let params = tx.nodes(mut c, p, mut resolver, c.reader(p).parameters(n))
+        let ty = tx.node(mut c, p, mut resolver, c.reader(p).type_node(n))
+        let full = tx.node(mut c, p, mut resolver, c.reader(p).full_signature(n))
+        let body = tx.node(mut c, p, mut resolver, c.reader(p).body(n))
+        let r = c.reader(p)
+        if mods == r.modifiers(n) && name == r.name(n) && types == r.type_parameters(n) && params == r.parameters(n) &&
+            ty == r.type_node(n) && full == r.full_signature(n) && body == r.body(n) &&
+            (!(kind is .MethodDeclaration) || (star == r.asterisk_token(n) && postfix == r.postfix_token(n))) { return n }
+        match kind {
+            .MethodDeclaration => c.overlay.new_method_declaration(mods, star, name, postfix, types, params, ty, full, body),
+            .GetAccessor => c.overlay.new_get_accessor(mods, name, types, params, ty, full, body),
+            _ => c.overlay.new_set_accessor(mods, name, types, params, ty, full, body),
+        }
+    }
+    c.update(p, updated, n)
+}
+
+priv fn Metadata.inject_metadata<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node, mods: ast.List) -> ast.List {
+    let r = c.reader(p)
+    let class = r.is_class_like(n)
+    if !tx.legacy || (!class && (!r.is_class_like(tx.parent) || !r.class_element_or_class_element_parameter_is_decorated(true, n, tx.parent))) { return mods }
+    let metadata = tx.get_old_type_metadata(mut c, p, mut resolver, n)
+    if metadata.len() == 0 { return mods }
+    let r = c.reader(p)
+    let items: Vec<ast.Node> = []
+    let count = r.list_len(mods)
+    if class {
+        for i in 0..std.num.min(count, 2u32) {
+            let m = r.list_at(mods, i)
+            if !(r.kind(m) is .ExportKeyword | .DefaultKeyword) { break }
+            items.push(m)
+        }
+    }
+    let rest = items.len().to_u32()
+    for i in 0..count {
+        let m = r.list_at(mods, i)
+        if r.is_decorator(m) { items.push(m) }
+    }
+    items.append_copy(metadata)
+    for i in rest..count {
+        let m = r.list_at(mods, i)
+        if r.is_modifier(m) { items.push(m) }
+    }
+    c.overlay.new_list(items, if mods.id == 0 { ast.SYNTHETIC } else { r.list_span(mods) }, false)
+}
+
+/// USE_NEW_TYPE_METADATA_FORMAT is false in the reference compiler.
+priv fn Metadata.get_old_type_metadata<H: MetadataResolver>(mut tx: Metadata, mut c: emit.EmitContext, p: ast.Program, mut resolver: H, n: ast.Node) -> Vec<ast.Node> {
+    let decorators: Vec<ast.Node> = []
+    let kind = c.reader(p).kind(n)
+    if kind is .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration {
+        let ty = tx.serialize_type_of_node(mut c, p, mut resolver, n)
+        decorators.push(c.overlay.new_decorator(c.new_metadata_helper(p, "design:type", ty)))
+    }
+    if (kind is .MethodDeclaration | .GetAccessor | .SetAccessor) || (c.reader(p).is_class_like(n) && c.reader(p).get_first_constructor_with_body(n).id != 0) {
+        let params = tx.serialize_parameter_types_of_node(mut c, p, mut resolver, n)
+        decorators.push(c.overlay.new_decorator(c.new_metadata_helper(p, "design:paramtypes", params)))
+    }
+    if kind is .MethodDeclaration {
+        let result = tx.serialize_return_type_of_node(mut c, p, mut resolver, n)
+        decorators.push(c.overlay.new_decorator(c.new_metadata_helper(p, "design:returntype", result)))
+    }
+    decorators
+}
