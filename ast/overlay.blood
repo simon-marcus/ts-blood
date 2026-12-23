@@ -1,23 +1,60 @@
 namespace ast
 
+/// New nodes, lists and names on top of a frozen program. Ids above the bases are its own.
 pub struct Overlay {
     priv tree: Tree
     priv node_base: u32
     priv slot_base: u32
+    priv atoms: Atoms
+    priv atom_base: u32
 }
 @derive(Copy)
 pub struct Reader { priv program: view Program, priv overlay: view Overlay }
 
 pub fn Overlay.new(p: Program) -> Overlay {
-    Overlay { tree: Tree.new(), node_base: p.tree.nodes.len().to_u32() - 1, slot_base: p.tree.slots.len().to_u32() - 1 }
+    Overlay {
+        tree: Tree.new(),
+        node_base: p.tree.nodes.len().to_u32() - 1,
+        slot_base: p.tree.slots.len().to_u32() - 1,
+        atoms: Atoms.new_empty(),
+        atom_base: p.atoms.len(),
+    }
 }
 pub fn Reader.new(p: Program, o: Overlay) -> Reader from { p, o } {
     Reader { program: p, overlay: o }
 }
 
+/// Nodes of the overlay count from 1, so a side table can be a flat array.
+pub fn Overlay.node_count(o: Overlay) -> u32 { o.tree.nodes.len().to_u32() - 1 }
+/// 0 for a node of the program.
+@inline
+pub fn Overlay.index_of(o: Overlay, n: Node) -> u32 { if n.id > o.node_base { n.id - o.node_base } else { 0 } }
+/// The names of the program come first. Only new ones are stored here.
+pub fn Overlay.intern(mut o: Overlay, p: Program, bytes: [u8]) -> Atom {
+    let old = p.atoms.lookup(bytes)
+    if old.id != 0 { return old }
+    let local = o.atoms.intern(bytes)
+    Atom { id: local.id + o.atom_base }
+}
+pub fn Reader.atom_text(r: Reader, atom: Atom) -> [u8] from { r } {
+    if atom.id <= r.overlay.atom_base { return r.program.atoms.text(atom) }
+    r.overlay.atoms.text(Atom { id: atom.id - r.overlay.atom_base })
+}
+/// Every new node is marked as synthesized. An updated or cloned one gets the flags of its original instead, as in Go.
+fn Overlay.created(mut o: Overlay, local: Node) -> Node {
+    let flags = o.tree.record(local).flags
+    o.tree.set_flags(local, flags | NF_SYNTHESIZED)
+    Node { id: local.id + o.node_base }
+}
+/// Slot i of the layout of its kind: for visitors. Elsewhere use set_<kind>_<field>.
+pub fn Overlay.set_slot(mut o: Overlay, n: Node, i: u32, v: u32) {
+    let local = local_node(o, n)
+    o.tree.set_slot(local, i, v)
+}
+
 pub fn Overlay.new_token(mut o: Overlay, k: Kind) -> Node {
     let n = o.tree.new_token(k)
-    Node { id: n.id + o.node_base }
+    o.created(n)
 }
 pub fn Overlay.new_list(mut o: Overlay, items: [Node], span: Span, trailing: bool) -> List {
     let l = o.tree.new_list(items, span, trailing)
@@ -41,6 +78,12 @@ pub fn Overlay.set_span(mut o: Overlay, n: Node, span: Span) {
 pub fn Overlay.set_flags(mut o: Overlay, n: Node, flags: u32) {
     let local = local_node(o, n)
     o.tree.set_flags(local, flags)
+}
+pub fn Overlay.set_list_span(mut o: Overlay, l: List, span: Span) {
+    assert l.id > o.slot_base
+    let at = (l.id - o.slot_base).to_u64()
+    o.tree.slots[at] = span.pos
+    o.tree.slots[at + 1] = span.end
 }
 pub fn Overlay.set_parent(mut o: Overlay, n: Node, parent: Node) {
     let local = local_node(o, n)
@@ -91,9 +134,21 @@ pub fn Reader.list_span(r: Reader, l: List) -> Span {
     if l.id == 0 { return SYNTHETIC }
     Span { pos: word(r, l.id), end: word(r, l.id + 1) }
 }
+/// Go: NodeList.HasTrailingComma. A list of the overlay is judged by the positions of today, not when it was made:
+/// a visitor keeps the range of the old list around new elements.
 pub fn Reader.has_trailing_comma(r: Reader, l: List) -> bool {
-    l.id != 0 && (word(r, l.id + 2) & 0x80000000) != 0
+    if l.id <= r.overlay.slot_base { return l.id != 0 && (word(r, l.id + 2) & 0x80000000) != 0 }
+    let len = r.list_len(l)
+    if len == 0 { return false }
+    let last = r.span(r.list_at(l, len - 1))
+    signed_pos(last.end) < signed_pos(r.list_span(l).end)
 }
+pub fn Reader.atom_list_len(r: Reader, l: AtomList) -> u32 { if l.id == 0 { 0 } else { word(r, l.id) } }
+pub fn Reader.atom_list_at(r: Reader, l: AtomList, i: u32) -> Atom {
+    assert i < r.atom_list_len(l)
+    Atom { id: word(r, l.id + 1 + i) }
+}
+pub fn Reader.first_or_none(r: Reader, l: List) -> Node { if r.list_len(l) == 0 { Node {} } else { r.list_at(l, 0) } }
 pub fn Reader.children(r: Reader, n: Node) -> Children {
     let rec = r.record(n)
     Children { layout: rec.kind.layout(), data: rec.data,

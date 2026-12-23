@@ -207,7 +207,7 @@ def unpack(t, exp):
 
 
 def syntax(layouts):
-    desc, slots, ids, builders, setters, overlay = [], [], [], [], [], []
+    desc, slots, ids, builders, setters, overlay, overlay_setters = [], [], [], [], [], [], []
     hooks = []
     updates = dict(re.findall(r"(?ms)^func \(node \*(\w+)\) VisitEachChild\([^\n]+\n(.*?)^}", SOURCE))
     handwritten = (GO / "ast/ast.go").read_text().split("func visitEachChild_JSDocParameterOrPropertyTag(")[1].split("\n}")[0]
@@ -235,6 +235,8 @@ def syntax(layouts):
             hooks.append(f"    VisitInfo {{ role: .{role}, required: {str(required).lower()} }}, // {k}.{f}")
             field = ("constructor_declaration" if k == "Constructor" else snake(k)) + "_" + snake(f)
             setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{ t.set_slot(n, {i}, {pack(t, 'v')}) }}"]
+            if k != "Identifier":
+                overlay_setters += [f"pub fn Overlay.set_{field}(mut o: Overlay, n: Node, v: {t}) {{ o.set_slot(n, {i}, {pack(t, 'v')}) }}"]
         if not name:
             continue
         params = "".join(f", a_{snake(f)}: {t}" for f, t in args.items())
@@ -247,7 +249,7 @@ def syntax(layouts):
         if k == "ArrowFunction":
             overlay.append("    let arrow = if a_equals_greater_than_token.id == 0 { o.new_token(.EqualsGreaterThanToken) } else { a_equals_greater_than_token }")
             params_call = params_call.replace("a_equals_greater_than_token", "arrow")
-        overlay += [f"    let n = o.tree.new_{snake(k)}({params_call[2:]})", "    Node { id: n.id + o.node_base }", "}", ""]
+        overlay += [f"    let n = o.tree.new_{snake(k)}({params_call[2:]})", "    o.created(n)", "}", ""]
         builders += [f"pub fn Tree.new_{snake(k)}(mut t: Tree{params}) -> Node {{"]
         if k == "ArrowFunction":
             builders.append("    let arrow = if a_equals_greater_than_token.id == 0 { t.new_token(.EqualsGreaterThanToken) } else { a_equals_greater_than_token }")
@@ -270,6 +272,7 @@ def syntax(layouts):
                          "pub fn Layout.visit_info(l: Layout, i: u32) -> VisitInfo { VISIT_INFO[l.start.to_u64() + i.to_u64()] }"])
     write("builders", builders)
     write("overlay_builders", overlay)
+    write("overlay_setters", overlay_setters)
     write("layout", [f"priv const LAYOUTS: [Layout; {len(desc)}] = [", *desc, "]",
                      f"priv const SLOTS: [Slot; {len(slots)}] = [", *slots, "]",
                      "@inline", "pub fn Kind.layout(k: Kind) -> Layout { LAYOUTS[k.value().to_u64()] }",
@@ -461,6 +464,46 @@ def predicates(layouts):
     write("predicates", out)
 
 
+def reader_utilities():
+    """The queries of Tree, for a Reader: same bodies, names looked up through the reader."""
+    files = ("ancestors assignment context declarations decorators emit expressions imports jsdoc meaning modifiers "
+             "modules names parseoptions precedence predicates references syntax utilities").split()
+    known = set()
+    for name in ("reader_accessors", "overlay"):
+        text = (ROOT / "ast" / (name + ".blood")).read_text()
+        known |= set(re.findall(r"^pub fn Reader\.(\w+)", text, re.M))
+    found = {}
+    for name in files:
+        path = ROOT / "ast" / (name + ".blood")
+        if not path.exists():
+            continue
+        for m in re.finditer(r"^(@inline\n)?((?:pub |priv )?fn )(Tree\.)?(\w+)(\(t: Tree\b.*?\{)(.*?\}|\n(?:.*\n)*?\})\n", path.read_text(), re.M):
+            inline, vis, method, fn, head, body = m.groups()
+            if "FileRec" in head or fn in known:
+                continue
+            code = head + body
+            code = code.replace("t: Tree", "t: Reader", 1).replace(", names: Atoms", "")
+            code = re.sub(r"\bnames\.text\(", "t.atom_text(", code)
+            code = re.sub(r", names\b", "", code)
+            found[fn] = (bool(method), (inline or "") + vis, code)
+    free = {fn for fn, (method, _, _) in found.items() if not method}
+    while True:
+        methods = known | {fn for fn, (method, _, _) in found.items() if method}
+        bad = [fn for fn, (_, _, code) in found.items()
+               if not set(re.findall(r"\bt\.(\w+)\(", code)) <= methods or re.search(r"\bt\.\w+\b(?!\()", code)
+               or any(f in free and f not in found for f in re.findall(r"(?<![.\w])(\w+)\(", code))]
+        if not bad:
+            break
+        for fn in bad:
+            del found[fn]
+    rows = []
+    for fn, (method, vis, code) in found.items():
+        for f in free:
+            code = re.sub(rf"(?<![.\w]){f}\(", f"reader_{f}(", code)
+        rows += [vis + ("Reader." if method else "reader_") + fn + code, ""]
+    write("reader_utilities", rows)
+
+
 if __name__ == "__main__":
     kinds()
     flags()
@@ -469,3 +512,4 @@ if __name__ == "__main__":
     facts(layouts)
     atoms()
     predicates(layouts)
+    reader_utilities()
