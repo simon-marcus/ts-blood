@@ -38,3 +38,7 @@ Use its `tree`, `atoms`, `symbols`, `flows` and set `info.root`. A file owns its
 atom table. `Program.freeze(move files)` needs `std.tasks.Tasks` and consumes
 a `Vec<File>` in program order. Use `p.file_of(n)`, `p.atoms.lookup("value")`,
 `p.symbols.get(p.locals(n), key)`. Frozen ids start at 1, file indices at 0.
+
+`let o = ast.Overlay.new(p)` supports the same builders. Pass global ids directly.
+`let r = ast.Reader.new(p, o)` has the same getters and child cursor for either
+origin. Finish a read before changing the overlay, then construct a fresh reader.

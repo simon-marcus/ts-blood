@@ -206,12 +206,12 @@ def unpack(t, exp):
 
 
 def syntax(layouts):
-    desc, slots, ids, builders, setters = [], [], [], [], []
+    desc, slots, ids, builders, setters, overlay = [], [], [], [], [], []
     for t in ("Node", "List", "Atom", "AtomList", "Sym", "Table", "Flow", "FlowList", "Ty", "Sig", "Mapper"):
         ids += ["@derive(Copy, Eq, Ord, Hash)", f"pub struct {t} {{ pub id: u32 = 0 }}",
                 f"pub fn {t}.is_none(x: {t}) -> bool {{ x.id == 0 }}", ""]
     write("ids", ids)
-    readers = {"Tree": "t", "Program": "p.tree"}
+    readers = {"Tree": "t", "Program": "p.tree", "Reader": "r"}
     for k in KINDS:
         name, args, members, children, masks = layouts.get(k, ("", {}, {}, [], {}))
         desc.append(f"    Layout {{ start: {len(slots)}, count: {len(members)}, syntax: "
@@ -226,6 +226,14 @@ def syntax(layouts):
         params = "".join(f", a_{snake(f)}: {t}" for f, t in args.items())
         if "IsNameFirst" in args:
             params = params.replace(", a_is_bracketed: bool", "").replace("a_is_name_first: bool", "form: TagForm")
+        params_call = "".join(", a_" + snake(f) for f in args)
+        if "IsNameFirst" in args:
+            params_call = params_call.replace(", a_is_bracketed", "").replace("a_is_name_first", "form")
+        overlay.append(f"pub fn Overlay.new_{snake(k)}(mut o: Overlay{params}) -> Node {{")
+        if k == "ArrowFunction":
+            overlay.append("    let arrow = if a_equals_greater_than_token.id == 0 { o.new_token(.EqualsGreaterThanToken) } else { a_equals_greater_than_token }")
+            params_call = params_call.replace("a_equals_greater_than_token", "arrow")
+        overlay += [f"    let n = o.tree.new_{snake(k)}({params_call[2:]})", "    Node { id: n.id + o.node_base }", "}", ""]
         builders += [f"pub fn Tree.new_{snake(k)}(mut t: Tree{params}) -> Node {{"]
         if k == "ArrowFunction":
             builders.append("    let arrow = if a_equals_greater_than_token.id == 0 { t.new_token(.EqualsGreaterThanToken) } else { a_equals_greater_than_token }")
@@ -245,6 +253,7 @@ def syntax(layouts):
             builders.append(f"    t.slots.push({val})")
         builders += [f"    t.add_node(.{k}, {flags}, data)", "}", ""]
     write("builders", builders)
+    write("overlay_builders", overlay)
     write("setters", setters)
     write("layout", [f"priv const LAYOUTS: [Layout; {len(desc)}] = [", *desc, "]",
                      f"priv const SLOTS: [Slot; {len(slots)}] = [", *slots, "]",
@@ -259,7 +268,7 @@ def syntax(layouts):
                 field = ("constructor_declaration" if k == "Constructor" else snake(k)) + "_" + snake(f)
                 expr = f"{tree}.slot(n, {i})"
                 if k == "Identifier":
-                    expr = f"{tree}.record(n).data" if f == "Text" else f"{tree}.aux[n.id.to_u64()]"
+                    expr = f"{tree}.record(n).data" if f == "Text" else f"{tree}.aux_value(n)"
                 getters += ["@inline", f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{ {unpack(t, expr)} }}"]
                 if f in ("name", "Expression", "modifiers", "Symbol", "LocalSymbol", "FlowNode", "Locals",
                          "NextContainer", "EndFlowNode", "ReturnFlowNode", "Body", "Initializer", "Type",

@@ -1,0 +1,123 @@
+namespace ast
+
+pub struct Overlay {
+    priv tree: Tree
+    priv node_base: u32
+    priv slot_base: u32
+}
+@derive(Copy)
+pub struct Reader { priv program: view Program, priv overlay: view Overlay }
+
+pub fn Overlay.new(p: Program) -> Overlay {
+    Overlay { tree: Tree.new(), node_base: p.tree.nodes.len().to_u32() - 1, slot_base: p.tree.slots.len().to_u32() - 1 }
+}
+pub fn Reader.new(p: Program, o: Overlay) -> Reader from { p, o } {
+    Reader { program: p, overlay: o }
+}
+
+pub fn Overlay.new_token(mut o: Overlay, k: Kind) -> Node {
+    let n = o.tree.new_token(k)
+    Node { id: n.id + o.node_base }
+}
+pub fn Overlay.new_list(mut o: Overlay, items: [Node], span: Span, trailing: bool) -> List {
+    let l = o.tree.new_list(items, span, trailing)
+    List { id: l.id + o.slot_base }
+}
+pub fn Overlay.new_node_list(mut o: Overlay, items: [Node]) -> List {
+    o.new_list(items, SYNTHETIC, false)
+}
+pub fn Overlay.new_atom_list(mut o: Overlay, items: [Atom]) -> AtomList {
+    let l = o.tree.new_atom_list(items)
+    AtomList { id: l.id + o.slot_base }
+}
+priv fn local_node(o: Overlay, n: Node) -> Node {
+    assert n.id > o.node_base
+    Node { id: n.id - o.node_base }
+}
+pub fn Overlay.set_span(mut o: Overlay, n: Node, span: Span) {
+    let local = local_node(o, n)
+    o.tree.set_span(local, span)
+}
+pub fn Overlay.set_flags(mut o: Overlay, n: Node, flags: u32) {
+    let local = local_node(o, n)
+    o.tree.set_flags(local, flags)
+}
+pub fn Overlay.set_parent(mut o: Overlay, n: Node, parent: Node) {
+    let local = local_node(o, n)
+    o.tree.set_parent(local, parent)
+}
+pub fn Reader.record(r: Reader, n: Node) -> NodeRec {
+    if n.id <= r.overlay.node_base { return r.program.record(n) }
+    let rec = r.overlay.tree.record(local_node(r.overlay, n))
+    if rec.kind != Kind.Identifier && rec.data != 0 { rec.data += r.overlay.slot_base }
+    rec
+}
+pub fn Reader.kind(r: Reader, n: Node) -> Kind { r.record(n).kind }
+pub fn Reader.parent(r: Reader, n: Node) -> Node { r.record(n).parent }
+pub fn Reader.flags(r: Reader, n: Node) -> u32 { r.record(n).flags }
+pub fn Reader.span(r: Reader, n: Node) -> Span {
+    if n.id <= r.overlay.node_base { return r.program.span(n) }
+    r.overlay.tree.span(local_node(r.overlay, n))
+}
+pub fn Reader.aux_value(r: Reader, n: Node) -> u32 {
+    if n.id <= r.overlay.node_base { return r.program.tree.aux_value(n) }
+    r.overlay.tree.aux_value(local_node(r.overlay, n))
+}
+@inline
+pub fn Reader.slot(r: Reader, n: Node, i: u32) -> u32 {
+    if n.id <= r.overlay.node_base { return r.program.tree.slot(n, i) }
+    r.overlay.tree.slot(local_node(r.overlay, n), i)
+}
+priv fn word(r: Reader, id: u32) -> u32 {
+    if id <= r.overlay.slot_base { return r.program.tree.slots[id.to_u64()] }
+    r.overlay.tree.slots[(id - r.overlay.slot_base).to_u64()]
+}
+pub fn Reader.list_len(r: Reader, l: List) -> u32 {
+    if l.id == 0 { 0 } else { word(r, l.id + 2) & 0x7fffffff }
+}
+pub fn Reader.list_at(r: Reader, l: List, i: u32) -> Node {
+    assert i < r.list_len(l)
+    Node { id: word(r, l.id + 3 + i) }
+}
+pub fn Reader.list_span(r: Reader, l: List) -> Span {
+    if l.id == 0 { return SYNTHETIC }
+    Span { pos: word(r, l.id), end: word(r, l.id + 1) }
+}
+pub fn Reader.has_trailing_comma(r: Reader, l: List) -> bool {
+    l.id != 0 && (word(r, l.id + 2) & 0x80000000) != 0
+}
+pub fn Reader.children(r: Reader, n: Node) -> Children {
+    let rec = r.record(n)
+    Children { layout: rec.kind.layout(), data: rec.data,
+        swap: (rec.kind is .JSDocParameterTag | .JSDocPropertyTag) && !r.jsdoc_parameter_tag_is_name_first(n) }
+}
+pub fn Reader.next_child(r: Reader, mut c: Children) -> Node {
+    loop {
+        if c.at < c.end {
+            let id = word(r, c.at)
+            c.at += 1
+            if id != 0 { return Node { id } }
+        } else {
+            if c.index >= c.layout.syntax { return Node {} }
+            let i = if c.swap && (c.index == 1 || c.index == 3) { 4 - c.index } else { c.index }
+            c.index += 1
+            let slot = c.layout.slot(i)
+            if slot.child {
+                let id = word(r, c.data + i)
+                if id != 0 {
+                    if slot.tag is .Node { return Node { id } }
+                    c.at = id + 3
+                    c.end = c.at + r.list_len(List { id })
+                }
+            }
+        }
+    }
+}
+pub fn Reader.for_each_child(r: Reader, n: Node, visit: Node -> bool) -> bool {
+    let c = r.children(n)
+    loop {
+        let child = r.next_child(mut c)
+        if child.id == 0 { return false }
+        if visit(child) { return true }
+    }
+}
