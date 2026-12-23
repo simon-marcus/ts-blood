@@ -1,0 +1,123 @@
+namespace cli
+
+priv const FLAG_NAMES: [str; 29] = [
+    "Any", "Unknown", "Undefined", "Null", "Void", "String", "Number", "BigInt", "Boolean", "ESSymbol",
+    "StringLiteral", "NumberLiteral", "BigIntLiteral", "BooleanLiteral", "UniqueESSymbol", "EnumLiteral", "Enum",
+    "NonPrimitive", "Never", "TypeParameter", "Object", "Index", "TemplateLiteral", "StringMapping", "Substitution",
+    "IndexedAccess", "Conditional", "Union", "Intersection"
+]
+
+priv fn type_descriptors(mut c: check.Checker, p: ast.Program) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let identities: Map<u64,u64> = Map.new()
+    let count = c.type_count()
+    for n in 1..=count {
+        if n != 1 { out.push_str(",\n") }
+        let t = ast.Ty { id: n.to_u32() }
+        let flags = c.flags(t)
+        let w = base.json.Writer.new()
+        w.begin_object()
+        w.key("id")
+        w.u64(n)
+        if c.kind(t) is .Intrinsic {
+            w.key("intrinsicName")
+            w.str_bytes(c.atom_text(p,c.intrinsic_name(t)))
+        }
+        let sym = c.type_symbol(t)
+        if sym.id != 0 {
+            w.key("symbolName")
+            w.str_bytes(c.atom_text(p,c.symbol_name(p,sym)))
+        }
+        let identity = match c.get_recursion_identity(p,t) {
+            .Type(id) => id.id.to_u64()*3, .Node(id) => id.id.to_u64()*3 + 1, .Symbol(id) => id.id.to_u64()*3 + 2
+        }
+        if !identities.contains(identity) { identities.insert(identity,identities.len()) }
+        w.key("recursionId")
+        w.u64(identities.get(identity) ?? 0)
+        if c.kind(t) is .Tuple { w.key("isTuple"); w.bool(true) }
+        if (flags & (ast.TF_UNION | ast.TF_INTERSECTION)) != 0 {
+            w.key(if (flags & ast.TF_UNION) != 0 { "unionTypes" } else { "intersectionTypes" })
+            w.begin_array()
+            for item in c.types_of(t).view_of(c) { w.u64(item.id.to_u64()) }
+            w.end_array()
+        }
+        w.key("flags")
+        w.begin_array()
+        for i in 0..FLAG_NAMES.len() {
+            if (flags & (1u32 << i.to_u32())) != 0 { w.str_bytes(FLAG_NAMES[i]) }
+        }
+        w.end_array()
+        if c.kind(t) is .Literal {
+            let display = c.type_to_string(p,t,ast.Node {})
+            w.key("display")
+            w.str_bytes(display.view_of(c))
+        }
+        w.end_object()
+        out.push_bytes(base.json.Writer.finish_bytes(move w))
+    }
+    out.push_str("]\n")
+    out
+}
+
+struct Trace {
+    start: u64 = 0
+    tick: u64 = 1
+    enabled: bool
+    testing: bool
+    events: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Trace.event(mut t: Trace, phase: str, category: str, name: str, config: str) {
+    if !t.enabled { return }
+    let w = base.json.Writer.new()
+    w.begin_object()
+    w.key("pid"); w.u64(1)
+    w.key("tid"); w.u64(1)
+    w.key("ph"); w.str_bytes(phase)
+    w.key("cat"); w.str_bytes(category)
+    if phase != "M" { t.tick += 1 }
+    w.key("ts"); w.u64(if t.testing { t.tick } else { (std.perf.now_ns()-t.start)/1000 })
+    w.key("name"); w.str_bytes(name)
+    if config != "" {
+        w.key("args"); w.begin_object()
+        w.key(if phase == "M" { "name" } else { "configFilePath" }); w.str_bytes(config)
+        w.end_object()
+    }
+    w.end_object()
+    if !t.events.is_empty() { t.events.push_str(",\n") } else { t.events.push_str("[\n") }
+    t.events.push_bytes(base.json.Writer.finish_bytes(move w))
+}
+
+fn start_tracing(o: options.CompilerOptions, testing: bool) -> Trace {
+    let t = Trace { start: std.perf.now_ns(), enabled: o.generate_trace != "", testing }
+    if t.enabled {
+        t.event("M","__metadata","process_name","tsc")
+        t.event("M","__metadata","thread_name","Main")
+        t.event("M","disabled-by-default-devtools.timeline","TracingStartedInBrowser","")
+        t.event("B","program","createProgram",o.config_file_path)
+    }
+    t
+}
+
+fn Trace.finish(mut t: Trace, o: options.CompilerOptions, p: program.Program, mut workers: Vec<check.Checker>) -> bool needs { base.vfs.Files } {
+    if !t.enabled { return true }
+    t.events.push_str("\n]\n")
+    let path = base.path.rooted_directory_path_resolve_file(o.generate_trace,"trace.json")
+    if !base.vfs.Files.write_file(path,t.events.view_of()) { return false }
+    let w = base.json.Writer.with_indent("","  ")
+    w.begin_array()
+    for i in 0..workers.len() {
+        let types = base.path.rooted_directory_path_resolve_file(o.generate_trace,"types_$i.json")
+        let bytes = type_descriptors(mut workers[i],p.syntax)
+        if !base.vfs.Files.write_file(types,bytes.view_of()) { return false }
+        w.begin_object()
+        if o.config_file_path != "" { w.key("configFilePath"); w.str_bytes(o.config_file_path) }
+        w.key("tracePath"); w.str_bytes(path)
+        w.key("typesPath"); w.str_bytes(types)
+        w.key("checkerId"); w.u64(i)
+        w.end_object()
+    }
+    w.end_array()
+    base.vfs.Files.write_file(base.path.rooted_directory_path_resolve_file(o.generate_trace,"legend.json"), base.json.Writer.finish_bytes(move w))
+}

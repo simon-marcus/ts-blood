@@ -1,9 +1,138 @@
 namespace cli
 
-pub fn command_line(mut sys: System, args: [str]) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks, std.sys.Fs } {
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
-        sys.output.push_str("Version 7.1.2\n")
+pub const VERSION: str = "7.1.2"
+
+fn System.env_value(sys: System, key: str) -> str { sys.env.get_cloned(key) ?? "" }
+
+fn System.default_is_pretty(sys: System) -> bool {
+    if sys.env.get_view("FORCE_COLOR") is .Some(force) {
+        return force == "" || force == "1" || force == "2" || force == "3" || force == "true"
+    }
+    sys.tty && sys.env_value("NO_COLOR") == "" && sys.env_value("TERM") != "dumb"
+}
+
+fn System.pretty(sys: System, o: options.CompilerOptions) -> bool {
+    if o.pretty.is_unknown() { sys.default_is_pretty() } else { o.pretty.is_true() }
+}
+
+fn System.format(sys: System, locale: diag.Locale) -> diag.FormattingOptions needs { std.sys.Fs, base.vfs.Files } {
+    let texts = diag.load_locale(sys.locale_dir, locale) ?? diag.LocalizedTexts.none()
+    let fmt = diag.FormattingOptions.with_locale(locale.clone(), move texts)
+    fmt.current_directory = sys.cwd.clone()
+    fmt.case_sensitive = base.vfs.Files.case_sensitivity() is .CaseSensitive
+    fmt
+}
+
+fn report_diagnostics<F: diag.Files>(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions,
+    files: F, sink: diag.Diagnostics, ids: [diag.Diag]) {
+    if o.quiet.is_true() { return }
+    let pretty = sys.pretty(o)
+    for id in ids {
+        if pretty {
+            diag.format_diagnostic_with_color_and_context(sink, id, files, mut sys.output, fmt)
+            sys.output.push_byte(10)
+        } else { diag.write_format_diagnostic(sink, id, files, mut sys.output, fmt) }
+    }
+}
+
+fn invalid_command(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions, msg: diag.Message, args: [str]) -> ExitStatus {
+    let ds = options.Diagnostics.new()
+    let _ = ds.add_diag_loc(options.DiagLoc.none(), msg, args)
+    report_diagnostics(mut sys, fmt, o, ds, ds.sink, ds.items)
+    .DiagnosticsPresent_OutputsSkipped
+}
+
+priv fn find_config_file(cwd: str) -> str needs { base.vfs.Files } {
+    let dir = cwd.clone()
+    loop {
+        let path = base.path.rooted_directory_path_resolve_file(dir, "tsconfig.json")
+        if base.vfs.Files.file_exists(path) { return path }
+        let parent = base.path.get_directory_path(dir)
+        if parent == dir { return "" }
+        dir = move parent
+    }
+}
+
+fn print_version(mut sys: System, fmt: diag.FormattingOptions) {
+    sys.output.push_str(diag.VERSION_0.localize1(fmt.locale, fmt.localized, VERSION))
+    sys.output.push_byte(10)
+}
+
+pub fn command_line(mut sys: System, args: [str]) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if args.len() > 0 {
+        let first = base.path.to_file_name_lower_case(args[0])
+        if first == "-b" || first == "--b" || first == "-build" || first == "--build" {
+            return build(mut sys, options.parse_build_command_line(args, sys.cwd))
+        }
+    }
+    let cmd = options.parse_command_line(args, sys.cwd)
+    let fmt = sys.format(cmd.locale())
+    let o = cmd.compiler_options()
+    if !cmd.errors.is_empty() {
+        report_diagnostics(mut sys, fmt, o, cmd.errors, cmd.errors.sink, cmd.errors.items)
+        return .DiagnosticsPresent_OutputsSkipped
+    }
+    if o.init.is_true() { write_config_file(mut sys, fmt, cmd); return .Success }
+    if o.version.is_true() { print_version(mut sys, fmt); return .Success }
+    if o.help.is_true() || o.all.is_true() { print_help(mut sys, fmt, o.all.is_true(), false); return .Success }
+    if o.watch.is_true() && o.list_files_only.is_true() {
+        return invalid_command(mut sys, fmt, o, diag.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, ["watch", "listFilesOnly"])
+    }
+    let path = ""
+    let has_files = !cmd.file_names().is_empty()
+    if o.project != "" {
+        if has_files { return invalid_command(mut sys, fmt, o, diag.OPTION_PROJECT_CANNOT_BE_MIXED_WITH_SOURCE_FILES_ON_A_COMMAND_LINE, []) }
+        if base.vfs.Files.directory_exists(o.project) {
+            path = base.path.rooted_directory_path_resolve_file(o.project, "tsconfig.json")
+            if !base.vfs.Files.file_exists(path) { return invalid_command(mut sys, fmt, o, diag.CANNOT_FIND_A_TSCONFIG_JSON_FILE_AT_THE_CURRENT_DIRECTORY_COLON_0, [path.clone()]) }
+        } else {
+            path = o.project.clone()
+            if !base.vfs.Files.file_exists(path) { return invalid_command(mut sys, fmt, o, diag.THE_SPECIFIED_PATH_DOES_NOT_EXIST_COLON_0, [path.clone()]) }
+        }
+    } else if !o.ignore_config.is_true() || !has_files {
+        path = find_config_file(sys.cwd)
+        if has_files && path != "" {
+            return invalid_command(mut sys, fmt, o, diag.X_TSCONFIG_JSON_IS_PRESENT_BUT_WILL_NOT_BE_LOADED_IF_FILES_ARE_SPECIFIED_ON_COMMANDLINE_USE_IGNORECONFIG_TO_SKIP_THIS_ERROR, [])
+        }
+        if !has_files && path == "" {
+            if o.show_config.is_true() {
+                return invalid_command(mut sys, fmt, o, diag.CANNOT_FIND_A_TSCONFIG_JSON_FILE_AT_THE_CURRENT_DIRECTORY_COLON_0, [sys.cwd.clone()])
+            }
+            print_version(mut sys, fmt)
+            print_help(mut sys, fmt, false, false)
+            return .DiagnosticsPresent_OutputsSkipped
+        }
+    }
+    if path == "" { return execute(mut sys, fmt, o, cmd, 0) }
+    let start = std.perf.now_ns()
+    let raw = std.OrderedMap.new<str, base.json.Value>()
+    raw.insert("compilerOptions", cmd.raw.clone())
+    let (config, errors) = options.get_parsed_command_line_of_config_file(path, .Some(o.to_owned()), .Some(move raw), options.ParseConfigHost.new_default(), .None)
+    if !errors.is_empty() {
+        report_diagnostics(mut sys, fmt, o, errors, errors.sink, errors.items)
+        return .DiagnosticsPresent_OutputsGenerated
+    }
+    let .Some(parsed) = config else { return .DiagnosticsPresent_OutputsGenerated }
+    execute(mut sys, fmt, o, parsed, std.perf.now_ns() - start)
+}
+
+priv fn execute(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions, parsed: options.ParsedCommandLine, config_ns: u64) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks, std.sys.Clock } {
+    if o.show_config.is_true() {
+        if !parsed.errors.is_empty() {
+            report_diagnostics(mut sys, fmt, o, parsed.errors, parsed.errors.sink, parsed.errors.items)
+            return .DiagnosticsPresent_OutputsSkipped
+        }
+        let w = base.json.Writer.with_indent("", "    ")
+        options.write_tsconfig_json(mut w, options.convert_to_tsconfig(parsed, parsed.config_file_name()))
+        sys.output.push_bytes(base.json.Writer.finish_bytes(move w))
         return .Success
     }
-    base.todo("cli: command line")
+    let opts = parsed.compiler_options()
+    if opts.watch.is_true() {
+        start_watch(mut sys,fmt,opts)
+        let _ = compile(mut sys,fmt,o,parsed,config_ns)
+        end_watch(mut sys,fmt,opts)
+        return .Success
+    }
+    compile(mut sys, fmt, o, parsed, config_ns)
 }

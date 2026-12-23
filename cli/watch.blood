@@ -1,0 +1,81 @@
+namespace cli
+
+pub struct Watches {
+    pub active: bool = false
+    pub files: Map<str,i64> = Map.new<str,i64>()
+    pub dirs: Map<str,bool> = Map.new<str,bool>()
+    pub outputs: Set<str> = Set.new<str>()
+    pub count: u64 = 0
+}
+
+priv fn watch_dir(mut w: Watches, path: str, recursive: bool) needs { base.vfs.Files } {
+    let dir = base.vfs.Files.realpath(path)
+    let deep = recursive
+    while !base.vfs.Files.directory_exists(dir) {
+        let parent = base.path.get_directory_path(dir)
+        if parent == dir || parent == "" { return }
+        dir = move parent
+        deep = true
+    }
+    if !w.dirs.contains(dir) || deep { w.dirs.insert(move dir, deep) }
+}
+
+fn watch_file(mut w: Watches, path: str) needs { base.vfs.Files } {
+    if path == "" || path.starts_with(program.LIB_PATH) { return }
+    let stamp = match base.vfs.Files.stat(path) { .Some(s) => s.modified_ns, .None => 0i64 }
+    w.files.insert(path.clone(),stamp)
+    let dir = base.path.get_directory_path(base.vfs.Files.realpath(path))
+    for key in w.dirs.keys_view() {
+        if key == dir || ((w.dirs.lookup_str(key) ?? false) && dir.starts_with("$key/")) { return }
+    }
+    watch_dir(mut w,dir,false)
+}
+
+fn register(mut w: Watches, parsed: options.ParsedCommandLine, p: program.Program, result: program.EmitResult) needs { base.vfs.Files } {
+    if parsed.wildcard_directories() is .Some(map) {
+        for dir in map.keys() { watch_dir(mut w,dir,map.get(dir) ?? false) }
+    }
+    if parsed.config_file.is_none() { watch_dir(mut w,parsed.base_directory,false) }
+    watch_file(mut w,parsed.config_file_name())
+    for path in parsed.extended_source_files() { watch_file(mut w,path) }
+    for name in parsed.file_names() { watch_file(mut w,name) }
+    for f in p.graph.files { watch_file(mut w,f.name) }
+    for name in result.emitted_files { let _ = w.outputs.insert(name.clone()) }
+}
+
+pub fn Watches.describe(w: Watches) -> str {
+    if w.dirs.is_empty() { return "" }
+    let keys = [key.clone() for key in w.dirs.keys_view()]
+    keys.sort()
+    let result = "Watch Registrations::\nDirectory watches::\n"
+    for dir in keys {
+        let suffix = if w.dirs.lookup_str(dir) ?? false { " (recursive)" } else { "" }
+        result.push("  $dir$suffix\n")
+    }
+    result
+}
+
+fn start_watch(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions) needs { std.sys.Clock } {
+    let first = !sys.watch.active
+    sys.watch = Watches { active: true }
+    if !o.preserve_watch_output.is_true() && !o.diagnostics.is_true() && !o.extended_diagnostics.is_true() {
+        sys.output.push_str("\x1B[2J\x1B[3J\x1B[H")
+    }
+    let msg = if first { diag.STARTING_COMPILATION_IN_WATCH_MODE } else { diag.FILE_CHANGE_DETECTED_STARTING_INCREMENTAL_COMPILATION }
+    status_message(mut sys,fmt,o,msg,[])
+}
+
+fn end_watch(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions) needs { std.sys.Clock } {
+    let count = sys.watch.count
+    let msg = if count == 1 { diag.FOUND_1_ERROR_WATCHING_FOR_FILE_CHANGES } else { diag.FOUND_0_ERRORS_WATCHING_FOR_FILE_CHANGES }
+    status_message(mut sys,fmt,o,msg,["$count"])
+}
+
+pub fn Watches.changed(w: Watches) -> bool needs { base.vfs.Files } {
+    base.vfs.Files.clear_cache()
+    for path in w.files.keys_view() {
+        let stamp = match base.vfs.Files.stat(path) { .Some(s) => s.modified_ns, .None => 0i64 }
+        if (w.files.lookup_str(path) ?? 0) != stamp { return true }
+    }
+    false
+}

@@ -1,0 +1,189 @@
+namespace cli
+
+fn localized(fmt: diag.FormattingOptions, msg: diag.Message) -> str {
+    if msg.is_none() { return "" }
+    msg.localize(fmt.locale, fmt.localized, [])
+}
+
+@derive(Copy)
+struct Colors { enabled: bool, white: bool, rich: bool }
+fn colors(sys: System) -> Colors {
+    Colors { enabled: sys.default_is_pretty(), white: base.path.to_file_name_lower_case(sys.env_value("OS")).contains("windows")
+        && sys.env_value("WT_SESSION") == "" && sys.env_value("TERM_PROGRAM") != "vscode",
+        rich: sys.env_value("COLORTERM") == "truecolor" || sys.env_value("TERM") == "xterm-256color" }
+}
+priv fn Colors.bold(c: Colors, text: str) -> str { if c.enabled { "\x1b[1m$text\x1b[22m" } else { text.clone() } }
+priv fn Colors.blue(c: Colors, text: str) -> str {
+    if !c.enabled { return text.clone() }
+    if c.white { "\x1b[97m$text\x1b[39m" } else { "\x1b[94m$text\x1b[39m" }
+}
+
+priv fn chars(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+fn header(sys: System, title: str) -> str {
+    if sys.width < title.len()+5 { return "$title\n\n" }
+    let c = colors(sys)
+    let left = std.num.min(sys.width, 120) - 5
+    let padding = spaces(if left > chars(title) { left - chars(title) } else { 0 })
+    let indent = spaces(left)
+    if !c.enabled { return "$title$padding     \n$indent  TS \n" }
+    let bg = if c.rich { "\x1b[48;5;68m" } else { "\x1b[44m" }
+    "$title$padding$bg     \x1b[39;49m\n$indent$bg\x1b[97m  TS \x1b[39m\x1b[39;49m\n"
+}
+
+priv fn display(o: options.CommandLineOption) -> str {
+    if o.short_name == "" { "--${o.name}" } else { "--${o.name}, -${o.short_name}" }
+}
+
+priv fn possible(o: options.CommandLineOption) -> str {
+    match o.kind {
+        .Boolean => "boolean", .Number => "number", .String => "string", .Object => "",
+        .List | .ListOrElement => possible(options.element_declaration(o.element_decl)),
+        .Enum => {
+            let keys: Vec<str> = []
+            let group: Map<str,u64> = Map.new()
+            let k = o.enum_map()
+            let deprecated = o.deprecated_keys()
+            for i in 0..options.enum_map_len(k) {
+                let name = options.enum_map_key(k,i)
+                if deprecated.contains(name) { continue }
+                let value = if k is .Lib { options.lib_map_value(i) } else { "${options.enum_map_value_int(k,i)}" }
+                if group.lookup_str(value) is .Some(index) { keys[index].push("/$name") }
+                else { group.insert(move value,keys.len()); keys.push(move name) }
+            }
+            std.text.join(keys,", ")
+        },
+    }
+}
+
+priv fn option_default(fmt: diag.FormattingOptions, o: options.CommandLineOption) -> str {
+    match o.default_kind {
+        .None | .TristateUnknown => "undefined",
+        .Bool => "${o.default_bool}",
+        .Int => "${o.default_int}",
+        .Text => if o.kind is .Enum { "" } else { o.default_text.clone() },
+        .Message => localized(fmt, o.default_message),
+        .Enum => if o.default_text == "ScriptTargetLatestStandard" { "es2026" } else { o.default_text.clone() },
+    }
+}
+
+priv fn help_row(mut out: std.bytes.Bytes, c: Colors, left: str, right: str, width: u64, col: u64, flag: bool) {
+    if width < 80 {
+        if flag { out.push_str(c.blue(left)); out.push_byte(10) }
+        else { out.push_str("$left ") }
+        out.push_str(right)
+        out.push_byte(10)
+        return
+    }
+    let n = chars(left)
+    let pad = spaces(if n < col { col-n } else { 0 })
+    let label = "$pad$left  "
+    let at = 0u64
+    while at < right.len() {
+        if at == 0 { out.push_str(if flag { c.blue(label) } else { label.clone() }) }
+        else { out.push_str(spaces(col+2)) }
+        let end = std.num.min(at + width - col - 2, right.len())
+        out.push_bytes(std.bytes.of_str(right).view_of()[at..end])
+        out.push_byte(10)
+        at = end
+    }
+    out.push_byte(10)
+}
+
+priv fn group(mut out: std.bytes.Bytes, fmt: diag.FormattingOptions, c: Colors, width: u64, opts: [options.CommandLineOption]) {
+    let col = 2u64
+    for o in opts { col = std.num.max(col, display(o).len()+2) }
+    for o in opts {
+        help_row(mut out, c, display(o), localized(fmt, o.description), width, col, true)
+        let values = possible(o)
+        if o.category != diag.COMMAND_LINE_OPTIONS && !(values == "string" && (o.default_kind is .None || o.default_text == "false" || o.default_text == "n/a")) {
+            let label = match o.kind {
+                .List | .ListOrElement => diag.X_ONE_OR_MORE_COLON, .Enum => diag.X_ONE_OF_COLON, _ => diag.X_TYPE_COLON
+            }
+            if !(o.kind is .Object) { help_row(mut out, c, localized(fmt,label),values,width,col,false) }
+            let value = option_default(fmt, o)
+            if value != "" { help_row(mut out, c, localized(fmt,diag.X_DEFAULT_COLON),value,width,col,false) }
+        }
+        out.push_byte(10)
+    }
+}
+
+priv fn heading(mut out: std.bytes.Bytes, fmt: diag.FormattingOptions, c: Colors, msg: diag.Message) {
+    out.push_str(c.bold(localized(fmt,msg)))
+    out.push_str("\n\n")
+}
+
+fn print_help(mut sys: System, fmt: diag.FormattingOptions, all: bool, building: bool) {
+    let c = colors(sys)
+    let version = diag.VERSION_0.localize1(fmt.locale, fmt.localized, VERSION)
+    let h = header(sys, "${localized(fmt,diag.X_TSC_COLON_THE_TYPESCRIPT_COMPILER)} - $version")
+    let out = std.bytes.Bytes.new()
+    out.push_str(h)
+    let opts: Vec<options.CommandLineOption> = []
+    if !building {
+        for i in 0..options.options_declarations_count().to_u64() {
+            let opt = options.options_declaration_at(i.to_u32())
+            if all || opt.show_in_simplified_help_view { opts.push(move opt) }
+        }
+        if options.build_name_map_get("build") is .Some(b) { opts.push(move b) }
+        if all {
+            heading(mut out, fmt, c, diag.ALL_COMPILER_OPTIONS)
+            opts.sort_by({ a,b => std.bytes.cmp(base.path.to_file_name_lower_case(a.name), base.path.to_file_name_lower_case(b.name)) })
+            let categories: Vec<str> = []
+            for o in opts {
+                let cat = localized(fmt,o.category)
+                if cat != "" && !categories.contains(cat) { categories.push(move cat) }
+            }
+            for cat in categories {
+                out.push_str("### $cat\n\n")
+                let items: Vec<options.CommandLineOption> = []
+                for o in opts { if localized(fmt,o.category) == cat { items.push(o.clone()) } }
+                group(mut out,fmt,c,sys.width,items)
+            }
+        } else {
+            heading(mut out, fmt, c, diag.COMMON_COMMANDS)
+            let examples: Vec<(str,diag.Message)> = [
+                ("tsc", diag.COMPILES_THE_CURRENT_PROJECT_TSCONFIG_JSON_IN_THE_WORKING_DIRECTORY),
+                ("tsc app.ts util.ts", diag.IGNORING_TSCONFIG_JSON_COMPILES_THE_SPECIFIED_FILES_WITH_DEFAULT_COMPILER_OPTIONS),
+                ("tsc -b", diag.BUILD_A_COMPOSITE_PROJECT_IN_THE_WORKING_DIRECTORY),
+                ("tsc --init", diag.CREATES_A_TSCONFIG_JSON_WITH_THE_RECOMMENDED_SETTINGS_IN_THE_WORKING_DIRECTORY),
+                ("tsc -p ./path/to/tsconfig.json", diag.COMPILES_THE_TYPESCRIPT_PROJECT_LOCATED_AT_THE_SPECIFIED_PATH),
+                ("tsc --help --all", diag.AN_EXPANDED_VERSION_OF_THIS_INFORMATION_SHOWING_ALL_POSSIBLE_COMPILER_OPTIONS),
+                ("tsc --noEmit\ntsc --target esnext", diag.COMPILES_THE_CURRENT_PROJECT_WITH_ADDITIONAL_SETTINGS)
+            ]
+            for item in examples {
+                for line in item.0.split("\n") { out.push_str("  ${c.blue(line)}\n") }
+                out.push_str("  ${localized(fmt,item.1)}\n\n")
+            }
+            let flags: Vec<options.CommandLineOption> = []
+            let config: Vec<options.CommandLineOption> = []
+            for o in move opts {
+                if o.is_command_line_only || o.category == diag.COMMAND_LINE_OPTIONS { flags.push(move o) }
+                else { config.push(move o) }
+            }
+            heading(mut out,fmt,c,diag.COMMAND_LINE_FLAGS)
+            group(mut out,fmt,c,sys.width,flags)
+            heading(mut out,fmt,c,diag.COMMON_COMPILER_OPTIONS)
+            group(mut out,fmt,c,sys.width,config)
+        }
+        out.push_str(diag.YOU_CAN_LEARN_ABOUT_ALL_OF_THE_COMPILER_OPTIONS_AT_0.localize1(fmt.locale,fmt.localized,"https://aka.ms/tsc"))
+        out.push_str("\n\n")
+    }
+    if all || building {
+        heading(mut out,fmt,c,diag.BUILD_OPTIONS)
+        out.push_str(diag.USING_BUILD_B_WILL_MAKE_TSC_BEHAVE_MORE_LIKE_A_BUILD_ORCHESTRATOR_THAN_A_COMPILER_THIS_IS_USED_TO_TRIGGER_BUILDING_COM_aebcf80d7.localize1(fmt.locale, fmt.localized, "https://aka.ms/tsc-composite-builds"))
+        out.push_str("\n\n")
+        let items: Vec<options.CommandLineOption> = []
+        let start = if building { 0u32 } else { options.OPTIONS_COMMON_COUNT }
+        for i in start.to_u64()..options.build_options_count().to_u64() {
+            let o = options.build_option_at(i.to_u32())
+            if o.name != "build" { items.push(move o) }
+        }
+        group(mut out,fmt,c,sys.width,items)
+    }
+    sys.output.push_bytes(out.view_of())
+}

@@ -1,0 +1,107 @@
+namespace cli
+
+priv fn import_diag(mut sink: diag.Diagnostics, src: options.Diagnostics, d: diag.Diag, cfg: program.Config) -> diag.Diag {
+    let s = src.sink
+    let file = 0u32
+    if s.file(d) != 0 {
+        let path = src.files[s.file(d).to_u64()-1].display_name
+        file = program.CONFIG_FILE
+        for i in 0..cfg.syntax.children.len() {
+            if cfg.syntax.children[i].path == path { file = program.CONFIG_FILE - 1 - i.to_u32(); break }
+        }
+    }
+    let args = [std.bytes.to_str(s.arg_text(d, i)) ?? "" for i in 0..s.arg_count(d).to_u64()]
+    let result = sink.new_diagnostic_args(file, s.pos(d), s.len(d), s.message(d), args)
+    sink.set_category(result, s.category(d))
+    for i in 0..s.chain_count(d).to_u64() { sink.add_chain(result, import_diag(mut sink, src, s.chain_at(d,i), cfg)) }
+    for i in 0..s.related_count(d).to_u64() { sink.add_related(result, import_diag(mut sink, src, s.related_at(d,i), cfg)) }
+    result
+}
+
+fn emit_options(o: options.CompilerOptions, cfg: program.Config) -> program.EmitOptions {
+    program.EmitOptions {
+        crlf: o.new_line.value() == 1, emit_bom: o.emit_bom.is_true(), remove_comments: o.remove_comments.is_true(),
+        no_emit_helpers: o.no_emit_helpers.is_true(), strip_internal: o.strip_internal.is_true(),
+        use_define_for_class_fields: cfg.use_define_for_class_fields, disable_dynamic_rewriting: o.disable_dynamic_import_extension_rewriting.is_true()
+    }
+}
+
+fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOptions,
+    parsed: options.ParsedCommandLine, config_ns: u64) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks } {
+    let o = parsed.compiler_options()
+    let times = CompileTimes { config_ns }
+    let start = std.perf.now_ns()
+    let cfg = program_config(sys, parsed)
+    let trace = start_tracing(o,sys.testing)
+    let p = program.load(cfg)
+    trace.event("E","program","createProgram",o.config_file_path)
+    times.parse_ns = std.perf.now_ns() - start
+    if o.trace_resolution.is_true() { p.graph.trace_resolution(mut sys.output) }
+    let ds = program.before_checking(p.syntax, p.graph, cfg)
+    for d in parsed.errors.items { ds.config.push(import_diag(mut ds.sink, parsed.errors, d, cfg)) }
+    let checks = program.CheckerDiagnostics {}
+    let workers: Vec<check.Checker> = []
+    let eo = emit_options(o, cfg)
+    if !o.list_files_only.is_true() {
+        trace.event("B","bind","bindSourceFiles","")
+        let bind_start = std.perf.now_ns()
+        workers = p.create_checkers(cfg)
+        if ds.syntactic.is_empty() {
+            checks.globals = p.globals(mut workers)
+            trace.event("E","bind","bindSourceFiles","")
+            times.bind_ns = std.perf.now_ns() - bind_start
+            if !cfg.no_check && ds.program_errors.is_empty() && checks.globals.is_empty() {
+                trace.event("B","check","checkSourceFiles","")
+                let check_start = std.perf.now_ns()
+                checks.files = p.check_files(mut workers, false, false)
+                checks.deferred_globals = p.globals(mut workers)
+                trace.event("E","check","checkSourceFiles","")
+                times.check_ns = std.perf.now_ns() - check_start
+            }
+            if (cfg.no_emit.is_true() || o.no_emit_on_error.is_true()) && cfg.resolution.get_emit_declarations() {
+                let host = program.EmitHost { p, cfg }
+                for i in 0..p.syntax.files.len() {
+                    let index = p.assignment.checker[i].to_u64()
+                    checks.declarations.push(host.get_declaration_diagnostics(mut workers[index], i.to_u32(), eo))
+                }
+            }
+        }
+    }
+    let ids = ds.collect(p.syntax, p.graph, cfg, checks)
+    let result = program.EmitResult { emit_skipped: true }
+    if !o.list_files_only.is_true() {
+        trace.event("B","emit","emit","")
+        let emit_start = std.perf.now_ns()
+        if o.no_emit_on_error.is_true() && ids.is_empty() {
+            for i in 0..checks.declarations.len() { ds.append_file_check(mut ids, i.to_u32()+1, checks.declarations[i]) }
+        }
+        if !o.no_emit_on_error.is_true() || ids.is_empty() || cfg.no_emit.is_true() {
+            result = p.emit_files(cfg, ds.blocked, eo, mut workers, program.DiskWriter {})
+        }
+        trace.event("E","emit","emit","")
+        times.emit_ns = std.perf.now_ns() - emit_start
+    }
+    for issue in result.diagnostics {
+        let file = match issue.file { .Some(index) => index + 1, .None => 0u32 }
+        ds.append_file_check(mut ids, file, [issue.diagnostic.clone()])
+    }
+    let sources = program.Sources { p: p.syntax, config: cfg.syntax }
+    let sorted = ds.sink.sort_and_deduplicate(sources, ids)
+    report_diagnostics(mut sys, fmt, cmd, sources, ds.sink, sorted)
+    if o.list_emitted_files.is_true() {
+        for name in result.emitted_files { sys.output.push_str("TSFILE: $name\n") }
+    }
+    if o.explain_files.is_true() { p.explain_files(cfg, sys.cwd, mut sys.output) }
+    else if o.list_files.is_true() || o.list_files_only.is_true() { p.graph.list_files(mut sys.output) }
+    if sys.watch.active {
+        sys.watch.count += sorted.len()
+        register(mut sys.watch, parsed, p, result)
+    }
+    if sys.pretty(o) { diag.write_error_summary_text(ds.sink, sorted, sources, mut sys.output, fmt) }
+    times.total_ns = std.perf.now_ns() - sys.start_ns
+    if (o.diagnostics.is_true() || o.extended_diagnostics.is_true()) && !sys.testing {
+        statistics(mut sys.output, p, workers, times)
+    }
+    if !trace.finish(o,p,mut workers) { sys.output.push_str("Warning: Failed to stop tracing: cannot write trace files\n") }
+    if sorted.is_empty() { .Success } else if result.emit_skipped { .DiagnosticsPresent_OutputsSkipped } else { .DiagnosticsPresent_OutputsGenerated }
+}

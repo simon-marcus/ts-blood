@@ -1,0 +1,161 @@
+namespace cli
+
+fn build(mut sys: System, cmd: options.ParsedBuildCommandLine) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let o = cmd.compiler_options
+    let fmt = sys.format(diag.parse_locale(o.locale) ?? diag.Locale.default())
+    if !cmd.errors.is_empty() {
+        report_diagnostics(mut sys, fmt, o, cmd.errors, cmd.errors.sink, cmd.errors.items)
+        return .DiagnosticsPresent_OutputsSkipped
+    }
+    if o.help.is_true() {
+        print_version(mut sys,fmt)
+        print_help(mut sys,fmt,false,true)
+        return .Success
+    }
+    if o.watch.is_true() { start_watch(mut sys,fmt,o) }
+    let result = build_projects(mut sys,fmt,cmd)
+    if o.watch.is_true() { end_watch(mut sys,fmt,o); return .Success }
+    result
+}
+
+priv struct BuildTask {
+    path: str
+    config: Option<options.ParsedCommandLine>
+    dependencies: Vec<str> = []
+}
+
+priv struct Graph {
+    order: Vec<BuildTask> = []
+    seen: Set<str> = Set.new<str>()
+    stack: Vec<str> = []
+    active: Set<str> = Set.new<str>()
+    errors: options.Diagnostics = options.Diagnostics.new()
+}
+
+priv fn visit(mut g: Graph, cmd: options.ParsedBuildCommandLine, path: str, circular: bool) needs { base.vfs.Files } {
+    let cs = base.vfs.Files.case_sensitivity()
+    let key = cs.canonicalize(path)
+    if g.active.contains(key) {
+        if !circular {
+            g.errors.add_compiler1(diag.PROJECT_REFERENCES_MAY_NOT_FORM_A_CIRCULAR_GRAPH_CYCLE_DETECTED_COLON_0, std.text.join(g.stack,"\n"))
+        }
+        return
+    }
+    if !g.seen.insert(key.clone()) { return }
+    let _ = g.active.insert(key.clone())
+    g.stack.push(path.clone())
+    let raw = std.OrderedMap.new<str,base.json.Value>()
+    raw.insert("compilerOptions",cmd.raw.clone())
+    let (config, _) = options.get_parsed_command_line_of_config_file(path, .Some(cmd.compiler_options.clone()),
+        .Some(move raw), options.ParseConfigHost.new_default(), .None)
+    let dependencies: Vec<str> = []
+    if config is .Some(parsed) && parsed.parsed_config.project_references is .Some(refs) {
+        for ref in refs {
+            let child = options.resolve_project_reference_path(ref)
+            visit(mut g,cmd,child,circular || ref.circular)
+            dependencies.push(cs.canonicalize(child))
+        }
+    }
+    let _ = g.active.remove(key)
+    let _ = g.stack.pop() ?? ""
+    g.order.push(BuildTask { path: path.clone(), config: move config, dependencies: move dependencies })
+}
+
+fn timestamp(sys: System) -> str needs { std.sys.Clock } {
+    if sys.testing { return "HH:MM:SS AM" }
+    let t = std.sys.Clock.wall()
+    let seconds = (t.ns / 1000000000 + (std.sys.Clock.zone_offset(t) ?? 0)) % 86400
+    let hour = (seconds / 3600 + 11) % 12 + 1
+    let meridian = if seconds >= 43200 { "PM" } else { "AM" }
+    let h = "${hour+100}"
+    let m = "${seconds/60%60+100}"
+    let s = "${seconds%60+100}"
+    "${h[1..]}:${m[1..]}:${s[1..]} $meridian"
+}
+
+fn status_message(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions, msg: diag.Message, args: [str]) needs { std.sys.Clock } {
+    if o.quiet.is_true() { return }
+    let sink = diag.Diagnostics.new()
+    let d = sink.new_diagnostic_args(0,0,0,msg,args)
+    let time = timestamp(sys)
+    if sys.pretty(o) { diag.format_diagnostics_status_with_color_and_time(sink,d,mut sys.output,time,fmt) }
+    else { diag.format_diagnostics_status_and_time(sink,d,mut sys.output,time,fmt) }
+    sys.output.push_str("\n\n")
+}
+
+priv fn clean_project(mut sys: System, fmt: diag.FormattingOptions, cmd: options.ParsedBuildCommandLine,
+    config: options.ParsedCommandLine, mut deletes: str) -> ExitStatus needs { base.vfs.Files } {
+    let inputs = config.file_paths()
+    let outputs = config.get_output_file_names()
+    outputs.push(config.get_build_info_file_name())
+    let status = ExitStatus.Success
+    for path in outputs {
+        if path == "" || inputs.contains(config.case_sensitivity.path_key(path)) || !base.vfs.Files.file_exists(path) { continue }
+        if cmd.build_options.dry.is_true() { deletes.push("\r\n * $path") }
+        else if !base.vfs.Files.remove(path) { status = invalid_command(mut sys,fmt,cmd.compiler_options,diag.FAILED_TO_DELETE_FILE_0,[path.clone()]) }
+    }
+    status
+}
+
+priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: options.ParsedBuildCommandLine) -> ExitStatus needs { std.tasks.Tasks, base.vfs.Files, std.sys.Clock } {
+    let g = Graph {}
+    let cs = base.vfs.Files.case_sensitivity()
+    let o = cmd.compiler_options
+    let b = cmd.build_options
+    for project in cmd.projects {
+        let path = options.resolve_config_file_name_of_project_reference(base.path.to_rooted_file_path(project,sys.cwd))
+        visit(mut g,cmd,path,false)
+    }
+    if b.verbose.is_true() {
+        let list = ""
+        for task in g.order { list.push("\r\n    * ${cs.relative_path_from_directory(sys.cwd,task.path) ?? task.path.clone()}") }
+        status_message(mut sys,fmt,o,diag.PROJECTS_IN_THIS_BUILD_COLON_0,[move list])
+    }
+    if !g.errors.is_empty() {
+        report_diagnostics(mut sys,fmt,o,g.errors,g.errors.sink,g.errors.items)
+        if sys.pretty(o) { diag.write_error_summary_text(g.errors.sink,g.errors.items,g.errors,mut sys.output,fmt) }
+        return .ProjectReferenceCycle_OutputsSkipped
+    }
+    let status = ExitStatus.Success
+    let failures: Set<str> = Set.new()
+    let deletes = ""
+    for task in g.order {
+        let name = cs.relative_path_from_directory(sys.cwd,task.path) ?? task.path.clone()
+        let .Some(config) = task.config else {
+            if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_CONFIG_FILE_DOES_NOT_EXIST,[name.clone()]) }
+            let _ = invalid_command(mut sys,fmt,o,diag.FILE_0_NOT_FOUND,[task.path.clone()])
+            if status is .Success { status = .DiagnosticsPresent_OutputsSkipped }
+            let _ = failures.insert(cs.canonicalize(task.path))
+            continue
+        }
+        if b.clean.is_true() {
+            let r = clean_project(mut sys,fmt,cmd,config,mut deletes)
+            if r.code() > status.code() { status = r }
+            continue
+        }
+        if config.file_names().is_empty() && config.parsed_config.project_references.is_some() { continue }
+        if b.stop_build_on_errors.is_true() && task.dependencies.any({ d => failures.contains(d) }) {
+            let _ = failures.insert(cs.canonicalize(task.path))
+            continue
+        }
+        let info = config.get_build_info_file_name()
+        if b.verbose.is_true() {
+            if b.force.is_true() { status_message(mut sys,fmt,o,diag.PROJECT_0_IS_BEING_FORCIBLY_REBUILT,[name.clone()]) }
+            else if info != "" && !base.vfs.Files.file_exists(info) {
+                status_message(mut sys,fmt,o,diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_OUTPUT_FILE_1_DOES_NOT_EXIST,
+                    [name.clone(), cs.relative_path_from_directory(sys.cwd, info) ?? info.clone()])
+            }
+        }
+        if b.dry.is_true() {
+            status_message(mut sys,fmt,o,diag.A_NON_DRY_BUILD_WOULD_BUILD_PROJECT_0,[task.path.clone()])
+            continue
+        }
+        if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.BUILDING_PROJECT_0,[name.clone()]) }
+        let r = compile(mut sys,fmt,o,config,0)
+        if !(r is .Success) { let _ = failures.insert(cs.canonicalize(task.path)) }
+        if r.code() > status.code() { status = r }
+        base.vfs.Files.clear_cache()
+    }
+    if deletes != "" { status_message(mut sys,fmt,o,diag.A_NON_DRY_BUILD_WOULD_DELETE_THE_FOLLOWING_FILES_COLON_0,[move deletes]) }
+    status
+}
