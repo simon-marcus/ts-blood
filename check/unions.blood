@@ -3,72 +3,318 @@ namespace check
 
 // checker.go:26656
 pub fn Checker.get_union_or_intersection_type(mut c: Checker, p: ast.Program, types: [ast.Ty], is_union: bool, union_reduction: UnionReduction) -> ast.Ty {
-    base.todo("check: getUnionOrIntersectionType")
+    if is_union { c.get_union_type_ex(p, types, union_reduction, TypeAlias {}, ast.Ty {}) } else { c.get_intersection_type(p, types) }
 }
 
 // checker.go:26663
 pub fn Checker.get_union_type(mut c: Checker, p: ast.Program, types: [ast.Ty]) -> ast.Ty {
-    base.todo("check: getUnionType")
+    c.get_union_type_ex(p, types, .Literal, TypeAlias {}, ast.Ty {})
 }
 
 // checker.go:26674
+/// Sorts and deduplicates the constituents by identity, and with `Subtype` removes those that are subtypes of others.
+/// That is expensive for large unions and only possible when the union can't refer to itself, as for the types of array
+/// literals, `||` and `?:`. `type Item = string | (() => Item)` does, so declared types are never subtype reduced.
 pub fn Checker.get_union_type_ex(mut c: Checker, p: ast.Program, types: [ast.Ty], union_reduction: UnionReduction, alias: TypeAlias, origin: ast.Ty) -> ast.Ty {
-    base.todo("check: getUnionTypeEx")
+    if types.len() == 0 { return c.never_type }
+    if types.len() == 1 { return types[0] }
+    // We optimize for the common case of unioning a union type with some other type (such as `undefined`).
+    if types.len() == 2 && origin.id == 0 && ((c.flags(types[0]) | c.flags(types[1])) & ast.TF_UNION) != 0 {
+        let b = KeyBuilder {}
+        b.write_type(if types[0].id < types[1].id { types[0] } else { types[1] })
+        b.write_type(if types[0].id < types[1].id { types[1] } else { types[0] })
+        b.write_byte(match union_reduction { .None => '0', .Literal => '1', .Subtype => '2' })
+        b.write_alias(c, alias)
+        let key = b.hash()
+        let t = c.union_of_union_types.get(key)
+        if t.id == 0 {
+            t = c.get_union_type_worker(p, types, union_reduction, alias, ast.Ty {})
+            c.union_of_union_types.set(key, t)
+        }
+        return t
+    }
+    c.get_union_type_worker(p, types, union_reduction, alias, origin)
 }
 
 // checker.go:26699
-pub fn Checker.get_union_type_worker(mut c: Checker, p: ast.Program, types: [ast.Ty], union_reduction: UnionReduction, alias: TypeAlias, origin: ast.Ty) -> ast.Ty {
-    base.todo("check: getUnionTypeWorker")
+pub fn Checker.get_union_type_worker(mut c: Checker, p: ast.Program, types: [ast.Ty], union_reduction: UnionReduction, alias: TypeAlias, given_origin: ast.Ty) -> ast.Ty {
+    let type_set: Vec<ast.Ty> = Vec.with_capacity(types.len())
+    let includes = c.add_types_to_union(p, types, mut type_set)
+    if union_reduction != UnionReduction.None {
+        if (includes & ast.TF_ANY_OR_UNKNOWN) != 0 {
+            return if (includes & ast.TF_ANY) == 0 { c.unknown_type }
+                else if (includes & ast.TF_INCLUDES_WILDCARD) != 0 { c.wildcard_type }
+                else if (includes & ast.TF_INCLUDES_ERROR) != 0 { c.error_type }
+                else { c.any_type }
+        }
+        // If the set contains both undefined_type and missing_type, remove missing_type.
+        if (includes & ast.TF_UNDEFINED) != 0 && type_set.len() >= 2 && type_set[0] == c.undefined_type && type_set[1] == c.missing_type {
+            remove_at(mut type_set, 1)
+        }
+        if (includes & (ast.TF_ENUM | ast.TF_LITERAL | ast.TF_UNIQUE_ES_SYMBOL | ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0
+            || (includes & ast.TF_VOID) != 0 && (includes & ast.TF_UNDEFINED) != 0 {
+            c.remove_redundant_literal_types(p, mut type_set, includes, union_reduction == UnionReduction.Subtype)
+        }
+        if (includes & ast.TF_STRING_LITERAL) != 0 && (includes & (ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0 {
+            c.remove_string_literals_matched_by_template_literals(p, mut type_set)
+        }
+        if (includes & ast.TF_INCLUDES_CONSTRAINED_TYPE_VARIABLE) != 0 { c.remove_constrained_type_variables(p, mut type_set) }
+        if union_reduction == UnionReduction.Subtype && !c.remove_subtypes(p, mut type_set, (includes & ast.TF_OBJECT) != 0) {
+            return c.error_type
+        }
+        if type_set.len() == 0 {
+            let widening = (includes & ast.TF_INCLUDES_NON_WIDENING_TYPE) == 0
+            return if (includes & ast.TF_NULL) != 0 { if widening { c.null_widening_type } else { c.null_type } }
+                else if (includes & ast.TF_UNDEFINED) != 0 { if widening { c.undefined_widening_type } else { c.undefined_type } }
+                else { c.never_type }
+        }
+    }
+    let origin = given_origin
+    if origin.id == 0 && (includes & ast.TF_UNION) != 0 {
+        let named_unions: Vec<ast.Ty> = []
+        c.add_named_unions(p, mut named_unions, types)
+        let named_types = KeySet.new()
+        let named_types_count: u64 = 0
+        for u in named_unions {
+            let members = c.types_of(u)
+            for t in members.view_of(c) { named_types.add(id_key(t.id)) }
+            named_types_count += members.len().to_u64()
+        }
+        let reduced_types: Vec<ast.Ty> = []
+        for t in type_set { if !named_types.has(id_key(t.id)) { reduced_types.push(t) } }
+        if alias.id == 0 && named_unions.len() == 1 && reduced_types.len() == 0 { return named_unions[0] }
+        // We create a denormalized origin type only when the union was created from one or more named unions
+        // (unions with alias symbols or origins) and when there is no overlap between those named unions.
+        if named_types_count + reduced_types.len() == type_set.len() {
+            for t in named_unions { let _ = c.insert_type(p, mut reduced_types, t) }
+            origin = c.new_union_type(ast.OF_NONE, reduced_types)
+        }
+    }
+    let object_flags = (if (includes & ast.TF_NOT_PRIMITIVE_UNION) != 0 { ast.OF_NONE } else { ast.OF_PRIMITIVE_UNION })
+        | (if (includes & ast.TF_INTERSECTION) != 0 { ast.OF_CONTAINS_INTERSECTIONS } else { ast.OF_NONE })
+    c.get_union_type_from_sorted_list(p, type_set, object_flags, alias, origin)
 }
 
 // checker.go:26792
+/// This function assumes the constituent type list is sorted and deduplicated.
 pub fn Checker.get_union_type_from_sorted_list(mut c: Checker, p: ast.Program, types: [ast.Ty], precomputed_object_flags: u32, alias: TypeAlias, origin: ast.Ty) -> ast.Ty {
-    base.todo("check: getUnionTypeFromSortedList")
+    if types.len() == 0 { return c.never_type }
+    if types.len() == 1 { return types[0] }
+    let key = get_union_key(c, types, origin, alias)
+    let have = c.union_types.get(key)
+    if have.id != 0 { return have }
+    let t = c.new_union_type(precomputed_object_flags | c.get_propagating_flags_of_types(types, ast.TF_NULLABLE), types)
+    c.unions[c.as_union(t)].origin = origin
+    c.set_type_alias(t, alias)
+    if types.len() == 2 && (c.flags(types[0]) & c.flags(types[1]) & ast.TF_BOOLEAN_LITERAL) != 0 {
+        c.types[t.id.to_u64()].flags |= ast.TF_BOOLEAN
+    }
+    c.union_types.set(key, t)
+    t
 }
 
 // checker.go:26817
-pub fn Checker.add_types_to_union(mut c: Checker, p: ast.Program, source_types: [ast.Ty], mut types: Vec<ast.Ty>) -> u32 {
-    base.todo("check: addTypesToUnion")
+/// Appends the constituents, sorts and deduplicates `types`, and gives the flags of what was seen.
+pub fn Checker.add_types_to_union(c: Checker, p: ast.Program, source_types: [ast.Ty], mut types: Vec<ast.Ty>) -> u32 {
+    let includes: u32 = 0
+    let last = ast.Ty {}
+    for t in source_types {
+        if t == last { continue }
+        if (c.flags(t) & ast.TF_UNION) != 0 {
+            let u = c.union(t)
+            if c.type_alias(t).id != 0 || u.origin.id != 0 { includes |= ast.TF_UNION }
+            for s in u.types.view_of(c) { includes |= c.add_type_to_union(p, s, mut types) }
+        } else { includes |= c.add_type_to_union(p, t, mut types) }
+        last = t
+    }
+    if types.len() >= 2 {
+        types.sort_by { a, b => c.compare_types(p, a, b) }
+        types.dedup()
+    }
+    includes
 }
 
 // checker.go:26879
-pub fn Checker.add_named_unions(mut c: Checker, p: ast.Program, mut named_unions: Vec<ast.Ty>, types: [ast.Ty]) {
-    base.todo("check: addNamedUnions")
+pub fn Checker.add_named_unions(c: Checker, p: ast.Program, mut named_unions: Vec<ast.Ty>, types: [ast.Ty]) {
+    for t in types {
+        if (c.flags(t) & ast.TF_UNION) == 0 { continue }
+        let origin = c.union(t).origin
+        let of_union = origin.id != 0 && (c.flags(origin) & ast.TF_UNION) != 0
+        if c.type_alias(t).id != 0 || origin.id != 0 && !of_union { if !named_unions.contains(t) { named_unions.push(t) } }
+        else if of_union { c.add_named_unions(p, mut named_unions, c.types_of(origin).view_of(c)) }
+    }
 }
 
 // checker.go:26893
-pub fn Checker.remove_redundant_literal_types(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, includes: u32, reduce_void_undefined: bool) {
-    base.todo("check: removeRedundantLiteralTypes")
+pub fn Checker.remove_redundant_literal_types(c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, includes: u32, reduce_void_undefined: bool) {
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        let flags = c.flags(t)
+        if (flags & (ast.TF_STRING_LITERAL | ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0 && (includes & ast.TF_STRING) != 0
+            || (flags & ast.TF_NUMBER_LITERAL) != 0 && (includes & ast.TF_NUMBER) != 0
+            || (flags & ast.TF_BIG_INT_LITERAL) != 0 && (includes & ast.TF_BIG_INT) != 0
+            || (flags & ast.TF_UNIQUE_ES_SYMBOL) != 0 && (includes & ast.TF_ES_SYMBOL) != 0
+            || reduce_void_undefined && (flags & ast.TF_UNDEFINED) != 0 && (includes & ast.TF_VOID) != 0
+            || c.is_fresh_literal_type(p, t) && c.contains_type(p, types, c.literal(t).regular_type) { remove_at(mut types, i) }
+    }
 }
 
 // checker.go:26912
 pub fn Checker.remove_string_literals_matched_by_template_literals(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) {
-    base.todo("check: removeStringLiteralsMatchedByTemplateLiterals")
+    let templates: Vec<ast.Ty> = []
+    for t in types { if c.is_pattern_literal_type(p, t) { templates.push(t) } }
+    if templates.len() == 0 { return }
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        if (c.flags(t) & ast.TF_STRING_LITERAL) == 0 { continue }
+        for template in templates {
+            if c.is_type_matched_by_template_literal_or_string_mapping(p, t, template) { remove_at(mut types, i); break }
+        }
+    }
 }
 
 // checker.go:26929
 pub fn Checker.is_type_matched_by_template_literal_or_string_mapping(mut c: Checker, p: ast.Program, t: ast.Ty, template: ast.Ty) -> bool {
-    base.todo("check: isTypeMatchedByTemplateLiteralOrStringMapping")
+    if (c.flags(template) & ast.TF_TEMPLATE_LITERAL) != 0 { return c.is_type_matched_by_template_literal_type(p, t, template, .Assignable) }
+    c.is_member_of_string_mapping(p, t, template)
 }
 
 // checker.go:26936
 pub fn Checker.remove_constrained_type_variables(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) {
-    base.todo("check: removeConstrainedTypeVariables")
+    let type_variables: Vec<ast.Ty> = []
+    // First collect a list of the type variables occurring in constraining intersections.
+    for t in types {
+        let (variable, _) = c.constrained_type_variable(t)
+        if variable.id != 0 && !type_variables.contains(variable) { type_variables.push(variable) }
+    }
+    // For each type variable, check if the constraining intersections for that type variable fully
+    // cover the constraint of the type variable; if so, remove the constraining intersections and
+    // substitute the type variable.
+    for type_variable in type_variables {
+        let primitives: Vec<ast.Ty> = []
+        for t in types {
+            let (variable, primitive) = c.constrained_type_variable(t)
+            if variable == type_variable { let _ = c.insert_type(p, mut primitives, primitive) }
+        }
+        let constraint = c.get_base_constraint_of_type(p, type_variable)
+        if !c.every_type(p, constraint, { c, p, t => c.contains_type(p, primitives, t) }) { continue }
+        let i = types.len()
+        while i > 0 {
+            i -= 1
+            let (variable, primitive) = c.constrained_type_variable(types[i])
+            if variable == type_variable && c.contains_type(p, primitives, primitive) { remove_at(mut types, i) }
+        }
+        let _ = c.insert_type(p, mut types, type_variable)
+    }
 }
 
 // checker.go:26989
+/// False if the union is too complex, which is reported. Go: removeSubtypes, which gives nil then.
 pub fn Checker.remove_subtypes(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, has_object_types: bool) -> bool {
-    base.todo("check: removeSubtypes")
+    // [] and [T] immediately reduce to [] and [T] respectively
+    if types.len() < 2 { return true }
+    let b = KeyBuilder {}
+    b.write_type_ids(types)
+    let key = b.hash()
+    let cached = c.subtype_reduction_cache.get(key)
+    if !cached.is_nil() {
+        types.clear()
+        for t in cached.view_of(c) { types.push(t) }
+        return true
+    }
+    // We assume that redundant primitive types have already been removed from the types array and that there
+    // are no any and unknown types in the array. Thus, the only possible supertypes for primitive types are empty
+    // object types, and if none of those are present we can exclude primitive types from the subtype check.
+    let has_empty_object = false
+    if has_object_types {
+        for t in types {
+            if (c.flags(t) & ast.TF_OBJECT) != 0 && !c.is_generic_mapped_type(p, t)
+                && c.is_empty_resolved_type(p, c.resolve_structured_type_members(p, t)) { has_empty_object = true; break }
+        }
+    }
+    let length = types.len()
+    let i = length
+    let count: u64 = 0
+    while i > 0 {
+        i -= 1
+        let source = types[i]
+        if !has_empty_object && (c.flags(source) & ast.TF_STRUCTURED_OR_INSTANTIABLE) == 0 { continue }
+        // A type parameter with a union constraint may be a subtype of some union, but not a subtype of the
+        // individual constituents of that union. For example, `T extends A | B` is a subtype of `A | B`, but not
+        // a subtype of just `A` or just `B`. When we encounter such a type parameter, we therefore check if the
+        // type parameter is a subtype of a union of all the other types.
+        if (c.flags(source) & ast.TF_TYPE_PARAMETER) != 0 && (c.flags(c.get_base_constraint_or_type(p, source)) & ast.TF_UNION) != 0 {
+            let others: Vec<ast.Ty> = []
+            for t in types { others.push(if t == source { c.never_type } else { t }) }
+            let union = c.get_union_type(p, others)
+            if c.is_type_related_to(p, source, union, .StrictSubtype) { remove_at(mut types, i) }
+            continue
+        }
+        // Find the first property with a unit type, if any. When constituents have a property by the same name
+        // but of a different unit type, we can quickly disqualify them from subtype checks. This helps subtype
+        // reduction of large discriminated union types.
+        let with_properties = ast.TF_OBJECT | ast.TF_INTERSECTION | ast.TF_INSTANTIABLE_NON_PRIMITIVE
+        let key_property_name = ast.Atom {}
+        let key_property_type = ast.Ty {}
+        if (c.flags(source) & with_properties) != 0 {
+            let properties = c.get_properties_of_type(p, source)
+            for j in 0..properties.len() {
+                let property = properties.at(c, j)
+                let t = c.get_type_of_symbol(p, property)
+                if c.is_unit_type(p, t) {
+                    key_property_name = c.sym_name(p, property)
+                    key_property_type = c.get_regular_type_of_literal_type(p, t)
+                    break
+                }
+            }
+        }
+        for target in types.clone() {
+            if source == target { continue }
+            if count == 100000 {
+                // After 100000 subtype checks we estimate the remaining amount of work by assuming the
+                // same ratio of checks per element. If the estimated number of remaining type checks is
+                // greater than 1M we deem the union type too complex to represent. This for example
+                // caps union types at 1000 unique object types.
+                if (count / (length - i)) * length > 1000000 {
+                    let _ = c.error(p, c.current_node, diag.EXPRESSION_PRODUCES_A_UNION_TYPE_THAT_IS_TOO_COMPLEX_TO_REPRESENT, [])
+                    return false
+                }
+            }
+            count += 1
+            if key_property_type.id != 0 && (c.flags(target) & with_properties) != 0 {
+                let t = c.get_type_of_property_of_type(p, target, key_property_name)
+                if t.id != 0 && c.is_unit_type(p, t) && c.get_regular_type_of_literal_type(p, t) != key_property_type { continue }
+            }
+            if (source == c.empty_object_type || source == c.unknown_empty_object_type) && c.type_symbol(target).id != 0
+                && c.is_empty_anonymous_object_type(p, target) { continue }
+            if c.is_type_related_to(p, source, target, .StrictSubtype)
+                && ((c.object_flags(c.get_target_type(p, source)) & ast.OF_CLASS) == 0
+                    || (c.object_flags(c.get_target_type(p, target)) & ast.OF_CLASS) == 0
+                    || c.is_type_derived_from(p, source, target)) {
+                remove_at(mut types, i)
+                break
+            }
+        }
+    }
+    let kept = c.tys(types)
+    c.subtype_reduction_cache.set(key, kept)
+    true
 }
 
 // checker.go:27080
 pub fn Checker.intersect_types(mut c: Checker, p: ast.Program, type1: ast.Ty, type2: ast.Ty) -> ast.Ty {
-    base.todo("check: intersectTypes")
+    if type1.id == 0 { return type2 }
+    if type2.id == 0 { return type1 }
+    c.get_intersection_type(p, [type1, type2])
 }
 
 // checker.go:27108
 pub fn Checker.get_intersection_type(mut c: Checker, p: ast.Program, types: [ast.Ty]) -> ast.Ty {
-    base.todo("check: getIntersectionType")
+    c.get_intersection_type_ex(p, types, ast.INTER_NONE, TypeAlias {})
 }
 
 // checker.go:27112
@@ -78,33 +324,26 @@ pub fn Checker.get_intersection_type_ex(mut c: Checker, p: ast.Program, types: [
 
 // checker.go:27281
 pub fn Checker.is_union_with_undefined(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isUnionWithUndefined")
+    (c.flags(t) & ast.TF_UNION) != 0 && (c.flags(c.types_of(t).at(c, 0)) & ast.TF_UNDEFINED) != 0
 }
 
 // checker.go:27285
 pub fn Checker.is_union_with_null(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isUnionWithNull")
+    (c.flags(t) & ast.TF_UNION) != 0
+        && ((c.flags(c.types_of(t).at(c, 0)) & ast.TF_NULL) != 0 || (c.flags(c.types_of(t).at(c, 1)) & ast.TF_NULL) != 0)
 }
 
 // checker.go:27289
-pub fn Checker.is_intersection_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isIntersectionType")
-}
+pub fn Checker.is_intersection_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool { (c.flags(t) & ast.TF_INTERSECTION) != 0 }
 
 // checker.go:27293
-pub fn Checker.is_primitive_union(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isPrimitiveUnion")
-}
+pub fn Checker.is_primitive_union(c: Checker, p: ast.Program, t: ast.Ty) -> bool { (c.object_flags(t) & ast.OF_PRIMITIVE_UNION) != 0 }
 
 // checker.go:27297
-pub fn Checker.is_not_undefined_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isNotUndefinedType")
-}
+pub fn Checker.is_not_undefined_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool { (c.flags(t) & ast.TF_UNDEFINED) == 0 }
 
 // checker.go:27301
-pub fn Checker.is_not_null_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isNotNullType")
-}
+pub fn Checker.is_not_null_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool { (c.flags(t) & ast.TF_NULL) == 0 }
 
 // checker.go:27307
 pub fn Checker.add_types_to_intersection(mut c: Checker, p: ast.Program, mut type_set: Vec<ast.Ty>, includes: u32, types: [ast.Ty]) -> u32 {
@@ -133,125 +372,303 @@ pub fn Checker.intersect_unions_of_primitive_types(mut c: Checker, p: ast.Progra
 
 // checker.go:27464
 pub fn Checker.each_union_contains(c: Checker, p: ast.Program, union_types: [ast.Ty], t: ast.Ty) -> bool {
-    base.todo("check: eachUnionContains")
+    for u in union_types { if !c.union_contains_type(p, u, t, true) { return false } }
+    true
 }
 
 // checker.go:27474
 pub fn Checker.union_contains_type(c: Checker, p: ast.Program, union: ast.Ty, t: ast.Ty, match_symbol: bool) -> bool {
-    base.todo("check: unionContainsType")
+    let types = c.types_of(union).view_of(c)
+    if c.contains_type(p, types, t) { return true }
+    if t == c.missing_type { return c.contains_type(p, types, c.undefined_type) }
+    if t == c.undefined_type { return c.contains_type(p, types, c.missing_type) }
+    let flags = c.flags(t)
+    let primitive = if (flags & ast.TF_STRING_LITERAL) != 0 { c.string_type }
+        else if (flags & (ast.TF_ENUM | ast.TF_NUMBER_LITERAL)) != 0 { c.number_type }
+        else if (flags & ast.TF_BIG_INT_LITERAL) != 0 { c.bigint_type }
+        else if (flags & ast.TF_UNIQUE_ES_SYMBOL) != 0 && match_symbol { c.es_symbol_type }
+        else { return false }
+    c.contains_type(p, types, primitive)
 }
 
 // checker.go:27499
 pub fn Checker.get_cross_product_intersections(mut c: Checker, p: ast.Program, types: [ast.Ty], flags: u32) -> Vec<ast.Ty> {
-    base.todo("check: getCrossProductIntersections")
+    let intersections: Vec<ast.Ty> = []
+    for i in 0..c.get_cross_product_union_size(p, types) {
+        let constituents: Vec<ast.Ty> = []
+        for t in types { constituents.push(t) }
+        let n = i
+        let j = types.len()
+        while j > 0 {
+            j -= 1
+            if (c.flags(types[j]) & ast.TF_UNION) != 0 {
+                let source_types = c.types_of(types[j])
+                constituents[j] = source_types.at(c, n % source_types.len())
+                n = n / source_types.len()
+            }
+        }
+        let t = c.get_intersection_type_ex(p, constituents, flags, TypeAlias {})
+        if (c.flags(t) & ast.TF_NEVER) == 0 { intersections.push(t) }
+    }
+    intersections
 }
 
 // checker.go:27521
 pub fn Checker.get_constituent_count(c: Checker, p: ast.Program, t: ast.Ty) -> u32 {
-    base.todo("check: getConstituentCount")
+    if (c.flags(t) & ast.TF_UNION_OR_INTERSECTION) == 0 || c.type_alias(t).id != 0 { return 1 }
+    if (c.flags(t) & ast.TF_UNION) != 0 && c.union(t).origin.id != 0 { return c.get_constituent_count(p, c.union(t).origin) }
+    c.get_constituent_count_of_types(p, c.types_of(t).view_of(c))
 }
 
 // checker.go:27531
 pub fn Checker.get_constituent_count_of_types(c: Checker, p: ast.Program, types: [ast.Ty]) -> u32 {
-    base.todo("check: getConstituentCountOfTypes")
+    let n: u32 = 0
+    for t in types { n += c.get_constituent_count(p, t) }
+    n
 }
 
 // checker.go:27539
 pub fn Checker.filter_types(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, predicate: (mut Checker, ast.Program, ast.Ty) -> bool) {
-    base.todo("check: filterTypes")
+    for i in 0..types.len() { types[i] = c.filter_type(p, types[i], predicate) }
 }
 
 // checker.go:27545
 pub fn Checker.is_empty_anonymous_object_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: IsEmptyAnonymousObjectType")
+    let flags = c.object_flags(t)
+    if (flags & ast.OF_ANONYMOUS) == 0 { return false }
+    if (flags & ast.OF_MEMBERS_RESOLVED) != 0 && c.is_empty_resolved_type(p, t) { return true }
+    let s = c.type_symbol(t)
+    if s.id == 0 || (c.sym_flags(p, s) & ast.SF_TYPE_LITERAL) == 0 { return false }
+    let members = c.get_members_of_symbol(p, s)
+    c.table_len(p, members) == 0
 }
 
 // checker.go:27550
 pub fn Checker.is_empty_resolved_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isEmptyResolvedType")
+    let s = c.structured(t)
+    t != c.any_function_type && !c.structured_has_properties(p, t) && s.signatures.len() == 0 && s.index_infos.len() == 0
 }
 
 // checker.go:27554
 pub fn Checker.is_empty_object_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isEmptyObjectType")
+    let flags = c.flags(t)
+    if (flags & ast.TF_OBJECT) != 0 {
+        return !c.is_generic_mapped_type(p, t) && c.is_empty_resolved_type(p, c.resolve_structured_type_members(p, t))
+    }
+    if (flags & ast.TF_NON_PRIMITIVE) != 0 { return true }
+    if (flags & ast.TF_UNION_OR_INTERSECTION) == 0 { return false }
+    let types = c.types_of(t)
+    let wanted = (flags & ast.TF_UNION) != 0
+    for i in 0..types.len() { if c.is_empty_object_type(p, types.at(c, i)) == wanted { return wanted } }
+    !wanted
 }
 
 // checker.go:27568
 pub fn Checker.is_pattern_literal_placeholder_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isPatternLiteralPlaceholderType")
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        // Return true if the intersection consists of one or more placeholders and zero or
+        // more object type tags.
+        let seen_placeholder = false
+        for s in c.types_of(t).view_of(c) {
+            if (c.flags(s) & (ast.TF_LITERAL | ast.TF_NULLABLE)) != 0 || c.is_pattern_literal_placeholder_type(p, s) { seen_placeholder = true }
+            else if (c.flags(s) & ast.TF_OBJECT) == 0 { return false }
+        }
+        return seen_placeholder
+    }
+    (c.flags(t) & (ast.TF_ANY | ast.TF_STRING | ast.TF_NUMBER | ast.TF_BIG_INT)) != 0 || c.is_pattern_literal_type(p, t)
 }
 
 // checker.go:27585
+/// A pattern literal type is a template literal or a string mapping type that contains only
+/// non-generic pattern literal placeholders.
 pub fn Checker.is_pattern_literal_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isPatternLiteralType")
+    if (c.flags(t) & ast.TF_TEMPLATE_LITERAL) != 0 {
+        for s in c.types_of(t).view_of(c) { if !c.is_pattern_literal_placeholder_type(p, s) { return false } }
+        return true
+    }
+    (c.flags(t) & ast.TF_STRING_MAPPING) != 0 && c.is_pattern_literal_placeholder_type(p, c.target(t))
 }
 
 // checker.go:27592
 pub fn Checker.is_generic_string_like_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isGenericStringLikeType")
+    (c.flags(t) & (ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0 && !c.is_pattern_literal_type(p, t)
 }
 
 // checker.go:27596
 pub fn Checker.for_each_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> ()) {
-    base.todo("check: forEachType")
+    if (c.flags(t) & ast.TF_UNION) == 0 { f(mut c, p, t); return }
+    let types = c.types_of(t)
+    for i in 0..types.len() { f(mut c, p, types.at(c, i)) }
 }
 
 // checker.go:27606
 pub fn Checker.some_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> bool) -> bool {
-    base.todo("check: someType")
+    if (c.flags(t) & ast.TF_UNION) == 0 { return f(mut c, p, t) }
+    let types = c.types_of(t)
+    for i in 0..types.len() { if f(mut c, p, types.at(c, i)) { return true } }
+    false
 }
 
 // checker.go:27613
 pub fn Checker.every_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> bool) -> bool {
-    base.todo("check: everyType")
+    if (c.flags(t) & ast.TF_UNION) == 0 { return f(mut c, p, t) }
+    let types = c.types_of(t)
+    for i in 0..types.len() { if !f(mut c, p, types.at(c, i)) { return false } }
+    true
 }
 
 // checker.go:27620
 pub fn Checker.some_contained_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> bool) -> bool {
-    base.todo("check: someContainedType")
+    if (c.flags(t) & ast.TF_UNION_OR_INTERSECTION) == 0 { return f(mut c, p, t) }
+    let types = c.types_of(t)
+    for i in 0..types.len() { if f(mut c, p, types.at(c, i)) { return true } }
+    false
 }
 
 // checker.go:27627
 pub fn Checker.every_contained_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> bool) -> bool {
-    base.todo("check: everyContainedType")
+    if (c.flags(t) & ast.TF_UNION_OR_INTERSECTION) == 0 { return f(mut c, p, t) }
+    let types = c.types_of(t)
+    for i in 0..types.len() { if !f(mut c, p, types.at(c, i)) { return false } }
+    true
 }
 
 // checker.go:27634
 pub fn Checker.filter_type(mut c: Checker, p: ast.Program, t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> bool) -> ast.Ty {
-    base.todo("check: filterType")
+    if (c.flags(t) & ast.TF_UNION) == 0 { return if (c.flags(t) & ast.TF_NEVER) != 0 || f(mut c, p, t) { t } else { c.never_type } }
+    let types = c.types_of(t)
+    let first_removed: u32 = 0
+    while first_removed < types.len() && f(mut c, p, types.at(c, first_removed)) { first_removed += 1 }
+    if first_removed == types.len() { return t }
+    let filtered = types.slice(0, first_removed).to_vec(c)
+    for i in first_removed + 1..types.len() {
+        let u = types.at(c, i)
+        if f(mut c, p, u) { filtered.push(u) }
+    }
+    let origin = c.union(t).origin
+    let new_origin = ast.Ty {}
+    if origin.id != 0 && (c.flags(origin) & ast.TF_UNION) != 0 {
+        // If the origin type is a (denormalized) union type, filter its non-union constituents. If that ends
+        // up removing a smaller number of types than in the normalized constituent set (meaning some of the
+        // filtered types are within nested unions in the origin), then we can't construct a new origin type.
+        // Otherwise, if we have exactly one type left in the origin set, return that as the filtered type.
+        // Otherwise, construct a new filtered origin type.
+        let origin_types = c.types_of(origin)
+        let origin_filtered: Vec<ast.Ty> = []
+        for i in 0..origin_types.len() {
+            let u = origin_types.at(c, i)
+            if (c.flags(u) & ast.TF_UNION) != 0 || f(mut c, p, u) { origin_filtered.push(u) }
+        }
+        if origin_types.len().to_u64() - origin_filtered.len() == types.len().to_u64() - filtered.len() {
+            if origin_filtered.len() == 1 { return origin_filtered[0] }
+            new_origin = c.new_union_type(ast.OF_NONE, origin_filtered)
+        }
+    }
+    // filtering could remove intersections so `ContainsIntersections` might be forwarded "incorrectly"
+    // it is purely an optimization hint so there is no harm in accidentally forwarding it
+    let flags = c.object_flags(t) & (ast.OF_PRIMITIVE_UNION | ast.OF_CONTAINS_INTERSECTIONS)
+    c.get_union_type_from_sorted_list(p, filtered, flags, TypeAlias {}, new_origin)
 }
 
 // checker.go:27687
 pub fn Checker.remove_type(mut c: Checker, p: ast.Program, t: ast.Ty, target_type: ast.Ty) -> ast.Ty {
-    base.todo("check: removeType")
+    if (c.flags(t) & ast.TF_UNION) == 0 { return if t == target_type { c.never_type } else { t } }
+    let origin = c.union(t).origin
+    if origin.id != 0 && (c.flags(origin) & ast.TF_UNION) != 0 && c.contains_type(p, c.types_of(origin).view_of(c), target_type) {
+        return c.filter_type(p, t, { c, p, t => t != target_type })
+    }
+    let types = c.types_of(t)
+    if types.len() == 2 {
+        return if target_type == types.at(c, 0) { types.at(c, 1) } else if target_type == types.at(c, 1) { types.at(c, 0) } else { t }
+    }
+    let (i, found) = c.find_type(p, types.view_of(c), target_type)
+    if !found { return t }
+    let filtered = types.to_vec(c)
+    remove_at(mut filtered, i)
+    let flags = c.object_flags(t) & (ast.OF_PRIMITIVE_UNION | ast.OF_CONTAINS_INTERSECTIONS)
+    c.get_union_type_from_sorted_list(p, filtered, flags, TypeAlias {}, ast.Ty {})
 }
 
 // checker.go:27719
+/// Only for a list in the order of `compare_types`.
 pub fn Checker.contains_type(c: Checker, p: ast.Program, types: [ast.Ty], t: ast.Ty) -> bool {
-    base.todo("check: containsType")
+    let (_, found) = c.find_type(p, types, t)
+    found
 }
 
 // checker.go:27724
-pub fn Checker.insert_type(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, t: ast.Ty) -> bool {
-    base.todo("check: insertType")
+/// Keeps `types` in the order of `compare_types`. False if it was there.
+pub fn Checker.insert_type(c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, t: ast.Ty) -> bool {
+    let (i, found) = c.find_type(p, types, t)
+    if !found { insert_at(mut types, i, t) }
+    !found
 }
 
 // checker.go:27731
 pub fn Checker.count_types(c: Checker, p: ast.Program, t: ast.Ty) -> u32 {
-    base.todo("check: countTypes")
+    if (c.flags(t) & ast.TF_UNION) != 0 { c.types_of(t).len() } else if (c.flags(t) & ast.TF_NEVER) != 0 { 0 } else { 1 }
 }
 
 // checker.go:27741
+/// The only 'any' types that have alias symbols are those manufactured by getTypeFromTypeAliasReference for
+/// a reference to an unresolved symbol. We want those to behave like the errorType.
 pub fn Checker.is_error_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isErrorType")
+    t == c.error_type || (c.flags(t) & ast.TF_ANY) != 0 && c.type_alias(t).id != 0
 }
 
 // checker.go:27751
 pub fn Checker.check_cross_product_union(mut c: Checker, p: ast.Program, types: [ast.Ty]) -> bool {
-    base.todo("check: checkCrossProductUnion")
+    if c.get_cross_product_union_size(p, types) < 100000 { return true }
+    let _ = c.error(p, c.current_node, diag.EXPRESSION_PRODUCES_A_UNION_TYPE_THAT_IS_TOO_COMPLEX_TO_REPRESENT, [])
+    false
 }
 
 // checker.go:27763
+/// At most the largest u32: everybody only asks whether it is below 100,000.
 pub fn Checker.get_cross_product_union_size(c: Checker, p: ast.Program, types: [ast.Ty]) -> u32 {
-    base.todo("check: getCrossProductUnionSize")
+    let size: u64 = 1
+    for t in types {
+        if (c.flags(t) & ast.TF_UNION) != 0 { size = std.num.min(size * c.types_of(t).len().to_u64(), 0xFFFF_FFFF) }
+        else if (c.flags(t) & ast.TF_NEVER) != 0 { return 0 }
+    }
+    size.to_u32()
+}
+
+priv fn Checker.add_type_to_union(c: Checker, p: ast.Program, t: ast.Ty, mut types: Vec<ast.Ty>) -> u32 {
+    let flags = c.flags(t)
+    // We ignore 'never' types in unions
+    if (flags & ast.TF_NEVER) != 0 { return 0 }
+    let object_flags = c.object_flags(t)
+    let includes = flags & ast.TF_INCLUDES_MASK
+    if (flags & ast.TF_INSTANTIABLE) != 0 { includes |= ast.TF_INCLUDES_INSTANTIABLE }
+    if (flags & ast.TF_INTERSECTION) != 0 && (object_flags & ast.OF_IS_CONSTRAINED_TYPE_VARIABLE) != 0 {
+        includes |= ast.TF_INCLUDES_CONSTRAINED_TYPE_VARIABLE
+    }
+    if t == c.wildcard_type { includes |= ast.TF_INCLUDES_WILDCARD }
+    if c.is_error_type(p, t) { includes |= ast.TF_INCLUDES_ERROR }
+    if !c.strict_null_checks && (flags & ast.TF_NULLABLE) != 0 {
+        if (object_flags & ast.OF_CONTAINS_WIDENING_TYPE) == 0 { includes |= ast.TF_INCLUDES_NON_WIDENING_TYPE }
+        return includes
+    }
+    types.push(t)
+    includes
+}
+
+/// The `T` and the `string` of a constrained type variable `T & string`; no types for any other type.
+priv fn Checker.constrained_type_variable(c: Checker, t: ast.Ty) -> (ast.Ty, ast.Ty) {
+    if (c.flags(t) & ast.TF_INTERSECTION) == 0 || (c.object_flags(t) & ast.OF_IS_CONSTRAINED_TYPE_VARIABLE) == 0 { return (ast.Ty {}, ast.Ty {}) }
+    let a = c.types_of(t).at(c, 0)
+    let b = c.types_of(t).at(c, 1)
+    if (c.flags(a) & ast.TF_TYPE_VARIABLE) != 0 { (a, b) } else { (b, a) }
+}
+
+/// Where `t` is or would be in a sorted list. Go: slices.BinarySearchFunc(types, t, CompareTypes).
+priv fn Checker.find_type(c: Checker, p: ast.Program, types: [ast.Ty], t: ast.Ty) -> (u64, bool) {
+    let from: u64 = 0
+    let to = types.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if c.compare_types(p, types[middle], t) == Ordering.Less { from = middle + 1 } else { to = middle }
+    }
+    (from, from < types.len() && types[from] == t)
 }

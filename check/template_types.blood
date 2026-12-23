@@ -1,6 +1,18 @@
 /// Template literal and string mapping types, modifiers of mapped types, optional types.
 namespace check
 
+priv const MAX_TEMPLATE_LITERAL_TYPE_LENGTH: u64 = 50000000
+priv const MAX_TEMPLATE_LITERAL_TYPE_SPANS: u64 = 100000
+
+/// What the closure in getTemplateLiteralType collects.
+priv struct TemplateSpans {
+    types: Vec<ast.Ty> = []
+    texts: Vec<ast.Atom> = []
+    text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    length: u64 = 0         // of the texts already moved into `texts`
+    too_large: bool = false
+}
+
 // checker.go:30156
 pub fn Checker.get_mapped_type_modifiers(c: Checker, p: ast.Program, t: ast.Ty) -> u32 {
     base.todo("check: getMappedTypeModifiers")
@@ -68,12 +80,49 @@ pub fn Checker.get_constraint_declaration(c: Checker, p: ast.Program, t: ast.Ty)
 
 // checker.go:30297
 pub fn Checker.get_template_literal_type(mut c: Checker, p: ast.Program, texts: [ast.Atom], types: [ast.Ty]) -> ast.Ty {
-    base.todo("check: getTemplateLiteralType")
+    for i in 0..types.len() {
+        if (c.flags(types[i]) & (ast.TF_NEVER | ast.TF_UNION)) == 0 { continue }
+        if !c.check_cross_product_union(p, types) { return c.error_type }
+        return c.map_type(p, types[i], { c, p, t =>
+            let replaced = types.to_vec()
+            replaced[i] = t
+            c.get_template_literal_type(p, texts, replaced)
+        })
+    }
+    if types.any({ t => t == c.wildcard_type }) { return c.wildcard_type }
+    let b = TemplateSpans {}
+    b.text.push_bytes(c.atom_text(p, texts[0]))
+    if !c.add_template_spans(p, mut b, texts, types) {
+        if !b.too_large { return c.string_type }
+        let _ = c.error(p, c.current_node, diag.TYPE_INSTANTIATION_IS_EXCESSIVELY_DEEP_AND_POSSIBLY_INFINITE, [])
+        return c.error_type
+    }
+    let last = c.end_of_span(p, mut b)
+    if b.types.len() == 0 { return c.get_string_literal_type(last) }
+    b.texts.push(last)
+    if b.texts.all({ a => c.atom_text(p, a).len() == 0 }) {
+        if b.types.all({ t => (c.flags(t) & ast.TF_STRING) != 0 }) { return c.string_type }
+        // Normalize `${Mapping<xxx>}` into Mapping<xxx>
+        if b.types.len() == 1 && c.is_pattern_literal_type(p, b.types[0]) { return b.types[0] }
+    }
+    let key = get_template_type_key(b.texts, b.types)
+    let t = c.template_literal_types.get(key)
+    if t.id == 0 {
+        t = c.new_template_literal_type(c.atoms(b.texts), c.tys(b.types))
+        c.template_literal_types.set(key, t)
+    }
+    t
 }
 
 // checker.go:30376
-pub fn Checker.get_template_string_for_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Atom {
-    base.todo("check: getTemplateStringForType")
+pub fn Checker.get_template_string_for_type(c: Checker, p: ast.Program, t: ast.Ty) -> Vec<u8> {
+    let flags = c.flags(t)
+    if (flags & (ast.TF_STRING_LITERAL | ast.TF_NUMBER_LITERAL | ast.TF_BOOLEAN_LITERAL | ast.TF_BIG_INT_LITERAL)) != 0 {
+        return c.any_to_string(p, c.literal(t).value)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    if (flags & ast.TF_NULLABLE) != 0 { out.push_bytes(c.atom_text(p, c.intrinsic_name(t))) }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 // checker.go:30386
@@ -109,4 +158,35 @@ pub fn Checker.could_access_optional_property(mut c: Checker, p: ast.Program, ob
 // checker.go:30477
 pub fn Checker.get_type_of_property_or_index_signature_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Ty {
     base.todo("check: getTypeOfPropertyOrIndexSignatureOfType")
+}
+
+/// Go: the closure addSpans in getTemplateLiteralType. False if it can't be a template literal type, or is `too_large`.
+priv fn Checker.add_template_spans(mut c: Checker, p: ast.Program, mut b: TemplateSpans, texts: [ast.Atom], types: [ast.Ty]) -> bool {
+    for i in 0..types.len() {
+        let t = types[i]
+        if (c.flags(t) & (ast.TF_LITERAL | ast.TF_NULL | ast.TF_UNDEFINED)) != 0 {
+            b.text.push_bytes(c.get_template_string_for_type(p, t))
+        } else if (c.flags(t) & ast.TF_TEMPLATE_LITERAL) != 0 {
+            let inner = c.template_literal(t)
+            b.text.push_bytes(c.atom_text(p, inner.texts.at(c, 0)))
+            if !c.add_template_spans(p, mut b, inner.texts.to_vec(c), inner.types.to_vec(c)) { return false }
+        } else if c.is_generic_index_type(p, t) || c.is_pattern_literal_placeholder_type(p, t) {
+            b.types.push(t)
+            b.length += b.text.len()
+            b.texts.push(c.end_of_span(p, mut b))
+        } else { return false }
+        b.text.push_bytes(c.atom_text(p, texts[i + 1]))
+        if b.length + b.text.len() > MAX_TEMPLATE_LITERAL_TYPE_LENGTH || b.types.len() > MAX_TEMPLATE_LITERAL_TYPE_SPANS {
+            b.too_large = true
+            return false
+        }
+    }
+    true
+}
+
+/// Two halves of a surrogate pair can meet in the text, so it is joined before it becomes a name.
+priv fn Checker.end_of_span(mut c: Checker, p: ast.Program, mut b: TemplateSpans) -> ast.Atom {
+    let text = base.text.combine_surrogate_pairs(b.text)
+    b.text.clear()
+    c.atom(p, text)
 }
