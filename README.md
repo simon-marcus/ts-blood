@@ -44,23 +44,23 @@ The missing cases (18 in the first three rows, 5 of them again in the fourth) ne
 
 ## Speed
 
-On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `2e9ce76`.
-Both print the same errors. On average (geometric mean) ts-blood is 1.35 times as fast as Go's `tsc` 7.1.2.
+On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `6ef3884`.
+Both print the same errors. On average (geometric mean) ts-blood is 1.38 times as fast as Go's `tsc` 7.1.2.
 
 | Project | Go `tsc` | ts-blood | Times as fast | Memory, Go | Memory, ts-blood |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Playwright | 1.85 s | 1.28 s | 1.45 | 648 MiB | 562 MiB |
-| Excalidraw | 2.03 s | 1.41 s | 1.44 | 823 MiB | 652 MiB |
-| T3 Code, server | 22.47 s | 15.88 s | 1.42 | 4,527 MiB | 3,699 MiB |
-| VS Code | 38.17 s | 27.87 s | 1.37 | 7,549 MiB | 7,632 MiB |
-| tRPC server | 0.35 s | 0.26 s | 1.35 | 219 MiB | 185 MiB |
-| T3 Code, client runtime | 6.92 s | 5.14 s | 1.35 | 1,629 MiB | 1,261 MiB |
-| T3 Code, web | 13.96 s | 10.49 s | 1.33 | 3,086 MiB | 2,775 MiB |
-| tRPC | 2.64 s | 1.99 s | 1.33 | 1,267 MiB | 1,227 MiB |
-| Sentry | 14.47 s | 11.06 s | 1.31 | 3,447 MiB | 3,453 MiB |
-| T3 Code, mobile | 10.04 s | 7.70 s | 1.30 | 2,380 MiB | 2,048 MiB |
-| TypeORM | 1.10 s | 0.85 s | 1.28 | 464 MiB | 469 MiB |
-| T3 Code, shared | 2.26 s | 1.79 s | 1.26 | 660 MiB | 579 MiB |
+| Playwright | 1.33 s | 0.92 s | 1.45 | 650 MiB | 561 MiB |
+| T3 Code, server | 13.32 s | 9.27 s | 1.44 | 4,613 MiB | 3,690 MiB |
+| tRPC server | 0.54 s | 0.38 s | 1.41 | 216 MiB | 187 MiB |
+| Excalidraw | 2.18 s | 1.55 s | 1.40 | 806 MiB | 652 MiB |
+| T3 Code, mobile | 6.26 s | 4.47 s | 1.40 | 2,477 MiB | 2,057 MiB |
+| T3 Code, client runtime | 4.08 s | 2.93 s | 1.39 | 1,635 MiB | 1,262 MiB |
+| T3 Code, web | 8.35 s | 6.11 s | 1.37 | 3,139 MiB | 2,772 MiB |
+| VS Code | 28.11 s | 20.63 s | 1.36 | 7,633 MiB | 7,672 MiB |
+| Sentry | 17.56 s | 13.00 s | 1.35 | 3,272 MiB | 3,461 MiB |
+| tRPC | 3.91 s | 2.94 s | 1.33 | 1,243 MiB | 1,225 MiB |
+| T3 Code, shared | 1.35 s | 1.02 s | 1.33 | 666 MiB | 578 MiB |
+| TypeORM | 0.98 s | 0.74 s | 1.32 | 459 MiB | 467 MiB |
 
 Measure it yourself with the [bench workflow](.github/workflows/bench.yml), described in [docs/LINUX.md](docs/LINUX.md).
 
