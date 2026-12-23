@@ -1,0 +1,94 @@
+/// Port of internal/module resolver tests (in progress).
+namespace resolve
+
+priv fn mem_file(st: std.sync.Shared<std.sync.Mutex<base.vfs.MemState>>, path: view str, text: view str) {
+    base.vfs.memory_add_file(st, path, std.bytes.of_str(text))
+}
+
+test "resolve basic bundler node_modules types" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"main\":\"main.js\",\"types\":\"main.d.ts\"}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/main.d.ts", b"export const x: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/main.js", b"exports.x = 1;")
+    base.vfs.memory_add_file(st, "/repo/src/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+        })
+        for name in ["pkg", "pkg/"] {
+            let (res, _trace) = r.resolve_module_name(name, "/repo/src/file.ts", .ESNext, .None)
+            assert res.is_resolved()
+            assert res.resolved_file_name == "/repo/node_modules/pkg/main.d.ts"
+            let expected: base.path.PathKey = r.case_sensitivity.path_key(res.resolved_file_name)
+            assert res.resolved_path == expected
+        }
+        r.close()
+    }
+}
+
+test "resolve trailing slash null export" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"exports\":{\".\":null}}")
+    base.vfs.memory_add_file(st, "/repo/src/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+        })
+        let (res, _trace) = r.resolve_module_name("pkg", "/repo/src/file.ts", .ESNext, .None)
+        assert !res.is_resolved()
+        assert res.resolved_path == base.path.path_key_empty()
+        r.close()
+    }
+}
+
+test "resolve export target trailing slash does not resolve as file" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"exports\":{\".\":\"./index.d.ts/\"}}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/index.d.ts", b"export const x: number;")
+    base.vfs.memory_add_file(st, "/repo/src/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+        })
+        let (res, _trace) = r.resolve_module_name("pkg", "/repo/src/file.ts", .ESNext, .None)
+        assert !res.is_resolved()
+        r.close()
+    }
+}
+
+test "extra extension resolution" {
+    for sens_i in 0..2 {
+        let sens: base.path.CaseSensitivity = if sens_i == 0 { .CaseSensitive } else { .CaseInsensitive }
+        let st = base.vfs.memory_new(sens)
+        base.vfs.memory_add_file(st, "/project/blob.toml", b"")
+        base.vfs.memory_add_file(st, "/project/other.toml", b"")
+        base.vfs.memory_add_file(st, "/project/other.d.toml.ts", b"")
+        base.vfs.memory_add_file(st, "/project/not-mapped.toml", b"")
+        base.vfs.memory_add_file(st, "/project/other.part.d.toml.ts", b"")
+        base.vfs.memory_add_file(st, "/project/other.d.part.toml.ts", b"")
+        base.vfs.memory_add_file(st, "/project/main.ts", b"")
+        provide { base.vfs.Files.Memory(move st) } {
+            let exts: Vec<str> = Vec.new<str>()
+            exts.push(".toml")
+            exts.push(".part.toml")
+            let cm = ContentMapperResolution { extensions: exts }
+            let r = new_resolver(ResolverOptions {
+                base_directory: "/project",
+                compiler_options: ResolveOptions { module_resolution: .Bundler },
+                content_mappers: .Some(cm),
+            })
+            let (mapped, _) = r.resolve_module_name("./blob.toml", "/project/main.ts", .ESNext, .None)
+            assert mapped.resolved_file_name == "/project/blob.toml" && mapped.resolved_using_extra_extensions
+            let (other, _) = r.resolve_module_name("./other.toml", "/project/main.ts", .ESNext, .None)
+            assert other.resolved_file_name == "/project/other.toml" && other.resolved_using_extra_extensions
+            let (composite, _) = r.resolve_module_name("./other.part.toml", "/project/main.ts", .ESNext, .None)
+            assert composite.resolved_file_name == "/project/other.d.part.toml.ts" && !composite.resolved_using_extra_extensions
+            let (unfiltered, _) = r.resolve_module_name("./not-mapped.toml", "/project/main.ts", .ESNext, .None)
+            assert unfiltered.resolved_file_name == "/project/not-mapped.toml" && unfiltered.resolved_using_extra_extensions
+            r.close()
+        }
+    }
+}

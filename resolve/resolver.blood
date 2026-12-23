@@ -1,0 +1,3107 @@
+/// Port of internal/module: module and type reference directive resolution.
+namespace resolve
+
+pub const INFERRED_TYPES_CONTAINING_FILE: str = "__inferred type names__.ts"
+
+// Extension kind bitmask (Go extensions int32).
+pub const EXTENSIONS_TYPE_SCRIPT: u8 = 1
+pub const EXTENSIONS_JAVASCRIPT: u8 = 2
+pub const EXTENSIONS_DECLARATION: u8 = 4
+pub const EXTENSIONS_JSON: u8 = 8
+pub const EXTENSIONS_IMPLEMENTATION_FILES: u8 = 3
+
+pub fn extensions_as_string(e: u8) -> str {
+    let out: str = ""
+    if (e & EXTENSIONS_TYPE_SCRIPT) != 0 { out.push("TypeScript") }
+    if (e & EXTENSIONS_JAVASCRIPT) != 0 {
+        if out.len() > 0 { out.push(", ") }
+        out.push("JavaScript")
+    }
+    if (e & EXTENSIONS_DECLARATION) != 0 {
+        if out.len() > 0 { out.push(", ") }
+        out.push("Declaration")
+    }
+    if (e & EXTENSIONS_JSON) != 0 {
+        if out.len() > 0 { out.push(", ") }
+        out.push("JSON")
+    }
+    out
+}
+
+pub fn extensions_array(e: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if (e & EXTENSIONS_TYPE_SCRIPT) != 0 {
+        let xs: Vec<str> = base.path.supported_ts_implementation_extensions()
+        for i in 0..xs.len() { out.push(xs[i].clone()) }
+    }
+    if (e & EXTENSIONS_JAVASCRIPT) != 0 {
+        let xs: Vec<str> = base.path.supported_js_extensions_flat()
+        for i in 0..xs.len() { out.push(xs[i].clone()) }
+    }
+    if (e & EXTENSIONS_DECLARATION) != 0 {
+        let xs: Vec<str> = base.path.supported_declaration_extensions()
+        for i in 0..xs.len() { out.push(xs[i].clone()) }
+    }
+    if (e & EXTENSIONS_JSON) != 0 { out.push(".json") }
+    out
+}
+
+pub fn extension_is_ok(extensions: u8, extension: view str) -> bool {
+    ((extensions & EXTENSIONS_JAVASCRIPT) != 0 && (extension == ".js" || extension == ".jsx" || extension == ".mjs" || extension == ".cjs"))
+        || ((extensions & EXTENSIONS_TYPE_SCRIPT) != 0 && (extension == ".ts" || extension == ".tsx" || extension == ".mts" || extension == ".cts"))
+        || ((extensions & EXTENSIONS_DECLARATION) != 0 && (extension == ".d.ts" || extension == ".d.mts" || extension == ".d.cts"))
+        || ((extensions & EXTENSIONS_JSON) != 0 && extension == ".json")
+}
+
+// Node resolution features.
+pub const NODE_FEATURES_IMPORTS: u8 = 1
+pub const NODE_FEATURES_SELF_NAME: u8 = 2
+pub const NODE_FEATURES_EXPORTS: u8 = 4
+pub const NODE_FEATURES_EXPORTS_PATTERN_TRAILERS: u8 = 8
+pub const NODE_FEATURES_IMPORTS_PATTERN_ROOT: u8 = 16
+pub const NODE_FEATURES_NONE: u8 = 0
+pub const NODE_FEATURES_ALL: u8 = 31
+pub const NODE_FEATURES_NODE16_DEFAULT: u8 = 15
+pub const NODE_FEATURES_NODE_NEXT_DEFAULT: u8 = 31
+pub const NODE_FEATURES_BUNDLER_DEFAULT: u8 = 31
+
+pub struct Tracer {
+    pub enabled: bool = false
+    pub traces: Vec<DiagAndArgs> = []
+}
+
+pub fn new_tracer(enabled: bool) -> Tracer {
+    Tracer { enabled, traces: Vec.new<DiagAndArgs>() }
+}
+
+pub fn Tracer.write(mut t: Tracer, message: diag.Message, args: [str]) {
+    if t.enabled {
+        let v: Vec<str> = Vec.with_capacity<str>(args.len())
+        for i in 0..args.len() {
+            v.push(args[i].clone())
+        }
+        t.traces.push(DiagAndArgs { message, args: v })
+    }
+}
+
+pub fn Tracer.write0(mut t: Tracer, message: diag.Message) {
+    if t.enabled {
+        t.traces.push(DiagAndArgs { message, args: Vec.new<str>() })
+    }
+}
+
+pub fn Tracer.trace_resolution_using_project_reference(mut t: Tracer, redirect: Option<view ProjectReference>) {
+    match redirect {
+        .Some(ref_) => {
+            if ref_.has_compiler_options {
+                t.write(diag.USING_COMPILER_OPTIONS_OF_PROJECT_REFERENCE_REDIRECT_0, [ref_.config_name.clone()])
+            }
+        },
+        .None => {},
+    }
+}
+
+pub struct Resolved {
+    pub path: str = ""
+    pub extension: str = ""
+    pub package_id: PackageId = PackageId {}
+    pub original_path: str = ""
+    pub resolved_using_ts_extension: bool = false
+    pub resolved_using_extra_extensions: bool = false
+}
+
+pub fn continue_searching() -> Option<Resolved> { .None }
+pub fn unresolved() -> Option<Resolved> { .Some(Resolved {}) }
+
+pub fn resolved_is_resolved(r: Option<Resolved>) -> bool {
+    match r {
+        .Some(v) => v.path != "",
+        .None => false,
+    }
+}
+
+/// A rooted, normalized lookup location.
+pub struct ResolutionCandidate {
+    pub path: str = ""
+    pub directory_path: str = ""
+    pub directory_only: bool = false
+}
+
+pub fn resolution_candidate_from_normalized(path_in: view str) -> ResolutionCandidate {
+    let directory_only: bool = base.path.has_trailing_directory_separator(path_in)
+    let path: str = if directory_only && path_in.len() > base.path.get_root_length(path_in) {
+        base.path.remove_trailing_directory_separator(path_in).to_owned()
+    } else {
+        path_in.to_owned()
+    }
+    ResolutionCandidate { path: base.path.rooted_path_from_normalized(path), directory_path: "", directory_only }
+}
+
+pub fn resolution_candidate_from_directory(directory: view str) -> ResolutionCandidate {
+    ResolutionCandidate { path: directory.to_owned(), directory_path: "", directory_only: false }
+}
+
+pub fn resolution_candidate_from_file_name(file_name: view str) -> ResolutionCandidate {
+    ResolutionCandidate { path: file_name.to_owned(), directory_path: "", directory_only: false }
+}
+
+fn path_for_dynamic_resolution(directory: view str, path: view str, directory_only: bool) -> str {
+    if base.path.is_encoded_dynamic_file_name(directory) && !base.path.path_is_absolute(path) {
+        if directory_only { return base.path.encode_dynamic_directory_specifier(path) }
+        return base.path.encode_dynamic_module_specifier(path)
+    }
+    path.to_owned()
+}
+
+fn resolution_candidate_from_encoded_paths(directory: view str, file_path: view str, directory_path: view str, directory_only: bool) -> ResolutionCandidate {
+    if file_path == directory_path {
+        return ResolutionCandidate {
+            path: base.path.rooted_directory_path_resolve_file(directory, file_path),
+            directory_path: "",
+            directory_only,
+        }
+    }
+    let resolved_directory_path: str = base.path.rooted_directory_path_resolve_directory(directory, directory_path)
+    if directory_only {
+        return ResolutionCandidate { path: resolved_directory_path, directory_path: "", directory_only: true }
+    }
+    let candidate_path: str = base.path.rooted_directory_path_resolve_file(directory, file_path)
+    let candidate_directory_path: str = if resolved_directory_path != candidate_path { resolved_directory_path } else { "" }
+    ResolutionCandidate { path: candidate_path, directory_path: candidate_directory_path, directory_only: false }
+}
+
+pub fn resolution_candidate_from_directory_path(directory: view str, path: view str) -> ResolutionCandidate {
+    let file_path: str = path_for_dynamic_resolution(directory, path, false)
+    let directory_path: str = path_for_dynamic_resolution(directory, path, true)
+    resolution_candidate_from_encoded_paths(directory, file_path, directory_path, base.path.has_trailing_directory_separator(path))
+}
+
+pub fn resolution_candidate_from_dynamic_logical_path(directory: view str, path_in: view str) -> ResolutionCandidate {
+    let empty: bool = path_in == ""
+    let directory_only: bool = path_in == "" || base.path.has_trailing_directory_separator(path_in)
+    let path: str = if path_in != "" && directory_only {
+        base.path.remove_trailing_directory_separator(path_in).to_owned()
+    } else {
+        path_in.to_owned()
+    }
+    if empty {
+        return ResolutionCandidate { path: directory.to_owned(), directory_path: "", directory_only: true }
+    }
+    resolution_candidate_from_encoded_paths(
+        directory,
+        base.path.encode_dynamic_relative_uri_path(path),
+        base.path.encode_dynamic_relative_uri_directory_path(path),
+        directory_only,
+    )
+}
+
+pub fn resolution_candidate_from_disk_logical_path(directory: view str, path_in: view str, directory_only: bool) -> ResolutionCandidate {
+    let path: str = if path_in != "" && directory_only {
+        base.path.remove_trailing_directory_separator(path_in).to_owned()
+    } else {
+        path_in.to_owned()
+    }
+    if path == "" {
+        return ResolutionCandidate { path: directory.to_owned(), directory_path: "", directory_only }
+    }
+    ResolutionCandidate {
+        path: base.path.rooted_directory_path_resolve_file_from_normalized_relative(directory, path),
+        directory_path: "",
+        directory_only,
+    }
+}
+
+pub fn resolution_candidate_from_relative_path(directory: view str, path_in: view str) -> ResolutionCandidate {
+    let directory_only: bool = path_in == "" || base.path.has_trailing_directory_separator(path_in)
+    let path: str = if path_in != "" && directory_only {
+        base.path.remove_trailing_directory_separator(path_in).to_owned()
+    } else {
+        path_in.to_owned()
+    }
+    if path == "" {
+        return ResolutionCandidate { path: directory.to_owned(), directory_path: "", directory_only: true }
+    }
+    ResolutionCandidate {
+        path: base.path.rooted_directory_path_resolve_relative_file(directory, path),
+        directory_path: "",
+        directory_only,
+    }
+}
+
+pub fn ResolutionCandidate.as_string(c: ResolutionCandidate) -> str {
+    if c.directory_only {
+        return base.path.ensure_trailing_directory_separator(c.path)
+    }
+    c.path.clone()
+}
+
+pub fn ResolutionCandidate.as_directory_path(c: ResolutionCandidate) -> str {
+    if c.directory_path != "" { return c.directory_path.clone() }
+    base.path.rooted_directory_path_from_path(c.path)
+}
+
+pub fn ResolutionCandidate.directory(c: ResolutionCandidate) -> str {
+    base.path.rooted_path_directory(c.path)
+}
+
+pub fn ResolutionCandidate.has_trailing_directory_separator(c: ResolutionCandidate) -> bool {
+    c.directory_only
+}
+
+pub fn ResolutionCandidate.remove_file_extension(c: ResolutionCandidate) -> str {
+    let p: view str = base.path.rooted_file_path_remove_file_extension(c.path)
+    p.to_owned()
+}
+
+pub fn ResolutionCandidate.remove_extension(c: ResolutionCandidate, extension: view str) -> str {
+    let p: view str = base.path.rooted_file_path_remove_extension(c.path, extension)
+    p.to_owned()
+}
+
+pub fn ResolutionCandidate.resolve(c: ResolutionCandidate, path: view str) -> ResolutionCandidate {
+    resolution_candidate_from_directory_path(base.path.rooted_directory_path_from_path(c.path), path)
+}
+
+pub fn ResolutionCandidate.has_directory_prefix(c: ResolutionCandidate, directory: view str) -> bool {
+    match base.path.rooted_path_relative_to(c.path, directory) {
+        .Some(relative) => relative != "" || c.directory_only,
+        .None => false,
+    }
+}
+
+pub fn ResolutionCandidate.relative_to_directory(c: ResolutionCandidate, directory: view str) -> str {
+    match base.path.rooted_path_relative_to(c.path, directory) {
+        .Some(relative) => {
+            if c.directory_only {
+                return base.path.relative_path_with_trailing_directory_separator(relative)
+            }
+            relative.to_owned()
+        },
+        .None => { assert false; "" },
+    }
+}
+
+pub fn ResolutionCandidate.split_extension(c: ResolutionCandidate, extra_extensions: [str]) -> (str, str) {
+    let extension: str = base.path.rooted_file_path_extension(c.path).to_owned()
+    let extensionless: str = c.remove_file_extension()
+    if extensionless == c.path {
+        let longest: str = base.path.rooted_file_path_longest_extension(c.path, extra_extensions, .CaseSensitive)
+        extension = longest
+        if extension == "" {
+            let path: view str = c.path
+            let idx: u64 = last_dot(path)
+            let ext_view: view str = if idx < path.len() { path[idx..] } else { path[0..0] }
+            extension = ext_view.to_owned()
+        }
+        extensionless = c.remove_extension(extension)
+    }
+    (extensionless, extension)
+}
+
+fn last_dot(path: view str) -> u64 {
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '.' { return i }
+    }
+    path.len()
+}
+
+// --- Package ids and util ---
+
+pub struct PackageId {
+    pub name: str = ""
+    pub sub_module_name: str = ""
+    pub version: str = ""
+    pub peer_dependencies: str = ""
+}
+
+pub fn PackageId.package_name(p: PackageId) -> str {
+    if p.sub_module_name != "" { return "${p.name}/${p.sub_module_name}" }
+    p.name.clone()
+}
+
+pub fn PackageId.to_string(p: PackageId) -> str {
+    "${p.package_name()}@${p.version}${p.peer_dependencies}"
+}
+
+pub struct ResolvedModule {
+    pub resolution_diagnostics: Vec<DiagAndArgs> = []
+    pub resolved_file_name: str = ""
+    pub resolved_path: base.path.PathKey = base.path.path_key_empty()
+    pub original_path: str = ""
+    pub extension: str = ""
+    pub resolved_using_ts_extension: bool = false
+    pub resolved_using_extra_extensions: bool = false
+    pub is_external_library_import: bool = false
+    pub is_custom_resolution: bool = false
+    pub package_id: PackageId = PackageId {}
+    pub alternate_result: str = ""
+    pub unclaimed_content_mapper_file: str = ""
+}
+
+pub fn ResolvedModule.is_resolved(r: ResolvedModule) -> bool {
+    r.resolved_file_name != ""
+}
+
+pub struct ResolvedTypeReferenceDirective {
+    pub resolution_diagnostics: Vec<DiagAndArgs> = []
+    pub primary: bool = false
+    pub resolved_file_name: str = ""
+    pub resolved_path: base.path.PathKey = base.path.path_key_empty()
+    pub original_path: str = ""
+    pub package_id: PackageId = PackageId {}
+    pub is_external_library_import: bool = false
+}
+
+pub fn ResolvedTypeReferenceDirective.is_resolved(r: ResolvedTypeReferenceDirective) -> bool {
+    r.resolved_file_name != ""
+}
+
+pub struct ProjectReference {
+    pub config_name: str = ""
+    pub has_compiler_options: bool = false
+    pub compiler_options: ResolveOptions = ResolveOptions {}
+    pub content_mapper_extensions: Vec<str> = []
+    pub content_mapper_file_matcher: Option<ContentMapperFileMatcher> = .None
+}
+
+pub fn ProjectReference.config_name(r: ProjectReference) -> str {
+    r.config_name.clone()
+}
+
+pub fn ProjectReference.has_options(r: ProjectReference) -> bool {
+    r.has_compiler_options
+}
+
+pub fn get_compiler_options_with_redirect(base: view ResolveOptions, redirect: Option<view ProjectReference>) -> view ResolveOptions {
+    match redirect {
+        .Some(ref_) => if ref_.has_compiler_options { ref_.compiler_options } else { base },
+        .None => base,
+    }
+}
+
+pub fn is_applicable_versioned_types_key(key: view str) -> bool {
+    if !key.starts_with("types@") { return false }
+    let range_opt: Option<base.semver.VersionRange> = base.semver.try_parse_version_range(key[6..])
+    let .Some(range_) = range_opt else { return false }
+    range_.test(base.semver.must_parse(base.TS_VERSION))
+}
+
+pub fn mangle_scoped_package_name(package_name: view str) -> str {
+    if package_name.len() > 0 && package_name.byte(0) == '@' {
+        match std.text.find_sub_in(package_name, 0, package_name.len(), "/") {
+            .None => return package_name.to_owned(),
+            .Some(idx) => return "${package_name[1..idx]}__${package_name[idx + 1..]}",
+        }
+    }
+    package_name.to_owned()
+}
+
+pub fn unmangle_scoped_package_name(package_name: view str) -> str {
+    match std.text.find_sub_in(package_name, 0, package_name.len(), "__") {
+        .Some(idx) => "@${package_name[0..idx]}/${package_name[idx + 2..]}",
+        .None => package_name.to_owned(),
+    }
+}
+
+pub fn get_types_package_name(package_name: view str) -> str {
+    "@types/${mangle_scoped_package_name(package_name)}"
+}
+
+pub fn get_package_name_from_types_package_name(mangled_name: view str) -> str {
+    if mangled_name.starts_with("@types/") {
+        return unmangle_scoped_package_name(mangled_name[7..])
+    }
+    mangled_name.to_owned()
+}
+
+pub fn parse_package_name(module_name: view str) -> (str, str) {
+    let idx: i64 = match std.text.find_sub_in(module_name, 0, module_name.len(), "/") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    if module_name.len() > 0 && module_name.byte(0) == '@' {
+        let offset: i64 = if idx == -1 { 0 } else { idx + 1 }
+        let start: u64 = offset.to_u64()
+        let sub: view str = if start <= module_name.len() { module_name[start..] } else { module_name[0..0] }
+        idx = match std.text.find_sub_in(sub, 0, sub.len(), "/") {
+            .Some(v) => (v.to_i64() + offset),
+            .None => -1i64,
+        }
+    }
+    if idx == -1 { return (module_name.to_owned(), "") }
+    let i: u64 = idx.to_u64()
+    let a: str = module_name[0..i].clone()
+    let b: str = module_name[i + 1..].clone()
+    (a, b)
+}
+
+pub fn compare_pattern_keys(a: view str, b: view str) -> i64 {
+    let a_idx: i64 = match std.text.find_sub_in(a, 0, a.len(), "*") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    let b_idx: i64 = match std.text.find_sub_in(b, 0, b.len(), "*") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    let base_len_a: i64 = if a_idx != -1 { a_idx + 1 } else { a.len().to_i64() }
+    let base_len_b: i64 = if b_idx != -1 { b_idx + 1 } else { b.len().to_i64() }
+    if base_len_a > base_len_b { return -1 }
+    if base_len_b > base_len_a { return 1 }
+    if a_idx == -1 { return 1 }
+    if b_idx == -1 { return -1 }
+    if a.len() > b.len() { return -1 }
+    if b.len() > a.len() { return 1 }
+    0
+}
+
+fn move_to_next_directory_separator_if_available(path: view str, prev_separator_index: i64, is_folder: bool) -> i64 {
+    let offset: i64 = prev_separator_index + 1
+    let next_separator_index: i64 = -1
+    if offset <= path.len().to_i64() {
+        let start: u64 = offset.to_u64()
+        next_separator_index = match std.text.find_sub_in(path, start, path.len(), "/") {
+            .Some(v) => v.to_i64(),
+            .None => -1i64,
+        }
+    }
+    if next_separator_index == -1 {
+        if is_folder { return path.len().to_i64() }
+        return prev_separator_index
+    }
+    next_separator_index + offset
+}
+
+fn parse_node_module_package_root(path: view str, is_directory: bool) -> str {
+    let idx: i64 = match base.path.last_index_sub(path, "/node_modules/") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    if idx == -1 { return "" }
+    let index_after_node_modules: i64 = idx + 14i64
+    let index_after_package_name: i64 = move_to_next_directory_separator_if_available(path, index_after_node_modules, is_directory)
+    if index_after_node_modules.to_u64() < path.len() && path.byte(index_after_node_modules.to_u64()) == '@' {
+        index_after_package_name = move_to_next_directory_separator_if_available(path, index_after_package_name, is_directory)
+    }
+    let end: u64 = index_after_package_name.to_u64()
+    base.path.rooted_directory_path_from_absolute(path[0..end])
+}
+
+pub fn node_module_package_root_for_file(resolved: view str) -> str {
+    parse_node_module_package_root(resolved, false)
+}
+
+pub fn node_module_package_root_for_directory(resolved: view str) -> str {
+    parse_node_module_package_root(resolved, true)
+}
+
+pub fn try_get_js_extension_for_file(file_name: view str, options: ResolveOptions) -> str {
+    let ext: view str = base.path.try_get_extension_from_path(file_name)
+    if ext == ".ts" || ext == ".d.ts" { return ".js" }
+    if ext == ".tsx" {
+        if options.jsx == .Preserve { return ".jsx" }
+        return ".js"
+    }
+    if ext == ".js" || ext == ".jsx" || ext == ".json" { return ext.to_owned() }
+    if ext == ".d.mts" || ext == ".mts" || ext == ".mjs" { return ".mjs" }
+    if ext == ".d.cts" || ext == ".cts" || ext == ".cjs" { return ".cjs" }
+    ""
+}
+
+fn need_jsx(options: ResolveOptions) -> Option<diag.Message> {
+    if options.jsx != .None { return .None }
+    .Some(diag.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET)
+}
+
+fn need_allow_js(options: ResolveOptions) -> Option<diag.Message> {
+    if options.get_allow_js() || !options.get_strict_option_value(options.no_implicit_any.default_if_unknown(options.strict)) {
+        return .None
+    }
+    .Some(diag.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE)
+}
+
+fn need_resolve_json_module(options: ResolveOptions) -> Option<diag.Message> {
+    if options.get_resolve_json_module() { return .None }
+    .Some(diag.MODULE_0_WAS_RESOLVED_TO_1_BUT_RESOLVEJSONMODULE_IS_NOT_USED)
+}
+
+fn need_allow_arbitrary_extensions(options: ResolveOptions, is_declaration_file: bool) -> Option<diag.Message> {
+    if is_declaration_file || options.allow_arbitrary_extensions.is_true() { return .None }
+    .Some(diag.MODULE_0_WAS_RESOLVED_TO_1_BUT_ALLOWARBITRARYEXTENSIONS_IS_NOT_SET)
+}
+
+pub fn get_resolution_diagnostic(options: ResolveOptions, resolved_module: ResolvedModule, is_declaration_file: bool) -> Option<diag.Message> {
+    if resolved_module.resolved_using_extra_extensions { return .None }
+    match resolved_module.extension {
+        ".ts" | ".d.ts" | ".mts" | ".d.mts" | ".cts" | ".d.cts" => .None,
+        ".tsx" => need_jsx(options),
+        ".jsx" => match need_jsx(options) {
+            .Some(m) => .Some(m),
+            .None => need_allow_js(options),
+        },
+        ".js" | ".mjs" | ".cjs" => need_allow_js(options),
+        ".json" => need_resolve_json_module(options),
+        _ => need_allow_arbitrary_extensions(options, is_declaration_file),
+    }
+}
+
+// --- Patterns ---
+
+pub struct Pattern {
+    pub text: str = ""
+    pub star_index: i64 = 0
+}
+
+pub fn try_parse_pattern(pattern: view str) -> Pattern {
+    let star: i64 = match std.text.find_sub_in(pattern, 0, pattern.len(), "*") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    if star == -1 { return Pattern { text: pattern.to_owned(), star_index: -1 } }
+    let after: view str = pattern[star.to_u64() + 1..]
+    if std.text.find_sub_in(after, 0, after.len(), "*").is_none() {
+        return Pattern { text: pattern.to_owned(), star_index: star }
+    }
+    Pattern {}
+}
+
+pub fn Pattern.is_valid(p: Pattern) -> bool {
+    p.star_index == -1 || p.star_index.to_u64() < p.text.len()
+}
+
+pub fn Pattern.matches(p: Pattern, candidate: view str) -> bool {
+    if p.star_index == -1 { return p.text == candidate }
+    if candidate.len() < p.text.len() - 1u64 { return false }
+    let star: u64 = p.star_index.to_u64()
+    candidate.starts_with(p.text[0..star]) && candidate.ends_with(p.text[star + 1..])
+}
+
+pub fn Pattern.matched_text(p: Pattern, candidate: view str) -> str {
+    if !p.matches(candidate) { assert false }
+    if p.star_index == -1 { return "" }
+    let star: u64 = p.star_index.to_u64()
+    let end: u64 = candidate.len() - p.text.len() + star + 1u64
+    let out: str = candidate[star..end]
+    out
+}
+
+pub struct ParsedPatterns {
+    pub matchable_string_set: Set<str> = Set.new<str>()
+    pub patterns: Vec<Pattern> = []
+}
+
+pub fn try_parse_patterns(path_mappings: std.OrderedMap<str, Vec<str>>) -> ParsedPatterns {
+    let matchable: Set<str> = Set.new<str>()
+    let patterns: Vec<Pattern> = Vec.new<Pattern>()
+    for i in 0..path_mappings.len() {
+        let .Some(key) = path_mappings.key_view_at(i) else { continue }
+        let pattern: Pattern = try_parse_pattern(key)
+        if pattern.is_valid() {
+            if pattern.star_index == -1 {
+                matchable.insert(key.to_owned())
+            } else {
+                patterns.push(pattern)
+            }
+        }
+    }
+    ParsedPatterns { matchable_string_set: matchable, patterns }
+}
+
+pub fn match_pattern_or_exact(patterns: ParsedPatterns, candidate: view str) -> Pattern {
+    if patterns.matchable_string_set.contains(candidate.to_owned()) {
+        return Pattern { text: candidate.to_owned(), star_index: -1 }
+    }
+    if patterns.patterns.len() == 0 { return Pattern {} }
+    let best: Pattern = Pattern {}
+    let longest_match_prefix_length: i64 = -1
+    for i in 0..patterns.patterns.len() {
+        let pattern: Pattern = patterns.patterns[i].clone()
+        if (pattern.star_index == -1 || pattern.star_index > longest_match_prefix_length) && pattern.matches(candidate) {
+            best = pattern.clone()
+            longest_match_prefix_length = pattern.star_index
+        }
+    }
+    best
+}
+
+pub fn match_pattern_or_exact_text(pattern: Pattern) -> str {
+    pattern.text.clone()
+}
+
+pub fn match_pattern_or_exact_valid(pattern: Pattern) -> bool {
+    pattern.is_valid()
+}
+
+pub fn match_pattern_or_exact_matched_text(pattern: Pattern, candidate: view str) -> str {
+    pattern.matched_text(candidate)
+}
+
+fn path_mappings_key(paths: std.OrderedMap<str, Vec<str>>) -> str {
+    let out: str = ""
+    let entries: Vec<(str, Vec<str>)> = paths.entries()
+    for i in 0..entries.len() {
+        out.push(entries[i].0)
+        out.push("\u{1}")
+        let vs: Vec<str> = entries[i].1.clone()
+        for j in 0..vs.len() {
+            out.push(vs[j])
+            out.push("\u{2}")
+        }
+        out.push("\u{3}")
+    }
+    out
+}
+
+// --- Cache keys and resolver ---
+
+@derive(Eq, Hash)
+pub struct ModuleCacheKey {
+    pub containing_directory: str
+    pub module_name: str
+    pub resolution_mode: ModuleKind
+    pub redirect_config_name: str
+}
+
+@derive(Eq, Hash)
+pub struct TypeRefCacheKey {
+    pub containing_directory: str
+    pub type_reference_name: str
+    pub resolution_mode: ModuleKind
+    pub redirect_config_name: str
+    pub from_inferred_types_containing_file: bool
+}
+
+pub struct Resolver {
+    pub compiler_options: ResolveOptions,
+    pub base_directory: str,
+    pub typings_location: str,
+    pub project_name: str,
+    pub content_mappers: ContentMapperResolution,
+    pub all_content_mapper_extensions: Vec<str>,
+    pub case_sensitivity: base.path.CaseSensitivity,
+    pub package_json_cache: std.sync.Shared<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>,
+    pub module_cache: std.sync.Shared<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>,
+    pub type_ref_cache: std.sync.Shared<std.sync.Mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>>,
+    pub patterns_cache: std.sync.Shared<std.sync.Mutex<Map<str, ParsedPatterns>>>,
+}
+
+pub struct ResolverOptions {
+    pub base_directory: str
+    pub compiler_options: ResolveOptions = ResolveOptions {}
+    pub typings_location: str = ""
+    pub project_name: str = ""
+    pub content_mappers: Option<ContentMapperResolution> = .None
+    pub package_json_cache: Option<InfoCacheSnapshot> = .None
+}
+
+pub struct ResolutionData {
+    pub compiler_options: ResolveOptions,
+    pub typings_location: str,
+    pub project_name: str,
+    pub content_mappers: ContentMapperResolution,
+    pub all_content_mapper_extensions: Vec<str>,
+    pub package_json_cache: InfoCacheSnapshot,
+}
+
+fn deduplicate_strs(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..values.len() {
+        let v: view str = values[i]
+        let found: bool = false
+        for x in out {
+            if x == v { found = true; break }
+        }
+        if !found { out.push(v.to_owned()) }
+    }
+    out
+}
+
+fn make_content_mapper_resolution(opt: Option<ContentMapperResolution>) -> ContentMapperResolution {
+    match opt {
+        .Some(m) => m.clone(),
+        .None => ContentMapperResolution {
+            extensions: [],
+            file_matcher: .None,
+            project_reference_sources: Set.new<base.path.PathKey>(),
+            project_reference_extensions: [],
+        },
+    }
+}
+
+fn compute_all_content_mapper_extensions(m: ContentMapperResolution) -> Vec<str> {
+    if m.project_reference_extensions.len() > 0 {
+        let combined: Vec<str> = Vec.new<str>()
+        for e in m.extensions { combined.push(e.clone()) }
+        for e in m.project_reference_extensions { combined.push(e.clone()) }
+        return deduplicate_strs(combined)
+    }
+    m.extensions.clone()
+}
+
+fn package_cache_state_new(cs: base.path.CaseSensitivity, initial: Option<InfoCacheSnapshot>) -> Map<base.path.PathKey, InfoCacheEntry> {
+    let map: Map<base.path.PathKey, InfoCacheEntry> = Map.new<base.path.PathKey, InfoCacheEntry>()
+    match initial {
+        .Some(snap) => {
+            if snap.case_sensitivity != cs { assert false }
+            for i in 0..snap.entries.len() {
+                let k: base.path.PathKey = snap.entries[i].0.clone()
+                let e: InfoCacheEntry = snap.entries[i].1.clone()
+                map.insert(move k, move e)
+            }
+        },
+        .None => {},
+    }
+    map
+}
+
+pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files } {
+    let cs: base.path.CaseSensitivity = base.vfs.Files.case_sensitivity()
+    if options.base_directory == "" { assert false }
+    let mappers: ContentMapperResolution = make_content_mapper_resolution(options.content_mappers.clone())
+    let all_ext: Vec<str> = compute_all_content_mapper_extensions(mappers.clone())
+    let pkg_state: Map<base.path.PathKey, InfoCacheEntry> = package_cache_state_new(cs, options.package_json_cache.clone())
+    Resolver {
+        compiler_options: options.compiler_options.clone(),
+        base_directory: options.base_directory.clone(),
+        typings_location: options.typings_location.clone(),
+        project_name: options.project_name.clone(),
+        content_mappers: mappers,
+        all_content_mapper_extensions: all_ext,
+        case_sensitivity: cs,
+        package_json_cache: std.sync.Shared.new_mutex<Map<base.path.PathKey, InfoCacheEntry>>(move pkg_state),
+        module_cache: std.sync.Shared.new_mutex<Map<ModuleCacheKey, ResolvedModule>>(Map.new<ModuleCacheKey, ResolvedModule>()),
+        type_ref_cache: std.sync.Shared.new_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>(Map.new<TypeRefCacheKey, ResolvedTypeReferenceDirective>()),
+        patterns_cache: std.sync.Shared.new_mutex<Map<str, ParsedPatterns>>(Map.new<str, ParsedPatterns>()),
+    }
+}
+
+pub fn Resolver.close(move r: Resolver) {
+    std.sync.Shared.release_mutex(move r.package_json_cache)
+    std.sync.Shared.release_mutex(move r.module_cache)
+    std.sync.Shared.release_mutex(move r.type_ref_cache)
+    std.sync.Shared.release_mutex(move r.patterns_cache)
+}
+
+pub fn Resolver.base_directory(r: Resolver) -> str {
+    r.base_directory.clone()
+}
+
+pub fn Resolver.get_resolution_data(r: Resolver) -> ResolutionData {
+    let entries: Vec<(base.path.PathKey, InfoCacheEntry)> = std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Vec<(base.path.PathKey, InfoCacheEntry)>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Vec<(base.path.PathKey, InfoCacheEntry)> {
+        s.entries()
+    })
+    ResolutionData {
+        compiler_options: r.compiler_options.clone(),
+        typings_location: r.typings_location.clone(),
+        project_name: r.project_name.clone(),
+        content_mappers: r.content_mappers.clone(),
+        all_content_mapper_extensions: r.all_content_mapper_extensions.clone(),
+        package_json_cache: InfoCacheSnapshot { case_sensitivity: r.case_sensitivity, entries },
+    }
+}
+
+pub fn ResolutionData.clone_data(d: ResolutionData) -> ResolutionData {
+    ResolutionData {
+        compiler_options: d.compiler_options.clone(),
+        typings_location: d.typings_location.clone(),
+        project_name: d.project_name.clone(),
+        content_mappers: d.content_mappers.clone(),
+        all_content_mapper_extensions: d.all_content_mapper_extensions.clone(),
+        package_json_cache: InfoCacheSnapshot {
+            case_sensitivity: d.package_json_cache.case_sensitivity,
+            entries: d.package_json_cache.entries.clone(),
+        },
+    }
+}
+
+pub fn ResolutionData.new_resolver(d: ResolutionData, base_directory: view str) -> Resolver needs { base.vfs.Files } {
+    resolve.new_resolver(ResolverOptions {
+        base_directory: base_directory.to_owned(),
+        compiler_options: d.compiler_options.clone(),
+        typings_location: d.typings_location.clone(),
+        project_name: d.project_name.clone(),
+        content_mappers: .Some(d.content_mappers.clone()),
+        package_json_cache: .Some(d.package_json_cache.clone()),
+    })
+}
+
+pub fn Resolver.package_json_cache_entries(r: Resolver) -> Vec<(base.path.PathKey, InfoCacheEntry)> {
+    std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Vec<(base.path.PathKey, InfoCacheEntry)>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Vec<(base.path.PathKey, InfoCacheEntry)> {
+        s.entries()
+    })
+}
+
+pub fn Resolver.get_package_json_cache(r: Resolver, package_directory: PackageDirectory) -> Option<InfoCacheEntry> {
+    std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
+        s.lookup(package_directory.key.clone())
+    })
+}
+
+pub fn Resolver.set_package_json_cache(r: Resolver, package_directory: PackageDirectory, entry: InfoCacheEntry) -> InfoCacheEntry {
+    let winner: Option<InfoCacheEntry> = std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
+        match s.lookup(package_directory.key.clone()) {
+            .Some(existing) => .Some(existing.clone()),
+            .None => {
+                let copy: InfoCacheEntry = entry.clone()
+                s.insert(package_directory.key.clone(), move copy)
+                .None
+            },
+        }
+    })
+    match winner {
+        .Some(existing) => existing,
+        .None => entry,
+    }
+}
+
+pub fn Resolver.get_module_cache(r: Resolver, key: ModuleCacheKey) -> Option<ResolvedModule> {
+    std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, Option<ResolvedModule>>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| -> Option<ResolvedModule> {
+        s.lookup(key.clone())
+    })
+}
+
+pub fn Resolver.set_module_cache(r: Resolver, key: ModuleCacheKey, value: ResolvedModule) {
+    std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, ()>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| {
+        if !s.contains(key.clone()) {
+            s.insert(key.clone(), value.clone())
+        }
+    })
+}
+
+pub fn Resolver.get_type_ref_cache(r: Resolver, key: TypeRefCacheKey) -> Option<ResolvedTypeReferenceDirective> {
+    std.sync.Shared.with_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>, Option<ResolvedTypeReferenceDirective>>(r.type_ref_cache, |mut s: Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>| -> Option<ResolvedTypeReferenceDirective> {
+        s.lookup(key.clone())
+    })
+}
+
+pub fn Resolver.set_type_ref_cache(r: Resolver, key: TypeRefCacheKey, value: ResolvedTypeReferenceDirective) {
+    std.sync.Shared.with_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>, ()>(r.type_ref_cache, |mut s: Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>| {
+        s.insert(key.clone(), value.clone())
+    })
+}
+
+pub fn Resolver.get_parsed_patterns_for_paths(r: Resolver, paths: std.OrderedMap<str, Vec<str>>) -> ParsedPatterns {
+    let key: str = path_mappings_key(paths)
+    let cached: Option<ParsedPatterns> = std.sync.Shared.with_mutex<Map<str, ParsedPatterns>, Option<ParsedPatterns>>(r.patterns_cache, |mut s: Map<str, ParsedPatterns>| -> Option<ParsedPatterns> {
+        s.lookup(key.clone())
+    })
+    match cached {
+        .Some(p) => p,
+        .None => {
+            let computed: ParsedPatterns = try_parse_patterns(paths)
+            std.sync.Shared.with_mutex<Map<str, ParsedPatterns>, ()>(r.patterns_cache, |mut s: Map<str, ParsedPatterns>| {
+                if !s.contains(key.clone()) {
+                    s.insert(key.clone(), computed.clone())
+                }
+            })
+            computed
+        },
+    }
+}
+
+// --- Resolution state ---
+
+pub fn get_conditions(options: view ResolveOptions, resolution_mode: ModuleKind) -> Vec<str> {
+    let module_resolution: ModuleResolutionKind = options.get_module_resolution_kind()
+    let mode: ModuleKind = if resolution_mode == .None && module_resolution == .Bundler { .ESNext } else { resolution_mode }
+    let conditions: Vec<str> = Vec.with_capacity<str>(3u64 + options.custom_conditions.len())
+    if mode == .ESNext { conditions.push("import") } else { conditions.push("require") }
+    if !(options.no_dts_resolution is .True) { conditions.push("types") }
+    if module_resolution != .Bundler { conditions.push("node") }
+    for i in 0..options.custom_conditions.len() { conditions.push(options.custom_conditions[i].clone()) }
+    conditions
+}
+
+pub fn get_node_resolution_features(options: view ResolveOptions) -> u8 {
+    let features: u8 = NODE_FEATURES_NONE
+    match options.get_module_resolution_kind() {
+        .Node16 => features = NODE_FEATURES_NODE16_DEFAULT,
+        .NodeNext => features = NODE_FEATURES_NODE_NEXT_DEFAULT,
+        .Bundler => features = NODE_FEATURES_BUNDLER_DEFAULT,
+        _ => {},
+    }
+    if options.resolve_package_json_exports.is_true() {
+        features = features | NODE_FEATURES_EXPORTS
+    } else if options.resolve_package_json_exports.is_false() {
+        features = features & (255u8 ^ NODE_FEATURES_EXPORTS)
+    }
+    if options.resolve_package_json_imports.is_true() {
+        features = features | NODE_FEATURES_IMPORTS
+    } else if options.resolve_package_json_imports.is_false() {
+        features = features & (255u8 ^ NODE_FEATURES_IMPORTS)
+    }
+    features
+}
+
+pub fn get_redirect_config_name(redirect: Option<view ProjectReference>) -> str {
+    match redirect {
+        .Some(ref_) => ref_.config_name.clone(),
+        .None => "",
+    }
+}
+
+pub struct ResolutionState {
+    pub resolver: view Resolver,
+    pub name: str,
+    pub containing_directory: str,
+    pub containing_directory_has_trailing_separator: bool,
+    pub is_config_lookup: bool,
+    pub features: u8,
+    pub esm_mode: bool,
+    pub conditions: Vec<str>,
+    pub extensions: u8,
+    pub compiler_options: view ResolveOptions,
+    pub content_mapper_extensions: Vec<str>,
+    pub content_mapper_file_matcher: Option<ContentMapperFileMatcher>,
+    pub resolve_package_directory_only: bool,
+    pub candidate_ending_is_from_config: bool,
+    pub resolved_package_directory: bool,
+    pub diagnostics: Vec<DiagAndArgs>,
+    pub unclaimed_candidate: str,
+}
+
+pub fn new_resolution_state(
+    name: view str,
+    containing_directory: view str,
+    is_type_reference_directive: bool,
+    resolution_mode: ModuleKind,
+    compiler_options: view ResolveOptions,
+    redirect: Option<view ProjectReference>,
+    resolver: view Resolver,
+) -> ResolutionState {
+    let extensions: u8 = if is_type_reference_directive {
+        EXTENSIONS_DECLARATION
+    } else if compiler_options.no_dts_resolution is .True {
+        EXTENSIONS_IMPLEMENTATION_FILES
+    } else {
+        EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_JAVASCRIPT | EXTENSIONS_DECLARATION
+    }
+    let mut_extensions: u8 = extensions
+    if !is_type_reference_directive && compiler_options.get_resolve_json_module() {
+        mut_extensions = mut_extensions | EXTENSIONS_JSON
+    }
+    let features: u8 = 0u8
+    let esm_mode: bool = false
+    let conditions: Vec<str> = []
+    let mut_features: u8 = features
+    let mut_esm_mode: bool = esm_mode
+    let mut_conditions: Vec<str> = conditions
+    match compiler_options.get_module_resolution_kind() {
+        .Node16 => {
+            mut_features = NODE_FEATURES_NODE16_DEFAULT
+            mut_esm_mode = resolution_mode == .ESNext
+            mut_conditions = get_conditions(compiler_options, resolution_mode)
+        },
+        .NodeNext => {
+            mut_features = NODE_FEATURES_NODE_NEXT_DEFAULT
+            mut_esm_mode = resolution_mode == .ESNext
+            mut_conditions = get_conditions(compiler_options, resolution_mode)
+        },
+        .Bundler => {
+            mut_features = get_node_resolution_features(compiler_options)
+            mut_conditions = get_conditions(compiler_options, resolution_mode)
+        },
+        _ => {},
+    }
+    let cm_extensions: Vec<str> = resolver.content_mappers.extensions.clone()
+    let cm_matcher: Option<ContentMapperFileMatcher> = resolver.content_mappers.file_matcher.clone()
+    match redirect {
+        .Some(ref_) => {
+            if ref_.has_compiler_options {
+                cm_extensions = ref_.content_mapper_extensions.clone()
+                cm_matcher = ref_.content_mapper_file_matcher.clone()
+            }
+        },
+        .None => {},
+    }
+    ResolutionState {
+        resolver,
+        name: name.to_owned(),
+        containing_directory: containing_directory.to_owned(),
+        containing_directory_has_trailing_separator: false,
+        is_config_lookup: false,
+        features: mut_features,
+        esm_mode: mut_esm_mode,
+        conditions: mut_conditions,
+        extensions: mut_extensions,
+        compiler_options,
+        content_mapper_extensions: cm_extensions,
+        content_mapper_file_matcher: cm_matcher,
+        resolve_package_directory_only: false,
+        candidate_ending_is_from_config: false,
+        resolved_package_directory: false,
+        diagnostics: Vec.new<DiagAndArgs>(),
+        unclaimed_candidate: "",
+    }
+}
+
+pub fn ResolutionState.containing_directory_path(r: ResolutionState) -> str {
+    if r.containing_directory_has_trailing_separator {
+        return base.path.ensure_trailing_directory_separator(r.containing_directory)
+    }
+    r.containing_directory.clone()
+}
+
+pub fn get_package_json_info(r: Resolver, package_directory: PackageDirectory, mut tracer: Tracer) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    match r.get_package_json_cache(package_directory.clone()) {
+        .Some(existing) => {
+            if existing.exists() {
+                tracer.write(diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, [package_directory.resolve_file("package.json")])
+                return .Some(existing.with_package_directory(package_directory))
+            } else {
+                if existing.directory_exists {
+                    tracer.write(diag.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, [package_directory.resolve_file("package.json")])
+                }
+                return .None
+            }
+        },
+        .None => {},
+    }
+    let package_json_file_name: str = package_directory.resolve_file("package.json")
+    let directory_exists: bool = base.vfs.Files.directory_exists(package_directory.name)
+    if directory_exists && base.vfs.Files.file_exists(package_json_file_name) {
+        let data: Vec<u8> = match base.vfs.Files.read_file(package_json_file_name) {
+            .Some(d) => d,
+            .None => Vec.new<u8>(),
+        }
+        let (fields, ok) = parse_package_json(data.view_of())
+        tracer.write(diag.FOUND_PACKAGE_JSON_AT_0, [package_json_file_name])
+        let result = InfoCacheEntry {
+            package_directory: package_directory.clone(),
+            directory_exists: true,
+            contents: .Some(PackageJson { fields, parseable: ok }),
+        }
+        let winner: InfoCacheEntry = r.set_package_json_cache(package_directory.clone(), result)
+        return .Some(winner.with_package_directory(package_directory))
+    } else {
+        if directory_exists {
+            tracer.write(diag.FILE_0_DOES_NOT_EXIST, [package_json_file_name])
+        }
+        let _ = r.set_package_json_cache(package_directory.clone(), InfoCacheEntry {
+            package_directory: package_directory.clone(),
+            directory_exists,
+            contents: .None,
+        })
+    }
+    .None
+}
+
+pub fn ResolutionState.package_directory(r: ResolutionState, directory: view str) -> PackageDirectory {
+    new_package_directory(directory, r.resolver.case_sensitivity)
+}
+
+pub fn get_package_scope_for_path(r: Resolver, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    let tracer: Tracer = new_tracer(false)
+    let current: PackageDirectory = new_package_directory(directory, r.case_sensitivity)
+    let current_dir: PackageDirectory = current
+    loop {
+        match get_package_json_info(r, current_dir.clone(), mut tracer) {
+            .Some(e) => return .Some(e),
+            .None => {},
+        }
+        if current_dir.name == r.typings_location { return .None }
+        let parent: PackageDirectory = current_dir.parent()
+        if parent.name == current_dir.name { return .None }
+        current_dir = parent
+    }
+    .None
+}
+
+pub fn ResolutionState.get_package_scope_for_path(r: ResolutionState, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    let tracer: Tracer = new_tracer(false)
+    let current_dir: PackageDirectory = new_package_directory(directory, r.resolver.case_sensitivity)
+    let cur: PackageDirectory = current_dir
+    loop {
+        match get_package_json_info(r.resolver, cur.clone(), mut tracer) {
+            .Some(e) => return .Some(e),
+            .None => {},
+        }
+        if cur.name == r.resolver.typings_location { return .None }
+        let parent: PackageDirectory = cur.parent()
+        if parent.name == cur.name { return .None }
+        cur = parent
+    }
+    .None
+}
+
+pub fn Resolver.get_package_scope_for_path(r: Resolver, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    get_package_scope_for_path(r, directory)
+}
+
+pub fn ResolutionState.real_path(r: ResolutionState, path: view str, mut tracer: Tracer) -> str needs { base.vfs.Files } {
+    let rp: str = base.vfs.Files.realpath(path)
+    tracer.write(diag.RESOLVING_REAL_PATH_FOR_0_RESULT_1, [path.to_owned(), rp.clone()])
+    rp
+}
+
+pub fn ResolutionState.get_original_and_resolved_file_name(r: ResolutionState, file_name: view str, mut tracer: Tracer) -> (str, str) needs { base.vfs.Files } {
+    let resolved_file_name: str = r.real_path(file_name, mut tracer)
+    let cs: base.path.CaseSensitivity = r.resolver.case_sensitivity
+    if cs.compare_file_paths(file_name, resolved_file_name) == 0 {
+        return ("", file_name.to_owned())
+    }
+    (file_name.to_owned(), resolved_file_name)
+}
+
+// --- Top-level resolver methods ---
+
+pub fn Resolver.resolve_module_name(r: Resolver, module_name: view str, containing_file: view str, resolution_mode: ModuleKind, redirect: Option<view ProjectReference>) -> (ResolvedModule, Vec<DiagAndArgs>) needs { base.vfs.Files } {
+    let containing_directory: str = base.path.rooted_path_directory(containing_file)
+    r.resolve_module_name_worker(module_name, containing_file, containing_directory, resolution_mode, redirect)
+}
+
+pub fn Resolver.resolve_module_name_from_directory(r: Resolver, module_name: view str, containing_directory: view str, resolution_mode: ModuleKind) -> (ResolvedModule, Vec<DiagAndArgs>) needs { base.vfs.Files } {
+    r.resolve_module_name_worker(module_name, containing_directory, containing_directory.to_owned(), resolution_mode, .None)
+}
+
+pub fn Resolver.resolve_module_name_worker(r: Resolver, module_name: view str, containing_file: view str, containing_directory: str, resolution_mode: ModuleKind, redirect: Option<view ProjectReference>) -> (ResolvedModule, Vec<DiagAndArgs>) needs { base.vfs.Files } {
+    let tracer: Tracer = new_tracer(r.compiler_options.trace_resolution.is_true())
+    let key = ModuleCacheKey {
+        containing_directory: containing_directory.clone(),
+        module_name: module_name.to_owned(),
+        resolution_mode,
+        redirect_config_name: get_redirect_config_name(redirect),
+    }
+    if !tracer.enabled {
+        match r.get_module_cache(key.clone()) {
+            .Some(cached) => return (cached, Vec.new<DiagAndArgs>()),
+            .None => {},
+        }
+    }
+    let compiler_options: view ResolveOptions = get_compiler_options_with_redirect(r.compiler_options, redirect)
+    if tracer.enabled {
+        tracer.write(diag.RESOLVING_MODULE_0_FROM_1, [module_name.to_owned(), containing_file.to_owned()])
+        tracer.trace_resolution_using_project_reference(redirect)
+    }
+    let module_resolution: ModuleResolutionKind = compiler_options.get_module_resolution_kind()
+    if tracer.enabled {
+        if compiler_options.module_resolution != module_resolution {
+            tracer.write(diag.MODULE_RESOLUTION_KIND_IS_NOT_SPECIFIED_USING_0, [module_resolution.as_str()])
+        } else {
+            tracer.write(diag.EXPLICITLY_SPECIFIED_MODULE_RESOLUTION_KIND_COLON_0, [module_resolution.as_str()])
+        }
+    }
+    let result: ResolvedModule = match module_resolution {
+        .Node16 | .NodeNext | .Bundler => {
+            let state = new_resolution_state(module_name, containing_directory, false, resolution_mode, compiler_options, redirect, r)
+            let res: ResolvedModule = state.resolve_node_like(mut tracer)
+            if !res.is_resolved() {
+                let res2: ResolvedModule = res
+                res2.unclaimed_content_mapper_file = state.unclaimed_candidate.clone()
+                res2
+            } else {
+                res
+            }
+        },
+        _ => { assert false; ResolvedModule {} },
+    }
+    if tracer.enabled {
+        if result.is_resolved() {
+            if result.package_id.name != "" {
+                tracer.write(diag.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2, [module_name.to_owned(), result.resolved_file_name.clone(), result.package_id.to_string()])
+            } else {
+                tracer.write(diag.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1, [module_name.to_owned(), result.resolved_file_name.clone()])
+            }
+        } else {
+            tracer.write(diag.MODULE_NAME_0_WAS_NOT_RESOLVED, [module_name.to_owned()])
+        }
+    }
+    let final_result: ResolvedModule = r.try_resolve_from_typings_location(module_name, containing_directory, result, mut tracer)
+    r.set_module_cache(key, final_result.clone())
+    (final_result, tracer.traces)
+}
+
+pub fn Resolver.try_resolve_from_typings_location(r: Resolver, module_name: view str, containing_directory: view str, original_result: ResolvedModule, mut tracer: Tracer) -> ResolvedModule needs { base.vfs.Files } {
+    if r.typings_location == ""
+        || base.path.is_external_module_name_relative(module_name)
+        || (original_result.resolved_file_name != "" && is_supported_ts_extension_with_json(original_result.extension))
+    {
+        return original_result.clone()
+    }
+    let compiler_options: view ResolveOptions = r.compiler_options
+    let state = new_resolution_state(module_name, containing_directory, false, .None, compiler_options, .None, r)
+    if tracer.enabled {
+        tracer.write(diag.AUTO_DISCOVERY_FOR_TYPINGS_IS_ENABLED_IN_PROJECT_0_RUNNING_EXTRA_RESOLUTION_PASS_FOR_MODULE_1_USING_CACHE_LOCATION_2, [r.project_name.clone(), module_name.to_owned(), r.typings_location.clone()])
+    }
+    let global_resolved: Option<Resolved> = state.load_module_from_immediate_node_modules_directory(mut tracer, EXTENSIONS_DECLARATION, r.typings_location, false)
+    if global_resolved.is_none() { return original_result.clone() }
+    let result: ResolvedModule = state.create_resolved_module(global_resolved, true)
+    let diagnostics: Vec<DiagAndArgs> = original_result.resolution_diagnostics.clone()
+    for d in result.resolution_diagnostics { diagnostics.push(d.clone()) }
+    result.resolution_diagnostics = diagnostics
+    result
+}
+
+fn is_supported_ts_extension_with_json(ext: view str) -> bool {
+    ext == ".ts" || ext == ".tsx" || ext == ".d.ts" || ext == ".cts" || ext == ".d.cts" || ext == ".mts" || ext == ".d.mts" || ext == ".json"
+}
+
+pub fn Resolver.resolve_config(r: Resolver, module_name: view str, containing_file: view str) -> ResolvedModule needs { base.vfs.Files } {
+    let containing_directory: str = base.path.rooted_path_directory(containing_file)
+    let tracer: Tracer = new_tracer(false)
+    let compiler_options: view ResolveOptions = r.compiler_options
+    let state = new_resolution_state(module_name, containing_directory, false, .CommonJS, compiler_options, .None, r)
+    state.is_config_lookup = true
+    state.extensions = EXTENSIONS_JSON
+    state.resolve_node_like(mut tracer)
+}
+
+pub fn resolve_config(module_name: view str, containing_file: view str) -> ResolvedModule needs { base.vfs.Files } {
+    let base_dir: str = base.path.rooted_path_directory(containing_file)
+    let options = ResolveOptions { module_resolution: .NodeNext }
+    let r = new_resolver(ResolverOptions { base_directory: base_dir, compiler_options: options })
+    let res: ResolvedModule = r.resolve_config(module_name, containing_file)
+    r.close()
+    res
+}
+
+pub fn Resolver.resolve_type_reference_directive(r: Resolver, type_reference_name: view str, containing_file: view str, resolution_mode: ModuleKind, redirect: Option<view ProjectReference>) -> (ResolvedTypeReferenceDirective, Vec<DiagAndArgs>) needs { base.vfs.Files } {
+    let containing_directory: str = base.path.rooted_path_directory(containing_file)
+    let tracer: Tracer = new_tracer(r.compiler_options.trace_resolution.is_true())
+    let from_inferred: bool = base.path.rooted_file_path_base_name(containing_file) == INFERRED_TYPES_CONTAINING_FILE
+    let key = TypeRefCacheKey {
+        containing_directory: containing_directory.clone(),
+        type_reference_name: type_reference_name.to_owned(),
+        resolution_mode,
+        redirect_config_name: get_redirect_config_name(redirect),
+        from_inferred_types_containing_file: from_inferred,
+    }
+    if !tracer.enabled {
+        match r.get_type_ref_cache(key.clone()) {
+            .Some(cached) => return (cached, Vec.new<DiagAndArgs>()),
+            .None => {},
+        }
+    }
+    let compiler_options: view ResolveOptions = get_compiler_options_with_redirect(r.compiler_options, redirect)
+    let (type_roots, from_config) = compiler_options.get_effective_type_roots(r.base_directory)
+    if tracer.enabled {
+        let roots: str = ""
+        for i in 0..type_roots.len() {
+            if i > 0 { roots.push(",") }
+            roots.push(type_roots[i])
+        }
+        tracer.write(diag.RESOLVING_TYPE_REFERENCE_DIRECTIVE_0_CONTAINING_FILE_1_ROOT_DIRECTORY_2, [type_reference_name.to_owned(), containing_file.to_owned(), roots])
+        tracer.trace_resolution_using_project_reference(redirect)
+    }
+    let state = new_resolution_state(type_reference_name, containing_directory, true, resolution_mode, compiler_options, redirect, r)
+    let result: ResolvedTypeReferenceDirective = state.resolve_type_reference_directive(mut tracer, type_roots, from_config, from_inferred)
+    if tracer.enabled {
+        trace_type_reference_directive_result(mut tracer, type_reference_name, result.clone())
+    }
+    r.set_type_ref_cache(key, result.clone())
+    (result, tracer.traces)
+}
+
+pub fn trace_type_reference_directive_result(mut tracer: Tracer, name: view str, result: ResolvedTypeReferenceDirective) {
+    if !result.is_resolved() {
+        tracer.write(diag.TYPE_REFERENCE_DIRECTIVE_0_WAS_NOT_RESOLVED, [name.to_owned()])
+    } else if result.package_id.name != "" {
+        tracer.write(diag.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2_PRIMARY_COLON_3, [name.to_owned(), result.resolved_file_name.clone(), result.package_id.to_string(), bool_str(result.primary)])
+    } else {
+        tracer.write(diag.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_PRIMARY_COLON_2, [name.to_owned(), result.resolved_file_name.clone(), bool_str(result.primary)])
+    }
+}
+
+pub fn bool_str(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn own_str(s: view str) -> str { s.to_owned() }
+
+pub fn Resolver.resolve_package_directory(r: Resolver, module_name: view str, containing_file: view str, resolution_mode: ModuleKind, redirect: Option<view ProjectReference>) -> Option<ResolvedModule> needs { base.vfs.Files } {
+    let compiler_options: view ResolveOptions = get_compiler_options_with_redirect(r.compiler_options, redirect)
+    let containing_directory: str = base.path.rooted_path_directory(containing_file)
+    let tracer: Tracer = new_tracer(false)
+    let state = new_resolution_state(module_name, containing_directory, false, resolution_mode, compiler_options, redirect, r)
+    if base.path.is_external_module_name_relative(module_name) {
+        let package_directory: str = base.path.rooted_directory_path_resolve_directory(state.containing_directory, module_name)
+        if base.vfs.Files.directory_exists(package_directory) {
+            let (original_path, resolved_path) = state.get_original_and_resolved_file_name(package_directory, mut tracer)
+            let res = Resolved { path: resolved_path, extension: "", package_id: PackageId {}, original_path, resolved_using_ts_extension: false, resolved_using_extra_extensions: false }
+            return .Some(state.create_resolved_module_handling_symlink(mut tracer, .Some(res)))
+        }
+        return .None
+    }
+    state.resolve_package_directory_only = true
+    let result: Option<Resolved> = state.load_module_from_nearest_node_modules_directory(mut tracer, false)
+    match result {
+        .Some(res) => if res.path != "" { return .Some(state.create_resolved_module_handling_symlink(mut tracer, .Some(res))) },
+        .None => {},
+    }
+    .None
+}
+
+pub fn get_automatic_type_directive_names(options: ResolveOptions, base_directory: view str) -> Vec<str> needs { base.vfs.Files } {
+    if !options.uses_wildcard_types() {
+        match options.types {
+            .Some(ts) => return ts.clone(),
+            .None => return Vec.new<str>(),
+        }
+    }
+    let wildcard_matches: Vec<str> = Vec.new<str>()
+    let (type_roots, _) = options.get_effective_type_roots(base_directory)
+    for i in 0..type_roots.len() {
+        let root: str = type_roots[i].clone()
+        if base.vfs.Files.directory_exists(root) {
+            let entries = base.vfs.Files.get_accessible_entries(root)
+            for j in 0..entries.directories.len() {
+                let type_directive_path: str = entries.directories[j].clone()
+                let type_directive_directory: str = base.path.rooted_directory_path_resolve_directory(root, type_directive_path)
+                let package_json_path: str = base.path.rooted_directory_path_resolve_file(type_directive_directory, "package.json")
+                let is_not_needed_package: bool = false
+                if base.vfs.Files.file_exists(package_json_path) {
+                    let data: Vec<u8> = match base.vfs.Files.read_file(package_json_path) {
+                        .Some(d) => d,
+                        .None => Vec.new<u8>(),
+                    }
+                    let (fields, _) = parse_package_json(data.view_of())
+                    is_not_needed_package = fields.typings.null
+                }
+                if !is_not_needed_package {
+                    let base_file_name: str = base.path.rooted_file_path_base_name(type_directive_directory).to_owned()
+                    if !base_file_name.starts_with(".") {
+                        wildcard_matches.push(base_file_name)
+                    }
+                }
+            }
+        }
+    }
+    let result: Vec<str> = Vec.new<str>()
+    match options.types {
+        .Some(ts) => {
+            for i in 0..ts.len() {
+                if ts[i] == "*" {
+                    for w in wildcard_matches { result.push(w.clone()) }
+                } else {
+                    result.push(ts[i].clone())
+                }
+            }
+        },
+        .None => {},
+    }
+    deduplicate_strs(result)
+}
+
+// --- Type reference directive resolution ---
+
+pub fn ResolutionState.resolve_type_reference_directive(mut r: ResolutionState, mut tracer: Tracer, type_roots: Vec<str>, from_config: bool, from_inferred_types_containing_file: bool) -> ResolvedTypeReferenceDirective needs { base.vfs.Files } {
+    if type_roots.len() > 0 {
+        if tracer.enabled {
+            let roots: str = ""
+            for i in 0..type_roots.len() {
+                if i > 0 { roots.push(", ") }
+                roots.push(type_roots[i])
+            }
+            tracer.write(diag.RESOLVING_WITH_PRIMARY_SEARCH_PATH_0, [roots])
+        }
+        for i in 0..type_roots.len() {
+            let type_root: str = type_roots[i].clone()
+            let candidate: ResolutionCandidate = r.get_candidate_from_type_root(type_root, mut tracer)
+            let directory_exists: bool = base.vfs.Files.directory_exists(type_root)
+            if !directory_exists {
+                if tracer.enabled {
+                    tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [type_root.clone()])
+                }
+                continue
+            }
+            if from_config {
+                if !candidate.has_trailing_directory_separator() {
+                    let resolved_from_file: Option<Resolved> = r.load_module_from_file(mut tracer, EXTENSIONS_DECLARATION, candidate.clone())
+                    if resolved_from_file.is_some() {
+                        let rf: Resolved = match resolved_from_file { .Some(v) => v, .None => Resolved {} }
+                        let package_directory: str = node_module_package_root_for_file(rf.path)
+                        if package_directory != "" {
+                            let t2: Tracer = new_tracer(false)
+                            let pkg_info: Option<InfoCacheEntry> = get_package_json_info(r.resolver, r.package_directory(package_directory), mut t2)
+                            rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                        }
+                        return r.create_resolved_type_reference_directive(mut tracer, .Some(rf), true)
+                    }
+                }
+            }
+            let resolved_from_directory: Option<Resolved> = r.load_node_module_from_directory(mut tracer, EXTENSIONS_DECLARATION, candidate, true)
+            if resolved_from_directory.is_some() {
+                return r.create_resolved_type_reference_directive(mut tracer, resolved_from_directory, true)
+            }
+        }
+    } else if tracer.enabled {
+        tracer.write0(diag.ROOT_DIRECTORY_CANNOT_BE_DETERMINED_SKIPPING_PRIMARY_SEARCH_PATHS)
+    }
+
+    let resolved: Option<Resolved> = continue_searching()
+    if !from_config || !from_inferred_types_containing_file {
+        if tracer.enabled {
+            tracer.write(diag.LOOKING_UP_IN_NODE_MODULES_FOLDER_INITIAL_LOCATION_0, [r.containing_directory_path()])
+        }
+        if !base.path.is_external_module_name_relative(r.name) {
+            resolved = r.load_module_from_nearest_node_modules_directory(mut tracer, false)
+        } else {
+            let candidate: ResolutionCandidate = normalize_path_for_cjs_resolution(r.containing_directory, r.name)
+            resolved = r.node_load_module_by_relative_name(mut tracer, EXTENSIONS_DECLARATION, candidate, true)
+        }
+    } else if tracer.enabled {
+        tracer.write0(diag.RESOLVING_TYPE_REFERENCE_DIRECTIVE_FOR_PROGRAM_THAT_SPECIFIES_CUSTOM_TYPEROOTS_SKIPPING_LOOKUP_IN_NODE_MODULES_FOLDER)
+    }
+    r.create_resolved_type_reference_directive(mut tracer, resolved, false)
+}
+
+pub fn ResolutionState.get_candidate_from_type_root(mut r: ResolutionState, type_root: view str, mut tracer: Tracer) -> ResolutionCandidate {
+    let name_for_lookup: str = r.name.clone()
+    if base.path.rooted_file_path_base_name(type_root) == "@types"
+        && base.path.rooted_file_path_base_name(base.path.rooted_path_directory(type_root)) == "node_modules"
+    {
+        name_for_lookup = r.mangle_scoped_package_name(r.name, mut tracer)
+    }
+    resolution_candidate_from_directory_path(type_root, name_for_lookup)
+}
+
+pub fn ResolutionState.mangle_scoped_package_name(mut r: ResolutionState, name: view str, mut tracer: Tracer) -> str {
+    let mangled: str = resolve.mangle_scoped_package_name(name)
+    if tracer.enabled && mangled != name {
+        tracer.write(diag.SCOPED_PACKAGE_DETECTED_LOOKING_IN_0, [mangled.clone()])
+    }
+    mangled
+}
+
+pub fn ResolutionState.resolve_from_type_root(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    let type_roots_opt: Option<Vec<str>> = r.compiler_options.type_roots.clone()
+    let .Some(type_roots) = type_roots_opt else { return continue_searching() }
+    for i in 0..type_roots.len() {
+        let type_root: str = type_roots[i].clone()
+        let candidate: ResolutionCandidate = r.get_candidate_from_type_root(type_root, mut tracer)
+        let directory_exists: bool = base.vfs.Files.directory_exists(type_root)
+        if !directory_exists {
+            if tracer.enabled {
+                tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [type_root.clone()])
+            }
+            continue
+        }
+        if !candidate.has_trailing_directory_separator() {
+            let resolved_from_file: Option<Resolved> = r.load_module_from_file(mut tracer, EXTENSIONS_DECLARATION, candidate.clone())
+            if resolved_from_file.is_some() {
+                let rf: Resolved = match resolved_from_file { .Some(v) => v, .None => Resolved {} }
+                let package_directory: str = node_module_package_root_for_file(rf.path)
+                if package_directory != "" {
+                    let t2: Tracer = new_tracer(false)
+                    let pkg_info: Option<InfoCacheEntry> = get_package_json_info(r.resolver, r.package_directory(package_directory), mut t2)
+                    rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                }
+                return .Some(rf)
+            }
+        }
+        let resolved: Option<Resolved> = r.load_node_module_from_directory(mut tracer, EXTENSIONS_DECLARATION, candidate, true)
+        if resolved.is_some() { return resolved }
+    }
+    continue_searching()
+}
+
+pub fn normalize_path_for_cjs_resolution(containing_directory: view str, module_name: view str) -> ResolutionCandidate {
+    let trimmed_module_name: str = base.path.remove_trailing_directory_separators(module_name).to_owned()
+    let last_separator: u64 = last_separator_index(trimmed_module_name)
+    let last_part: view str = if last_separator < trimmed_module_name.len() {
+        trimmed_module_name[last_separator + 1..]
+    } else {
+        trimmed_module_name[0..0]
+    }
+    let candidate: ResolutionCandidate = resolution_candidate_from_directory_path(containing_directory, module_name)
+    let directory_only: bool = trimmed_module_name.len() != module_name.len()
+        || last_part == "."
+        || last_part == ".."
+        || base.path.has_trailing_directory_separator(candidate.path)
+    let mut_candidate: ResolutionCandidate = candidate
+    mut_candidate.directory_only = directory_only
+    mut_candidate
+}
+
+fn last_separator_index(s: view str) -> u64 {
+    let i: u64 = s.len()
+    while i > 0 {
+        i -= 1
+        let c: u8 = s.byte(i)
+        if c == '/' || c == '\\' { return i }
+    }
+    s.len()
+}
+
+pub fn matches_pattern_with_trailer(target: view str, name: view str) -> bool {
+    if target.ends_with("*") { return false }
+    match std.text.find_sub_in(target, 0, target.len(), "*") {
+        .None => false,
+        .Some(star) => {
+            let before: view str = target[0..star]
+            let after: view str = target[star + 1..]
+            name.starts_with(before) && name.ends_with(after)
+        },
+    }
+}
+
+// --- Node-like resolution ---
+
+pub fn ResolutionState.resolve_node_like(mut r: ResolutionState, mut tracer: Tracer) -> ResolvedModule needs { base.vfs.Files } {
+    if tracer.enabled {
+        let conditions: str = ""
+        for i in 0..r.conditions.len() {
+            if i > 0 { conditions.push(", ") }
+            conditions.push("'")
+            conditions.push(r.conditions[i])
+            conditions.push("'")
+        }
+        if r.esm_mode {
+            tracer.write(diag.RESOLVING_IN_0_MODE_WITH_CONDITIONS_1, ["ESM", conditions])
+        } else {
+            tracer.write(diag.RESOLVING_IN_0_MODE_WITH_CONDITIONS_1, ["CJS", conditions])
+        }
+    }
+    let result: ResolvedModule = r.resolve_node_like_worker(mut tracer)
+    let has_import_condition: bool = false
+    for i in 0..r.conditions.len() {
+        if r.conditions[i] == "import" { has_import_condition = true; break }
+    }
+    if r.resolved_package_directory
+        && !r.is_config_lookup
+        && (r.features & NODE_FEATURES_EXPORTS) != 0
+        && (r.extensions & (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION)) != 0
+        && !base.path.is_external_module_name_relative(r.name)
+        && result.is_resolved()
+        && result.is_external_library_import
+        && !extension_is_ok(EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION, result.extension)
+        && has_import_condition
+    {
+        if tracer.enabled {
+            tracer.write0(diag.RESOLUTION_OF_NON_RELATIVE_NAME_FAILED_TRYING_WITH_MODERN_NODE_RESOLUTION_FEATURES_DISABLED_TO_SEE_IF_NPM_LIBRARY_NEED_bdd94a684)
+        }
+        r.features = r.features & (255u8 ^ NODE_FEATURES_EXPORTS)
+        r.extensions = r.extensions & (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION)
+        let diagnostics_count: u64 = r.diagnostics.len()
+        let diagnostic_result: ResolvedModule = r.resolve_node_like_worker(mut tracer)
+        if diagnostic_result.is_resolved() && diagnostic_result.is_external_library_import {
+            result.alternate_result = diagnostic_result.resolved_file_name.clone()
+        }
+        r.diagnostics.truncate(diagnostics_count)
+    }
+    result
+}
+
+pub fn ResolutionState.resolve_node_like_worker(mut r: ResolutionState, mut tracer: Tracer) -> ResolvedModule needs { base.vfs.Files } {
+    let resolved_opt: Option<Resolved> = r.try_load_module_using_optional_resolution_settings(mut tracer)
+    if resolved_opt.is_some() {
+        return r.create_resolved_module_handling_symlink(mut tracer, resolved_opt)
+    }
+
+    if !base.path.is_external_module_name_relative(r.name) {
+        if (r.features & NODE_FEATURES_IMPORTS) != 0 && r.name.starts_with("#") {
+            let resolved: Option<Resolved> = r.load_module_from_imports(mut tracer)
+            if resolved.is_some() {
+                return r.create_resolved_module_handling_symlink(mut tracer, resolved)
+            }
+        }
+        if (r.features & NODE_FEATURES_SELF_NAME) != 0 {
+            let resolved: Option<Resolved> = r.load_module_from_self_name_reference(mut tracer)
+            if resolved.is_some() {
+                return r.create_resolved_module_handling_symlink(mut tracer, resolved)
+            }
+        }
+        if r.name.contains(":") {
+            if tracer.enabled {
+                tracer.write(diag.SKIPPING_MODULE_0_THAT_LOOKS_LIKE_AN_ABSOLUTE_URI_TARGET_FILE_TYPES_COLON_1, [r.name.clone(), extensions_as_string(r.extensions)])
+            }
+            return r.create_resolved_module(.None, false)
+        }
+        if tracer.enabled {
+            tracer.write(diag.LOADING_MODULE_0_FROM_NODE_MODULES_FOLDER_TARGET_FILE_TYPES_COLON_1, [r.name.clone(), extensions_as_string(r.extensions)])
+        }
+        let resolved: Option<Resolved> = r.load_module_from_nearest_node_modules_directory(mut tracer, false)
+        if resolved.is_some() {
+            return r.create_resolved_module_handling_symlink(mut tracer, resolved)
+        }
+        if (r.extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved_tr: Option<Resolved> = r.resolve_from_type_root(mut tracer)
+            if resolved_tr.is_some() {
+                return r.create_resolved_module_handling_symlink(mut tracer, resolved_tr)
+            }
+        }
+    } else {
+        let candidate: ResolutionCandidate = normalize_path_for_cjs_resolution(r.containing_directory, r.name)
+        let exts: u8 = r.extensions
+        let resolved: Option<Resolved> = r.node_load_module_by_relative_name(mut tracer, exts, candidate, true)
+        let is_external: bool = match resolved {
+            .Some(res) => res.path.contains("/node_modules/"),
+            .None => false,
+        }
+        return r.create_resolved_module(resolved, is_external)
+    }
+    r.create_resolved_module(.None, false)
+}
+
+pub fn ResolutionState.load_module_from_self_name_reference(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    let scope_opt: Option<InfoCacheEntry> = r.get_package_scope_for_path(r.containing_directory)
+    let .Some(scope) = scope_opt else { return continue_searching() }
+    let .Some(pkg) = scope.contents else { return continue_searching() }
+    if pkg.fields.exports.is_falsy() {
+        return continue_searching()
+    }
+    let name_opt: Option<view str> = pkg.fields.name.get_value()
+    let .Some(name) = name_opt else { return continue_searching() }
+    let parts: Vec<str> = base.path.get_path_components(r.name)
+    let name_parts: Vec<str> = base.path.get_path_components(name)
+    if parts.len() < name_parts.len() {
+        return continue_searching()
+    }
+    for i in 0..name_parts.len() {
+        if name_parts[i] != parts[i] { return continue_searching() }
+    }
+    let trailing_len: u64 = parts.len() - name_parts.len()
+    let subpath: str = if trailing_len > 0 {
+        let combined: Vec<str> = Vec.with_capacity<str>(trailing_len + 1u64)
+        combined.push(".".clone())
+        for i in name_parts.len()..parts.len() { combined.push(parts[i].clone()) }
+        base.path.get_path_from_path_components(combined.view_of())
+    } else {
+        ".".clone()
+    }
+    if r.compiler_options.get_allow_js() && !r.containing_directory.contains("/node_modules/") {
+        return r.load_module_from_exports(mut tracer, scope, r.extensions, subpath)
+    }
+    let priority_extensions: u8 = r.extensions & (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION)
+    let secondary_extensions: u8 = r.extensions & (255u8 ^ (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION))
+    let first: Option<Resolved> = r.load_module_from_exports(mut tracer, scope.clone(), priority_extensions, subpath.clone())
+    if first.is_some() { return first }
+    r.load_module_from_exports(mut tracer, scope, secondary_extensions, subpath)
+}
+
+pub fn ResolutionState.load_module_from_imports(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    if r.name == "#" || (r.name.starts_with("#/") && (r.features & NODE_FEATURES_IMPORTS_PATTERN_ROOT) == 0) {
+        if tracer.enabled {
+            tracer.write(diag.INVALID_IMPORT_SPECIFIER_0_HAS_NO_POSSIBLE_RESOLUTIONS, [r.name.clone()])
+        }
+        return continue_searching()
+    }
+    let directory_path: str = r.containing_directory.clone()
+    let scope_opt: Option<InfoCacheEntry> = r.get_package_scope_for_path(directory_path)
+    let .Some(scope) = scope_opt else {
+        if tracer.enabled {
+            tracer.write(diag.DIRECTORY_0_HAS_NO_CONTAINING_PACKAGE_JSON_SCOPE_IMPORTS_WILL_NOT_RESOLVE, [directory_path])
+        }
+        return continue_searching()
+    }
+    let .Some(pkg) = scope.contents else { return continue_searching() }
+    if pkg.fields.imports.value_type() != .Object {
+        if tracer.enabled {
+            tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_NO_IMPORTS_DEFINED, [scope.package_directory.name.clone()])
+        }
+        return continue_searching()
+    }
+    let .Some(imports_obj) = pkg.fields.imports.as_object_view() else { return continue_searching() }
+    let exts: u8 = r.extensions
+    let name_copy: str = r.name.clone()
+    let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, exts, name_copy, imports_obj, scope.clone(), true)
+    if result.is_some() { return result }
+    if tracer.enabled {
+        tracer.write(diag.IMPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, [r.name.clone(), scope.package_directory.name.clone()])
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_exports(mut r: ResolutionState, mut tracer: Tracer, package_info: InfoCacheEntry, ext: u8, subpath: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    if !package_info.exists() { return continue_searching() }
+    let .Some(pkg) = package_info.contents else { return continue_searching() }
+    if pkg.fields.exports.is_falsy() { return continue_searching() }
+    if subpath == "." {
+        let main_export: ExportsOrImports = ExportsOrImports {}
+        let etype = pkg.fields.exports.value_type()
+        if etype == .String || etype == .Array {
+            main_export = pkg.fields.exports.clone()
+        } else if etype == .Object {
+            if pkg.fields.exports.is_conditions() {
+                main_export = pkg.fields.exports.clone()
+            } else {
+                let .Some(obj) = pkg.fields.exports.as_object_view() else { return continue_searching() }
+                match base.json.Object.get_view(obj, ".") {
+                    .Some(dot) => main_export = ExportsOrImports.of(dot.to_owned()),
+                    .None => {},
+                }
+            }
+        }
+        if main_export.value_type() != .NotPresent {
+            return r.load_module_from_target_export_or_import(mut tracer, ext, subpath, package_info, false, main_export, "", false, ".")
+        }
+    } else if pkg.fields.exports.value_type() == .Object && pkg.fields.exports.is_subpaths() {
+        let .Some(obj) = pkg.fields.exports.as_object_view() else { return continue_searching() }
+        let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, ext, subpath, obj, package_info.clone(), false)
+        if result.is_some() { return result }
+    }
+    if tracer.enabled {
+        tracer.write(diag.EXPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, [subpath.to_owned(), package_info.package_directory.name.clone()])
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_exports_or_imports(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, module_name: view str, lookup_table: base.json.Object, scope: InfoCacheEntry, is_imports: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    if !module_name.ends_with("/") && !module_name.contains("*") {
+        match base.json.Object.get_view(lookup_table, module_name) {
+            .Some(target) => {
+                let target_val: ExportsOrImports = ExportsOrImports.of(target.to_owned())
+                return r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, target_val, "", false, module_name)
+            },
+            .None => {},
+        }
+    }
+    let expanding_keys: Vec<str> = Vec.new<str>()
+    for i in 0..lookup_table.len() {
+        let .Some(key) = lookup_table.key_view_at(i) else { continue }
+        let count: u64 = 0
+        for b in key.chars() {
+            if b == '*' { count += 1 }
+        }
+        if count == 1 || key.ends_with("/") {
+            expanding_keys.push(key.to_owned())
+        }
+    }
+    expanding_keys.sort_by { a: str, b: str => ordering_i64(compare_pattern_keys(a, b)) }
+    for i in 0..expanding_keys.len() {
+        let potential_target: str = expanding_keys[i].clone()
+        if (r.features & NODE_FEATURES_EXPORTS_PATTERN_TRAILERS) != 0 && matches_pattern_with_trailer(potential_target, module_name) {
+            let .Some(target_val_view) = base.json.Object.get_view(lookup_table, potential_target) else { continue }
+            let target: ExportsOrImports = ExportsOrImports.of(target_val_view.to_owned())
+            let star_pos: u64 = match std.text.find_sub_in(potential_target, 0, potential_target.len(), "*") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let start: u64 = potential_target[0..star_pos].len()
+            let end: u64 = module_name.len() - (potential_target.len() - 1u64 - star_pos)
+            let subpath: str = module_name[start..end].clone()
+            return r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, target, subpath, true, potential_target)
+        } else if potential_target.ends_with("*") && module_name.starts_with(potential_target[0..potential_target.len() - 1u64]) {
+            let .Some(target_val_view) = base.json.Object.get_view(lookup_table, potential_target) else { continue }
+            let target: ExportsOrImports = ExportsOrImports.of(target_val_view.to_owned())
+            let subpath: str = module_name[potential_target.len() - 1u64..].clone()
+            return r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, target, subpath, true, potential_target)
+        } else if module_name.starts_with(potential_target) {
+            let .Some(target_val_view) = base.json.Object.get_view(lookup_table, potential_target) else { continue }
+            let target: ExportsOrImports = ExportsOrImports.of(target_val_view.to_owned())
+            let subpath: str = module_name[potential_target.len()..].clone()
+            return r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, target, subpath, false, potential_target)
+        }
+    }
+    continue_searching()
+}
+
+pub fn ordering_i64(c: i64) -> Ordering {
+    if c < 0 { return .Less }
+    if c > 0 { return .Greater }
+    .Equal
+}
+
+pub fn ResolutionState.condition_matches(r: ResolutionState, condition: view str) -> bool {
+    if condition == "default" { return true }
+    for i in 0..r.conditions.len() {
+        if r.conditions[i] == condition { return true }
+    }
+    let has_types: bool = false
+    for i in 0..r.conditions.len() {
+        if r.conditions[i] == "types" { has_types = true; break }
+    }
+    if !has_types { return false }
+    is_applicable_versioned_types_key(condition)
+}
+
+fn contains_str(values: Vec<str>, needle: view str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle { return true }
+    }
+    false
+}
+
+fn components_after_first_contain_invalid(components: Vec<str>, skip_first: bool) -> bool {
+    let start: u64 = if skip_first { 1u64 } else { 0u64 }
+    let after_start: u64 = if start < components.len() { start + 1u64 } else { start }
+    for i in after_start..components.len() {
+        let c: view str = components[i]
+        if c == ".." || c == "." || c == "node_modules" { return true }
+    }
+    false
+}
+
+fn components_contain_invalid(components: Vec<str>) -> bool {
+    for i in 0..components.len() {
+        let c: view str = components[i]
+        if c == ".." || c == "." || c == "node_modules" { return true }
+    }
+    false
+}
+
+pub fn ResolutionState.load_module_from_target_export_or_import(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, module_name: view str, scope: InfoCacheEntry, is_imports: bool, target: ExportsOrImports, subpath: view str, is_pattern: bool, key: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    let target_type: JSONValueType = target.value_type()
+    if target_type == .String {
+        let .Some(target_string_view) = target.as_str_view() else { return continue_searching() }
+        let target_string: str = target_string_view.to_owned()
+        if !is_pattern && subpath.len() > 0 && !target_string.ends_with("/") {
+            if tracer.enabled {
+                tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+            }
+            return continue_searching()
+        }
+        if !target_string.starts_with("./") {
+            if is_imports && !target_string.starts_with("../") && !target_string.starts_with("/") && !base.path.is_rooted_disk_path(target_string) {
+                let combined_lookup: str = if is_pattern {
+                    replace_all_star(target_string, subpath)
+                } else {
+                    "${target_string}${subpath}"
+                }
+                let scope_containing_directory: str = base.path.ensure_trailing_directory_separator(scope.package_directory.name)
+                if tracer.enabled {
+                    tracer.write(diag.USING_0_SUBPATH_1_WITH_TARGET_2, ["imports", key.to_owned(), combined_lookup.clone()])
+                    tracer.write(diag.RESOLVING_MODULE_0_FROM_1, [combined_lookup.clone(), scope_containing_directory])
+                }
+                let old_name: str = r.name.clone()
+                let old_dir: str = r.containing_directory.clone()
+                let old_trailing: bool = r.containing_directory_has_trailing_separator
+                r.name = combined_lookup
+                r.containing_directory = scope.package_directory.name.clone()
+                r.containing_directory_has_trailing_separator = true
+                let result: ResolvedModule = r.resolve_node_like(mut tracer)
+                r.name = old_name
+                r.containing_directory = old_dir
+                r.containing_directory_has_trailing_separator = old_trailing
+                if result.is_resolved() {
+                    return .Some(Resolved {
+                        path: result.resolved_file_name.clone(),
+                        extension: result.extension.clone(),
+                        package_id: result.package_id.clone(),
+                        original_path: result.original_path.clone(),
+                        resolved_using_ts_extension: result.resolved_using_ts_extension,
+                        resolved_using_extra_extensions: false,
+                    })
+                }
+                return continue_searching()
+            }
+            if tracer.enabled {
+                tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+            }
+            return continue_searching()
+        }
+        let target_components: Vec<str> = base.path.get_path_components(target_string)
+        let parts: Vec<str> = if base.path.path_is_relative(target_string) {
+            let out: Vec<str> = Vec.with_capacity<str>(target_components.len())
+            for i in 1..target_components.len() { out.push(target_components[i].clone()) }
+            out
+        } else {
+            target_components
+        }
+        if components_after_first_contain_invalid(parts, false) {
+            if tracer.enabled {
+                tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+            }
+            return continue_searching()
+        }
+        let subpath_parts: Vec<str> = base.path.get_path_components(subpath)
+        if components_contain_invalid(subpath_parts) {
+            if tracer.enabled {
+                tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+            }
+            return continue_searching()
+        }
+        let target_path: str = if is_pattern {
+            replace_all_star(target_string, subpath)
+        } else {
+            "${target_string}${subpath}"
+        }
+        if tracer.enabled {
+            tracer.write(diag.USING_0_SUBPATH_1_WITH_TARGET_2, [if is_imports { "imports" } else { "exports" }, key.to_owned(), target_path.clone()])
+        }
+        let final_path: ResolutionCandidate = resolution_candidate_from_directory_path(scope.package_directory.name, target_path)
+        let input_link: Option<Resolved> = r.try_load_input_file_for_path(mut tracer, final_path.clone(), subpath, scope.package_directory.resolve_file("package.json"), is_imports)
+        if input_link.is_some() {
+            let il: Resolved = match input_link { .Some(v) => v, .None => Resolved {} }
+            il.package_id = r.get_package_id(il.path, .Some(scope.clone()), mut tracer)
+            return .Some(il)
+        }
+        let result: Option<Resolved> = r.load_file_name_from_package_json_field(mut tracer, extensions, final_path, target_string)
+        if result.is_some() {
+            let res: Resolved = match result { .Some(v) => v, .None => Resolved {} }
+            res.package_id = r.get_package_id(res.path, .Some(scope.clone()), mut tracer)
+            return .Some(res)
+        }
+        return continue_searching()
+    }
+    if target_type == .Object {
+        if tracer.enabled {
+            tracer.write0(diag.ENTERING_CONDITIONAL_EXPORTS)
+        }
+        let .Some(obj) = target.as_object_view() else { return continue_searching() }
+        for i in 0..obj.len() {
+            let .Some(condition_view) = obj.key_view_at(i) else { continue }
+            let condition: str = condition_view.to_owned()
+            if r.condition_matches(condition) {
+                if tracer.enabled {
+                    tracer.write(diag.MATCHED_0_CONDITION_1, [if is_imports { "imports" } else { "exports" }, condition.clone()])
+                }
+                let .Some(sub_target_view) = obj.value_view_at(i) else { continue }
+                let sub_target: ExportsOrImports = ExportsOrImports.of(sub_target_view.to_owned())
+                let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope.clone(), is_imports, sub_target, subpath, is_pattern, key)
+                if result.is_some() {
+                    let resolved_ok: bool = match result { .Some(v) => v.path != "", .None => false }
+                    if resolved_ok && tracer.enabled {
+                        tracer.write(diag.RESOLVED_UNDER_CONDITION_0, [condition.clone()])
+                    }
+                    if tracer.enabled {
+                        tracer.write0(diag.EXITING_CONDITIONAL_EXPORTS)
+                    }
+                    return result
+                } else if tracer.enabled {
+                    tracer.write(diag.FAILED_TO_RESOLVE_UNDER_CONDITION_0, [condition.clone()])
+                }
+            } else if tracer.enabled {
+                tracer.write(diag.SAW_NON_MATCHING_CONDITION_0, [condition.clone()])
+            }
+        }
+        if tracer.enabled {
+            tracer.write0(diag.EXITING_CONDITIONAL_EXPORTS)
+        }
+        return continue_searching()
+    }
+    if target_type == .Array {
+        let .Some(arr) = target.as_array_view() else { return continue_searching() }
+        if arr.len() == 0 {
+            if tracer.enabled {
+                tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+            }
+            return continue_searching()
+        }
+        for i in 0..arr.len() {
+            let .Some(elem_view) = arr.get_view(i) else { continue }
+            let elem: ExportsOrImports = ExportsOrImports.of(elem_view.to_owned())
+            let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope.clone(), is_imports, elem, subpath, is_pattern, key)
+            if result.is_some() { return result }
+        }
+        return continue_searching()
+    }
+    if target_type == .Null {
+        if tracer.enabled {
+            tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_EXPLICITLY_MAPS_SPECIFIER_1_TO_NULL, [scope.package_directory.name.clone(), module_name.to_owned()])
+        }
+        return unresolved()
+    }
+    if tracer.enabled {
+        tracer.write(diag.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, [scope.package_directory.name.clone(), module_name.to_owned()])
+    }
+    continue_searching()
+}
+
+fn replace_all_star(target: view str, replacement: view str) -> str {
+    let out: str = ""
+    let n: u64 = target.len()
+    let at: u64 = 0
+    while at < n {
+        match std.text.find_sub_in(target, at, n, "*") {
+            .Some(idx) => {
+                out.push(target[at..idx])
+                out.push(replacement)
+                at = idx + 1u64
+            },
+            .None => {
+                out.push(target[at..n])
+                return out
+            },
+        }
+    }
+    out
+}
+
+pub fn ResolutionState.get_output_directories(r: ResolutionState) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new<str>()
+    if r.compiler_options.declaration_dir != "" {
+        dirs.push(r.compiler_options.declaration_dir.clone())
+    }
+    if r.compiler_options.out_dir != "" && r.compiler_options.out_dir != r.compiler_options.declaration_dir {
+        dirs.push(r.compiler_options.out_dir.clone())
+    }
+    dirs
+}
+
+pub fn ResolutionState.try_load_input_file_for_path(mut r: ResolutionState, mut tracer: Tracer, final_candidate: ResolutionCandidate, entry: view str, package_path: view str, is_imports: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    if final_candidate.directory_only { return continue_searching() }
+    let final_path: str = final_candidate.path.clone()
+    let final_file_name: str = base.path.rooted_file_path_from_path(final_path)
+    let cs: base.path.CaseSensitivity = r.resolver.case_sensitivity
+    if !r.is_config_lookup
+        && (r.compiler_options.declaration_dir != "" || r.compiler_options.out_dir != "")
+        && !final_file_name.contains("/node_modules/")
+        && (r.compiler_options.config_file_path == "" || cs.contains_file_path(base.path.rooted_file_path_directory(package_path), r.compiler_options.config_file_path))
+    {
+        let root_dir: str = if r.compiler_options.root_dir != "" {
+            r.compiler_options.root_dir.clone()
+        } else if r.compiler_options.config_file_path != "" {
+            base.path.rooted_file_path_directory(r.compiler_options.config_file_path)
+        } else {
+            let msg: diag.Message = if is_imports {
+                diag.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_IMPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOTDIR_COMPILER_OPTI_ffd30f24e
+            } else {
+                diag.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_EXPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOTDIR_COMPILER_OPTI_7e8345f62
+            }
+            let entry_text: str = if entry == "" { ".".clone() } else { entry.to_owned() }
+            r.diagnostics.push(DiagAndArgs { message: msg, args: [entry_text, package_path.to_owned()] })
+            return unresolved()
+        }
+        let candidate_directories: Vec<str> = r.get_output_directories()
+        let js_and_dts_extensions: [str; 7] = [".mjs", ".cjs", ".js", ".json", ".d.mts", ".d.cts", ".d.ts"]
+        for i in 0..candidate_directories.len() {
+            let candidate_dir: str = candidate_directories[i].clone()
+            match cs.relative_file_path_from_directory(candidate_dir, final_file_name) {
+                .Some(path_fragment) => {
+                    let possible_input_base: str = base.path.rooted_directory_path_resolve_relative_file(root_dir, path_fragment)
+                    for e in 0..7 {
+                        let ext: str = js_and_dts_extensions[e]
+                        if base.path.rooted_file_path_extension_is(possible_input_base, ext) {
+                            let input_exts: Vec<str> = base.path.rooted_file_path_possible_original_input_extensions(possible_input_base)
+                            for j in 0..input_exts.len() {
+                                let possible_ext: str = input_exts[j].clone()
+                                if !extension_is_ok(r.extensions, possible_ext) { continue }
+                                let possible_input_with_input_extension: str = base.path.rooted_file_path_change_extension(possible_input_base, possible_ext)
+                                if base.vfs.Files.file_exists(possible_input_with_input_extension) {
+                                    let exts: u8 = r.extensions
+                                    let resolved: Option<Resolved> = r.load_file_name_from_package_json_field(mut tracer, exts, resolution_candidate_from_file_name(possible_input_with_input_extension), "")
+                                    if resolved.is_some() { return resolved }
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    continue_searching()
+}
+
+// --- node_modules search ---
+
+pub fn ResolutionState.load_module_from_nearest_node_modules_directory(mut r: ResolutionState, mut tracer: Tracer, types_scope_only: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    let mode: ModuleKind = if r.esm_mode || r.condition_matches("import") { .ESNext } else { .CommonJS }
+    let priority_extensions: u8 = r.extensions & (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION)
+    let secondary_extensions: u8 = r.extensions & (255u8 ^ (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION))
+    if priority_extensions != 0 {
+        if tracer.enabled {
+            tracer.write(diag.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_PREFERRED_EXTENSIONS_COLON_0, [extensions_as_string(priority_extensions)])
+        }
+        let result: Option<Resolved> = r.load_module_from_nearest_node_modules_directory_worker(mut tracer, priority_extensions, mode, types_scope_only)
+        if result.is_some() { return result }
+    }
+    if secondary_extensions != 0 && !types_scope_only {
+        if tracer.enabled {
+            tracer.write(diag.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_FALLBACK_EXTENSIONS_COLON_0, [extensions_as_string(secondary_extensions)])
+        }
+        return r.load_module_from_nearest_node_modules_directory_worker(mut tracer, secondary_extensions, mode, types_scope_only)
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_nearest_node_modules_directory_worker(mut r: ResolutionState, mut tracer: Tracer, ext: u8, mode: ModuleKind, types_scope_only: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    let directory: str = r.containing_directory.clone()
+    let cur: str = directory
+    loop {
+        if base.path.rooted_file_path_base_name(cur) != "node_modules" {
+            let result: Option<Resolved> = r.load_module_from_immediate_node_modules_directory(mut tracer, ext, cur, types_scope_only)
+            if result.is_some() { return result }
+        }
+        let parent: view str = base.path.get_directory_path_from_normalized(cur)
+        if parent == cur { return continue_searching() }
+        cur = parent.to_owned()
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_immediate_node_modules_directory(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, directory: view str, types_scope_only: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    let node_modules_folder: str = base.path.rooted_directory_path_resolve_directory(directory, "node_modules")
+    if !base.vfs.Files.directory_exists(node_modules_folder) {
+        if tracer.enabled {
+            tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [node_modules_folder])
+        }
+        return continue_searching()
+    }
+    if !types_scope_only {
+        let module_name: str = r.name.clone()
+        let package_result: Option<Resolved> = r.load_module_from_specific_node_modules_directory(mut tracer, extensions, module_name, node_modules_folder.clone())
+        if package_result.is_some() { return package_result }
+    }
+    if (extensions & EXTENSIONS_DECLARATION) != 0 {
+        let node_modules_at_types: str = base.path.rooted_directory_path_resolve_directory(node_modules_folder, "@types")
+        if !base.vfs.Files.directory_exists(node_modules_at_types) {
+            if tracer.enabled {
+                tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [node_modules_at_types])
+            }
+            return continue_searching()
+        }
+        let mangled: str = r.mangle_scoped_package_name(r.name, mut tracer)
+        return r.load_module_from_specific_node_modules_directory(mut tracer, EXTENSIONS_DECLARATION, mangled, node_modules_at_types)
+    }
+    continue_searching()
+}
+
+@derive(Copy, Eq)
+pub enum LoaderKind {
+    Relative
+    PackageDirectory
+    Specific
+}
+
+pub fn ResolutionState.load_specific_entry(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate, package_info: Option<InfoCacheEntry>, rest: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    if rest != "" || !r.esm_mode {
+        let from_file: Option<Resolved> = r.load_module_from_file(mut tracer, extensions, candidate.clone())
+        if from_file.is_some() {
+            let ff: Resolved = match from_file { .Some(v) => v, .None => Resolved {} }
+            ff.package_id = r.get_package_id(ff.path, package_info, mut tracer)
+            return .Some(ff)
+        }
+    }
+    let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, extensions, candidate.as_directory_path(), package_info.clone())
+    if from_directory.is_some() {
+        let fd: Resolved = match from_directory { .Some(v) => v, .None => Resolved {} }
+        fd.package_id = r.get_package_id(fd.path, package_info.clone(), mut tracer)
+        return .Some(fd)
+    }
+    if rest == "" && entry_exists(package_info) && r.esm_mode {
+        let .Some(info) = package_info else { return continue_searching() }
+        let .Some(pkg) = info.contents else { return continue_searching() }
+        let etype: JSONValueType = pkg.fields.exports.value_type()
+        if etype == .NotPresent || etype == .Null {
+            let index_candidate: ResolutionCandidate = resolution_candidate_from_directory_path(candidate.as_directory_path(), "index.js")
+            let index_result: Option<Resolved> = r.load_module_from_file(mut tracer, extensions, index_candidate)
+            if index_result.is_some() {
+                let ir: Resolved = match index_result { .Some(v) => v, .None => Resolved {} }
+                ir.package_id = r.get_package_id(ir.path, .Some(info.clone()), mut tracer)
+                return .Some(ir)
+            }
+        }
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_specific_node_modules_directory(mut r: ResolutionState, mut tracer: Tracer, ext: u8, module_name: view str, node_modules_directory: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    let candidate: ResolutionCandidate = resolution_candidate_from_directory_path(node_modules_directory, module_name)
+    let candidate_directory: str = candidate.as_directory_path()
+    let (package_name, rest) = parse_package_name(module_name)
+    let package_directory: str = if package_name == "" {
+        candidate_directory.clone()
+    } else {
+        base.path.rooted_directory_path_resolve_directory(node_modules_directory, path_for_dynamic_resolution(node_modules_directory, package_name, true))
+    }
+    if r.resolve_package_directory_only {
+        if base.vfs.Files.directory_exists(package_directory) {
+            return .Some(Resolved { path: base.path.rooted_file_path_from_path(package_directory), extension: "", package_id: PackageId {}, original_path: "", resolved_using_ts_extension: false, resolved_using_extra_extensions: false })
+        }
+        return continue_searching()
+    }
+    let root_package_info: Option<InfoCacheEntry> = .None
+    let package_info: Option<InfoCacheEntry> = r.get_package_json_info(r.package_directory(candidate_directory), mut tracer)
+    if rest != "" && entry_exists(package_info) {
+        if (r.features & NODE_FEATURES_EXPORTS) != 0 {
+            root_package_info = r.get_package_json_info(r.package_directory(package_directory), mut tracer)
+        }
+        let root_ok: bool = match root_package_info {
+            .Some(info) => match info.contents {
+                .Some(pkg) => pkg.fields.exports.value_type() != .NotPresent,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !root_ok {
+            let from_file: Option<Resolved> = r.load_module_from_file(mut tracer, ext, candidate.clone())
+            if from_file.is_some() { return from_file }
+            let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, ext, candidate_directory.clone(), package_info.clone())
+            if from_directory.is_some() {
+                let fd: Resolved = match from_directory { .Some(v) => v, .None => Resolved {} }
+                fd.package_id = r.get_package_id(fd.path, package_info.clone(), mut tracer)
+                return .Some(fd)
+            }
+        }
+    }
+    let current_package_info: Option<InfoCacheEntry> = package_info.clone()
+    if rest != "" {
+        current_package_info = root_package_info.clone()
+        if current_package_info.is_none() {
+            current_package_info = r.get_package_json_info(r.package_directory(package_directory), mut tracer)
+        }
+    }
+    if current_package_info.is_some() {
+        r.resolved_package_directory = true
+        let info_ok: bool = entry_exists(current_package_info)
+        if info_ok {
+            let .Some(info) = current_package_info else { return continue_searching() }
+            let .Some(pkg) = info.contents else { return continue_searching() }
+            let exports_type: JSONValueType = pkg.fields.exports.value_type()
+            if (r.features & NODE_FEATURES_EXPORTS) != 0 && !pkg.fields.exports.is_falsy() {
+                let subpath: str = base.path.combine_paths(".", [rest.clone()])
+                return r.load_module_from_exports(mut tracer, info.clone(), ext, subpath)
+            }
+            if rest != "" {
+                let vp_result: VersionPathsResult = pkg.get_version_paths()
+                if tracer.enabled {
+                    for i in 0..vp_result.traces.len() {
+                        tracer.traces.push(vp_result.traces[i].clone())
+                    }
+                }
+                if vp_result.version_paths.exists {
+                    if tracer.enabled {
+                        tracer.write(diag.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, [vp_result.version_paths.version.clone(), base.TS_VERSION.clone(), rest.clone()])
+                    }
+                    let path_patterns: ParsedPatterns = try_parse_patterns(vp_result.version_paths.paths)
+                    let empty_file: ResolutionCandidate = ResolutionCandidate {}
+                    let from_paths: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, rest, package_directory.clone(), vp_result.version_paths.paths, path_patterns, .Specific, empty_file, current_package_info.clone(), rest)
+                    if from_paths.is_some() { return from_paths }
+                }
+            }
+        }
+    }
+    let empty_file: ResolutionCandidate = ResolutionCandidate {}
+    let loader_result: Option<Resolved> = match r.load_specific_entry(mut tracer, ext, candidate, current_package_info.clone(), rest) {
+        x => x,
+    }
+    loader_result
+}
+
+fn entry_exists(info: Option<InfoCacheEntry>) -> bool {
+    match info {
+        .Some(e) => e.exists(),
+        .None => false,
+    }
+}
+
+pub fn ResolutionState.get_package_json_info(mut r: ResolutionState, package_directory: PackageDirectory, mut tracer: Tracer) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    resolve.get_package_json_info(r.resolver, package_directory, mut tracer)
+}
+
+// --- Paths and rootDirs ---
+
+pub fn ResolutionState.try_load_module_using_optional_resolution_settings(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    let resolved: Option<Resolved> = r.try_load_module_using_paths_if_eligible(mut tracer)
+    if resolved.is_some() { return resolved }
+    if !base.path.is_external_module_name_relative(r.name) {
+        return continue_searching()
+    }
+    r.try_load_module_using_root_dirs(mut tracer)
+}
+
+pub fn ResolutionState.try_load_module_using_paths_if_eligible(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    let has_paths: bool = match r.compiler_options.paths {
+        .Some(paths) => paths.len() > 0,
+        .None => false,
+    }
+    if !(has_paths && !base.path.path_is_relative(r.name)) {
+        return continue_searching()
+    }
+    if tracer.enabled {
+        tracer.write(diag.X_PATHS_OPTION_IS_SPECIFIED_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_0, [r.name.clone()])
+    }
+    let base_directory: str = r.compiler_options.get_paths_base_path(r.resolver.base_directory)
+    let paths_opt: Option<std.OrderedMap<str, Vec<str>>> = r.compiler_options.paths.clone()
+    let .Some(paths) = paths_opt else { return continue_searching() }
+    let path_patterns: ParsedPatterns = r.resolver.get_parsed_patterns_for_paths(paths.clone())
+    let empty_file: ResolutionCandidate = ResolutionCandidate {}
+    let exts: u8 = r.extensions
+    let name_copy: str = r.name.clone()
+    r.try_load_module_using_paths(mut tracer, exts, name_copy, base_directory, paths, path_patterns, .Relative, empty_file, .None, "")
+}
+
+pub fn ResolutionState.try_load_module_using_paths(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, module_name: view str, containing_directory: view str, paths: std.OrderedMap<str, Vec<str>>, path_patterns: ParsedPatterns, loader_kind: LoaderKind, package_file: ResolutionCandidate, package_info: Option<InfoCacheEntry>, rest: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    let matched_pattern: Pattern = match_pattern_or_exact(path_patterns, module_name)
+    if matched_pattern.is_valid() {
+        let matched_star: str = matched_pattern.matched_text(module_name)
+        if tracer.enabled {
+            tracer.write(diag.MODULE_NAME_0_MATCHED_PATTERN_1, [module_name.to_owned(), matched_pattern.text.clone()])
+        }
+        let substitutions: Vec<str> = match paths.get_cloned(matched_pattern.text.clone()) {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        }
+        for i in 0..substitutions.len() {
+            let subst: str = substitutions[i].clone()
+            let path: str = replace_first_star(subst, matched_star)
+            let candidate: ResolutionCandidate = resolution_candidate_from_directory_path(containing_directory, path.clone())
+            if tracer.enabled {
+                tracer.write(diag.TRYING_SUBSTITUTION_0_CANDIDATE_MODULE_LOCATION_COLON_1, [subst.clone(), path.clone()])
+            }
+            let extension_from_subst: str = base.path.try_get_extension_from_path(subst).to_owned()
+            if extension_from_subst != "" {
+                let (file_path, ok) = r.try_file(mut tracer, candidate.clone(), extension_from_subst.clone())
+                if ok {
+                    return .Some(Resolved { path: file_path, extension: extension_from_subst, package_id: PackageId {}, original_path: "", resolved_using_ts_extension: false, resolved_using_extra_extensions: false })
+                }
+            }
+            let save_candidate_ending: bool = r.candidate_ending_is_from_config
+            if extension_from_subst != "" {
+                r.candidate_ending_is_from_config = true
+            }
+            let resolved: Option<Resolved> = match loader_kind {
+                .Relative => r.node_load_module_by_relative_name(mut tracer, extensions, candidate, true),
+                .PackageDirectory => r.load_directory_entry(mut tracer, extensions, candidate, package_file.clone(), package_info.clone()),
+                .Specific => r.load_specific_entry(mut tracer, extensions, candidate, package_info.clone(), rest),
+            }
+            r.candidate_ending_is_from_config = save_candidate_ending
+            if resolved.is_some() { return resolved }
+        }
+    }
+    continue_searching()
+}
+
+fn replace_first_star(s: view str, replacement: view str) -> str {
+    match std.text.find_sub_in(s, 0, s.len(), "*") {
+        .Some(idx) => "${s[0..idx]}${replacement}${s[idx + 1..]}",
+        .None => s.to_owned(),
+    }
+}
+
+pub fn ResolutionState.try_load_module_using_root_dirs(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
+    let root_dirs: Vec<str> = r.compiler_options.get_effective_root_dirs()
+    if root_dirs.len() == 0 { return continue_searching() }
+    if tracer.enabled {
+        tracer.write(diag.X_ROOTDIRS_OPTION_IS_SET_USING_IT_TO_RESOLVE_RELATIVE_MODULE_NAME_0, [r.name.clone()])
+    }
+    let candidate: ResolutionCandidate = resolution_candidate_from_directory_path(r.containing_directory, r.name)
+    let matched_root_dir: str = ""
+    for i in 0..root_dirs.len() {
+        let root_dir: str = root_dirs[i].clone()
+        let is_longest: bool = candidate.has_directory_prefix(root_dir)
+            && (matched_root_dir == "" || matched_root_dir.len() < root_dir.len())
+        if tracer.enabled {
+            tracer.write(diag.CHECKING_IF_0_IS_THE_LONGEST_MATCHING_PREFIX_FOR_1_2, [base.path.ensure_trailing_directory_separator(root_dir.clone()), candidate.as_string(), bool_str(is_longest)])
+        }
+        if is_longest { matched_root_dir = root_dir }
+    }
+    if matched_root_dir != "" {
+        if tracer.enabled {
+            tracer.write(diag.LONGEST_MATCHING_PREFIX_FOR_0_IS_1, [candidate.as_string(), base.path.ensure_trailing_directory_separator(matched_root_dir.clone())])
+        }
+        let suffix: str = candidate.relative_to_directory(matched_root_dir)
+        if tracer.enabled {
+            tracer.write(diag.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, [suffix.clone(), base.path.ensure_trailing_directory_separator(matched_root_dir.clone()), candidate.as_string()])
+        }
+        let exts: u8 = r.extensions
+        let initial: Option<Resolved> = r.node_load_module_by_relative_name(mut tracer, exts, candidate.clone(), true)
+        if initial.is_some() { return initial }
+        if tracer.enabled {
+            tracer.write0(diag.TRYING_OTHER_ENTRIES_IN_ROOTDIRS)
+        }
+        for i in 0..root_dirs.len() {
+            let root_dir: str = root_dirs[i].clone()
+            if root_dir == matched_root_dir { continue }
+            let logical_suffix: str = suffix.clone()
+            let directory_only: bool = suffix == "" || base.path.has_trailing_directory_separator(suffix)
+            let other: ResolutionCandidate = if base.path.is_encoded_dynamic_file_name(root_dir) {
+                if base.path.is_encoded_dynamic_file_name(matched_root_dir) {
+                    logical_suffix = base.path.decode_dynamic_uri_path(logical_suffix)
+                }
+                resolution_candidate_from_dynamic_logical_path(root_dir.clone(), logical_suffix)
+            } else if base.path.is_encoded_dynamic_file_name(matched_root_dir) {
+                match base.path.decode_dynamic_uri_path_for_disk(logical_suffix) {
+                    .Some(v) => resolution_candidate_from_disk_logical_path(root_dir.clone(), v, directory_only),
+                    .None => continue,
+                }
+            } else {
+                resolution_candidate_from_relative_path(root_dir.clone(), suffix)
+            }
+            if tracer.enabled {
+                tracer.write(diag.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, [suffix.clone(), root_dir.clone(), other.as_string()])
+            }
+            let exts2: u8 = r.extensions
+            let resolved: Option<Resolved> = r.node_load_module_by_relative_name(mut tracer, exts2, other, true)
+            if resolved.is_some() { return resolved }
+        }
+        if tracer.enabled {
+            tracer.write0(diag.MODULE_RESOLUTION_USING_ROOTDIRS_HAS_FAILED)
+        }
+    }
+    continue_searching()
+}
+
+// --- File loading ---
+
+fn slice_contains_str(values: [str], needle: view str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle { return true }
+    }
+    false
+}
+
+pub fn ResolutionState.node_load_module_by_relative_name(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate, consider_package_json: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    if tracer.enabled {
+        tracer.write(diag.LOADING_MODULE_AS_FILE_SLASH_FOLDER_CANDIDATE_MODULE_LOCATION_0_TARGET_FILE_TYPES_COLON_1, [candidate.as_string(), extensions_as_string(extensions)])
+    }
+    if !candidate.has_trailing_directory_separator() {
+        let parent_of_candidate: str = candidate.directory()
+        if !base.vfs.Files.directory_exists(parent_of_candidate) {
+            if tracer.enabled {
+                tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [parent_of_candidate])
+            }
+            return continue_searching()
+        }
+        let resolved_from_file: Option<Resolved> = r.load_module_from_file(mut tracer, extensions, candidate.clone())
+        if resolved_from_file.is_some() {
+            let rf: Resolved = match resolved_from_file { .Some(v) => v, .None => Resolved {} }
+            if consider_package_json {
+                let package_directory: str = node_module_package_root_for_file(rf.path)
+                if package_directory != "" {
+                    let pkg_info: Option<InfoCacheEntry> = r.get_package_json_info(r.package_directory(package_directory), mut tracer)
+                    rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                }
+            }
+            return .Some(rf)
+        }
+    }
+    if !base.vfs.Files.directory_exists(candidate.as_directory_path()) {
+        if tracer.enabled {
+            tracer.write(diag.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, [candidate.as_string()])
+        }
+        return continue_searching()
+    }
+    if !r.esm_mode {
+        return r.load_node_module_from_directory(mut tracer, extensions, candidate, consider_package_json)
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_file(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate) -> Option<Resolved> needs { base.vfs.Files } {
+    let resolved_by_replacing: Option<Resolved> = r.load_module_from_file_no_implicit_extensions(mut tracer, extensions, candidate.clone())
+    if resolved_by_replacing.is_some() { return resolved_by_replacing }
+    if !r.esm_mode {
+        let stem: str = candidate.remove_file_extension()
+        return r.try_adding_extensions(mut tracer, stem, candidate.directory(), extensions, "")
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_module_from_file_no_implicit_extensions(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate) -> Option<Resolved> needs { base.vfs.Files } {
+    let base_name: view str = base.path.rooted_file_path_base_name(candidate.path)
+    if !base_name.contains(".") {
+        return continue_searching()
+    }
+    if (r.extensions & EXTENSIONS_TYPE_SCRIPT) != 0 && r.resolver.all_content_mapper_extensions.len() > 0 {
+        let (extensionless, extension) = candidate.split_extension(r.resolver.all_content_mapper_extensions.view_of())
+        if !slice_contains_str(r.content_mapper_extensions.view_of(), extension) && slice_contains_str(r.resolver.all_content_mapper_extensions.view_of(), extension) {
+            let resolved: Option<Resolved> = r.try_mapped_project_reference_source(mut tracer, extensionless, extension)
+            if resolved.is_some() { return resolved }
+        }
+    }
+    let (extensionless, extension) = candidate.split_extension(r.content_mapper_extensions.view_of())
+    if tracer.enabled {
+        tracer.write(diag.FILE_NAME_0_HAS_A_1_EXTENSION_STRIPPING_IT, [candidate.as_string(), extension.clone()])
+    }
+    r.try_adding_extensions(mut tracer, extensionless, candidate.directory(), extensions, extension)
+}
+
+pub fn ResolutionState.try_adding_extensions(mut r: ResolutionState, mut tracer: Tracer, extensionless: view str, directory: view str, extensions: u8, original_extension: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    if directory != "" && !base.vfs.Files.directory_exists(directory) {
+        return continue_searching()
+    }
+    if original_extension == ".mjs" || original_extension == ".mts" || original_extension == ".d.mts" {
+        let ts_using: bool = original_extension == ".mts" || original_extension == ".d.mts"
+        if (extensions & EXTENSIONS_TYPE_SCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".mts", extensionless, ts_using)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d.mts", extensionless, ts_using)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_JAVASCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".mjs", extensionless, false)
+            if resolved.is_some() { return resolved }
+        }
+        return continue_searching()
+    }
+    if original_extension == ".cjs" || original_extension == ".cts" || original_extension == ".d.cts" {
+        let ts_using: bool = original_extension == ".cts" || original_extension == ".d.cts"
+        if (extensions & EXTENSIONS_TYPE_SCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".cts", extensionless, ts_using)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d.cts", extensionless, ts_using)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_JAVASCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".cjs", extensionless, false)
+            if resolved.is_some() { return resolved }
+        }
+        return continue_searching()
+    }
+    if original_extension == ".json" {
+        if (extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d.json.ts", extensionless, false)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_JSON) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".json", extensionless, false)
+            if resolved.is_some() { return resolved }
+        }
+        return continue_searching()
+    }
+    if original_extension == ".tsx" || original_extension == ".jsx" {
+        let is_tsx: bool = original_extension == ".tsx"
+        if (extensions & EXTENSIONS_TYPE_SCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".tsx", extensionless, is_tsx)
+            if resolved.is_some() { return resolved }
+            let resolved2: Option<Resolved> = r.try_extension(mut tracer, ".ts", extensionless, is_tsx)
+            if resolved2.is_some() { return resolved2 }
+        }
+        if (extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d.ts", extensionless, is_tsx)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_JAVASCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".jsx", extensionless, false)
+            if resolved.is_some() { return resolved }
+            let resolved2: Option<Resolved> = r.try_extension(mut tracer, ".js", extensionless, false)
+            if resolved2.is_some() { return resolved2 }
+        }
+        return continue_searching()
+    }
+    if original_extension == ".ts" || original_extension == ".d.ts" || original_extension == ".js" || original_extension == "" {
+        let is_ts_or_dts: bool = original_extension == ".ts" || original_extension == ".d.ts"
+        if (extensions & EXTENSIONS_TYPE_SCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".ts", extensionless, is_ts_or_dts)
+            if resolved.is_some() { return resolved }
+            let resolved2: Option<Resolved> = r.try_extension(mut tracer, ".tsx", extensionless, is_ts_or_dts)
+            if resolved2.is_some() { return resolved2 }
+        }
+        if (extensions & EXTENSIONS_DECLARATION) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d.ts", extensionless, is_ts_or_dts)
+            if resolved.is_some() { return resolved }
+        }
+        if (extensions & EXTENSIONS_JAVASCRIPT) != 0 {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".js", extensionless, false)
+            if resolved.is_some() { return resolved }
+            let resolved2: Option<Resolved> = r.try_extension(mut tracer, ".jsx", extensionless, false)
+            if resolved2.is_some() { return resolved2 }
+        }
+        if r.is_config_lookup {
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".json", extensionless, false)
+            if resolved.is_some() { return resolved }
+        }
+        return continue_searching()
+    }
+    let is_extra_extension: bool = (r.extensions & EXTENSIONS_TYPE_SCRIPT) != 0 && slice_contains_str(r.content_mapper_extensions.view_of(), original_extension)
+    if is_extra_extension {
+        let resolved: Option<Resolved> = r.try_extension(mut tracer, original_extension, extensionless, false)
+        if resolved.is_some() {
+            let res: Resolved = match resolved { .Some(v) => v, .None => Resolved {} }
+            res.resolved_using_extra_extensions = true
+            return .Some(res)
+        }
+    }
+    let file_name: str = base.path.file_name_stem_append_suffix(extensionless, original_extension)
+    if (extensions & EXTENSIONS_DECLARATION) != 0 && !base.path.rooted_file_path_is_declaration_file(file_name) {
+        let extension: str = original_extension.to_owned()
+        while extension != "" {
+            let stem: str = base.path.rooted_file_path_remove_extension(file_name, extension).to_owned()
+            let resolved: Option<Resolved> = r.try_extension(mut tracer, ".d${extension}.ts", stem, false)
+            if resolved.is_some() { return resolved }
+            extension = base.path.get_longest_extension_from_path(extension[1..], r.content_mapper_extensions.view_of(), .CaseSensitive)
+        }
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.try_extension(mut r: ResolutionState, mut tracer: Tracer, extension: view str, extensionless: view str, resolved_using_ts_extension: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    let file_name: ResolutionCandidate = resolution_candidate_from_file_name(base.path.file_name_stem_append_suffix(extensionless, extension))
+    let (path, ok) = r.try_file(mut tracer, file_name, extension)
+    if ok {
+        return .Some(Resolved {
+            path,
+            extension: extension.to_owned(),
+            package_id: PackageId {},
+            original_path: "",
+            resolved_using_ts_extension: !r.candidate_ending_is_from_config && resolved_using_ts_extension,
+            resolved_using_extra_extensions: false,
+        })
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.try_file(mut r: ResolutionState, mut tracer: Tracer, file_name: ResolutionCandidate, extension_in: view str) -> (str, bool) needs { base.vfs.Files } {
+    if file_name.directory_only { return ("", false) }
+    let extension: str = if slice_contains_str(r.resolver.all_content_mapper_extensions.view_of(), extension_in) {
+        extension_in.to_owned()
+    } else {
+        base.path.rooted_file_path_extension(file_name.path).to_owned()
+    }
+    if r.compiler_options.module_suffixes.len() == 0 {
+        let candidate: str = base.path.rooted_file_path_from_path(file_name.path)
+        if r.try_file_lookup(mut tracer, candidate) {
+            return (candidate, true)
+        }
+        return ("", false)
+    }
+    let file_name_no_extension: str = file_name.remove_extension(extension)
+    for i in 0..r.compiler_options.module_suffixes.len() {
+        let suffix: str = r.compiler_options.module_suffixes[i].clone()
+        let path: str = base.path.file_name_stem_append_suffix(file_name_no_extension, "${suffix}${extension}")
+        if r.try_file_lookup(mut tracer, path.clone()) {
+            return (path, true)
+        }
+    }
+    ("", false)
+}
+
+pub fn ResolutionState.try_file_lookup(mut r: ResolutionState, mut tracer: Tracer, file_name: view str) -> bool needs { base.vfs.Files } {
+    if base.vfs.Files.file_exists(file_name) {
+        let unclaimed: str = r.unclaimed_content_mapper_file(mut tracer, file_name)
+        if unclaimed != "" {
+            if matcher_has_registered_extension(r.content_mapper_file_matcher, unclaimed) {
+                if tracer.enabled {
+                    tracer.write(diag.FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE, [unclaimed.clone()])
+                }
+                if r.unclaimed_candidate == "" {
+                    r.unclaimed_candidate = unclaimed
+                }
+            }
+            return false
+        }
+        if tracer.enabled {
+            tracer.write(diag.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, [file_name.to_owned()])
+        }
+        return true
+    } else if tracer.enabled {
+        tracer.write(diag.FILE_0_DOES_NOT_EXIST, [file_name.to_owned()])
+    }
+    false
+}
+
+fn matcher_has_registered_extension(matcher: Option<ContentMapperFileMatcher>, file_name: view str) -> bool {
+    match matcher {
+        .Some(m) => m.has_registered_extension(file_name),
+        .None => false,
+    }
+}
+
+pub fn ResolutionState.try_mapped_project_reference_source(mut r: ResolutionState, mut tracer: Tracer, extensionless: view str, extension: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    let suffixes: Vec<str> = if r.compiler_options.module_suffixes.len() == 0 {
+        let s: Vec<str> = Vec.new<str>()
+        s.push("".clone())
+        s
+    } else {
+        r.compiler_options.module_suffixes.clone()
+    }
+    for i in 0..suffixes.len() {
+        let suffix: str = suffixes[i].clone()
+        let path: str = base.path.file_name_stem_append_suffix(extensionless, "${suffix}${extension}")
+        if !base.vfs.Files.file_exists(path) {
+            if tracer.enabled {
+                tracer.write(diag.FILE_0_DOES_NOT_EXIST, [path.clone()])
+            }
+            continue
+        }
+        let loaded: str = r.loaded_path(mut tracer, path.clone())
+        if !r.is_mapped_project_reference_source(loaded) {
+            continue
+        }
+        if tracer.enabled {
+            tracer.write(diag.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, [path.clone()])
+        }
+        return .Some(Resolved {
+            path,
+            extension: extension.to_owned(),
+            package_id: PackageId {},
+            original_path: "",
+            resolved_using_ts_extension: false,
+            resolved_using_extra_extensions: true,
+        })
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.unclaimed_content_mapper_file(mut r: ResolutionState, mut tracer: Tracer, file_name: view str) -> str needs { base.vfs.Files } {
+    let longest: str = base.path.rooted_file_path_longest_extension(file_name, r.resolver.all_content_mapper_extensions.view_of(), .CaseSensitive)
+    if longest == "" { return "" }
+    let loaded: str = r.loaded_path(mut tracer, file_name.to_owned())
+    let matcher: Option<ContentMapperFileMatcher> = r.content_mapper_file_matcher.clone()
+    let claimed_by_matcher: bool = match matcher {
+        .Some(m) => m.get_mapper_for_file_name(loaded),
+        .None => false,
+    }
+    let root_mapper_claims: bool = match matcher {
+        .None => base.path.rooted_file_path_longest_extension(loaded, r.content_mapper_extensions.view_of(), .CaseSensitive) != "",
+        .Some(_) => false,
+    }
+    if root_mapper_claims || claimed_by_matcher || r.is_mapped_project_reference_source(loaded) {
+        return ""
+    }
+    loaded
+}
+
+pub fn ResolutionState.loaded_path(mut r: ResolutionState, mut tracer: Tracer, file_name: view str) -> str needs { base.vfs.Files } {
+    if r.should_resolve_symlink(file_name) {
+        return r.real_path(file_name, mut tracer)
+    }
+    file_name.to_owned()
+}
+
+pub fn ResolutionState.is_mapped_project_reference_source(r: ResolutionState, loaded_path: view str) -> bool {
+    let key: base.path.PathKey = r.resolver.case_sensitivity.path_key(loaded_path)
+    r.resolver.content_mappers.project_reference_sources.contains(key)
+}
+
+pub fn ResolutionState.should_resolve_symlink(r: ResolutionState, file_name: view str) -> bool {
+    !(r.compiler_options.preserve_symlinks is .True)
+        && file_name.contains("/node_modules/")
+        && !base.path.is_external_module_name_relative(r.name)
+}
+
+// --- Directory loading and package.json fields ---
+
+pub fn ResolutionState.load_node_module_from_directory(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate, consider_package_json: bool) -> Option<Resolved> needs { base.vfs.Files } {
+    let candidate_directory: str = candidate.as_directory_path()
+    let package_info: Option<InfoCacheEntry> = if consider_package_json {
+        r.get_package_json_info(r.package_directory(candidate_directory.clone()), mut tracer)
+    } else {
+        .None
+    }
+    r.load_node_module_from_directory_worker(mut tracer, extensions, candidate_directory, package_info)
+}
+
+pub fn ResolutionState.load_directory_entry(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate, package_file: ResolutionCandidate, package_info: Option<InfoCacheEntry>) -> Option<Resolved> needs { base.vfs.Files } {
+    let from_file: Option<Resolved> = r.load_file_name_from_package_json_field(mut tracer, extensions, candidate.clone(), package_file.as_string())
+    if from_file.is_some() { return from_file }
+    let expanded_extensions: u8 = if extensions == EXTENSIONS_DECLARATION {
+        EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION
+    } else {
+        extensions
+    }
+    let save_esm_mode: bool = r.esm_mode
+    let save_candidate_ending: bool = r.candidate_ending_is_from_config
+    r.candidate_ending_is_from_config = true
+    let is_not_module: bool = match package_info {
+        .Some(info) => match info.contents {
+            .Some(pkg) => pkg.fields.type_field.value != "module",
+            .None => false,
+        },
+        .None => false,
+    }
+    if entry_exists(package_info) && is_not_module {
+        r.esm_mode = false
+    }
+    let result: Option<Resolved> = r.node_load_module_by_relative_name(mut tracer, expanded_extensions, candidate, false)
+    r.esm_mode = save_esm_mode
+    r.candidate_ending_is_from_config = save_candidate_ending
+    result
+}
+
+pub fn ResolutionState.load_node_module_from_directory_worker(mut r: ResolutionState, mut tracer: Tracer, ext: u8, candidate: view str, package_info: Option<InfoCacheEntry>) -> Option<Resolved> needs { base.vfs.Files } {
+    let package_file: ResolutionCandidate = ResolutionCandidate {}
+    let version_paths: VersionPaths = VersionPaths {}
+    let mut_version_paths: VersionPaths = version_paths
+    if entry_exists(package_info) {
+        let .Some(info) = package_info else { return continue_searching() }
+        let .Some(pkg) = info.contents else { return continue_searching() }
+        let vp_result: VersionPathsResult = pkg.get_version_paths()
+        if tracer.enabled {
+            for i in 0..vp_result.traces.len() {
+                tracer.traces.push(vp_result.traces[i].clone())
+            }
+        }
+        mut_version_paths = vp_result.version_paths
+        let cs: base.path.CaseSensitivity = r.resolver.case_sensitivity
+        if cs.compare_paths(candidate, info.package_directory.name) == 0 {
+            let (file, ok) = r.get_package_file(mut tracer, ext, package_info.clone())
+            if ok {
+                let pf: ResolutionCandidate = package_file
+                pf = file
+                return r.load_node_module_from_directory_worker_after(mut tracer, ext, candidate, package_info, pf, mut_version_paths)
+            }
+        }
+    }
+    r.load_node_module_from_directory_worker_after(mut tracer, ext, candidate, package_info, package_file, mut_version_paths)
+}
+
+pub fn ResolutionState.load_node_module_from_directory_worker_after(mut r: ResolutionState, mut tracer: Tracer, ext: u8, candidate: view str, package_info: Option<InfoCacheEntry>, package_file: ResolutionCandidate, version_paths: VersionPaths) -> Option<Resolved> needs { base.vfs.Files } {
+    let indexPath: ResolutionCandidate = if r.is_config_lookup {
+        resolution_candidate_from_file_name(base.path.rooted_directory_path_resolve_file(candidate, "tsconfig"))
+    } else {
+        resolution_candidate_from_file_name(base.path.rooted_directory_path_resolve_file(candidate, "index"))
+    }
+    if version_paths.exists && (package_file.path == "" || base.path.contains_path(candidate, package_file.path, .CaseInsensitive)) {
+        let module_path: str = if package_file.path != "" { package_file.path.clone() } else { indexPath.path.clone() }
+        let ci: base.path.CaseSensitivity = .CaseInsensitive
+        let relative_module_path: str = match ci.relative_path_from_directory(candidate, base.path.rooted_file_path_from_path(module_path)) {
+            .Some(v) => v.clone(),
+            .None => { assert false; "" },
+        }
+        let module_name: str = if base.path.is_encoded_dynamic_file_name(candidate) {
+            base.path.decode_dynamic_uri_path(relative_module_path)
+        } else {
+            relative_module_path
+        }
+        if tracer.enabled {
+            tracer.write(diag.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, [version_paths.version.clone(), base.TS_VERSION.clone(), module_name.clone()])
+        }
+        let path_patterns: ParsedPatterns = try_parse_patterns(version_paths.paths)
+        let result: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, module_name, candidate, version_paths.paths, path_patterns, .PackageDirectory, package_file.clone(), package_info.clone(), "")
+        if result.is_some() {
+            let res_ok: bool = match result {
+                .Some(v) => v.package_id.name == "",
+                .None => true,
+            }
+            if !res_ok { assert false }
+            return result
+        }
+    }
+    if package_file.path != "" {
+        let package_file_result: Option<Resolved> = r.load_directory_entry(mut tracer, ext, package_file.clone(), package_file.clone(), package_info.clone())
+        if package_file_result.is_some() {
+            let res_ok: bool = match package_file_result {
+                .Some(v) => v.package_id.name == "",
+                .None => true,
+            }
+            if !res_ok { assert false }
+            return package_file_result
+        }
+    }
+    if !r.esm_mode {
+        if !base.vfs.Files.directory_exists(candidate) {
+            return continue_searching()
+        }
+        return r.load_module_from_file(mut tracer, ext, indexPath)
+    }
+    continue_searching()
+}
+
+pub fn ResolutionState.load_file_name_from_package_json_field(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, candidate: ResolutionCandidate, package_json_value: view str) -> Option<Resolved> needs { base.vfs.Files } {
+    if candidate.directory_only { return continue_searching() }
+    let file_name: str = base.path.rooted_file_path_from_path(candidate.path)
+    let is_ts_impl: bool = (extensions & EXTENSIONS_TYPE_SCRIPT) != 0 && base.path.rooted_file_path_has_implementation_ts_file_extension(file_name)
+    let is_decl: bool = (extensions & EXTENSIONS_DECLARATION) != 0 && base.path.rooted_file_path_is_declaration_file(file_name)
+    if is_ts_impl || is_decl {
+        let (path, ok) = r.try_file(mut tracer, candidate.clone(), base.path.rooted_file_path_extension(file_name))
+        if ok {
+            let extension: str = base.path.rooted_file_path_try_extract_ts_extension(path).to_owned()
+            let resolved_using_ts_extension: bool = package_json_value.ends_with("*") && extension != ""
+            return .Some(Resolved {
+                path,
+                extension,
+                package_id: PackageId {},
+                original_path: "",
+                resolved_using_ts_extension,
+                resolved_using_extra_extensions: false,
+            })
+        }
+        return continue_searching()
+    }
+    if r.is_config_lookup && (extensions & EXTENSIONS_JSON) != 0 && base.path.rooted_file_path_extension_is(file_name, ".json") {
+        let (path, ok) = r.try_file(mut tracer, candidate.clone(), ".json")
+        if ok {
+            return .Some(Resolved { path, extension: ".json", package_id: PackageId {}, original_path: "", resolved_using_ts_extension: false, resolved_using_extra_extensions: false })
+        }
+    }
+    r.load_module_from_file_no_implicit_extensions(mut tracer, extensions, candidate)
+}
+
+pub fn ResolutionState.get_package_file(mut r: ResolutionState, mut tracer: Tracer, extensions: u8, package_info: Option<InfoCacheEntry>) -> (ResolutionCandidate, bool) {
+    if !entry_exists(package_info) { return (ResolutionCandidate {}, false) }
+    let .Some(info) = package_info else { return (ResolutionCandidate {}, false) }
+    let .Some(pkg) = info.contents else { return (ResolutionCandidate {}, false) }
+    if r.is_config_lookup {
+        return r.get_package_json_path_field(mut tracer, "tsconfig", pkg.fields.tsconfig, info.package_directory.name)
+    }
+    if (extensions & EXTENSIONS_DECLARATION) != 0 {
+        let (pf1, ok1) = r.get_package_json_path_field(mut tracer, "typings", pkg.fields.typings, info.package_directory.name)
+        if ok1 { return (pf1, true) }
+        let (pf2, ok2) = r.get_package_json_path_field(mut tracer, "types", pkg.fields.types, info.package_directory.name)
+        if ok2 { return (pf2, true) }
+    }
+    if (extensions & (EXTENSIONS_IMPLEMENTATION_FILES | EXTENSIONS_DECLARATION)) != 0 {
+        return r.get_package_json_path_field(mut tracer, "main", pkg.fields.main, info.package_directory.name)
+    }
+    (ResolutionCandidate {}, false)
+}
+
+pub fn ResolutionState.get_package_json_path_field(mut r: ResolutionState, mut tracer: Tracer, field_name: view str, field: ExpectedStr, directory: view str) -> (ResolutionCandidate, bool) {
+    let valid: bool = if field.is_present() {
+        if field.is_valid() { true } else {
+            if tracer.enabled {
+                tracer.write(diag.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2, [field_name.to_owned(), "string".clone(), field.actual_json_type.clone()])
+            }
+            false
+        }
+    } else { false }
+    if !valid {
+        if tracer.enabled {
+            tracer.write(diag.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, [field_name.to_owned()])
+        }
+        return (ResolutionCandidate {}, false)
+    }
+    if field.value == "" {
+        if tracer.enabled {
+            tracer.write(diag.X_PACKAGE_JSON_HAD_A_FALSY_0_FIELD, [field_name.to_owned()])
+        }
+        return (ResolutionCandidate {}, false)
+    }
+    let path: ResolutionCandidate = resolution_candidate_from_directory_path(directory, field.value)
+    if tracer.enabled {
+        tracer.write(diag.X_PACKAGE_JSON_HAS_0_FIELD_1_THAT_REFERENCES_2, [field_name.to_owned(), field.value.clone(), path.as_string()])
+    }
+    (path, true)
+}
+
+pub fn ResolutionState.validate_expected_str_map(mut r: ResolutionState, mut tracer: Tracer, field_name: view str, field: ExpectedStrMap) -> bool {
+    if field.is_present() {
+        if field.is_valid() { return true }
+        if tracer.enabled {
+            tracer.write(diag.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2, [field_name.to_owned(), "object".clone(), field.actual_json_type.clone()])
+        }
+    }
+    if tracer.enabled {
+        tracer.write(diag.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, [field_name.to_owned()])
+    }
+    false
+}
+
+pub fn ResolutionState.get_package_id(mut r: ResolutionState, resolved_file_name: view str, package_info: Option<InfoCacheEntry>, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
+    if entry_exists(package_info) {
+        let .Some(info) = package_info else { return PackageId {} }
+        let .Some(pkg) = info.contents else { return PackageId {} }
+        let name_opt: Option<view str> = pkg.fields.name.get_value()
+        let .Some(name) = name_opt else { return PackageId {} }
+        let version_opt: Option<view str> = pkg.fields.version.get_value()
+        let .Some(version) = version_opt else { return PackageId {} }
+        let empty: str = ""
+        let sub_module_name: str = match base.path.rooted_file_path_relative_to(resolved_file_name, info.package_directory.name) {
+            .Some(relative) => own_str(relative),
+            .None => empty,
+        }
+        let peer: str = r.read_package_json_peer_dependencies(mut tracer, info)
+        return PackageId {
+            name: name.to_owned(),
+            sub_module_name,
+            version: version.to_owned(),
+            peer_dependencies: peer,
+        }
+    }
+    PackageId {}
+}
+
+pub fn ResolutionState.read_package_json_peer_dependencies(mut r: ResolutionState, mut tracer: Tracer, package_json_info: InfoCacheEntry) -> str needs { base.vfs.Files } {
+    let .Some(pkg) = package_json_info.contents else { return "" }
+    let peer_deps: ExpectedStrMap = pkg.fields.peer_dependencies.clone()
+    let ok: bool = r.validate_expected_str_map(mut tracer, "peerDependencies", peer_deps.clone())
+    if !ok || peer_deps.len() == 0 { return "" }
+    if tracer.enabled {
+        tracer.write0(diag.X_PACKAGE_JSON_HAS_A_PEERDEPENDENCIES_FIELD)
+    }
+    let package_directory: str = r.real_path(package_json_info.package_directory.name, mut tracer)
+    let split = base.path.rooted_file_path_split_at_last_component(package_directory, "node_modules")
+    let .Some(parts) = split else { return "" }
+    let node_modules: str = parts.1.to_owned()
+    let names: Vec<str> = peer_deps.keys_sorted()
+    let builder: str = ""
+    for i in 0..names.len() {
+        let name: str = names[i].clone()
+        let resolved_name: str = path_for_dynamic_resolution(node_modules, name, true)
+        let peer_dir: str = base.path.rooted_directory_path_resolve_directory(node_modules, resolved_name)
+        let peer_pkg_info: Option<InfoCacheEntry> = r.get_package_json_info(r.package_directory(peer_dir), mut tracer)
+        if entry_exists(peer_pkg_info) {
+            let .Some(pinfo) = peer_pkg_info else { continue }
+            let version: str = match pinfo.contents {
+                .Some(pp) => pp.fields.version.value.clone(),
+                .None => "",
+            }
+            builder.push("+")
+            builder.push(name.clone())
+            builder.push("@")
+            builder.push(version.clone())
+            if tracer.enabled {
+                tracer.write(diag.FOUND_PEERDEPENDENCY_0_WITH_1_VERSION, [name.clone(), version])
+            }
+        } else if tracer.enabled {
+            tracer.write(diag.FAILED_TO_FIND_PEERDEPENDENCY_0, [name.clone()])
+        }
+    }
+    builder
+}
+
+pub fn ResolutionState.create_resolved_module_handling_symlink(mut r: ResolutionState, mut tracer: Tracer, resolved: Option<Resolved>) -> ResolvedModule needs { base.vfs.Files } {
+    let is_external: bool = match resolved {
+        .Some(v) => v.path.contains("/node_modules/"),
+        .None => false,
+    }
+    let mut_resolved: Option<Resolved> = resolved
+    if is_external {
+        let res_owned: Resolved = match mut_resolved { .Some(v) => v.clone(), .None => Resolved {} }
+        let mut_res: Resolved = res_owned
+        if mut_res.original_path == "" && r.should_resolve_symlink(mut_res.path) {
+            let (original_path, resolved_file_name) = r.get_original_and_resolved_file_name(mut_res.path, mut tracer)
+            if original_path != "" {
+                mut_res.path = resolved_file_name
+                mut_res.original_path = original_path
+            }
+        }
+        return r.create_resolved_module(.Some(mut_res), is_external)
+    }
+    r.create_resolved_module(mut_resolved, is_external)
+}
+
+pub fn ResolutionState.create_resolved_module(r: ResolutionState, resolved: Option<Resolved>, is_external_library_import: bool) -> ResolvedModule {
+    let resolved_module = ResolvedModule {
+        resolution_diagnostics: r.diagnostics.clone(),
+        resolved_file_name: "",
+        resolved_path: base.path.path_key_empty(),
+        original_path: "",
+        extension: "",
+        resolved_using_ts_extension: false,
+        resolved_using_extra_extensions: false,
+        is_external_library_import,
+        is_custom_resolution: false,
+        package_id: PackageId {},
+        alternate_result: "",
+        unclaimed_content_mapper_file: "",
+    }
+    match resolved {
+        .Some(res) => {
+            if res.path != "" {
+                resolved_module.resolved_file_name = res.path.clone()
+                resolved_module.resolved_path = r.resolver.case_sensitivity.path_key(res.path)
+                if res.original_path != "" {
+                    resolved_module.original_path = res.original_path.clone()
+                }
+            }
+            resolved_module.resolved_using_ts_extension = res.resolved_using_ts_extension
+            resolved_module.resolved_using_extra_extensions = res.resolved_using_extra_extensions
+            resolved_module.extension = res.extension.clone()
+            resolved_module.package_id = res.package_id.clone()
+        },
+        .None => {},
+    }
+    resolved_module
+}
+
+pub fn ResolutionState.create_resolved_type_reference_directive(mut r: ResolutionState, mut tracer: Tracer, resolved: Option<Resolved>, primary: bool) -> ResolvedTypeReferenceDirective needs { base.vfs.Files } {
+    let result = ResolvedTypeReferenceDirective {
+        resolution_diagnostics: r.diagnostics.clone(),
+        primary: false,
+        resolved_file_name: "",
+        resolved_path: base.path.path_key_empty(),
+        original_path: "",
+        package_id: PackageId {},
+        is_external_library_import: false,
+    }
+    match resolved {
+        .Some(res) => {
+            if res.path != "" {
+                if !base.path.extension_is_ts(res.extension) { assert false }
+                result.resolved_file_name = res.path.clone()
+                result.primary = primary
+                result.package_id = res.package_id.clone()
+                result.is_external_library_import = res.path.contains("/node_modules/")
+                if !(r.compiler_options.preserve_symlinks is .True) {
+                    let (original_path, resolved_file_name) = r.get_original_and_resolved_file_name(res.path, mut tracer)
+                    if original_path != "" {
+                        result.resolved_file_name = resolved_file_name
+                        result.original_path = original_path
+                    }
+                }
+                result.resolved_path = r.resolver.case_sensitivity.path_key(result.resolved_file_name)
+            }
+        },
+        .None => {},
+    }
+    result
+}
