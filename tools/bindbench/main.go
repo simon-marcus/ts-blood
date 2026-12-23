@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
@@ -40,21 +42,28 @@ func field(record *[]byte, name string) []byte {
 }
 
 func main() {
-	runtime.GOMAXPROCS(1)
 	data, err := os.ReadFile(os.Args[1])
 	if err != nil {
 		panic(err)
 	}
-	if string(field(&data, "stage")) != "bind" {
-		panic("expected bind pack")
+	if stage := string(field(&data, "stage")); stage != "bind" && stage != "ast" {
+		panic("expected bind or ast pack")
+	}
+	filter := ""
+	if len(os.Args) > 2 {
+		filter = os.Args[2]
 	}
 	index := string(field(&data, "index"))
 	kinds := map[string]core.ScriptKind{}
 	for _, k := range []core.ScriptKind{core.ScriptKindTS, core.ScriptKindTSX, core.ScriptKindJS, core.ScriptKindJSX, core.ScriptKindJSON} {
 		kinds[k.String()] = k
 	}
-	var files []*ast.SourceFile
-	var nodes int
+	type input struct {
+		opts ast.SourceFileParseOptions
+		text string
+		kind core.ScriptKind
+	}
+	var inputs []input
 	for line := range strings.SplitSeq(index, "\n") {
 		if !strings.HasPrefix(line, "file ") {
 			continue
@@ -62,29 +71,49 @@ func main() {
 		parts := strings.Split(line, "\t")
 		off := number(parts[1])
 		record := data[off : off+number(parts[2])]
-		field(&record, "path")
-		var opts ast.SourceFileParseOptions
-		if err := json.Unmarshal(field(&record, "parseOptions"), &opts); err != nil {
+		path := string(field(&record, "path"))
+		if !strings.Contains(path, filter) && !strings.Contains(parts[0], filter) {
+			continue
+		}
+		var in input
+		if err := json.Unmarshal(field(&record, "parseOptions"), &in.opts); err != nil {
 			panic(err)
 		}
 		kind, ok := kinds[string(field(&record, "scriptKind"))]
 		if !ok {
 			panic("unknown script kind")
 		}
-		f := parser.ParseSourceFile(opts, string(field(&record, "text")), kind)
-		nodes += int(f.NodeCount)
-		files = append(files, f)
+		in.kind = kind
+		in.text = string(field(&record, "text"))
+		inputs = append(inputs, in)
 	}
-	runtime.GC()
-	runtime.GC()
-	start := time.Now()
-	for _, f := range files {
-		binder.BindSourceFile(f)
+	const passes = 10
+	files := make([]*ast.SourceFile, len(inputs))
+	nodes, symbols := 0, 0
+	var dt time.Duration
+	for range passes {
+		for i, in := range inputs {
+			files[i] = parser.ParseSourceFile(in.opts, in.text, in.kind)
+		}
+		runtime.GC()
+		runtime.GC()
+		start := time.Now()
+		// GOMAXPROCS says how many threads bind.
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range runtime.GOMAXPROCS(0) {
+			wg.Go(func() {
+				for i := next.Add(1) - 1; i < int64(len(files)); i = next.Add(1) - 1 {
+					binder.BindSourceFile(files[i])
+				}
+			})
+		}
+		wg.Wait()
+		dt += time.Since(start)
+		for _, f := range files {
+			nodes += int(f.NodeCount)
+			symbols += int(f.SymbolCount)
+		}
 	}
-	dt := time.Since(start)
-	symbols := 0
-	for _, f := range files {
-		symbols += int(f.SymbolCount)
-	}
-	fmt.Printf("files=%d nodes=%d symbols=%d ns=%d nodes/s=%d\n", len(files), nodes, symbols, dt.Nanoseconds(), int(float64(nodes)/dt.Seconds()))
+	fmt.Printf("files=%d passes=%d nodes=%d symbols=%d ns=%d nodes/s=%d\n", len(files), passes, nodes, symbols, dt.Nanoseconds(), int(float64(nodes)/dt.Seconds()))
 }

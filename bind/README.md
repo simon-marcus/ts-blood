@@ -44,5 +44,8 @@ tools/bindbench/run.sh 5
 
 The first comparison binds every distinct file and compares the full dump
 twice, locally and after merging batches of 32 files. The second freezes one
-whole case in program order, including its libraries. The benchmark parses
-every input before starting the timer and binds each file once on one thread.
+whole case in program order, including its libraries. The benchmark makes
+ten passes. A pass parses every input before starting the timer and then binds
+each file once. `THREADS=N` binds on N threads (default 1). A pack of the `ast`
+stage does as well, with an optional filter:
+`tools/bindbench/run.sh 5 out/parser/checker.pack checker-0`.

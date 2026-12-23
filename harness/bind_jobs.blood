@@ -30,23 +30,32 @@ priv fn compare_batch(data: [u8], mut jobs: [BindJob]) needs { std.tasks.Tasks }
     }
 }
 
-priv fn bench_bind(data: [u8], jobs: [BindJob]) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let b = bind.Binder.new()
-    let files: Vec<ast.File> = []
+/// Ten passes. Every pass parses all the files first; only the binding is timed.
+priv fn bench_bind(data: [u8], jobs: [BindJob]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let nodes: u64 = 0
-    for j in jobs {
-        let f = parse_input(data, j.input)
-        nodes += f.info.node_count.to_u64()
-        files.push(move f)
-    }
-    let alloc = std.perf.heap_allocs()
-    let start = std.perf.now_ns()
-    for f in mut files { b.bind_file(mut f, bind.Options {}) }
-    let dt = std.perf.now_ns() - start
-    let allocations = std.perf.heap_allocs() - alloc
     let symbols: u64 = 0
-    for f in files { symbols += f.info.symbol_count.to_u64() }
-    std.sys.Stdio.write_out("files=${files.len()} nodes=$nodes symbols=$symbols ns=$dt nodes/s=${nodes * 1000000000 / dt} allocations=$allocations\n")?
+    let dt: u64 = 0
+    let allocations: u64 = 0
+    let passes: u64 = 10
+    // Small enough that a large file does not hold others back.
+    let chunk = jobs.len() / 256 + 1
+    for _ in 0..passes {
+        let files: Vec<ast.File> = Vec.with_capacity(jobs.len())
+        for j in jobs { files.push(parse_input(data, j.input)) }
+        let alloc = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        std.tasks.par_for_chunks_mut(mut files, chunk) { _, mut some =>
+            let b = bind.Binder.new()
+            for f in mut some { b.bind_file(mut f, bind.Options {}) }
+        }
+        dt += std.perf.now_ns() - start
+        allocations += std.perf.heap_allocs() - alloc
+        for f in files {
+            nodes += f.info.node_count.to_u64()
+            symbols += f.info.symbol_count.to_u64()
+        }
+    }
+    std.sys.Stdio.write_out("files=${jobs.len()} passes=$passes nodes=$nodes symbols=$symbols ns=$dt nodes/s=${nodes * 1000000000 / dt} allocations=$allocations\n")?
 }
 
 priv fn compare_bind(data: [u8], mut jobs: Vec<BindJob>, whole_case: bool) needs { std.tasks.Tasks } {
@@ -62,7 +71,7 @@ priv fn run_bind(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
     let data = std.sys.Fs.read(args[1])?
     let pack = read_pack(data) ?? { std.sys.Stdio.write_err_bytes("invalid oracle pack\n")?
         return 2 }
-    if pack.stage != "bind" { std.sys.Stdio.write_err_bytes("expected bind pack\n")?
+    if pack.stage != "bind" && !(args[0] == "bind-bench" && pack.stage == "ast") { std.sys.Stdio.write_err_bytes("expected bind pack\n")?
         return 2 }
     let jobs: Vec<BindJob> = []
     let whole_case = args[0] == "bind-freeze"

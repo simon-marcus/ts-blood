@@ -17,14 +17,21 @@ pub fn Binder.bind_file(mut b: Binder, mut f: ast.File, _options: Options) {
     b.parse_error = false
     b.emit_flags = 0
     b.common_js = false
-    // Most files make one symbol per six syntax nodes. Reserve the large
+    // Most files make one symbol per three to six syntax nodes. Reserve the large
     // contiguous arenas once, leaving tiny files and rarely used lists alone.
     let count = f.tree.nodes.len()
     if count >= 48 {
-        f.symbols.records.reserve(count / 6)
-        f.symbols.declarations.reserve(count / 6)
-        f.symbols.entries.reserve(count / 4)
-        f.flows.records.reserve(count / 8)
+        let code = !f.info.is_declaration_file
+        f.symbols.records.reserve(count / (if code { 4 } else { 3 }))
+        f.symbols.declarations.reserve(count / (if code { 4 } else { 3 }))
+        f.symbols.entries.reserve(count / (if code { 3 } else { 2 }))
+        // Pages that stay unused cost nothing, so a large file can ask for more than it is likely to need.
+        let large = code && count >= 4096
+        f.flows.records.reserve(count / (if large { 3 } else if code { 4 } else { 8 }))
+        if large {
+            f.flows.lists.reserve(count / 6)
+            f.flows.items.reserve(count / 3)
+        }
     }
     b.unreachable = f.flows.add(ast.FlowRec { flags: ast.FF_UNREACHABLE })
     let root = f.info.root
@@ -34,19 +41,65 @@ pub fn Binder.bind_file(mut b: Binder, mut f: ast.File, _options: Options) {
     f.info.is_bound = true
 }
 
+/// Nodes that declare nothing, contain nothing and leave the control flow alone. Only their children are bound.
+@inline
+priv fn is_plain(k: ast.Kind) -> bool {
+    k is .TypeReference | .UnionType | .IntersectionType | .ArrayType | .TupleType | .TypeOperator | .LiteralType |
+        .IndexedAccessType | .ParenthesizedType | .TypeQuery | .TypePredicate | .RestType | .OptionalType |
+        .ExpressionWithTypeArguments | .HeritageClause | .VariableDeclarationList | .ParenthesizedExpression |
+        .TemplateExpression | .TemplateSpan | .AsExpression | .NewExpression
+}
+
 priv fn bind_node(mut b: Binder, mut f: ast.File, n: ast.Node) {
     if n.id == 0 { return }
     let rec = f.tree.record(n)
     let k = rec.kind
-    match k {
+    let error = (rec.flags & ast.NF_THIS_NODE_HAS_ERROR) != 0
+    if k.is_token() {
+        bind_token(mut b, mut f, n, rec)
+    } else {
+        let saved = b.parse_error
+        b.parse_error = false
+        if is_plain(k) {
+            let pattern = b.assignment_pattern
+            b.assignment_pattern = false
+            bind_each_child(mut b, mut f, n)
+            b.assignment_pattern = pattern
+        } else {
+            bind_own_part(mut b, mut f, n, k)
+            let flags = get_container_flags(f.tree, n)
+            if flags == 0 { bind_children(mut b, mut f, n) } else { bind_container(mut b, mut f, n, flags) }
+        }
+        error = error || b.parse_error
+        b.parse_error = saved
+    }
+    if error {
+        f.tree.nodes[n.id.to_u64()].flags |= ast.NF_THIS_NODE_OR_ANY_SUB_NODES_HAS_ERROR
+        b.parse_error = true
+    }
+}
+
+@inline
+priv fn bind_token(mut b: Binder, mut f: ast.File, n: ast.Node, rec: ast.NodeRec) {
+    match rec.kind {
         .Identifier => {
             f.tree.set_identifier_flow_node(n, b.flow)
             if rec.data <= ast.WELL_KNOWN_COUNT { check_contextual_identifier(mut f, n) }
         },
-        .ThisKeyword | .SuperKeyword | .MetaProperty => {
-            if k is .ThisKeyword { b.seen_this = true }
+        .ThisKeyword | .SuperKeyword => {
+            if rec.kind is .ThisKeyword { b.seen_this = true }
             f.tree.set_flow_node(n, b.flow)
         },
+        .PrivateIdentifier => check_strict_mode(mut f, n),
+        _ => {}
+    }
+}
+
+/// What the node itself declares, checks or remembers, before its children are bound.
+@inline
+priv fn bind_own_part(mut b: Binder, mut f: ast.File, n: ast.Node, k: ast.Kind) {
+    match k {
+        .MetaProperty => f.tree.set_flow_node(n, b.flow),
         .ThisType => { b.seen_this = true },
         .QualifiedName => {
             if b.flow.id != 0 && f.tree.is_part_of_type_query(n) { f.tree.set_flow_node(n, b.flow) }
@@ -58,23 +111,9 @@ priv fn bind_node(mut b: Binder, mut f: ast.File, n: ast.Node) {
             bind_assignment_declaration(mut b, mut f, n)
             if k is .BinaryExpression { check_strict_mode(mut f, n) }
         },
-        .PrivateIdentifier | .CatchClause | .DeleteExpression | .PostfixUnaryExpression | .PrefixUnaryExpression |
+        .CatchClause | .DeleteExpression | .PostfixUnaryExpression | .PrefixUnaryExpression |
         .WithStatement | .LabeledStatement => check_strict_mode(mut f, n),
-        _ if !k.is_token() => bind_declaration(mut b, mut f, n),
-        _ => {}
-    }
-    let error = (rec.flags & ast.NF_THIS_NODE_HAS_ERROR) != 0
-    if k.value() > ast.LAST_TOKEN.value() {
-        let saved = b.parse_error
-        b.parse_error = false
-        let flags = get_container_flags(f.tree, n)
-        if flags == 0 { bind_children(mut b, mut f, n) } else { bind_container(mut b, mut f, n, flags) }
-        error = error || b.parse_error
-        b.parse_error = saved
-    }
-    if error {
-        f.tree.nodes[n.id.to_u64()].flags |= ast.NF_THIS_NODE_OR_ANY_SUB_NODES_HAS_ERROR
-        b.parse_error = true
+        _ => bind_declaration(mut b, mut f, n)
     }
 }
 
@@ -82,28 +121,23 @@ priv fn bind_each_child(mut b: Binder, mut f: ast.File, n: ast.Node) {
     // Visit a whole list at once. No view into the slots survives a recursive
     // call, which can append switch and reduction payloads to the same tree.
     let c = f.tree.children(n)
-    for i in 0..c.layout.syntax {
-        let j = if c.swap && (i == 1 || i == 3) { 4 - i } else { i }
-        let slot = c.layout.slot(j)
-        if !slot.child { continue }
-        let id = f.tree.slots[(c.data + j).to_u64()]
+    while c.rest != 0 {
+        let (i, is_list) = c.next_slot()
+        let id = f.tree.slots[(c.data + i).to_u64()]
         if id == 0 { continue }
-        if slot.tag is .Node { bind_node(mut b, mut f, ast.Node { id }) }
-        else { bind_list(mut b, mut f, ast.List { id }) }
+        if is_list { bind_list(mut b, mut f, ast.List { id }) }
+        else { bind_node(mut b, mut f, ast.Node { id }) }
     }
 }
 
 priv fn bind_list(mut b: Binder, mut f: ast.File, list: ast.List) {
-    for i in 0..f.tree.list_len(list) {
-        let child = f.tree.list_at(list, i)
-        bind_node(mut b, mut f, child)
-    }
+    for at in f.tree.list_slots(list) { bind_node(mut b, mut f, ast.Node { id: f.tree.slots[at] }) }
 }
 
 priv fn bind_each_statement_functions_first(mut b: Binder, mut f: ast.File, list: ast.List) {
     for pass in 0..2 {
-        for i in 0..f.tree.list_len(list) {
-            let child = f.tree.list_at(list, i)
+        for at in f.tree.list_slots(list) {
+            let child = ast.Node { id: f.tree.slots[at] }
             if f.tree.is_function_declaration(child) == (pass == 0) { bind_node(mut b, mut f, child) }
         }
     }
