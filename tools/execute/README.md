@@ -23,6 +23,9 @@ trap fails that case, saves its stderr beside the diff and starts a new worker.
 Use a substring of a baseline path as an optional filter. The exit status is
 nonzero on any difference or if nothing matched.
 
+The default build uses thin LTO for the release compiler and a development
+build for replay. Use `tools/execute/build.sh --dev` for quick rebuilds of both.
+
 The native compiler is `out/execute/tsc`. Keep `loc/` next to it for localized
 diagnostics. The native comparison runs both executables with the same working
 directory, compares stdout, stderr, status and files, and times alternating
