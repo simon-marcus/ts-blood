@@ -1,0 +1,199 @@
+namespace syntax.parse
+
+fn Parser.parse_modifiers(mut p: Parser, text: [u8]) -> ast.List {
+    return p.parse_modifiers_ex(text, false, false, false)
+}
+
+fn Parser.parse_modifiers_ex(mut p: Parser, text: [u8], allow_decorators: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) -> ast.List {
+    let has_leading_modifier = false
+    let has_trailing_decorator = false
+    let has_trailing_modifier = false
+    let has_static_modifier = false
+    let pos = p.node_pos()
+    let start = p.scratch.len()
+    loop {
+        if (allow_decorators && (p.token == ast.Kind.AtToken)) && !has_trailing_modifier {
+            let decorator = p.parse_decorator(text)
+            p.scratch.push(decorator)
+            if has_leading_modifier {
+                has_trailing_decorator = true
+            }
+        } else {
+            let modifier = p.try_parse_modifier(text, has_static_modifier, permit_const_as_modifier, stop_on_start_of_class_static_block)
+            if modifier.is_none() {
+                break
+            }
+            if p.tree.kind(modifier) == ast.Kind.StaticKeyword {
+                has_static_modifier = true
+            }
+            p.scratch.push(modifier)
+            if has_trailing_decorator {
+                has_trailing_modifier = true
+            } else {
+                has_leading_modifier = true
+            }
+        }
+    }
+    if (p.scratch.len() - start) != 0 {
+        return p.finish_list(start, pos, p.node_pos())
+    }
+    return ast.List {}
+}
+
+fn Parser.parse_decorator(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.AtToken)
+    let expression = p.do_in_context(ast.NF_DECORATOR_CONTEXT, true, { q => q.parse_decorator_expression(text) })
+    return p.finish_node(p.tree.new_decorator(expression), pos)
+}
+
+fn Parser.parse_decorator_expression(mut p: Parser, text: [u8]) -> ast.Node {
+    if p.in_await_context() && (p.token == ast.Kind.AwaitKeyword) {
+        let pos = p.node_pos()
+        let await_expression = p.parse_identifier_with_diagnostic(text, diag.EXPRESSION_EXPECTED, diag.Message.none())
+        let _ = p.next_token(text)
+        let member_expression = p.parse_member_expression_rest(text, pos, await_expression, true)
+        return p.parse_call_expression_rest(text, pos, member_expression)
+    }
+    return p.parse_left_hand_side_expression_or_higher(text)
+}
+
+fn Parser.try_parse_modifier(mut p: Parser, text: [u8], has_seen_static_modifier: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) -> ast.Node {
+    let pos = p.node_pos()
+    let kind = p.token
+    if (p.token == ast.Kind.ConstKeyword) && permit_const_as_modifier {
+        if !p.look_ahead({ q => q.next_token_is_on_same_line_and_can_follow_modifier(text) }) {
+            return ast.Node {}
+        } else {
+            let _ = p.next_token(text)
+        }
+    } else if (stop_on_start_of_class_static_block && (p.token == ast.Kind.StaticKeyword)) && p.look_ahead({ q => q.next_token_is_open_brace(text) }) {
+        return ast.Node {}
+    } else if has_seen_static_modifier && (p.token == ast.Kind.StaticKeyword) {
+        return ast.Node {}
+    } else {
+        if !p.parse_any_contextual_modifier(text) {
+            return ast.Node {}
+        }
+    }
+    return p.finish_node(p.tree.new_token(kind), pos)
+}
+
+fn Parser.parse_contextual_modifier(mut p: Parser, text: [u8], t: ast.Kind) -> bool {
+    let state = p.mark()
+    if (p.token == t) && p.next_token_can_follow_modifier(text) {
+        return true
+    }
+    p.rewind(state)
+    return false
+}
+
+fn Parser.parse_any_contextual_modifier(mut p: Parser, text: [u8]) -> bool {
+    let state = p.mark()
+    if ast.is_modifier_kind(p.token) && p.next_token_can_follow_modifier(text) {
+        return true
+    }
+    p.rewind(state)
+    return false
+}
+
+fn Parser.next_token_can_follow_modifier(mut p: Parser, text: [u8]) -> bool {
+    match p.token {
+        .ConstKeyword => {
+            return (p.next_token(text) == ast.Kind.EnumKeyword)
+        },
+        .ExportKeyword => {
+            let _ = p.next_token(text)
+            if p.token == ast.Kind.DefaultKeyword {
+                return p.look_ahead({ q => q.next_token_can_follow_default_keyword(text) })
+            }
+            if p.token == ast.Kind.TypeKeyword {
+                return p.look_ahead({ q => q.next_token_can_follow_export_modifier(text) })
+            }
+            return p.can_follow_export_modifier()
+        },
+        .DefaultKeyword => {
+            return p.next_token_can_follow_default_keyword(text)
+        },
+        .StaticKeyword => {
+            let _ = p.next_token(text)
+            return p.can_follow_modifier()
+        },
+        .GetKeyword | .SetKeyword => {
+            let _ = p.next_token(text)
+            return p.can_follow_get_or_set_keyword()
+        },
+        _ => {
+            return p.next_token_is_on_same_line_and_can_follow_modifier(text)
+        },
+    }
+}
+
+fn Parser.next_token_can_follow_default_keyword(mut p: Parser, text: [u8]) -> bool {
+    match p.next_token(text) {
+        .ClassKeyword | .FunctionKeyword | .InterfaceKeyword | .AtToken => {
+            return true
+        },
+        .AbstractKeyword => {
+            return p.look_ahead({ q => q.next_token_is_class_keyword_on_same_line(text) })
+        },
+        .AsyncKeyword => {
+            return p.look_ahead({ q => q.next_token_is_function_keyword_on_same_line(text) })
+        },
+        _ => {},
+    }
+    return false
+}
+
+fn Parser.next_token_is_identifier_or_keyword(mut p: Parser, text: [u8]) -> bool {
+    return token_is_identifier_or_keyword(p.next_token(text))
+}
+
+fn Parser.next_token_is_identifier_or_keyword_or_greater_than(mut p: Parser, text: [u8]) -> bool {
+    return token_is_identifier_or_keyword_or_greater_than(p.next_token(text))
+}
+
+fn Parser.next_token_is_identifier_or_keyword_on_same_line(mut p: Parser, text: [u8]) -> bool {
+    return (p.next_token_is_identifier_or_keyword(text) && !p.has_preceding_line_break())
+}
+
+fn Parser.next_token_is_identifier_or_keyword_or_literal_on_same_line(mut p: Parser, text: [u8]) -> bool {
+    return ((((p.next_token_is_identifier_or_keyword(text) || (p.token == ast.Kind.NumericLiteral)) || (p.token == ast.Kind.BigIntLiteral)) || (p.token == ast.Kind.StringLiteral)) && !p.has_preceding_line_break())
+}
+
+fn Parser.next_token_is_class_keyword_on_same_line(mut p: Parser, text: [u8]) -> bool {
+    return ((p.next_token(text) == ast.Kind.ClassKeyword) && !p.has_preceding_line_break())
+}
+
+fn Parser.next_token_is_function_keyword_on_same_line(mut p: Parser, text: [u8]) -> bool {
+    return ((p.next_token(text) == ast.Kind.FunctionKeyword) && !p.has_preceding_line_break())
+}
+
+fn Parser.next_token_can_follow_export_modifier(mut p: Parser, text: [u8]) -> bool {
+    let _ = p.next_token(text)
+    return p.can_follow_export_modifier()
+}
+
+fn Parser.can_follow_export_modifier(mut p: Parser) -> bool {
+    return ((p.token == ast.Kind.AtToken) || ((((p.token != ast.Kind.AsteriskToken) && (p.token != ast.Kind.AsKeyword)) && (p.token != ast.Kind.OpenBraceToken)) && p.can_follow_modifier()))
+}
+
+fn Parser.can_follow_modifier(mut p: Parser) -> bool {
+    return (((((p.token == ast.Kind.OpenBracketToken) || (p.token == ast.Kind.OpenBraceToken)) || (p.token == ast.Kind.AsteriskToken)) || (p.token == ast.Kind.DotDotDotToken)) || p.is_literal_property_name())
+}
+
+fn Parser.can_follow_get_or_set_keyword(mut p: Parser) -> bool {
+    return ((p.token == ast.Kind.OpenBracketToken) || p.is_literal_property_name())
+}
+
+fn Parser.next_token_is_on_same_line_and_can_follow_modifier(mut p: Parser, text: [u8]) -> bool {
+    let _ = p.next_token(text)
+    if p.has_preceding_line_break() {
+        return false
+    }
+    return p.can_follow_modifier()
+}
+
+fn Parser.next_token_is_open_brace(mut p: Parser, text: [u8]) -> bool {
+    return (p.next_token(text) == ast.Kind.OpenBraceToken)
+}

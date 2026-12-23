@@ -1,0 +1,360 @@
+namespace syntax.parse
+
+fn Parser.parse_import_declaration_or_import_equals_declaration(mut p: Parser, text: [u8], pos: u32, jsdoc: u32, modifiers: ast.List) -> ast.Node {
+    let _ = p.parse_expected(text, ast.Kind.ImportKeyword)
+    let after_import_pos = p.node_pos()
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let phase_modifier_candidate = p.current_import_phase_modifier(text)
+    let identifier = ast.Node {}
+    if p.is_identifier() {
+        identifier = p.parse_identifier(text)
+    }
+    let phase_modifier = ast.Kind.Unknown
+    if ((!identifier.is_none() && p.atoms.text(p.tree.text(identifier)).eq("type")) && ((p.token != ast.Kind.FromKeyword) || (p.is_identifier() && p.look_ahead({ q => q.next_token_is_from_keyword_or_equals_token(text) })))) && (p.is_identifier() || p.token_after_import_definitely_produces_import_declaration()) {
+        phase_modifier = ast.Kind.TypeKeyword
+        identifier = ast.Node {}
+        if p.is_identifier() {
+            identifier = p.parse_identifier(text)
+        }
+    } else if (!identifier.is_none() && (phase_modifier_candidate != ast.Kind.Unknown)) && p.should_parse_import_phase_modifier(text) {
+        phase_modifier = phase_modifier_candidate
+        identifier = ast.Node {}
+        if p.is_identifier() {
+            identifier = p.parse_identifier(text)
+        }
+    }
+    if ((!identifier.is_none() && p.token_after_imported_identifier_allows_import_equals_declaration()) && (phase_modifier != ast.Kind.DeferKeyword)) && (phase_modifier != ast.Kind.SourceKeyword) {
+        let import_equals = p.check_js_syntax(text, p.parse_import_equals_declaration(text, pos, jsdoc, modifiers, identifier, (phase_modifier == ast.Kind.TypeKeyword)))
+        p.statement_has_await_identifier = save_has_await_identifier
+        return import_equals
+    }
+    let import_clause = p.try_parse_import_clause(text, identifier, after_import_pos, phase_modifier, false)
+    p.statement_has_await_identifier = save_has_await_identifier
+    let module_specifier = p.parse_module_specifier(text)
+    let attributes = p.try_parse_import_attributes(text)
+    let _ = p.parse_semicolon(text)
+    let result = p.finish_node(p.tree.new_import_declaration(modifiers, import_clause, module_specifier, attributes), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    let _ = p.check_js_syntax(text, result)
+    return result
+}
+
+fn Parser.next_token_is_from_keyword_or_equals_token(mut p: Parser, text: [u8]) -> bool {
+    let _ = p.next_token(text)
+    return ((p.token == ast.Kind.FromKeyword) || (p.token == ast.Kind.EqualsToken))
+}
+
+fn Parser.should_parse_import_phase_modifier(mut p: Parser, text: [u8]) -> bool {
+    match p.token {
+        .CommaToken | .EqualsToken => {
+            return false
+        },
+        .FromKeyword => {
+            if p.look_ahead({ q => q.next_token_is_token_string_literal(text) }) {
+                return false
+            }
+        },
+        _ => {},
+    }
+    return true
+}
+
+fn Parser.current_import_phase_modifier(mut p: Parser, text: [u8]) -> ast.Kind {
+    match string_of(p.scanner.token_text(text)) {
+        "defer" => {
+            return ast.Kind.DeferKeyword
+        },
+        "source" => {
+            return ast.Kind.SourceKeyword
+        },
+        _ => {
+            return ast.Kind.Unknown
+        },
+    }
+}
+
+fn Parser.token_after_import_definitely_produces_import_declaration(mut p: Parser) -> bool {
+    return ((p.token == ast.Kind.AsteriskToken) || (p.token == ast.Kind.OpenBraceToken))
+}
+
+fn Parser.token_after_imported_identifier_allows_import_equals_declaration(mut p: Parser) -> bool {
+    match p.token {
+        .CommaToken | .FromKeyword => {
+            return false
+        },
+        _ => {
+            return true
+        },
+    }
+}
+
+fn Parser.parse_import_equals_declaration(mut p: Parser, text: [u8], pos: u32, jsdoc: u32, modifiers: ast.List, identifier: ast.Node, is_type_only: bool) -> ast.Node {
+    let _ = p.parse_expected(text, ast.Kind.EqualsToken)
+    let module_reference = p.parse_module_reference(text)
+    let _ = p.parse_semicolon(text)
+    let result = p.finish_node(p.tree.new_import_equals_declaration(modifiers, is_type_only, identifier, module_reference), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    return result
+}
+
+fn Parser.parse_module_reference(mut p: Parser, text: [u8]) -> ast.Node {
+    if (p.token == ast.Kind.RequireKeyword) && p.look_ahead({ q => q.next_token_is_open_paren(text) }) {
+        return p.parse_external_module_reference(text)
+    }
+    return p.parse_entity_name(text, false, false, diag.Message.none())
+}
+
+fn Parser.parse_external_module_reference(mut p: Parser, text: [u8]) -> ast.Node {
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.RequireKeyword)
+    let _ = p.parse_expected(text, ast.Kind.OpenParenToken)
+    let expression = p.parse_module_specifier(text)
+    let _ = p.parse_expected(text, ast.Kind.CloseParenToken)
+    let result = p.finish_node(p.tree.new_external_module_reference(expression), pos)
+    p.statement_has_await_identifier = save_has_await_identifier
+    return result
+}
+
+fn Parser.parse_module_specifier(mut p: Parser, text: [u8]) -> ast.Node {
+    if p.token == ast.Kind.StringLiteral {
+        return p.parse_literal_expression(text)
+    }
+    return p.parse_expression(text)
+}
+
+fn Parser.try_parse_import_clause(mut p: Parser, text: [u8], identifier: ast.Node, pos: u32, phase_modifier: ast.Kind, skip_jsdoc_leading_asterisks: bool) -> ast.Node {
+    if (!identifier.is_none() || (p.token == ast.Kind.AsteriskToken)) || (p.token == ast.Kind.OpenBraceToken) {
+        let import_clause = p.parse_import_clause(text, identifier, pos, phase_modifier, skip_jsdoc_leading_asterisks)
+        let _ = p.parse_expected(text, ast.Kind.FromKeyword)
+        return import_clause
+    }
+    if (phase_modifier == ast.Kind.DeferKeyword) || (phase_modifier == ast.Kind.SourceKeyword) {
+        return p.finish_node(p.tree.new_import_clause(phase_modifier, ast.Node {}, ast.Node {}), pos)
+    }
+    return ast.Node {}
+}
+
+fn Parser.parse_import_clause(mut p: Parser, text: [u8], identifier: ast.Node, pos: u32, phase_modifier: ast.Kind, skip_jsdoc_leading_asterisks: bool) -> ast.Node {
+    let named_bindings = ast.Node {}
+    let save_has_await_identifier = p.statement_has_await_identifier
+    if identifier.is_none() || p.parse_optional(text, ast.Kind.CommaToken) {
+        if skip_jsdoc_leading_asterisks {
+            p.scanner.set_skip_jsdoc_leading_asterisks(true)
+        }
+        if p.token == ast.Kind.AsteriskToken {
+            named_bindings = p.parse_namespace_import(text)
+        } else {
+            named_bindings = p.parse_named_imports(text)
+        }
+        if skip_jsdoc_leading_asterisks {
+            p.scanner.set_skip_jsdoc_leading_asterisks(false)
+        }
+    }
+    let result = p.finish_node(p.tree.new_import_clause(phase_modifier, identifier, named_bindings), pos)
+    p.statement_has_await_identifier = save_has_await_identifier
+    return result
+}
+
+fn Parser.parse_namespace_import(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.AsteriskToken)
+    let _ = p.parse_expected(text, ast.Kind.AsKeyword)
+    let name = p.parse_identifier(text)
+    return p.finish_node(p.tree.new_namespace_import(name), pos)
+}
+
+fn Parser.parse_named_imports(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let imports = p.parse_bracketed_list(text, PC_IMPORT_OR_EXPORT_SPECIFIERS, { q => q.parse_import_specifier(text) }, ast.Kind.OpenBraceToken, ast.Kind.CloseBraceToken)
+    return p.finish_node(p.tree.new_named_imports(imports), pos)
+}
+
+fn Parser.parse_import_specifier(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let (is_type_only, property_name, name) = p.parse_import_or_export_specifier(text, ast.Kind.ImportSpecifier)
+    let identifier_name = ast.Node {}
+    if p.tree.kind(name) == ast.Kind.Identifier {
+        identifier_name = name
+    } else {
+        let _ = p.parse_error_at_range(p.skip_range_trivia(text, p.tree.span(name)), diag.IDENTIFIER_EXPECTED, [])
+        identifier_name = p.new_identifier("")
+        let _ = p.finish_node(identifier_name, p.tree.span(name).pos)
+    }
+    let result = p.check_js_syntax(text, p.finish_node(p.tree.new_import_specifier(is_type_only, property_name, identifier_name), pos))
+    return result
+}
+
+fn Parser.parse_import_or_export_specifier(mut p: Parser, text: [u8], kind: ast.Kind) -> (bool, ast.Node, ast.Node) {
+    let is_type_only = false
+    let property_name = ast.Node {}
+    let name = ast.Node {}
+    let can_parse_as_keyword = true
+    let disallow_keywords = (kind == ast.Kind.ImportSpecifier)
+    let name_ok = false
+    let pair = p.parse_module_export_name(text, disallow_keywords)
+    name = pair.0
+    name_ok = pair.1
+    if (p.tree.kind(name) == ast.Kind.Identifier) && p.atoms.text(p.tree.text(name)).eq("type") {
+        if p.token == ast.Kind.AsKeyword {
+            let first_as = p.parse_identifier_name(text)
+            if p.token == ast.Kind.AsKeyword {
+                let second_as = p.parse_identifier_name(text)
+                if p.can_parse_module_export_name() {
+                    is_type_only = true
+                    property_name = first_as
+                    let pair = p.parse_module_export_name(text, disallow_keywords)
+                    name = pair.0
+                    name_ok = pair.1
+                    can_parse_as_keyword = false
+                } else {
+                    property_name = name
+                    name = second_as
+                    can_parse_as_keyword = false
+                }
+            } else if p.can_parse_module_export_name() {
+                property_name = name
+                can_parse_as_keyword = false
+                let pair = p.parse_module_export_name(text, disallow_keywords)
+                name = pair.0
+                name_ok = pair.1
+            } else {
+                is_type_only = true
+                name = first_as
+            }
+        } else if p.can_parse_module_export_name() {
+            is_type_only = true
+            let pair = p.parse_module_export_name(text, disallow_keywords)
+            name = pair.0
+            name_ok = pair.1
+        }
+    }
+    if can_parse_as_keyword && (p.token == ast.Kind.AsKeyword) {
+        property_name = name
+        let _ = p.parse_expected(text, ast.Kind.AsKeyword)
+        let pair = p.parse_module_export_name(text, disallow_keywords)
+        name = pair.0
+        name_ok = pair.1
+    }
+    if !name_ok {
+        let _ = p.parse_error_at_range(p.skip_range_trivia(text, p.tree.span(name)), diag.IDENTIFIER_EXPECTED, [])
+    }
+    return (is_type_only, property_name, name)
+}
+
+fn Parser.can_parse_module_export_name(mut p: Parser) -> bool {
+    return (token_is_identifier_or_keyword(p.token) || (p.token == ast.Kind.StringLiteral))
+}
+
+fn Parser.parse_module_export_name(mut p: Parser, text: [u8], disallow_keywords: bool) -> (ast.Node, bool) {
+    let name_ok = true
+    if p.token == ast.Kind.StringLiteral {
+        return (p.parse_literal_expression(text), name_ok)
+    }
+    if (disallow_keywords && p.token.is_keyword()) && !p.is_identifier() {
+        name_ok = false
+    }
+    return (p.parse_identifier_name(text), name_ok)
+}
+
+fn Parser.try_parse_import_attributes(mut p: Parser, text: [u8]) -> ast.Node {
+    if (p.token == ast.Kind.WithKeyword) || ((p.token == ast.Kind.AssertKeyword) && !p.has_preceding_line_break()) {
+        if p.token == ast.Kind.AssertKeyword {
+            let _ = p.parse_error_at_current_token(diag.IMPORT_ASSERTIONS_HAVE_BEEN_REPLACED_BY_IMPORT_ATTRIBUTES_USE_WITH_INSTEAD_OF_ASSERT, [])
+        }
+        let keyword = p.token
+        return p.parse_import_attributes(text, keyword, false)
+    }
+    return ast.Node {}
+}
+
+fn Parser.parse_export_assignment(mut p: Parser, text: [u8], pos: u32, jsdoc: u32, modifiers: ast.List) -> ast.Node {
+    let save_context_flags = p.context_flags
+    let save_has_await_identifier = p.statement_has_await_identifier
+    p.set_context_flags(ast.NF_AWAIT_CONTEXT, true)
+    let is_export_equals = false
+    if p.parse_optional(text, ast.Kind.EqualsToken) {
+        is_export_equals = true
+    } else {
+        let _ = p.parse_expected(text, ast.Kind.DefaultKeyword)
+    }
+    let expression = p.parse_assignment_expression_or_higher(text)
+    let _ = p.parse_semicolon(text)
+    p.context_flags = save_context_flags
+    p.statement_has_await_identifier = save_has_await_identifier
+    let result = p.finish_node(p.tree.new_export_assignment(modifiers, is_export_equals, ast.Node {}, expression), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    let _ = p.check_js_syntax(text, result)
+    return result
+}
+
+fn Parser.parse_namespace_export_declaration(mut p: Parser, text: [u8], pos: u32, jsdoc: u32, modifiers: ast.List) -> ast.Node {
+    let _ = p.parse_expected(text, ast.Kind.AsKeyword)
+    let _ = p.parse_expected(text, ast.Kind.NamespaceKeyword)
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let name = p.parse_identifier(text)
+    p.statement_has_await_identifier = save_has_await_identifier
+    let _ = p.parse_semicolon(text)
+    let result = p.finish_node(p.tree.new_namespace_export_declaration(modifiers, name), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    return result
+}
+
+fn Parser.parse_export_declaration(mut p: Parser, text: [u8], pos: u32, jsdoc: u32, modifiers: ast.List) -> ast.Node {
+    let save_context_flags = p.context_flags
+    let save_has_await_identifier = p.statement_has_await_identifier
+    p.set_context_flags(ast.NF_AWAIT_CONTEXT, true)
+    let export_clause = ast.Node {}
+    let module_specifier = ast.Node {}
+    let attributes = ast.Node {}
+    let is_type_only = p.parse_optional(text, ast.Kind.TypeKeyword)
+    let namespace_export_pos = p.node_pos()
+    if p.parse_optional(text, ast.Kind.AsteriskToken) {
+        if p.parse_optional(text, ast.Kind.AsKeyword) {
+            export_clause = p.parse_namespace_export(text, namespace_export_pos)
+        }
+        let _ = p.parse_expected(text, ast.Kind.FromKeyword)
+        module_specifier = p.parse_module_specifier(text)
+    } else {
+        export_clause = p.parse_named_exports(text)
+        if (p.token == ast.Kind.FromKeyword) || ((p.token == ast.Kind.StringLiteral) && !p.has_preceding_line_break()) {
+            let _ = p.parse_expected(text, ast.Kind.FromKeyword)
+            module_specifier = p.parse_module_specifier(text)
+        }
+    }
+    if (!module_specifier.is_none() && ((p.token == ast.Kind.WithKeyword) || (p.token == ast.Kind.AssertKeyword))) && !p.has_preceding_line_break() {
+        if p.token == ast.Kind.AssertKeyword {
+            let _ = p.parse_error_at_current_token(diag.IMPORT_ASSERTIONS_HAVE_BEEN_REPLACED_BY_IMPORT_ATTRIBUTES_USE_WITH_INSTEAD_OF_ASSERT, [])
+        }
+        let keyword = p.token
+        attributes = p.parse_import_attributes(text, keyword, false)
+    }
+    let _ = p.parse_semicolon(text)
+    p.context_flags = save_context_flags
+    p.statement_has_await_identifier = save_has_await_identifier
+    let result = p.finish_node(p.tree.new_export_declaration(modifiers, is_type_only, export_clause, module_specifier, attributes), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    let _ = p.check_js_syntax(text, result)
+    return result
+}
+
+fn Parser.parse_namespace_export(mut p: Parser, text: [u8], pos: u32) -> ast.Node {
+    let (export_name, _) = p.parse_module_export_name(text, false)
+    return p.finish_node(p.tree.new_namespace_export(export_name), pos)
+}
+
+fn Parser.parse_named_exports(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let exports = p.parse_bracketed_list(text, PC_IMPORT_OR_EXPORT_SPECIFIERS, { q => q.parse_export_specifier(text) }, ast.Kind.OpenBraceToken, ast.Kind.CloseBraceToken)
+    return p.finish_node(p.tree.new_named_exports(exports), pos)
+}
+
+fn Parser.parse_export_specifier(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let (is_type_only, property_name, name) = p.parse_import_or_export_specifier(text, ast.Kind.ExportSpecifier)
+    let result = p.finish_node(p.tree.new_export_specifier(is_type_only, property_name, name), pos)
+    let _ = p.with_jsdoc(text, result, jsdoc)
+    let _ = p.check_js_syntax(text, result)
+    return result
+}

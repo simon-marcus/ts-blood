@@ -1,0 +1,152 @@
+namespace syntax.parse
+
+fn is_common_js_module_indicator(t: ast.Tree, n: ast.Node) -> bool {
+    (t.get_assignment_declaration_kind(n) is .ModuleExports | .ExportsProperty | .ObjectDefinePropertyExports) ||
+        t.is_require_call(n, false)
+}
+
+fn Parser.check_common_js_module_indicator(mut p: Parser, n: ast.Node) -> ast.Node {
+    if p.common_js_module_indicator.id == 0 && (p.tree.flags(n) & ast.NF_JAVA_SCRIPT_FILE) != 0 &&
+        is_common_js_module_indicator(p.tree, n) {
+        if (p.tree.flags(n) & ast.NF_JSDOC) != 0 { p.jsdoc_has_common_js_construct = true }
+        else { p.common_js_module_indicator = n }
+    }
+    n
+}
+
+fn Parser.js_error(mut p: Parser, text: [u8], span: ast.Span, message: diag.Message, move args: Vec<str>) {
+    p.js_diagnostics.push(ast.FileDiagnostic {
+        span: ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end },
+        message, args: move args
+    })
+}
+
+fn index_of_kind(t: ast.Tree, l: ast.List, start: u32, k: ast.Kind) -> u32 {
+    for i in start..t.list_len(l) {
+        if t.kind(t.list_at(l, i)) == k { return i }
+    }
+    t.list_len(l)
+}
+
+fn Parser.check_js_decorator_syntax(mut p: Parser, text: [u8], node: ast.Node) {
+    let mods = p.tree.modifiers(node)
+    let len = p.tree.list_len(mods)
+    if len == 0 { return }
+    let first = index_of_kind(p.tree, mods, 0, .Decorator)
+    if first == len { return }
+    let span = p.tree.span(p.tree.list_at(mods, first))
+    if p.tree.can_have_illegal_decorators(node) {
+        p.js_error(text, span, diag.DECORATORS_ARE_NOT_VALID_HERE, [])
+    } else if p.tree.can_have_decorators(node) && p.tree.kind(node) == ast.Kind.ClassDeclaration {
+        let export_pos = index_of_kind(p.tree, mods, 0, .ExportKeyword)
+        if export_pos == len { return }
+        let default_pos = index_of_kind(p.tree, mods, 0, .DefaultKeyword)
+        if first > export_pos && default_pos < len && first < default_pos {
+            p.js_error(text, span, diag.DECORATORS_ARE_NOT_VALID_HERE, [])
+        } else if first < export_pos {
+            let trailing = index_of_kind(p.tree, mods, export_pos, .Decorator)
+            if trailing < len {
+                let last = p.tree.span(p.tree.list_at(mods, trailing))
+                let related = ast.FileDiagnostic { span: p.skip_range_trivia(text, span), message: diag.DECORATOR_USED_BEFORE_EXPORT_HERE }
+                let loc = p.skip_range_trivia(text, last)
+                p.js_diagnostics.push(ast.FileDiagnostic {
+                    span: loc, message: diag.DECORATORS_MAY_NOT_APPEAR_AFTER_EXPORT_OR_EXPORT_DEFAULT_IF_THEY_ALSO_APPEAR_BEFORE_EXPORT,
+                    related: [move related]
+                })
+            }
+        }
+    }
+}
+
+fn has_original_node(t: ast.Tree, list: ast.List) -> bool {
+    for i in 0..t.list_len(list) {
+        if (t.flags(t.list_at(list, i)) & ast.NF_REPARSED) == 0 { return true }
+    }
+    false
+}
+
+fn Parser.check_js_syntax(mut p: Parser, text: [u8], node: ast.Node) -> ast.Node {
+    if (p.tree.flags(node) & (ast.NF_JAVA_SCRIPT_FILE | ast.NF_JSDOC | ast.NF_REPARSED)) != ast.NF_JAVA_SCRIPT_FILE { return node }
+    let k = p.tree.kind(node)
+    let span = p.tree.span(node)
+    if k is .Parameter | .PropertyDeclaration | .MethodDeclaration {
+        let q = p.tree.question_token(node)
+        if p.tree.kind(q) == ast.Kind.QuestionToken && (p.tree.flags(q) & ast.NF_REPARSED) == 0 {
+            p.js_error(text, p.tree.span(q), diag.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, ["?"])
+        }
+    }
+    match k {
+        .Parameter | .PropertyDeclaration | .MethodDeclaration | .MethodSignature | .Constructor |
+        .GetAccessor | .SetAccessor | .FunctionExpression | .FunctionDeclaration | .ArrowFunction |
+        .VariableDeclaration | .IndexSignature => {
+            let t = p.tree.type_node(node)
+            if p.tree.is_function_like(node) && p.tree.body(node).is_none() {
+                p.js_error(text, span, diag.SIGNATURE_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+            } else if !t.is_none() && (p.tree.flags(t) & ast.NF_REPARSED) == 0 {
+                p.js_error(text, p.tree.span(t), diag.TYPE_ANNOTATIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+            }
+        },
+        .ImportDeclaration | .ExportDeclaration | .ImportSpecifier | .ExportSpecifier => {
+            let target = if k is .ImportDeclaration { p.tree.import_clause(node) } else { node }
+            if !target.is_none() && p.tree.is_type_only(target) {
+                let arg = match k { .ImportDeclaration => "import type", .ExportDeclaration => "export type", .ImportSpecifier => "import...type", _ => "export...type" }
+                p.js_error(text, span, diag.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [move arg])
+            }
+        },
+        .ImportEqualsDeclaration => p.js_error(text, span, diag.X_IMPORT_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []),
+        .ExportAssignment => {
+            if p.tree.export_assignment_is_export_equals(node) { p.js_error(text, span, diag.X_EXPORT_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []) }
+        },
+        .HeritageClause => {
+            if p.tree.heritage_clause_token(node) == ast.Kind.ImplementsKeyword {
+                p.js_error(text, span, diag.X_IMPLEMENTS_CLAUSES_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+            }
+        },
+        .InterfaceDeclaration | .ModuleDeclaration | .EnumDeclaration => {
+            let arg = match k { .InterfaceDeclaration => "interface", .EnumDeclaration => "enum", _ => syntax.scan.token_to_string(p.tree.module_declaration_keyword(node)) }
+            p.js_error(text, p.tree.span(p.tree.name(node)), diag.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [move arg])
+        },
+        .TypeAliasDeclaration => p.js_error(text, p.tree.span(p.tree.name(node)), diag.TYPE_ALIASES_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []),
+        .NonNullExpression => p.js_error(text, span, diag.NON_NULL_ASSERTIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []),
+        .AsExpression => p.js_error(text, p.tree.span(p.tree.type_node(node)), diag.TYPE_ASSERTION_EXPRESSIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []),
+        .SatisfiesExpression => p.js_error(text, p.tree.span(p.tree.type_node(node)), diag.TYPE_SATISFACTION_EXPRESSIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, []),
+        _ => {},
+    }
+    p.check_js_decorator_syntax(text, node)
+    match k {
+        .ClassDeclaration | .ClassExpression | .MethodDeclaration | .Constructor | .GetAccessor |
+        .SetAccessor | .FunctionExpression | .FunctionDeclaration | .ArrowFunction | .VariableStatement | .PropertyDeclaration => {
+            if !(k is .VariableStatement | .PropertyDeclaration) {
+                let params = p.tree.type_parameters(node)
+                if has_original_node(p.tree, params) {
+                    p.js_error(text, p.tree.list_span(params), diag.TYPE_PARAMETER_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+                }
+            }
+            let mods = p.tree.modifiers(node)
+            for i in 0..p.tree.list_len(mods) {
+                let m = p.tree.list_at(mods, i)
+                let mk = p.tree.kind(m)
+                if (p.tree.flags(m) & ast.NF_REPARSED) == 0 && mk != ast.Kind.Decorator && (ast.modifier_to_flag(mk) & ast.MF_JAVA_SCRIPT) == 0 {
+                    p.js_error(text, p.tree.span(m), diag.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [syntax.scan.token_to_string(mk)])
+                }
+            }
+        },
+        .Parameter => {
+            let mods = p.tree.modifiers(node)
+            for i in 0..p.tree.list_len(mods) {
+                if p.tree.is_modifier(p.tree.list_at(mods, i)) {
+                    p.js_error(text, p.tree.list_span(mods), diag.PARAMETER_MODIFIERS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+                    break
+                }
+            }
+        },
+        .CallExpression | .NewExpression | .ExpressionWithTypeArguments | .JsxSelfClosingElement | .JsxOpeningElement | .TaggedTemplateExpression => {
+            let args = p.tree.type_arguments(node)
+            if has_original_node(p.tree, args) {
+                p.js_error(text, p.tree.list_span(args), diag.TYPE_ARGUMENTS_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [])
+            }
+        },
+        _ => {},
+    }
+    node
+}

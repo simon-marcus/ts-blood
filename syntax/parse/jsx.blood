@@ -1,0 +1,331 @@
+namespace syntax.parse
+
+fn Parser.parse_jsx_children(mut p: Parser, text: [u8], opening_tag: ast.Node) -> ast.List {
+    let pos = p.node_pos()
+    let save_parsing_contexts = p.parsing_contexts
+    p.parsing_contexts |= (1 << PC_JSX_CHILDREN)
+    let start = p.scratch.len()
+    loop {
+        let current_token = p.scanner.re_scan_jsx_token(text, true)
+        let child = p.parse_jsx_child(text, opening_tag, current_token)
+        if child.is_none() {
+            break
+        }
+        p.scratch.push(child)
+        if ((p.tree.is_jsx_opening_element(opening_tag) && (p.tree.kind(child) == ast.Kind.JsxElement)) && !p.tree.tag_names_are_equivalent(p.tree.tag_name(p.tree.jsx_element_opening_element(child)), p.tree.tag_name(p.tree.jsx_element_closing_element(child)))) && p.tree.tag_names_are_equivalent(p.tree.tag_name(opening_tag), p.tree.tag_name(p.tree.jsx_element_closing_element(child))) {
+            break
+        }
+    }
+    p.parsing_contexts = save_parsing_contexts
+    return p.finish_list(start, pos, p.node_pos())
+}
+
+fn Parser.parse_jsx_child(mut p: Parser, text: [u8], opening_tag: ast.Node, token: ast.Kind) -> ast.Node {
+    match token {
+        .EndOfFile => {
+            if p.tree.is_jsx_opening_fragment(opening_tag) {
+                let _ = p.parse_error_at_range(p.tree.span(opening_tag), diag.JSX_FRAGMENT_HAS_NO_CORRESPONDING_CLOSING_TAG, [])
+            } else {
+                let tag = p.tree.tag_name(opening_tag)
+                let start = min_position(syntax.scan.skip_trivia(text, p.tree.span(tag).pos), p.tree.span(tag).end)
+                let _ = p.parse_error_at(start, p.tree.span(tag).end, diag.JSX_ELEMENT_0_HAS_NO_CORRESPONDING_CLOSING_TAG, [string_of(syntax.scan.get_text_of_node_from_source_text(p.tree, text, p.tree.tag_name(opening_tag), false))])
+            }
+            return ast.Node {}
+        },
+        .LessThanSlashToken | .ConflictMarkerTrivia => {
+            return ast.Node {}
+        },
+        .JsxText | .JsxTextAllWhiteSpaces => {
+            return p.parse_jsx_text(text)
+        },
+        .OpenBraceToken => {
+            return p.parse_jsx_expression(text, false)
+        },
+        .LessThanToken => {
+            return p.parse_jsx_element_or_self_closing_element_or_fragment(text, false, 0xffffffff, opening_tag, false)
+        },
+        _ => {},
+    }
+    assert false
+    return ast.Node {}
+}
+
+fn Parser.parse_jsx_text(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let result = p.tree.new_jsx_text(p.token_atom(text), (p.token == ast.Kind.JsxTextAllWhiteSpaces))
+    let _ = p.scan_jsx_text(text)
+    return p.finish_node(result, pos)
+}
+
+fn Parser.parse_jsx_expression(mut p: Parser, text: [u8], in_expression_context: bool) -> ast.Node {
+    let pos = p.node_pos()
+    if !p.parse_expected(text, ast.Kind.OpenBraceToken) {
+        return ast.Node {}
+    }
+    let dot_dot_dot_token = ast.Node {}
+    let expression = ast.Node {}
+    if p.token != ast.Kind.CloseBraceToken {
+        if !in_expression_context {
+            dot_dot_dot_token = p.parse_optional_token(text, ast.Kind.DotDotDotToken)
+        }
+        expression = p.parse_expression(text)
+    }
+    if in_expression_context {
+        let _ = p.parse_expected(text, ast.Kind.CloseBraceToken)
+    } else if p.parse_expected_without_advancing(text, ast.Kind.CloseBraceToken) {
+        let _ = p.scan_jsx_text(text)
+    }
+    return p.finish_node(p.tree.new_jsx_expression(dot_dot_dot_token, expression), pos)
+}
+
+fn Parser.scan_jsx_text(mut p: Parser, text: [u8]) -> ast.Kind {
+    let _ = p.scanned(p.scanner.scan_jsx_token(text))
+    return p.token
+}
+
+fn Parser.scan_jsx_identifier(mut p: Parser, text: [u8]) -> ast.Kind {
+    let _ = p.scanned(p.scanner.scan_jsx_identifier(text))
+    return p.token
+}
+
+fn Parser.scan_jsx_attribute_value(mut p: Parser, text: [u8]) -> ast.Kind {
+    let _ = p.scanned(p.scanner.scan_jsx_attribute_value(text))
+    return p.token
+}
+
+fn Parser.parse_jsx_closing_element(mut p: Parser, text: [u8], open: ast.Node, in_expression_context: bool) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.LessThanSlashToken)
+    let tag_name = p.parse_jsx_element_name(text)
+    if p.parse_expected_with_diagnostic(text, ast.Kind.GreaterThanToken, diag.Message.none(), false) {
+        if in_expression_context || !p.tree.tag_names_are_equivalent(p.tree.tag_name(open), tag_name) {
+            let _ = p.next_token(text)
+        } else {
+            let _ = p.scan_jsx_text(text)
+        }
+    }
+    return p.finish_node(p.tree.new_jsx_closing_element(tag_name), pos)
+}
+
+fn Parser.parse_jsx_opening_or_self_closing_element_or_opening_fragment(mut p: Parser, text: [u8], in_expression_context: bool) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.LessThanToken)
+    if p.token == ast.Kind.GreaterThanToken {
+        let _ = p.scan_jsx_text(text)
+        return p.finish_node(p.tree.new_jsx_opening_fragment(), pos)
+    }
+    let tag_name = p.parse_jsx_element_name(text)
+    let type_arguments = ast.List {}
+    if (p.context_flags & ast.NF_JAVA_SCRIPT_FILE) == 0 {
+        type_arguments = p.parse_type_arguments(text)
+    }
+    let attributes = p.parse_jsx_attributes(text)
+    let result = ast.Node {}
+    if p.token == ast.Kind.GreaterThanToken {
+        let _ = p.scan_jsx_text(text)
+        result = p.tree.new_jsx_opening_element(tag_name, type_arguments, attributes)
+    } else {
+        let _ = p.parse_expected(text, ast.Kind.SlashToken)
+        if p.parse_expected_without_advancing(text, ast.Kind.GreaterThanToken) {
+            if in_expression_context {
+                let _ = p.next_token(text)
+            } else {
+                let _ = p.scan_jsx_text(text)
+            }
+        }
+        result = p.tree.new_jsx_self_closing_element(tag_name, type_arguments, attributes)
+    }
+    return p.finish_node(result, pos)
+}
+
+fn Parser.parse_jsx_element_name(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let initial_expression = p.parse_jsx_tag_name(text)
+    if p.tree.is_jsx_namespaced_name(initial_expression) {
+        return initial_expression
+    }
+    let expression = initial_expression
+    while p.parse_optional(text, ast.Kind.DotToken) {
+        expression = p.finish_node(p.tree.new_property_access_expression(expression, ast.Node {}, p.parse_right_side_of_dot(text, true, false, false), ast.NF_NONE), pos)
+    }
+    return expression
+}
+
+fn Parser.parse_jsx_tag_name(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.scan_jsx_identifier(text)
+    let is_this = (p.token == ast.Kind.ThisKeyword)
+    let tag_name = p.parse_jsx_identifier_name(text)
+    if p.parse_optional(text, ast.Kind.ColonToken) {
+        let _ = p.scan_jsx_identifier(text)
+        return p.finish_node(p.tree.new_jsx_namespaced_name(tag_name, p.parse_jsx_identifier_name(text)), pos)
+    }
+    if is_this {
+        let result = p.tree.new_token(ast.Kind.ThisKeyword)
+        return p.finish_node(result, pos)
+    }
+    return tag_name
+}
+
+fn Parser.parse_jsx_identifier_name(mut p: Parser, text: [u8]) -> ast.Node {
+    if p.token == ast.Kind.PrivateIdentifier {
+        let _ = p.parse_error_at_current_token(diag.IDENTIFIER_EXPECTED, [])
+        let _ = p.next_token(text)
+        return p.create_missing_identifier()
+    }
+    return p.parse_identifier_name_error_on_unicode_escape_sequence(text)
+}
+
+fn Parser.parse_jsx_attributes(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    return p.finish_node(p.tree.new_jsx_attributes(p.parse_list(text, PC_JSX_ATTRIBUTES, { q => q.parse_jsx_attribute(text) })), pos)
+}
+
+fn Parser.parse_jsx_attribute(mut p: Parser, text: [u8]) -> ast.Node {
+    if p.token == ast.Kind.OpenBraceToken {
+        return p.parse_jsx_spread_attribute(text)
+    }
+    let pos = p.node_pos()
+    return p.finish_node(p.tree.new_jsx_attribute(p.parse_jsx_attribute_name(text), p.parse_jsx_attribute_value(text)), pos)
+}
+
+fn Parser.parse_jsx_spread_attribute(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.OpenBraceToken)
+    let _ = p.parse_expected(text, ast.Kind.DotDotDotToken)
+    let expression = p.parse_expression(text)
+    let _ = p.parse_expected(text, ast.Kind.CloseBraceToken)
+    return p.finish_node(p.tree.new_jsx_spread_attribute(expression), pos)
+}
+
+fn Parser.parse_jsx_attribute_name(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.scan_jsx_identifier(text)
+    let attr_name = p.parse_jsx_identifier_name(text)
+    if p.parse_optional(text, ast.Kind.ColonToken) {
+        let _ = p.scan_jsx_identifier(text)
+        return p.finish_node(p.tree.new_jsx_namespaced_name(attr_name, p.parse_jsx_identifier_name(text)), pos)
+    }
+    return attr_name
+}
+
+fn Parser.parse_jsx_attribute_value(mut p: Parser, text: [u8]) -> ast.Node {
+    if p.token == ast.Kind.EqualsToken {
+        if p.scan_jsx_attribute_value(text) == ast.Kind.StringLiteral {
+            return p.parse_literal_expression(text)
+        }
+        if p.token == ast.Kind.OpenBraceToken {
+            return p.parse_jsx_expression(text, true)
+        }
+        if p.token == ast.Kind.LessThanToken {
+            return p.parse_jsx_element_or_self_closing_element_or_fragment(text, true, 0xffffffff, ast.Node {}, true)
+        }
+        let _ = p.parse_error_at_current_token(diag.X_OR_JSX_ELEMENT_EXPECTED, [])
+    }
+    return ast.Node {}
+}
+
+fn Parser.parse_jsx_closing_fragment(mut p: Parser, text: [u8], in_expression_context: bool) -> ast.Node {
+    let pos = p.node_pos()
+    let _ = p.parse_expected(text, ast.Kind.LessThanSlashToken)
+    if p.parse_expected_with_diagnostic(text, ast.Kind.GreaterThanToken, diag.EXPECTED_CORRESPONDING_CLOSING_TAG_FOR_JSX_FRAGMENT, false) {
+        if in_expression_context {
+            let _ = p.next_token(text)
+        } else {
+            let _ = p.scan_jsx_text(text)
+        }
+    }
+    return p.finish_node(p.tree.new_jsx_closing_fragment(), pos)
+}
+
+fn Parser.parse_simple_unary_expression(mut p: Parser, text: [u8]) -> ast.Node {
+    match p.token {
+        .PlusToken | .MinusToken | .TildeToken | .ExclamationToken => {
+            return p.parse_prefix_unary_expression(text)
+        },
+        .DeleteKeyword => {
+            return p.parse_delete_expression(text)
+        },
+        .TypeOfKeyword => {
+            return p.parse_type_of_expression(text)
+        },
+        .VoidKeyword => {
+            return p.parse_void_expression(text)
+        },
+        .LessThanToken => {
+            if p.language_variant == syntax.scan.LanguageVariant.JSX {
+                return p.parse_jsx_element_or_self_closing_element_or_fragment(text, true, 0xffffffff, ast.Node {}, true)
+            }
+            return p.parse_type_assertion(text)
+        },
+        .AwaitKeyword => {
+            if p.is_await_expression(text) {
+                return p.parse_await_expression(text)
+            }
+            return p.parse_update_expression(text)
+        },
+        _ => {
+            return p.parse_update_expression(text)
+        },
+    }
+}
+
+fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parser, text: [u8],
+    in_expression: bool, top_invalid: u32, parent: ast.Node, must_be_unary: bool) -> ast.Node {
+    let pos = p.node_pos()
+    let opening = p.parse_jsx_opening_or_self_closing_element_or_opening_fragment(text, in_expression)
+    let result = opening
+    if p.tree.kind(opening) == ast.Kind.JsxOpeningElement {
+        let children = p.parse_jsx_children(text, opening)
+        let count = p.tree.list_len(children)
+        let last = if count > 0 { p.tree.list_at(children, count - 1) } else { ast.Node {} }
+        let tag = p.tree.tag_name(opening)
+        let close = ast.Node {}
+        if p.tree.kind(last) == ast.Kind.JsxElement {
+            let child_open = p.tree.jsx_element_opening_element(last)
+            let child_close = p.tree.jsx_element_closing_element(last)
+            let end_tag = p.tree.tag_name(child_close)
+            // The child took our closing tag. Give it a missing closing tag at its own end.
+            if !p.tree.tag_names_are_equivalent(p.tree.tag_name(child_open), end_tag) &&
+                p.tree.tag_names_are_equivalent(tag, end_tag) {
+                let inner = p.tree.jsx_element_children(last)
+                let end = p.tree.list_span(inner).end
+                let missing = p.finish_node_with_end(p.new_identifier(""), end, end)
+                let synthetic = p.finish_node_with_end(p.tree.new_jsx_closing_element(missing), end, end)
+                let fixed = p.finish_node_with_end(p.tree.new_jsx_element(child_open, inner, synthetic), p.tree.span(child_open).pos, end)
+                let start = p.scratch.len()
+                for i in 0..count - 1 { p.scratch.push(p.tree.list_at(children, i)) }
+                p.scratch.push(fixed)
+                children = p.finish_list(start, p.tree.list_span(children).pos, end)
+                close = child_close
+            }
+        }
+        if close.is_none() {
+            close = p.parse_jsx_closing_element(text, opening, in_expression)
+            let end_tag = p.tree.tag_name(close)
+            if !p.tree.tag_names_are_equivalent(tag, end_tag) {
+                let label = string_of(syntax.scan.get_text_of_node_from_source_text(p.tree, text, tag, false))
+                if p.tree.is_jsx_opening_element(parent) && p.tree.tag_names_are_equivalent(end_tag, p.tree.tag_name(parent)) {
+                    let _ = p.parse_error_at_range(p.tree.span(tag), diag.JSX_ELEMENT_0_HAS_NO_CORRESPONDING_CLOSING_TAG, [move label])
+                } else {
+                    let _ = p.parse_error_at_range(p.tree.span(end_tag), diag.EXPECTED_CORRESPONDING_JSX_CLOSING_TAG_FOR_0, [move label])
+                }
+            }
+        }
+        result = p.finish_node(p.tree.new_jsx_element(opening, children, close), pos)
+    } else if p.tree.kind(opening) == ast.Kind.JsxOpeningFragment {
+        let children = p.parse_jsx_children(text, opening)
+        let closing = p.parse_jsx_closing_fragment(text, in_expression)
+        result = p.finish_node(p.tree.new_jsx_fragment(opening, children, closing), pos)
+    }
+    if !must_be_unary && in_expression && p.token == ast.Kind.LessThanToken {
+        let start = if top_invalid == 0xffffffff { p.tree.span(result).pos } else { top_invalid }
+        let bad = p.parse_jsx_element_or_self_closing_element_or_fragment(text, true, start, ast.Node {}, false)
+        let comma = p.tree.new_token(.CommaToken)
+        let span = p.tree.span(bad)
+        p.tree.set_span(comma, ast.Span { pos: span.pos, end: span.pos })
+        let _ = p.parse_error_at(syntax.scan.skip_trivia(text, start), span.end, diag.JSX_EXPRESSIONS_MUST_HAVE_ONE_PARENT_ELEMENT, [])
+        result = p.finish_node(p.tree.new_binary_expression(ast.List {}, result, ast.Node {}, comma, bad), pos)
+    }
+    result
+}
