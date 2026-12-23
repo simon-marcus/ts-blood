@@ -1,0 +1,65 @@
+//! Focused regressions from the module transform comparisons. Only metadata
+//! needs an answer here, the unresolved reference follows Go's safe fallback.
+namespace transform.module
+
+priv struct References {}
+impl transform.ts.RuntimeResolver for References {
+    fn export_container(mut _h: References, p: ast.Program, location: ast.Node) -> ast.Node {
+        let h = bind.Frozen {}
+        bind.ReferenceResolver {}.get_referenced_export_container(mut h, p, location, false)
+    }
+    fn enum_member(mut _h: References, mut _c: emit.EmitContext, _p: ast.Program, _n: ast.Node) -> (check.Value, bool) {
+        assert false
+        (.None, false)
+    }
+}
+impl transform.ts.MetadataResolver for References {
+    fn serialization_kind(mut _h: References, _p: ast.Program, _n: ast.Node, _scope: ast.Node) -> check.TypeReferenceSerializationKind { .Unknown }
+}
+
+priv fn module_text(input: str, format: u32, metadata: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let f = syntax.parse.parse_source_file(input, ast.ParseOptions { script_kind: syntax.parse.TS }, "/main.ts", "/main.ts")
+    bind.bind_file(mut f, bind.Options {})
+    let _ = f.tree.aggregate_subtree_facts(f.info.root)
+    let p = ast.Program.freeze([move f])
+    let c = emit.EmitContext.new(p)
+    let r = References {}
+    let h = bind.Frozen {}
+    let opts = transform.Options { experimental_decorators: metadata, emit_decorator_metadata: metadata, target: .ESNext, module_kind: format, module_format: format }
+    let root = p.files[0].root
+    if metadata { root = transform.ts.transform_metadata(mut c, p, root, mut r, opts, true) }
+    root = transform.ts.erase_types(mut c, p, root, opts)
+    root = transform.ts.transform_runtime_syntax(mut c, p, root, mut r, opts)
+    if metadata { root = transform.ts.transform_legacy_decorators(mut c, p, root, mut h, 99) }
+    root = transform_implied_module(mut c, p, root, mut h, Options { format, raw_kind: format, kind: format })
+    let printer = emit.printer.Printer.new(emit.printer.Options {})
+    printer.emit_file(emit.printer.Source.new(p, c), root).clone()
+}
+
+test "namespace export destructuring respects initializer and temporary order" {
+    let text = provide { std.tasks.PoolTasks } {
+        module_text("namespace X { export const { y, z: [a, b = 1] } = f(); }", 99, false)
+    }
+    assert text[..].eq("var X;\n(function (X) {\n    var _a, _b, _c;\n    _a = f(), X.y = _a.y, _b = _a.z, X.a = _b[0], _c = _b[1], X.b = _c === void 0 ? 1 : _c;\n})(X || (X = {}));\n")
+}
+
+test "CommonJS keeps local and aliased exports in sync on destructuring" {
+    let text = provide { std.tasks.PoolTasks } {
+        module_text("export let x; export {x as also}; ({x} = obj);", 1, false)
+    }
+    assert text[..].eq("Object.defineProperty(exports, \"__esModule\", { value: true });\nexports.also = exports.x = void 0;\n(exports.also = exports.x = obj.x);\n")
+}
+
+test "CommonJS replaces an erased then branch with an empty block" {
+    let text = provide { std.tasks.PoolTasks } {
+        module_text("if (true) export var unused; export default answer;", 1, false)
+    }
+    assert text[..].eq("Object.defineProperty(exports, \"__esModule\", { value: true });\nif (true) { }\nexports.default = answer;\n")
+}
+
+test "CommonJS resolves metadata clones at the new lexical scope" {
+    let text = provide { std.tasks.PoolTasks } {
+        module_text("import { Base } from \"./mod\"; @dec class C { constructor(x: Base) {} }", 1, true)
+    }
+    assert text[..].ends_with("    __metadata(\"design:paramtypes\", [typeof (_a = typeof mod_1.Base !== \"undefined\" && mod_1.Base) === \"function\" ? _a : Object])\n], C);\n")
+}
