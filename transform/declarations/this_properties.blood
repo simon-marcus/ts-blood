@@ -1,0 +1,85 @@
+namespace transform.declarations
+
+@derive(Eq,Hash)
+priv struct PropertyKey { name: str = "", node: u32 = 0, is_static: bool, private_name: bool }
+
+priv fn property_key(p: ast.Program,name: ast.Node,n: ast.Node,is_static: bool) -> PropertyKey {
+    let t = p.tree
+    let private_name = t.is_private_identifier(name)
+    if name.id != 0 && !t.is_dynamic_name(name) && t.try_get_text_of_property_name(name,p.atoms) is .Some(bytes) {
+        return PropertyKey { name: std.text.from_utf8_lossy(bytes),is_static,private_name }
+    }
+    PropertyKey { node: n.id,is_static,private_name }
+}
+
+fn Transformer.collect_this_properties<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> Vec<ast.Node> {
+    let t = p.tree
+    let members = t.members(n)
+    let seen: Map<PropertyKey,bool> = Map.new()
+    let out: Vec<ast.Node> = []
+    for i in 0..t.list_len(members) {
+        let item = t.list_at(members,i)
+        if t.name(item).id != 0 { seen.insert(property_key(p,t.name(item),item,t.is_static(item)),true) }
+    }
+    for i in 0..t.list_len(members) {
+        tx.this_children(mut rs,mut c,p,t.list_at(members,i),mut seen,mut out)
+    }
+    out
+}
+
+priv fn Transformer.this_children<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,parent: ast.Node,mut seen: Map<PropertyKey,bool>,mut out: Vec<ast.Node>) {
+    let t = p.tree
+    let cursor = t.children(parent)
+    loop {
+        let n = t.next_child(mut cursor)
+        if n.id == 0 { break }
+        let container = t.get_this_container(n,ast.ThisOptions {})
+        let target = t.parent(container)
+        if target.id == 0 || target != tx.enclosing { continue }
+        if t.get_assignment_declaration_kind(n) is .ThisProperty {
+            let is_static = t.has_static_modifier(container) || t.is_class_static_block_declaration(container)
+            let name = t.get_name_of_declaration(n)
+            let base_decl = rs.referenced_member(p,n)
+            let key = property_key(p,name,n,is_static)
+            if base_decl.id != 0 && !seen.contains(key) {
+                seen.insert(move key,true)
+                let prop = tx.this_property(mut rs,mut c,p,target,n,name,is_static)
+                if prop.id != 0 { out.push(prop) }
+            }
+        }
+        tx.this_children(mut rs,mut c,p,n,mut seen,mut out)
+    }
+}
+
+priv fn Transformer.this_property<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,target: ast.Node,n: ast.Node,original: ast.Node,is_static: bool) -> ast.Node {
+    let t = p.tree
+    let extends = t.get_class_extends_heritage_element(target)
+    let extends_null = extends.id != 0 && t.list_len(t.heritage_clause_types(t.parent(extends))) == 1 && t.kind(t.expression(extends)) is .NullKeyword
+    if t.list_len(t.heritage_clauses(target)) != 0 && !extends_null {
+        if tx.tracker.isolated { tx.tracker.diagnostics.push(isolated_error(mut rs,p,target)) }
+        if rs.redundant_this(p,n) { return NONE }
+    }
+    let flags = ensure_modifier_flags(p,n,tx.needs_declare)
+    if is_static { flags |= ast.MF_STATIC }
+    let mods = if flags == 0 { NO_LIST } else { c.overlay.create_modifiers_from_modifier_flags(flags) }
+    let name = original
+    if t.has_dynamic_name(n) {
+        if !transform.is_simple_inlineable_expression(c.reader(p),name) { return NONE }
+        let context = tx.tracker.context
+        if !tx.suppress { tx.tracker.context = n; tx.tracker.for_name = true }
+        tx.tracker.error_name = t.name(n)
+        rs.entity_visibility(p,t.expression(t.name(n)),tx.enclosing,mut tx.tracker)
+        tx.tracker.context = context
+        tx.tracker.for_name = false
+        tx.tracker.error_name = NONE
+        name = c.overlay.new_computed_property_name(name)
+    }
+    if c.reader(p).get_text_of_property_name(name).view_of().eq("constructor") { return NONE }
+    if t.is_identifier(original) && original == name && !syntax.scan.is_identifier_text(p.atoms.text(t.text(name)),.Standard) {
+        name = c.new_string_literal_from_node(p,name)
+    }
+    let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+    let prop = c.overlay.new_property_declaration(mods,name,NONE,ty,NONE)
+    if t.is_expression_statement(t.parent(n)) { c.assign_comment_range(p,prop,t.parent(n)) }
+    prop
+}

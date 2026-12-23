@@ -34,5 +34,115 @@ fn Transformer.transform_expando_assignment<R: Resolver>(mut tx: Transformer,mut
         return
     }
     if t.is_function_declaration(decl) && !should_emit_function_properties(p,decl) { return }
-    base.todo<()>("transform: visible expando declaration")
+    let name = c.new_identifier(p,p.atoms.text(t.text(ns)))
+    tx.expando_host(mut rs,mut c,p,name,decl,host)
+    let export_name = c.new_identifier(p,p.atoms.text(property))
+    let local = if !rs.name_resolvable(p,tx.enclosing,property) && !ast.is_non_contextual_keyword(syntax.scan.string_to_token(p.atoms.text(property))) {
+        export_name
+    } else { c.new_generated_name_for_node(p,n) }
+    let old = tx.tracker.context
+    if !tx.suppress { tx.tracker.context = n }
+    let members = tx.expando_members.remove(host.id) ?? []
+    let has_export = for item in members { if c.reader(p).is_export_declaration(item) { break true } } else { false }
+    let right = t.binary_expression_right(n)
+    if t.is_identifier(right) {
+        if !has_export { add_exports(mut c,p,members) }
+        rs.entity_visibility(p,right,tx.enclosing,mut tx.tracker)
+        members.push(export_alias(mut c,if t.text(right) == property { NONE } else { right },export_name))
+    } else {
+        let mods = if has_export { c.overlay.create_modifiers_from_modifier_flags(ast.MF_EXPORT) } else { NO_LIST }
+        let enclosing = tx.enclosing
+        let local_text = c.reader(p).atom_text(c.reader(p).text(local))
+        tx.enclosing = rs.expando_scope(p,enclosing,t.symbol(decl),t.text(ns),local_text,symbol)
+        let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+        tx.enclosing = enclosing
+        let variable = c.overlay.new_variable_declaration(local,NONE,ty,NONE)
+        let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([variable]),0)
+        let stmt = c.overlay.new_variable_statement(mods,list)
+        let alias = c.reader(p).text(local) != property
+        if alias && !has_export { add_exports(mut c,p,members) }
+        members.push(stmt)
+        if alias { members.push(export_alias(mut c,local,export_name)) }
+    }
+    tx.expando_members.insert(host.id,move members)
+    tx.tracker.context = old
+}
+
+fn export_alias(mut c: emit.EmitContext,property: ast.Node,name: ast.Node) -> ast.Node {
+    let spec = c.overlay.new_export_specifier(false,property,name)
+    let exports = c.overlay.new_named_exports(c.overlay.new_node_list([spec]))
+    c.overlay.new_export_declaration(NO_LIST,false,exports,NONE,NONE)
+}
+
+priv fn add_exports(mut c: emit.EmitContext,p: ast.Program,members: [ast.Node]) {
+    for n in members {
+        let flags = c.reader(p).get_combined_modifier_flags(n) | ast.MF_EXPORT
+        let mods = c.overlay.create_modifiers_from_modifier_flags(flags)
+        c.overlay.set_variable_statement_modifiers(n,mods)
+    }
+}
+
+fn Tracker.expando_errors<R: Resolver>(mut tr: Tracker,mut rs: R,p: ast.Program,n: ast.Node) {
+    if !tr.isolated { return }
+    for decl in rs.expando_properties(p,n) {
+        if p.tree.is_expando_property_declaration(decl) {
+            tr.report(p,p.tree.binary_expression_left(decl),diag.ASSIGNING_PROPERTIES_TO_FUNCTIONS_WITHOUT_DECLARING_THEM_IS_NOT_SUPPORTED_WITH_ISOLATEDDECLARATIONS_ADD_AN_EXPLICIT_DE_be5f5dd9a,[])
+        }
+    }
+}
+
+priv fn Transformer.expando_host<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,name: ast.Node,decl: ast.Node,host: ast.Node) {
+    if tx.expando_hosts.contains(host.id) { return }
+    let t = p.tree
+    let flags = ensure_modifier_flags(p,host,true)
+    let is_default = flags & ast.MF_EXPORT != 0 && flags & ast.MF_DEFAULT != 0
+    if is_default { flags = (flags | ast.MF_AMBIENT) ^ (ast.MF_DEFAULT | ast.MF_EXPORT) }
+    let old = tx.tracker.context
+    if can_produce_diagnostics(t,decl) && !tx.suppress { tx.tracker.context = decl }
+    let mods = c.overlay.create_modifiers_from_modifier_flags(flags)
+    let variable = t.is_variable_declaration(decl)
+    let func = if variable { t.initializer(decl) } else { decl }
+    if !(t.kind(func) is .FunctionDeclaration | .FunctionExpression | .ArrowFunction) {
+        let result = tx.transform_top_level_declaration(mut rs,mut c,p,decl)
+        tx.expando_hosts.insert(host.id,result)
+        tx.tracker.context = old
+        return
+    }
+    let id = if variable { c.clone_node(p,name) } else { t.name(decl) }
+    let params = tx.ensure_type_params(mut rs,mut c,p,func)
+    let args = tx.update_param_list(mut rs,mut c,p,func)
+    let ty = tx.ensure_type(mut rs,mut c,p,func,false)
+    let value = c.overlay.new_function_declaration(mods,t.asterisk_token(func),id,params,args,ty,NONE,NONE)
+    let replacement: Vec<ast.Node> = [if variable { value } else { c.update(p,value,decl) }]
+    tx.tracker.expando_errors(mut rs,p,decl)
+    if is_default {
+        if t.is_source_file(t.parent(decl)) { tx.external = true }
+        tx.result_has_scope_marker = true
+        replacement.push(c.overlay.new_export_assignment(NO_LIST,false,NONE,name))
+    }
+    tx.expando_hosts.insert(host.id,c.overlay.new_syntax_list(c.overlay.new_node_list(replacement)))
+    if tx.replacements.contains(host.id) {
+        let full = tx.full_expando_block(mut rs,mut c,p,host.id)
+        tx.replacements.insert(host.id,full)
+    }
+    tx.tracker.context = old
+}
+
+fn Transformer.full_expando_block<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,id: u32) -> ast.Node {
+    if tx.deferred.remove(id) is .Some(pending) {
+        for assignment in pending { tx.transform_expando_assignment(mut rs,mut c,p,assignment) }
+    }
+    let host = tx.expando_hosts.get(id) ?? NONE
+    if host.id == 0 { return NONE }
+    let .Some(members) = tx.expando_members.lookup(id) else { return host }
+    let r = c.reader(p)
+    let nodes: Vec<ast.Node> = if r.is_syntax_list(host) { r.list_items(r.syntax_list_children(host)) } else { [host] }
+    let stmt = for n in nodes { if r.name(n).id != 0 { break n } } else { NONE }
+    if stmt.id == 0 { return host }
+    let mods = r.modifiers(stmt)
+    let name = c.clone_node(p,r.name(stmt))
+    let modifiers = if mods.id == 0 { NO_LIST } else { c.overlay.new_node_list(c.reader(p).list_items(mods)) }
+    let body = c.overlay.new_module_block(c.overlay.new_node_list(members))
+    nodes.push(c.overlay.new_module_declaration(modifiers,.NamespaceKeyword,name,NONE,body))
+    c.overlay.new_syntax_list(c.overlay.new_node_list(nodes))
 }
