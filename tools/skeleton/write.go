@@ -337,7 +337,7 @@ func (f *fn) signature() (string, string) {
 		if first != "" {
 			at = 1
 		}
-		ps = append(ps[:at], append([]string{"mut o: ast.Overlay"}, ps[at:]...)...)
+		ps = append(ps[:at], append([]string{"mut o: emit.EmitContext"}, ps[at:]...)...)
 	}
 	ps = append([]string{"p: ast.Program"}, ps...)
 	if needsChecker {

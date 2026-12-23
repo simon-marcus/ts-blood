@@ -221,6 +221,9 @@ func collect(ps []*packages.Package) {
 				if f.pkg != "checker" {
 					f.name = f.pkg + "." + f.name
 				}
+				if pkg == "binder" {
+					f.skip = "the package bind has the resolvers, see name_resolver.blood"
+				}
 				fns = append(fns, f)
 				byObj[obj] = f
 				ast.Inspect(fd, func(n ast.Node) bool {

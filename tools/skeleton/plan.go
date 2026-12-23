@@ -45,6 +45,7 @@ func listPlan(root string) {
 	todo := map[string]map[string]bool{}
 	loc, count, open := map[string]int{}, map[string]int{}, map[string]int{}
 	calls := map[string]map[string]map[*fn]bool{}
+	callers := map[*fn]int{} // from other parcels
 	byObj := map[any]*fn{}
 	for f := range placed {
 		byObj[f.obj] = f
@@ -73,7 +74,14 @@ func listPlan(root string) {
 					calls[n][m] = map[*fn]bool{}
 				}
 				calls[n][m][g] = true
+				callers[g]++
 			}
+		}
+	}
+	wanted := map[string][]*fn{}
+	for g := range callers {
+		if name, _ := g.signature(); todo[placed[g]][name] {
+			wanted[parcel[placed[g]]] = append(wanted[parcel[placed[g]]], g)
 		}
 	}
 	total := [3]int{}
@@ -88,7 +96,19 @@ func listPlan(root string) {
 			s = append(s, fmt.Sprintf("%s:%d", m, len(calls[n][m])))
 		}
 		fmt.Printf("%2s %-36s %5d lines of Go %4d functions %4d with a todo   calls %s\n", n, title[n], loc[n], count[n], open[n], strings.Join(s, " "))
+		w := wanted[n]
+		sort.Slice(w, func(i, j int) bool {
+			if callers[w[i]] != callers[w[j]] {
+				return callers[w[i]] > callers[w[j]]
+			}
+			return w[i].name < w[j].name
+		})
+		fmt.Print("   first:")
+		for _, g := range w[:min(len(w), 12)] {
+			fmt.Printf(" %s:%d", strings.TrimPrefix(g.name, "Checker."), callers[g])
+		}
+		fmt.Println()
 		total[0], total[1], total[2] = total[0]+loc[n], total[1]+count[n], total[2]+open[n]
 	}
-	fmt.Printf("%d lines, %d functions, %d with a todo. `calls 3:40` means: calls 40 functions of parcel 3.\n", total[0], total[1], total[2])
+	fmt.Printf("%d lines, %d functions, %d with a todo. `calls 3:40` means: calls 40 functions of parcel 3; `first` are those that others wait for, with the number of callers.\n", total[0], total[1], total[2])
 }
