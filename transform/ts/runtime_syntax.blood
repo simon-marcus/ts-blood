@@ -1,0 +1,536 @@
+//! Go: tstransforms/runtimesyntax.go
+namespace transform.ts
+
+pub trait RuntimeResolver {
+    fn export_container(mut h: Self, p: ast.Program, location: ast.Node) -> ast.Node
+    /// The replacement for the initializer (or none), and whether to emit a reverse mapping.
+    fn enum_member(mut h: Self, mut c: emit.EmitContext, p: ast.Program, member: ast.Node) -> (ast.Node, bool)
+}
+
+impl RuntimeResolver for check.Checker {
+    fn export_container(mut h: check.Checker, p: ast.Program, location: ast.Node) -> ast.Node {
+        h.resolver_get_referenced_export_container(p, location, false)
+    }
+    fn enum_member(mut h: check.Checker, mut c: emit.EmitContext, p: ast.Program, member: ast.Node) -> (ast.Node, bool) {
+        let result = h.resolver_get_enum_member_value(p, member)
+        match result.value {
+            .Str(_) | .Num(_) => (transform.inline.constant_expression(mut c, p, h, result.value), result.value is .Num(_)),
+            _ => (NONE, !result.is_syntactically_string),
+        }
+    }
+}
+
+struct Scope {
+    node: ast.Node = NONE
+    first: Map<ast.Atom, ast.Node> = Map.new()
+}
+struct RuntimeSyntax {
+    options: transform.Options
+    file: ast.Node
+    parent: ast.Node = NONE
+    current: ast.Node = NONE
+    scope: Scope = Scope {}
+    current_enum: ast.Node = NONE
+    current_namespace: ast.Node = NONE
+}
+
+pub fn transform_runtime_syntax<H: RuntimeResolver>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H, options: transform.Options) -> ast.Node {
+    let tx = RuntimeSyntax { file, options }
+    tx.visit(mut c, p, mut h, file)
+}
+
+priv fn RuntimeSyntax.node<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+priv fn RuntimeSyntax.nodes<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, list: ast.List) -> ast.List {
+    c.visit_nodes(p, list) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+priv fn RuntimeSyntax.each_child<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+priv fn RuntimeSyntax.slice<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, items: [ast.Node]) -> Vec<ast.Node> {
+    c.visit_slice(p, items, { mut c, child => tx.visit(mut c, p, mut h, child) }) ?? items.to_vec()
+}
+priv fn RuntimeSyntax.push_node(mut tx: RuntimeSyntax, n: ast.Node) -> ast.Node {
+    let grandparent = tx.parent
+    tx.parent = tx.current
+    tx.current = n
+    grandparent
+}
+priv fn RuntimeSyntax.pop_node(mut tx: RuntimeSyntax, grandparent: ast.Node) {
+    tx.current = tx.parent
+    tx.parent = grandparent
+}
+
+priv fn RuntimeSyntax.visit<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let grandparent = tx.push_node(n)
+    let r = c.reader(p)
+    let kind = r.kind(n)
+    let new_scope = kind is .SourceFile | .CaseBlock | .ModuleBlock | .Block
+    let saved = Scope {}
+    if new_scope { saved = std.mem.replace(mut tx.scope, Scope { node: n }) }
+    else if kind is .FunctionDeclaration | .ClassDeclaration | .VariableStatement { tx.record_declaration_in_scope(r, n) }
+    let facts = r.subtree_facts(n)
+    let result = n
+    if facts & ast.SUB_CONTAINS_TYPE_SCRIPT != 0 || ((tx.current_namespace.id != 0 || tx.current_enum.id != 0) && facts & ast.SUB_CONTAINS_IDENTIFIER != 0) {
+        result = tx.visit_runtime_syntax(mut c, p, mut h, n)
+    }
+    if new_scope { tx.scope = move saved }
+    tx.pop_node(grandparent)
+    result
+}
+
+priv fn RuntimeSyntax.visit_runtime_syntax<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword | .OverrideKeyword => NONE,
+        .EnumDeclaration => {
+            if r.is_enum_const(n) && !tx.options.preserve_const_enums { return c.new_not_emitted_statement(p, n) }
+            tx.visit_enum_or_module_declaration(mut c, p, mut h, n, true)
+        },
+        .ModuleDeclaration => {
+            let parse = c.parse_node(p, n)
+            if parse.id != 0 && !r.is_instantiated_module(parse, tx.options.preserve_const_enums) { return c.new_not_emitted_statement(p, n) }
+            tx.visit_enum_or_module_declaration(mut c, p, mut h, n, false)
+        },
+        .ClassDeclaration | .ClassExpression => tx.visit_class(mut c, p, mut h, n),
+        .Constructor => tx.visit_constructor_declaration(mut c, p, mut h, n),
+        .FunctionDeclaration if tx.is_export_of_namespace(r, n) => tx.visit_function_declaration(mut c, p, mut h, n),
+        .VariableStatement if tx.is_export_of_namespace(r, n) => tx.visit_variable_statement(mut c, p, mut h, n),
+        .ExportDeclaration | .ImportDeclaration | .ImportClause if tx.current_namespace.id != 0 && tx.scope.node.id != 0 && !r.is_block(tx.scope.node) => NONE,
+        .ImportEqualsDeclaration => {
+            let external = r.is_external_module_reference(r.import_equals_declaration_module_reference(n))
+            if tx.current_namespace.id != 0 && tx.scope.node.id != 0 && r.is_block(tx.scope.node) != external { return NONE }
+            if external { tx.each_child(mut c, p, mut h, n) } else { tx.visit_import_equals_declaration(mut c, p, mut h, n) }
+        },
+        .Identifier if transform.is_identifier_reference(r, n, tx.parent) => tx.visit_expression_identifier(mut c, p, mut h, n),
+        .ShorthandPropertyAssignment => tx.visit_shorthand_property_assignment(mut c, p, mut h, n),
+        _ => tx.each_child(mut c, p, mut h, n),
+    }
+}
+
+priv fn RuntimeSyntax.record_declaration_in_scope(mut tx: RuntimeSyntax, r: ast.Reader, n: ast.Node) {
+    match r.kind(n) {
+        .VariableStatement => tx.record_declaration_in_scope(r, r.variable_statement_declaration_list(n)),
+        .VariableDeclarationList | .ObjectBindingPattern | .ArrayBindingPattern => {
+            let items = if r.kind(n) is .VariableDeclarationList { r.variable_declaration_list_declarations(n) } else { r.elements(n) }
+            for i in 0..r.list_len(items) { tx.record_declaration_in_scope(r, r.list_at(items, i)) }
+        },
+        _ => {
+            let name = r.name(n)
+            if name.id == 0 { return }
+            if r.is_identifier(name) {
+                let key = r.text(name)
+                if !tx.scope.first.contains(key) { tx.scope.first.insert(key, n) }
+            } else if r.is_binding_pattern(name) { tx.record_declaration_in_scope(r, name) }
+        },
+    }
+}
+
+priv fn RuntimeSyntax.is_export_of_namespace(tx: RuntimeSyntax, r: ast.Reader, n: ast.Node) -> bool {
+    tx.current_namespace.id != 0 && (tx.scope.node.id == 0 || !r.is_block(tx.scope.node)) && r.modifier_flags(n) & ast.MF_EXPORT != 0
+}
+
+priv fn RuntimeSyntax.get_export_qualified_reference_to_declaration(tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let options = emit.NameOptions { allow_source_maps: true }
+    if tx.is_export_of_namespace(c.reader(p), n) {
+        let ns = c.new_generated_name_for_node(p, tx.current_namespace)
+        c.get_external_module_or_namespace_export_name(p, ns, n, options)
+    } else { c.get_declaration_name_ex(p, n, options) }
+}
+
+priv fn RuntimeSyntax.add_var_for_declaration(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    tx.record_declaration_in_scope(r, n)
+    let name = r.name(n)
+    if name.id == 0 || !r.is_identifier(name) || (tx.scope.first.get(r.text(name)) ?? NONE) != n { return NONE }
+    let local = c.get_local_name_ex(p, n, emit.AssignedNameOptions { allow_source_maps: true })
+    let decl = c.overlay.new_variable_declaration(local, NONE, NONE, NONE)
+    let flags = if tx.scope.node == tx.file { ast.NF_NONE } else { ast.NF_LET }
+    let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([decl]), flags)
+    let mask = ~(ast.MF_TYPE_SCRIPT_MODIFIER | ast.MF_DECORATOR)
+    if tx.current_namespace.id != 0 { mask &= ~ast.MF_EXPORT }
+    let mods = transform.extract_modifiers(mut c, p, c.reader(p).modifiers(n), mask)
+    let statement = c.overlay.new_variable_statement(mods, list)
+    c.set_original(decl, n)
+    c.set_original(statement, n)
+    let span = c.reader(p).span(n)
+    c.set_source_map_range(if c.reader(p).is_enum_declaration(n) { list } else { statement }, span)
+    c.set_comment_range(statement, span)
+    c.add_emit_flags(statement, emit.EF_NO_TRAILING_COMMENTS)
+    statement
+}
+
+/// Go: visitEnumDeclaration and visitModuleDeclaration share the same IIFE.
+priv fn RuntimeSyntax.visit_enum_or_module_declaration<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, is_enum: bool) -> ast.Node {
+    let statement = tx.add_var_for_declaration(mut c, p, n)
+    let flags = if statement.id != 0 && (tx.options.module_kind != transform.MODULE_SYSTEM || tx.scope.node != tx.file) { emit.EF_NO_LEADING_COMMENTS } else { 0u32 }
+    let left = tx.get_export_qualified_reference_to_declaration(mut c, p, n)
+    let target = tx.get_export_qualified_reference_to_declaration(mut c, p, n)
+    let obj = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), false)
+    let arg = c.new_logical_or_expression(left, c.new_assignment_expression(target, obj))
+    if tx.is_export_of_namespace(c.reader(p), n) {
+        let local = c.get_local_name_ex(p, n, emit.AssignedNameOptions { allow_source_maps: true })
+        arg = c.new_assignment_expression(local, arg)
+    }
+    let name = c.new_generated_name_for_node(p, n)
+    c.set_source_map_range(name, c.reader(p).span(c.reader(p).name(n)))
+    let param = c.overlay.new_parameter(NO_LIST, NONE, name, NONE, NONE, NONE)
+    let body = if is_enum { tx.transform_enum_body(mut c, p, mut h, n) } else {
+        let _ = c.new_generated_name_for_node(p, n)
+        tx.transform_module_body(mut c, p, mut h, n)
+    }
+    let func = c.overlay.new_function_expression(NO_LIST, NONE, NONE, NO_LIST, c.overlay.new_node_list([param]), NONE, NONE, body)
+    let call = c.new_call(c.overlay.new_parenthesized_expression(func), [arg])
+    let invocation = c.overlay.new_expression_statement(call)
+    c.set_original(invocation, n)
+    c.assign_comment_and_source_map_ranges(p, invocation, n)
+    c.add_emit_flags(invocation, flags)
+    let list = if statement.id != 0 { c.overlay.new_node_list([statement, invocation]) } else { c.overlay.new_node_list([invocation]) }
+    c.overlay.new_syntax_list(list)
+}
+
+priv fn RuntimeSyntax.transform_enum_body<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let saved = tx.current_enum
+    tx.current_enum = n
+    let visited = tx.each_child(mut c, p, mut h, n)
+    let members = c.reader(p).members(visited)
+    let statements: Vec<ast.Node> = []
+    for i in 0..c.reader(p).list_len(members) {
+        let member = c.reader(p).list_at(members, i)
+        statements.push(tx.transform_enum_member(mut c, p, mut h, visited, member))
+    }
+    let list = c.overlay.new_list(statements, c.reader(p).list_span(members), false)
+    tx.current_enum = saved
+    c.overlay.new_block(list, true)
+}
+
+priv fn RuntimeSyntax.get_expression_for_property_name<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, member: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let name = r.name(member)
+    match r.kind(name) {
+        .PrivateIdentifier => c.new_identifier(p, ""),
+        .ComputedPropertyName => tx.node(mut c, p, mut h, r.expression(name)),
+        .Identifier | .StringLiteral => c.overlay.new_string_literal(r.text(name), 0),
+        .NumericLiteral => c.overlay.new_numeric_literal(r.text(name), 0),
+        _ => name,
+    }
+}
+
+priv fn RuntimeSyntax.transform_enum_member<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, declaration: ast.Node, member: ast.Node) -> ast.Node {
+    let grandparent = tx.push_node(member)
+    let init = c.reader(p).initializer(member)
+    let parsed = c.parse_node(p, member)
+    let (constant, reverse) = h.enum_member(mut c, p, parsed)
+    if constant.id != 0 { init = constant } else if init.id == 0 { init = c.new_void_zero_expression(p) }
+    let container = c.new_generated_name_for_node(p, declaration)
+    let key = tx.get_expression_for_property_name(mut c, p, mut h, member)
+    let prop = c.overlay.new_element_access_expression(container, NONE, key, 0)
+    c.assign_comment_and_source_map_ranges(p, prop, key)
+    c.add_emit_flags(prop, emit.EF_NO_COMMENTS | emit.EF_NO_NESTED_COMMENTS | emit.EF_NO_SOURCE_MAP | emit.EF_NO_NESTED_SOURCE_MAPS)
+    let expr = c.new_assignment_expression(prop, init)
+    if reverse {
+        let object = c.new_generated_name_for_node(p, declaration)
+        let target = c.overlay.new_element_access_expression(object, NONE, expr, 0)
+        expr = c.new_assignment_expression(target, tx.get_expression_for_property_name(mut c, p, mut h, member))
+    }
+    let statement = c.overlay.new_expression_statement(expr)
+    c.assign_comment_and_source_map_ranges(p, expr, member)
+    c.assign_comment_and_source_map_ranges(p, statement, member)
+    tx.pop_node(grandparent)
+    statement
+}
+
+priv fn RuntimeSyntax.transform_module_body<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let saved = tx.current_namespace
+    tx.current_namespace = n
+    let saved_node = tx.scope.node
+    let scope = std.mem.replace(mut tx.scope, Scope { node: saved_node })
+    c.start_variable_environment()
+    let statements: Vec<ast.Node> = []
+    let loc = ast.Span { pos: 0, end: 0 }
+    let block_loc = loc
+    let body = c.reader(p).body(n)
+    let dotted = body.id == 0 || !c.reader(p).is_module_block(body)
+    if !dotted {
+        let visited = tx.each_child(mut c, p, mut h, n)
+        let r = c.reader(p)
+        let block = r.body(visited)
+        statements = r.list_items(r.statements(block))
+        loc = r.list_span(r.statements(block))
+        block_loc = r.span(block)
+    } else if body.id != 0 {
+        statements = tx.slice(mut c, p, mut h, [body])
+        let r = c.reader(p)
+        let inner = body
+        while r.is_module_declaration(inner) { inner = r.body(inner) }
+        loc = r.list_span(r.statements(inner))
+        loc.pos = ast.SYNTHETIC.pos
+    }
+    tx.current_namespace = saved
+    tx.scope = move scope
+    if c.end_and_merge_variable_environment(p, statements) is .Some(merged) { statements = move merged }
+    let block = c.overlay.new_block(c.overlay.new_list(statements, loc, false), true)
+    c.overlay.set_span(block, block_loc)
+    if dotted { c.add_emit_flags(block, emit.EF_NO_COMMENTS) }
+    block
+}
+
+priv fn RuntimeSyntax.visit_import_equals_declaration<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let reference = c.create_expression_from_entity_name(p, c.reader(p).import_equals_declaration_module_reference(n))
+    let expr = if c.reader(p).is_identifier(reference) { tx.visit_expression_identifier(mut c, p, mut h, reference) } else { tx.node(mut c, p, mut h, reference) }
+    c.set_emit_flags(expr, emit.EF_NO_COMMENTS | emit.EF_NO_NESTED_COMMENTS)
+    let name = c.reader(p).name(n)
+    if !tx.is_export_of_namespace(c.reader(p), n) {
+        let decl = c.overlay.new_variable_declaration(name, NONE, NONE, expr)
+        c.set_original(decl, n)
+        let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([decl]), 0)
+        let mods = transform.extract_modifiers(mut c, p, c.reader(p).modifiers(n), ast.MF_EXPORT)
+        let statement = c.overlay.new_variable_statement(mods, list)
+        c.set_original(statement, n)
+        c.assign_comment_and_source_map_ranges(p, statement, n)
+        return statement
+    }
+    let loc = c.reader(p).span(n)
+    let ns = c.new_generated_name_for_node(p, tx.current_namespace)
+    let target = c.get_namespace_member_name(p, ns, name, emit.NameOptions { allow_source_maps: true })
+    let export = c.new_assignment_expression(target, expr)
+    c.set_original(export, n)
+    c.set_source_map_range(export, loc)
+    let statement = c.overlay.new_expression_statement(export)
+    c.set_original(statement, n)
+    c.set_source_map_range(statement, loc)
+    c.overlay.set_span(statement, loc)
+    statement
+}
+
+priv fn RuntimeSyntax.visit_variable_statement<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let exprs: Vec<ast.Node> = []
+    let decls = c.reader(p).variable_declaration_list_declarations(c.reader(p).variable_statement_declaration_list(n))
+    for i in 0..c.reader(p).list_len(decls) {
+        let r = c.reader(p)
+        let decl = r.list_at(decls, i)
+        if r.initializer(decl).id == 0 { continue }
+        if r.is_binding_pattern(r.name(decl)) {
+            let visited = tx.node(mut c, p, mut h, decl)
+            let _ = visited
+            return base.todo("transform: namespace export destructuring")
+        }
+        let assignment = transform.convert_variable_declaration_to_assignment_expression(mut c, p, decl)
+        exprs.push(assignment)
+    }
+    if exprs.len() == 0 { return NONE }
+    let statement = c.overlay.new_expression_statement(c.inline_expressions(p, exprs))
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(p, statement, n)
+    let saved = tx.current
+    tx.current = statement
+    let result = tx.each_child(mut c, p, mut h, statement)
+    tx.current = saved
+    result
+}
+
+priv fn RuntimeSyntax.visit_function_declaration<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let old = transform.extract_modifiers(mut c, p, c.reader(p).modifiers(n), ~ast.MF_EXPORT)
+    let mods = tx.nodes(mut c, p, mut h, old)
+    let star = c.reader(p).asterisk_token(n)
+    let name = tx.node(mut c, p, mut h, c.reader(p).name(n))
+    let params = tx.nodes(mut c, p, mut h, c.reader(p).parameters(n))
+    let body = tx.node(mut c, p, mut h, c.reader(p).body(n))
+    let updated = c.update(p, c.overlay.new_function_declaration(mods, star, name, NO_LIST, params, NONE, NONE, body), n)
+    let export = tx.create_export_statement_for_declaration(mut c, p, n)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([updated, export]))
+}
+
+priv fn get_parameter_properties(r: ast.Reader, constructor: ast.Node) -> Vec<ast.Node> {
+    let properties: Vec<ast.Node> = []
+    if constructor.id != 0 {
+        let params = r.parameters(constructor)
+        for i in 0..r.list_len(params) {
+            let param = r.list_at(params, i)
+            if r.is_parameter_property_declaration(param, constructor) { properties.push(param) }
+        }
+    }
+    properties
+}
+
+priv fn RuntimeSyntax.visit_class<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let expression = r.is_class_expression(n)
+    let exported = !expression && tx.is_export_of_namespace(r, n)
+    let old = r.modifiers(n)
+    let filtered = if exported || expression { transform.extract_modifiers(mut c, p, old, ~ast.MF_EXPORT_DEFAULT) } else { old }
+    let mods = tx.nodes(mut c, p, mut h, filtered)
+    let name = tx.node(mut c, p, mut h, c.reader(p).name(n))
+    let r = c.reader(p)
+    let legacy = tx.options.experimental_decorators
+    if !expression && name.id == 0 && (exported || r.child_is_decorated(legacy, n, NONE) ||
+        (r.modifier_flags(n) & ast.MF_EXPORT_DEFAULT != ast.MF_EXPORT_DEFAULT && r.node_is_decorated(legacy, n, NONE, NONE))) {
+        name = c.new_generated_name_for_node(p, n)
+    }
+    let heritage = tx.nodes(mut c, p, mut h, c.reader(p).heritage_clauses(n))
+    let original = c.reader(p).members(n)
+    let members = tx.nodes(mut c, p, mut h, original)
+    let r = c.reader(p)
+    let constructor = NONE
+    for i in 0..r.list_len(original) {
+        let member = r.list_at(original, i)
+        if r.is_constructor_declaration(member) { constructor = member; break }
+    }
+    let added: Vec<ast.Node> = []
+    for param in get_parameter_properties(r, constructor) {
+        let prop_name = c.reader(p).name(param)
+        if !c.reader(p).is_identifier(prop_name) { continue }
+        let prop = c.overlay.new_property_declaration(NO_LIST, c.clone_node(p, prop_name), NONE, NONE, NONE)
+        c.set_original(prop, param)
+        added.push(prop)
+    }
+    if added.len() > 0 {
+        added.append_copy(c.reader(p).list_items(members))
+        members = c.overlay.new_list(added, c.reader(p).list_span(original), false)
+    }
+    let r = c.reader(p)
+    let updated = if old == mods && name == r.name(n) && heritage == r.heritage_clauses(n) && original == members && r.type_parameters(n).id == 0 { n }
+        else if expression { c.update(p, c.overlay.new_class_expression(mods, name, NO_LIST, heritage, members), n) }
+        else { c.update(p, c.overlay.new_class_declaration(mods, name, NO_LIST, heritage, members), n) }
+    if !exported { return updated }
+    let export = tx.create_export_statement_for_declaration(mut c, p, n)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([updated, export]))
+}
+
+priv fn RuntimeSyntax.visit_constructor_declaration<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let mods = tx.nodes(mut c, p, mut h, c.reader(p).modifiers(n))
+    let params = c.visit_parameters(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, mut h, child) }
+    let body = tx.visit_constructor_body(mut c, p, mut h, c.reader(p).body(n), n)
+    let r = c.reader(p)
+    if mods == r.modifiers(n) && params == r.parameters(n) && body == r.body(n) && r.type_parameters(n).id == 0 && r.type_node(n).id == 0 && r.full_signature(n).id == 0 { return n }
+    c.update(p, c.overlay.new_constructor(mods, NO_LIST, params, NONE, NONE, body), n)
+}
+
+priv fn RuntimeSyntax.visit_constructor_body<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, body: ast.Node, constructor: ast.Node) -> ast.Node {
+    let properties = get_parameter_properties(c.reader(p), constructor)
+    if properties.len() == 0 {
+        return c.visit_function_body(p, body) { mut c, child => tx.visit(mut c, p, mut h, child) }
+    }
+    let grandparent = tx.push_node(body)
+    let saved = std.mem.replace(mut tx.scope, Scope { node: body })
+    c.start_variable_environment()
+    let old = c.reader(p).statements(body)
+    let input = c.reader(p).list_items(old)
+    let start = c.standard_prologue_len(p, input)
+    let statements = input.slice(0, start)
+    let assignments: Vec<ast.Node> = []
+    for param in properties {
+        let name = c.reader(p).name(param)
+        if !c.reader(p).is_identifier(name) { continue }
+        let property = c.clone_node(p, name)
+        c.overlay.set_parent(property, c.reader(p).parent(name))
+        c.add_emit_flags(property, emit.EF_NO_COMMENTS | emit.EF_NO_SOURCE_MAP)
+        let local = c.clone_node(p, name)
+        c.overlay.set_parent(local, c.reader(p).parent(name))
+        c.add_emit_flags(local, emit.EF_NO_COMMENTS)
+        let left = c.new_property_access(c.new_this_expression(), property)
+        let statement = c.overlay.new_expression_statement(c.new_assignment_expression(left, local))
+        c.set_original(statement, param)
+        c.add_emit_flags(statement, emit.EF_START_ON_NEW_LINE)
+        assignments.push(statement)
+    }
+    let path = transform.find_super_statement_index_path(c.reader(p), old, start.to_u32())
+    if path.len() > 0 {
+        path[0] -= start.to_u32()
+        statements.append_copy(tx.transform_constructor_body_worker(mut c, p, mut h, input[start..], path, assignments))
+    } else {
+        statements.append_copy(assignments)
+        statements.append_copy(tx.slice(mut c, p, mut h, input[start..]))
+    }
+    if c.end_and_merge_variable_environment(p, statements) is .Some(merged) { statements = move merged }
+    let list = c.overlay.new_list(statements, c.reader(p).list_span(old), false)
+    tx.scope = move saved
+    tx.pop_node(grandparent)
+    let result = c.overlay.new_block(list, true)
+    c.set_original(result, body)
+    c.overlay.set_span(result, c.reader(p).span(body))
+    result
+}
+
+priv fn RuntimeSyntax.transform_constructor_body_worker<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, input: [ast.Node], path: [u32], initializers: [ast.Node]) -> Vec<ast.Node> {
+    let index = path[0].to_u64()
+    let statement = input[index]
+    let result = tx.slice(mut c, p, mut h, input[..index])
+    if c.reader(p).is_try_statement(statement) {
+        let block = c.reader(p).try_statement_try_block(statement)
+        let outer = tx.push_node(statement)
+        let inner = tx.push_node(block)
+        let scope = std.mem.replace(mut tx.scope, Scope { node: block })
+        let old = c.reader(p).statements(block)
+        let items = c.reader(p).list_items(old)
+        let body = tx.transform_constructor_body_worker(mut c, p, mut h, items, path[1..], initializers)
+        tx.scope = move scope
+        tx.pop_node(inner)
+        let list = c.overlay.new_list(body, c.reader(p).list_span(old), false)
+        let updated = c.update(p, c.overlay.new_block(list, c.reader(p).block_multi_line(block)), block)
+        let clause = tx.node(mut c, p, mut h, c.reader(p).try_statement_catch_clause(statement))
+        let final = tx.node(mut c, p, mut h, c.reader(p).try_statement_finally_block(statement))
+        result.push(c.update(p, c.overlay.new_try_statement(updated, clause, final), statement))
+        tx.pop_node(outer)
+    } else {
+        result.append_copy(tx.slice(mut c, p, mut h, input[index..index+1]))
+        for item in initializers { result.push(item) }
+    }
+    result.append_copy(tx.slice(mut c, p, mut h, input[index+1..]))
+    result
+}
+
+priv fn RuntimeSyntax.visit_shorthand_property_assignment<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let name = c.reader(p).name(n)
+    let expr = tx.visit_expression_identifier(mut c, p, mut h, name)
+    let r = c.reader(p)
+    let equals = r.shorthand_property_assignment_equals_token(n)
+    let init = r.shorthand_property_assignment_object_assignment_initializer(n)
+    if expr != name {
+        if init.id != 0 {
+            if equals.id == 0 { equals = c.overlay.new_token(.EqualsToken) }
+            let right = tx.node(mut c, p, mut h, init)
+            expr = c.overlay.new_binary_expression(NO_LIST, expr, NONE, equals, right)
+        }
+        let updated = c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, expr)
+        c.overlay.set_span(updated, c.reader(p).span(n))
+        c.set_original(updated, n)
+        c.assign_comment_and_source_map_ranges(p, updated, n)
+        return updated
+    }
+    let value = tx.node(mut c, p, mut h, init)
+    let r = c.reader(p)
+    if init == value && r.modifiers(n).id == 0 && r.postfix_token(n).id == 0 && r.type_node(n).id == 0 { return n }
+    c.update(p, c.overlay.new_shorthand_property_assignment(NO_LIST, name, NONE, NONE, equals, value), n)
+}
+
+priv fn RuntimeSyntax.visit_expression_identifier<H: RuntimeResolver>(mut tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    if (tx.current_enum.id != 0 || tx.current_namespace.id != 0) && !c.has_auto_generate_info(n) && c.emit_flags(n) & emit.EF_LOCAL_NAME == 0 {
+        let location = c.most_original(n)
+        if c.overlay.index_of(location) != 0 { return n }
+        let container = h.export_container(p, location)
+        if container.id != 0 && (c.reader(p).kind(container) is .EnumDeclaration | .ModuleDeclaration) {
+            let ns = c.new_generated_name_for_node(p, container)
+            let member = c.clone_node(p, n)
+            c.set_emit_flags(member, emit.EF_NO_COMMENTS | emit.EF_NO_SOURCE_MAP)
+            let expr = c.get_namespace_member_name(p, ns, member, emit.NameOptions { allow_source_maps: true })
+            c.assign_comment_and_source_map_ranges(p, expr, n)
+            return expr
+        }
+    }
+    n
+}
+
+priv fn RuntimeSyntax.create_export_statement_for_declaration(tx: RuntimeSyntax, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let ns = c.new_generated_name_for_node(p, tx.current_namespace)
+    let export = c.get_external_module_or_namespace_export_name(p, ns, n, emit.NameOptions { allow_source_maps: true })
+    let expr = c.new_assignment_expression(export, c.get_local_name(p, n))
+    let loc = c.reader(p).span(n)
+    if c.reader(p).name(n).id != 0 { loc.pos = c.reader(p).span(c.reader(p).name(n)).pos }
+    c.set_source_map_range(expr, loc)
+    let result = c.overlay.new_expression_statement(expr)
+    loc.pos = ast.SYNTHETIC.pos
+    c.set_source_map_range(result, loc)
+    result
+}
