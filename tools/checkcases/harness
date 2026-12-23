@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Compare compiler baselines. The native worker receives only the inputs."""
+import argparse
+import asyncio
+import collections
+import difflib
+import io
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oracle"))
+from readpack import Pack, fields
+
+CHECK = ("errors", "types", "symbols")
+EMIT = ("js", "map", "sourcemap")
+STAGES = CHECK + EMIT
+STATES = ("passed", "different", "trapped", "timed out")
+
+
+def field(key, value):
+    return f"@field {key} {len(value)}\n".encode() + value + b"\n"
+
+
+def cases(pack, selected, pattern):
+    if pack.stage != b"cases":
+        raise ValueError("expected a cases pack")
+    for key in pack.index:
+        if not key.startswith("case ") or pattern not in key[5:]:
+            continue
+        data = bytearray()
+        want = {}
+        files = {}
+        for name, value in fields(io.BytesIO(pack.read(key))):
+            if name in STAGES:
+                want[name] = value
+            elif name not in ("absent", "trace", "contentmapper"):
+                data.extend(field(name, value))
+                if name in ("original", "file", "config"):
+                    ref = "file " + value.decode()
+                    files[ref] = pack.read(ref)
+        # Absent or unrequested .errors.txt means zero errors.
+        want.setdefault("errors", b"")
+        expected = {k: want[k] for k in selected if k in want}
+        if not expected:
+            continue
+        index = bytearray()
+        for ref, record in files.items():
+            index.extend(f"{ref}\t{len(data)}\t{len(record)}\n".encode())
+            data.extend(record)
+        payload = field("stages", ",".join(expected).encode()) + field("stage", b"cases") + field("index", index) + data
+        yield key[5:], expected, len(payload).to_bytes(4, "little") + payload
+
+
+def codes(text):
+    # Count diagnostic headers, never the repeated squiggle text or related info.
+    header = text.split(b"\r\n\r\n\r\n", 1)[0]
+    return collections.Counter(re.findall(rb"(?m)^(?!\s|!!!).*?\b(?:error|warning|suggestion|message) (TS\d+):", re.sub(rb"\x1b\[[0-9;]*m", b"", header)))
+
+
+def difference(stage, want, got):
+    if stage == "errors":
+        left, right = codes(want), codes(got)
+        groups = [f"missing {c.decode()}" for c in left - right]
+        groups.extend(f"extra {c.decode()}" for c in right - left)
+        return groups or ["same codes, different text or position"]
+    a, b = want.split(b"\n"), got.split(b"\n")
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    def line(lines):
+        return repr(lines[i][:180].decode("utf8", "backslashreplace")) if i < len(lines) else "<EOF>"
+    return [f"{line(a)} -> {line(b)}"]
+
+
+def trap(stderr, status):
+    lines = stderr.decode("utf8", "backslashreplace").strip().splitlines()
+    return (lines[0] if lines else f"worker exit {status}").replace(str(Path.cwd()) + "/", "")
+
+
+async def exchange(proc, payload, results, expected, show):
+    proc.stdin.write(payload)
+    await proc.stdin.drain()
+    while True:
+        header = await proc.stdout.readuntil(b"\n")
+        if header == b"done\n":
+            if len(results) != len(expected):
+                raise ValueError("worker omitted a stage")
+            return
+        name, size = header.decode().split()
+        if name not in expected or name in results:
+            raise ValueError(f"unexpected worker stage {name}")
+        got = await proc.stdout.readexactly(int(size))
+        want = expected[name]
+        if want == got:
+            results[name] = ("passed", [])
+        else:
+            results[name] = ("different", difference(name, want, got))
+            if show:
+                for line in difflib.diff_bytes(difflib.unified_diff, want.splitlines(True), got.splitlines(True), b"Go/" + name.encode(), b"Blood/" + name.encode()):
+                    sys.stdout.buffer.write(line)
+                    if not line.endswith(b"\n"):
+                        sys.stdout.buffer.write(b"\n\\ No newline at end of file\n")
+
+
+async def run(args, jobs):
+    queue = iter(jobs)
+    answers = {}
+    async def worker():
+        proc = None
+        try:
+            for key, expected, payload in queue:
+                if proc is None:
+                    proc = await asyncio.create_subprocess_exec(args.worker, stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        env=dict(os.environ, BLOOD_THREADS="1"))
+                    stderr = asyncio.create_task(proc.stderr.read())
+                results = answers[key] = {}
+                try:
+                    await asyncio.wait_for(exchange(proc, payload, results, expected, len(jobs) == 1), args.timeout)
+                    continue
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    await stderr
+                    state, reason = "timed out", f"limit {args.timeout:g}s"
+                except (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError):
+                    status = await proc.wait()
+                    reason = trap(await stderr, status)
+                    state = "trapped"
+                    if status in (0, 2):
+                        raise ValueError(f"invalid input or worker failure for {key}: {reason}")
+                for stage in expected:
+                    results.setdefault(stage, (state, [reason]))
+                proc = None
+        finally:
+            if proc is not None:
+                if proc.returncode is None:
+                    proc.stdin.close()
+                await proc.wait()
+                await stderr
+    await asyncio.gather(*(worker() for _ in range(min(args.jobs, len(jobs)))))
+    return answers
+
+
+def report(stages, answers):
+    failed = False
+    for stage in stages:
+        counts = collections.Counter()
+        groups = collections.defaultdict(list)
+        for key in sorted(answers):
+            if stage in answers[key]:
+                state, reasons = answers[key][stage]
+                counts[state] += 1
+                for reason in reasons:
+                    groups[state, reason].append(key)
+        print(stage, *(f"{s}={counts[s]}" for s in STATES), f"total={sum(counts.values())}")
+        for (state, reason), keys in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0])):
+            print(f"  {len(keys):5} {state} {reason}    {keys[0]}")
+            failed = True
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=(*STAGES, "check", "emit", "all"))
+    parser.add_argument("pack")
+    parser.add_argument("filter", nargs="?", default="")
+    parser.add_argument("--worker", default="out/checkcases/worker")
+    parser.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 1, 12))
+    parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--status", action="store_true", help="write a Markdown report to stdout")
+    args = parser.parse_args()
+    stages = {"check": CHECK, "emit": EMIT, "all": STAGES}.get(args.stage, (args.stage,))
+    start = time.monotonic()
+    if args.timeout <= 0 or args.jobs <= 0:
+        parser.error("jobs and timeout must be positive")
+    try:
+        with open(args.pack, "rb") as stream:
+            jobs = list(cases(Pack(stream), stages, args.filter))
+        if not jobs:
+            parser.error("no matching cases")
+        answers = asyncio.run(run(args, jobs))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if args.status:
+        print("# Compiler baselines\n\nGenerated by `tools/checkcases/harness", args.stage, "out/cases.pack --status`.\n")
+        print("Counts are cases. One differing case may lack or add several diagnostic codes.\n\n```")
+    status = report(stages, answers)
+    if args.status:
+        print("```")
+    print(f"{len(answers)} cases in {time.monotonic()-start:.2f}s", file=sys.stderr)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

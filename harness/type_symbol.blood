@@ -1,0 +1,148 @@
+namespace harness
+
+priv fn visit_nodes(t: ast.Tree, n: ast.Node, symbols: bool, query: bool, mut out: Vec<ast.Node>) {
+    let parent = t.parent(n)
+    let reparsed = (t.flags(n) & ast.NF_REPARSED) != 0
+    let wrapper = t.kind(parent) is .AsExpression | .SatisfiesExpression
+    if !query && reparsed && !(t.kind(n) is .AsExpression | .SatisfiesExpression) && !(wrapper && t.expression(parent) == n) { return }
+    if (!reparsed || (!query && wrapper)) && (t.is_expression_node(n) || t.is_identifier(n) || t.is_declaration_name(n) ||
+        (!query && t.is_qualified_name(n) && t.is_name_of_heritage_clause_type_reference(n) && (symbols || t.is_qualified_name(parent)))) { out.push(n) }
+    let cursor = t.children(n)
+    loop {
+        let child = t.next_child(mut cursor)
+        if child.id == 0 { break }
+        visit_nodes(t, child, symbols, query, mut out)
+    }
+}
+
+priv fn query_node(mut c: check.Checker, p: ast.Program, n: ast.Node) {
+    if !p.tree.is_omitted_expression(n) {
+        let t = c.get_type_at_location(p, n)
+        let _ = c.type_to_string(p, t, ast.Node {})
+        if p.tree.is_expression(n) {
+            let context = c.get_contextual_type(p, n, 0)
+            if context.id != 0 { let _ = c.type_to_string(p, context, ast.Node {}) }
+        }
+    }
+    let s = c.get_symbol_at_location(p, n)
+    if s.id != 0 { let _ = c.symbol_to_string(p, s) }
+    if p.tree.is_call_like_expression(n) {
+        let sig = c.get_resolved_signature(p, n, 0)
+        if sig.id != 0 { let _ = c.signature_to_string_ex(p, sig, ast.Node {}, 0) }
+    }
+}
+
+fn query_nodes(p: program.Program, mut workers: Vec<check.Checker>) {
+    for j in 0..p.syntax.files.len() {
+        let i = p.syntax.files.len()-1-j
+        if p.graph.files[i].skip { continue }
+        let nodes: Vec<ast.Node> = []
+        visit_nodes(p.syntax.tree, p.syntax.files[i].root, false, true, mut nodes)
+        nodes.reverse()
+        for n in nodes { query_node(mut workers[p.assignment.checker[i].to_u64()], p.syntax, n) }
+    }
+}
+
+priv fn import_or_export_name(t: ast.Tree, n: ast.Node, parent: ast.Node) -> bool {
+    match t.kind(parent) {
+        .ImportSpecifier | .ExportSpecifier => n == t.name(parent) || n == t.property_name(parent),
+        .ImportClause | .ImportEqualsDeclaration => n == t.name(parent),
+        .ExportAssignment => n == t.expression(parent),
+        _ => false
+    }
+}
+
+priv fn write_type(mut c: check.Checker, p: ast.Program, n: ast.Node, text: [u8], errors: bool) -> Option<str> {
+    let t = p.tree
+    let parent = p.parent(n)
+    if t.is_part_of_type_node(n) ||
+        (p.kind(n) is .AsExpression | .SatisfiesExpression) && (t.flags(t.type_node(n)) & ast.NF_REPARSED) != 0 ||
+        t.is_identifier(n) && (t.get_meaning_from_declaration(parent) & ast.SEMANTIC_MEANING_VALUE) == 0 &&
+        !(t.is_type_or_js_type_alias_declaration(parent) && n == t.name(parent)) || t.is_omitted_expression(n) { return .None }
+    let typ = ast.Ty {}
+    if t.is_expression_with_type_arguments_in_class_extends_clause(parent) { typ = c.get_type_at_location(p, parent) }
+    if typ.id == 0 || c.flags(typ) & ast.TF_ANY != 0 { typ = c.get_type_at_location(p, n) }
+    if !errors && c.flags(typ) & ast.TF_ANY != 0 && !t.is_binding_element(parent) && !t.is_property_access_or_qualified_name(parent) &&
+        !t.is_label_name(n) && !t.is_global_scope_augmentation(parent) && !t.is_meta_property(parent) &&
+        !import_or_export_name(t, n, parent) && !(t.is_jsx_tag_name(n) && syntax.scan.is_intrinsic_jsx_name(text)) {
+        return .Some(baseline_text(c.atom_text(p, c.intrinsic_name(typ))))
+    }
+    let o = emit.EmitContext.new(p)
+    let b = c.new_node_builder(p)
+    let flags = check.NB_NO_TRUNCATION | check.NB_ALLOW_UNIQUE_ES_SYMBOL_TYPE | check.NB_GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS | check.NB_IGNORE_ERRORS
+    let node = c.node_builder_type_to_type_node(p, b, mut o, typ, parent, flags, check.NBI_ALLOW_UNRESOLVED_NAMES, check.SymbolTracker {})
+    if t.is_identifier(n) && t.is_type_alias_declaration(parent) && t.name(parent) == n && o.reader(p).is_identifier(node) &&
+        o.reader(p).atom_text(o.reader(p).text(node)).eq(p.atoms.text(t.text(n))) {
+        node = c.node_builder_type_to_type_node(p, b, mut o, typ, parent, flags | check.NB_IN_TYPE_ALIAS, check.NBI_ALLOW_UNRESOLVED_NAMES, check.SymbolTracker {})
+    }
+    let printer = emit.printer.Printer.new_without_line_breaks(emit.printer.Options { remove_comments: true })
+    .Some(baseline_text(printer.emit(emit.printer.Source.new(p, o), node, p.file_index(n))))
+}
+
+priv fn write_symbol(mut c: check.Checker, p: ast.Program, n: ast.Node) -> Option<str> {
+    let symbol = c.get_symbol_at_location(p, n)
+    if symbol.id == 0 { return .None }
+    let text = c.symbol_to_string_ex(p, symbol, p.parent(n), 0, ast.SFF_ALLOW_ANY_NODE_KIND)
+    let name = baseline_text(ast.escape_all_internal_symbol_names(text.view_of(c)))
+    let out = "Symbol($name"
+    let decls = c.sym_declarations(p, symbol)
+    for i in 0..decls.len() {
+        if i >= 5 { out.push(" ... and ${decls.len()-i} more"); break }
+        let d = decls.at(c, p, i)
+        let f = p.file_of(d)
+        let file = base.path.get_base_file_name(f.file_name)
+        out.push(", Decl($file, ")
+        if default_library(file) { out.push("--, --)") }
+        else {
+            let (line, col) = syntax.scan.get_ecma_line_and_utf16_character_of_position(f.text, f.line_starts, p.span(d).pos)
+            out.push("$line, $col)")
+        }
+    }
+    out.push(")")
+    .Some(move out)
+}
+
+priv fn blank_or_bracket(line: str) -> bool {
+    let trimmed = line.trim()
+    trimmed == "" || trimmed == "{" || trimmed == "|" || trimmed == "}"
+}
+
+priv fn type_lines(mut c: check.Checker, p: ast.Program, file: u32, unit: TestFile, symbols: bool, errors: bool) -> str {
+    let f = p.files[file.to_u64()]
+    let nodes: Vec<ast.Node> = []
+    visit_nodes(p.tree, f.root, symbols, false, mut nodes)
+    let out = "=== ${unit.unit_name} ===\r\n"
+    let lines = unit.content.replace("\r", "\n").replace(" ", "\n").replace(" ", "\n").split("\n")
+    let next = 0u64
+    for n in nodes {
+        let pos = syntax.scan.skip_trivia(f.text, p.span(n).pos)
+        let line = syntax.scan.compute_line_of_position(f.line_starts, pos).to_u64()
+        let text = syntax.scan.get_text_of_node_from_source_text(p.tree, f.text, n, false)
+        let result = if symbols { write_symbol(mut c, p, n) } else { write_type(mut c, p, n, text, errors) }
+        let .Some(value) = result else { continue }
+        if next != line+1 {
+            if next != 0 && !blank_or_bracket(lines[next]) { out.push("\r\n") }
+            for i in next..=line { out.push(lines[i]); out.push("\r\n") }
+            next = line+1
+        }
+        let source = baseline_text(text).replace("\r\n", "").replace("\n", "")
+        out.push(">$source : $value\r\n")
+    }
+    if next < lines.len() {
+        if !blank_or_bracket(lines[next]) { out.push("\r\n") }
+        for i in next..lines.len() { if i != next { out.push("\r\n") }; out.push(lines[i]) }
+    }
+    out.push("\r\n")
+    remove_test_path_prefixes(out)
+}
+
+fn type_symbol_baseline(p: program.Program, mut workers: Vec<check.Checker>, files: [TestFile], header: str, symbols: bool, errors: bool) -> str {
+    let out = ""
+    for unit in files {
+        let .Some(file) = p.graph.by_path.lookup_str(p.graph.cs.canonicalize(unit.unit_name)) else { continue }
+        let index = p.assignment.checker[file.to_u64()].to_u64()
+        if out.is_empty() { out.push("//// [$header] ////\r\n\r\n") }
+        out.push(type_lines(mut workers[index], p.syntax, file, unit, symbols, errors))
+    }
+    out
+}

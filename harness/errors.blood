@@ -1,0 +1,149 @@
+namespace harness
+
+fn remove_test_path_prefixes(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let bytes: [u8] = text
+    while i < bytes.len() {
+        let rest = bytes[i..]
+        if rest.starts_with("/.ts/") { i += 5 }
+        else if rest.starts_with("/.src/") || rest.starts_with("/.lib/") { i += 6 }
+        else if rest.starts_with(program.LIB_PATH) { i += program.LIB_PATH.len() }
+        else if rest.starts_with("file:///./ts/") { out.push_str("file:///"); i += 13 }
+        else if rest.starts_with("file:///./src/") || rest.starts_with("file:///./lib/") { out.push_str("file:///"); i += 14 }
+        else { out.push_byte(bytes[i]); i += 1 }
+    }
+    out.to_str() ?? base.todo("harness: invalid baseline text")
+}
+
+fn default_library(path: str) -> bool {
+    let name = base.path.get_base_file_name(path)
+    name.starts_with("lib.") && name.ends_with(".d.ts")
+}
+
+priv fn file_name(files: program.Sources, file: u32) -> str {
+    baseline_text(diag.Files.file_name(files, file))
+}
+
+priv fn flatten(s: diag.Diagnostics, d: diag.Diag, opts: diag.FormattingOptions) -> str {
+    diag.flatten_diagnostic_message(s, d, opts.new_line, opts.locale, opts.localized)
+}
+
+priv fn error_text(mut out: str, files: program.Sources, s: diag.Diagnostics, d: diag.Diag, opts: diag.FormattingOptions) {
+    let message = remove_test_path_prefixes(flatten(s, d, opts))
+    for line in message.split("\n") {
+        let n = if line.ends_with("\r") { line.len()-1 } else { line.len() }
+        if n == 0 { continue }
+        if !out.is_empty() { out.push("\r\n") }
+        out.push("!!! ${s.category(d).name()} TS${s.code(d)}: ")
+        out.push(line[..n])
+    }
+    for i in 0..s.related_count(d) {
+        let rel = s.related_at(d, i.to_u64())
+        let f = s.file(rel)
+        out.push("\r\n!!! related TS${s.code(rel)}")
+        if f != 0 {
+            let name = file_name(files, f)
+            out.push(" ")
+            out.push(remove_test_path_prefixes(name))
+            if default_library(name) { out.push(":--:--") }
+            else {
+                let (line, col) = diag.line_and_utf16_character(diag.Files.file_line_starts(files, f), diag.Files.file_text(files, f), s.pos(rel))
+                out.push(":${line+1}:${col+1}")
+            }
+        }
+        out.push(": ")
+        out.push(flatten(s, rel, opts))
+    }
+}
+
+priv fn squiggle(mut out: str, line: str, start: u64, end: u64) {
+    out.push("\r\n    ")
+    let i = 0u64
+    while i < std.num.min(end, line.len()) {
+        let ch = line.byte(i)
+        if ch < 128 || ch >= 192 {
+            if i >= start { out.push("~") }
+            else if ch == 9 || ch == 12 || ch == 13 { out.push_byte(ch & 127) }
+            else { out.push(" ") }
+        }
+        i += 1
+    }
+}
+
+priv fn error_file(mut out: str, files: program.Sources, s: diag.Diagnostics, ids: [diag.Diag], opts: diag.FormattingOptions, name: str, content: str) {
+    let path = remove_test_path_prefixes(name)
+    let errors: Vec<diag.Diag> = []
+    for d in ids {
+        if s.file(d) != 0 && base.path.compare_paths(remove_test_path_prefixes(file_name(files, s.file(d))), path, .CaseInsensitive) == 0 { errors.push(d) }
+    }
+    if !out.is_empty() { out.push("\r\n") }
+    out.push("==== $path (${errors.len()} errors) ====")
+    let starts = base.text.compute_ecma_line_starts(content)
+    let lines = content.replace("\r\n", "\n").split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let n = if line.ends_with("\r") { line.len()-1 } else { line.len() }
+        let last = i+1 == lines.len()
+        let start = starts[i]
+        let next = if last { content.len().to_u32() } else { starts[i+1] }
+        out.push("\r\n    ")
+        out.push(line[..n])
+        for d in errors {
+            let pos = s.pos(d)
+            let end = pos + s.len(d)
+            if end >= start && (pos < next || last) {
+                squiggle(mut out, line[..n], (std.num.max(start, pos) - start).to_u64(), (end - start).to_u64())
+                if last || next > end { error_text(mut out, files, s, d, opts) }
+            }
+        }
+    }
+}
+
+priv fn mapped(files: program.Sources, name: str) -> bool {
+    for f in files.p.files { if f.is_content_mapped() && f.file_name == name { return true } }
+    false
+}
+
+/// Go: tsbaseline.iterateErrorBaseline. The minimal diagnostics end in
+/// CRLF. Two more CRLFs separate them from the annotated source.
+fn error_baseline(files: program.Sources, s: diag.Diagnostics, errors: [diag.Diag], units: [TestFile], pretty: bool) -> str {
+    let ids: Vec<diag.Diag> = []
+    for d in errors {
+        if s.file(d) == 0 || !mapped(files, file_name(files, s.file(d))) { ids.push(d) }
+    }
+    if ids.is_empty() { return "" }
+    let opts = diag.FormattingOptions.new()
+    opts.new_line = "\r\n"
+    let top = std.bytes.Bytes.new()
+    if pretty { diag.format_diagnostics_with_color_and_context(s, ids, files, mut top, opts) }
+    else { diag.write_format_diagnostics(s, ids, files, mut top, opts) }
+    let header = remove_test_path_prefixes(baseline_text(top))
+    let out = ""
+    for line in header.split("\n") {
+        if line.starts_with("lib") && line.contains(".d.ts(") {
+            let at = (line.find(".d.ts(") ?? 0) + 6
+            let end = line.find_from(")", at) ?? at
+            if end > at { out.push(line[..at]); out.push("--,--"); out.push(line[end..]); out.push("\n"); continue }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    let body = ""
+    for d in ids { if s.file(d) == 0 { error_text(mut body, files, s, d, opts) } }
+    if !files.config.text.is_empty() {
+        error_file(mut body, files, s, ids, opts, files.config.path, baseline_text(files.config.text))
+    }
+    for unit in units {
+        if !mapped(files, unit.unit_name) { error_file(mut body, files, s, ids, opts, unit.unit_name, unit.content) }
+    }
+    if pretty {
+        let summary = std.bytes.Bytes.new()
+        diag.write_error_summary_text(s, ids, files, mut summary, opts)
+        body.push(remove_test_path_prefixes(baseline_text(summary)))
+    }
+    let result: str = out[..out.len()-1]
+    result.push("\r\n\r\n")
+    result.push(body)
+    result
+}

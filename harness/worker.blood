@@ -1,0 +1,148 @@
+namespace harness
+
+struct BaselineCase {
+    header: str = ""
+    inputs: Vec<str> = []
+    others: Vec<str> = []
+    order: str = ""
+    suggestions: bool = false
+    pretty: bool = false
+    full_paths: bool = false
+    emit_options: program.EmitOptions = program.EmitOptions {}
+    no_emit_on_error: bool = false
+}
+
+priv fn baseline_case(data: [u8], record: Range, index: Map<str, Range>) -> BaselineCase fails { std.Malformed } {
+    let i = record.at
+    let result = BaselineCase {}
+    while i < record.end {
+        let field = read_field(data, mut i)?
+        let key = field.key.bytes(data)
+        let value = field.value.bytes(data)
+        if key.eq("original") {
+            let hash = field.value.string(data)
+            let entry = index.lookup_str("file $hash") ?? { fail std.Malformed { at: i } }
+            let pos = entry.at
+            result.header = read_value(data, mut pos, "path")?.string(data)
+        } else if key.eq("inputs") || key.eq("others") {
+            let names = strings(base.json.parse(value) ?? { fail std.Malformed { at: i } })
+            if key.eq("inputs") { result.inputs = move names } else { result.others = move names }
+        } else if key.eq("options") {
+            let o = base.json.parse(value) ?? { fail std.Malformed { at: i } }
+            result.pretty = tjson_tristate(o, "pretty").is_true()
+            result.no_emit_on_error = tjson_tristate(o, "noEmitOnError").is_true()
+            result.emit_options = program.EmitOptions {
+                crlf: number(o, "newLine") == .Some(1), emit_bom: tjson_tristate(o, "emitBOM").is_true(),
+                remove_comments: tjson_tristate(o, "removeComments").is_true(), no_emit_helpers: tjson_tristate(o, "noEmitHelpers").is_true(),
+                strip_internal: tjson_tristate(o, "stripInternal").is_true()
+            }
+        } else if key.eq("harness") {
+            let h = base.json.parse(value) ?? { fail std.Malformed { at: i } }
+            result.order = tjson_str(h, "CheckOrder")
+            result.suggestions = tjson_tristate(h, "CaptureSuggestions").is_true()
+            result.full_paths = tjson_tristate(h, "FullEmitPaths").is_true()
+        }
+    }
+    result
+}
+
+fn baseline_text(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? base.todo("harness: non-UTF8 fixture unit") }
+
+priv fn units(fixture: BaselineCase, p: program.Program) -> Vec<TestFile> needs { base.vfs.Files } {
+    let out: Vec<TestFile> = []
+    for names in [fixture.inputs.view_of(), fixture.others.view_of()] {
+        for name in names {
+            if p.graph.by_path.lookup_str(p.graph.cs.canonicalize(name)) is .Some(i) && p.syntax.files[i.to_u64()].content_mapper() != "" {
+                out.push(TestFile { unit_name: name.clone(), content: baseline_text(p.syntax.files[i.to_u64()].text) })
+            } else {
+                let text = base.vfs.Files.read_file(name) ?? base.todo("harness: missing fixture unit")
+                out.push(TestFile { unit_name: name.clone(), content: baseline_text(text) })
+            }
+        }
+    }
+    out
+}
+
+fn write_stage(name: str, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name ${data.len()}\n")?
+    std.sys.Stdio.write_out(data)?
+}
+
+priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, stages: Vec<str>) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ds = program.before_checking(p.syntax, p.graph, c.cfg)
+    let workers = p.create_checkers(c.cfg)
+    let ids = ds.config.clone()
+    ids.append_copy(ds.program_errors)
+    ids.append_copy(ds.syntactic)
+    if fixture.order == "editorfirst" { base.todo<()>("harness: makeEditorRequests") }
+    if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
+    if fixture.order == "isolated" {
+        for i in 0..p.syntax.files.len() {
+            if p.graph.files[i].skip { continue }
+            let isolated = p.create_checkers(c.cfg)
+            let checks = p.check_one(mut isolated, i)
+            ids.append_move(ds.semantic_one(p.syntax, c.cfg, p.graph, i, checks))
+            ds.append_check(mut ids, p.globals(mut isolated))
+        }
+    } else {
+        let checks = p.check_files(mut workers, fixture.order == "reverse", false)
+        ids.append_move(ds.semantic(p.syntax, c.cfg, p.graph, checks))
+        ds.append_check(mut ids, p.globals(mut workers))
+    }
+    if fixture.suggestions {
+        let suggestions = p.check_files(mut workers, false, true)
+        for batch in suggestions { ds.append_check(mut ids, batch) }
+    }
+    if c.cfg.resolution.get_emit_declarations() { base.todo<()>("transform: declaration diagnostics") }
+    let sources = program.Sources { p: p.syntax, config: c.cfg.syntax }
+    let errors = ds.sink.sort_and_deduplicate(sources, ids)
+    let files = units(fixture, p)
+    if stages.contains("errors") { write_stage("errors", error_baseline(sources, ds.sink, errors, files, fixture.pretty))? }
+    for stage in stages {
+        if stage == "types" || stage == "symbols" {
+            let result = type_symbol_baseline(p, mut workers, files, fixture.header, stage == "symbols", !errors.is_empty())
+            write_stage(stage, result)?
+        }
+    }
+    if stages.contains("js") || stages.contains("map") || stages.contains("sourcemap") {
+        emit_baselines(c.cfg, p, mut workers, fixture, stages, files, ds.blocked, !errors.is_empty())?
+    }
+}
+
+/// Exactly one request can be outstanding on a worker's pipe.
+pub fn checker_worker() -> i32 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    loop {
+        packet.clear()
+        while packet.len() < 4 {
+            if std.sys.Stdio.read_in(mut packet)? == 0 { return if packet.len() == 0 { 0 } else { 2 } }
+        }
+        let size = 0u64
+        for i in 0..4 { size += packet.view_of()[i].to_u64() << (8*i) }
+        while packet.len() < size + 4 { if std.sys.Stdio.read_in(mut packet)? == 0 { return 2 } }
+        let raw = packet.view_of()[4..]
+        let pos = 0u64
+        let stages = (read_value(raw, mut pos, "stages") ?? { return 2 }).string(raw).split(",")
+        let data = raw[pos..]
+        let pack = read_pack(data) ?? { return 2 }
+        let index: Map<str, Range> = Map.new()
+        for item in pack.entries { index.insert(item.key.clone(), item.record) }
+        let start = 0u64
+        let _ = read_value(data, mut start, "stage") ?? { return 2 }
+        let _ = read_value(data, mut start, "index") ?? { return 2 }
+        let body = Range { at: start, end: pack.entries[0].record.at }
+        let c = case_input(data, body, index) ?? { return 2 }
+        let fixture = baseline_case(data, body, index) ?? { return 2 }
+        c.cfg.single_threaded = true
+        let state = base.vfs.memory_new(c.cs)
+        populate(state, c, data) ?? { std.sync.Shared.release_mutex(move state); return 2 }
+        provide { base.vfs.Files.Memory(move state) } {
+            inherit_specs(mut c.cfg, c.cs)
+            referenced_projects(mut c.cfg, c.cs)
+            let fixtures = mapper_fixtures(mut c.cfg, c.target, c.jsx)
+            let p = program.load_with_mapper(fixtures, c.cfg)
+            compiler_case(c, p, fixture, stages)?
+        }
+        std.sys.Stdio.write_out("done\n")?
+    }
+}
