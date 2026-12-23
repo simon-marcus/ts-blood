@@ -610,14 +610,14 @@ pub fn try_parse_patterns(path_mappings: std.OrderedMap<str, Vec<str>>) -> Parse
 }
 
 pub fn match_pattern_or_exact(patterns: ParsedPatterns, candidate: view str) -> Pattern {
-    if patterns.matchable_string_set.contains(candidate.to_owned()) {
+    if patterns.matchable_string_set.contains_str(candidate) {
         return Pattern { text: candidate.to_owned(), star_index: -1 }
     }
     if patterns.patterns.len() == 0 { return Pattern {} }
     let best: Pattern = Pattern {}
     let longest_match_prefix_length: i64 = -1
     for i in 0..patterns.patterns.len() {
-        let pattern: Pattern = patterns.patterns[i].clone()
+        let pattern = patterns.patterns[i]
         if (pattern.star_index == -1 || pattern.star_index > longest_match_prefix_length) && pattern.matches(candidate) {
             best = pattern.clone()
             longest_match_prefix_length = pattern.star_index
@@ -673,6 +673,14 @@ pub struct TypeRefCacheKey {
     pub from_inferred_types_containing_file: bool
 }
 
+// Only the module cache is unordered and private to resolution. Keep the
+// insertion order of the package.json cache for snapshots.
+priv const MODULE_SHARDS: u64 = 64
+
+priv fn module_shard(key: ModuleCacheKey) -> u64 {
+    std.hash.xxh64(key.containing_directory, std.hash.xxh64(key.module_name, 0)) % MODULE_SHARDS
+}
+
 pub struct Resolver {
     pub compiler_options: ResolveOptions,
     pub base_directory: str,
@@ -683,7 +691,8 @@ pub struct Resolver {
     pub case_sensitivity: base.path.CaseSensitivity,
     pub package_json_cache: std.sync.Shared<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>,
     priv package_ids: std.sync.Shared<std.sync.Mutex<Map<str, PackageId>>>,
-    pub module_cache: std.sync.Shared<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>,
+    priv module_cache: Vec<std.sync.CachePadded<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>>,
+    priv root_patterns: ParsedPatterns,
     pub type_ref_cache: std.sync.Shared<std.sync.Mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>>,
     pub patterns_cache: std.sync.Shared<std.sync.Mutex<Map<str, ParsedPatterns>>>,
 }
@@ -763,6 +772,10 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
     let mappers: ContentMapperResolution = make_content_mapper_resolution(options.content_mappers.clone())
     let all_ext: Vec<str> = compute_all_content_mapper_extensions(mappers.clone())
     let pkg_state: Map<base.path.PathKey, InfoCacheEntry> = package_cache_state_new(cs, options.package_json_cache.clone())
+    let modules: Vec<std.sync.CachePadded<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>> = Vec.with_capacity(MODULE_SHARDS)
+    for _ in 0..MODULE_SHARDS {
+        modules.push(std.sync.CachePadded.new(std.sync.Mutex.new(Map.new<ModuleCacheKey, ResolvedModule>())))
+    }
     Resolver {
         compiler_options: options.compiler_options.clone(),
         base_directory: options.base_directory.clone(),
@@ -773,7 +786,11 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
         case_sensitivity: cs,
         package_json_cache: std.sync.Shared.new_mutex<Map<base.path.PathKey, InfoCacheEntry>>(move pkg_state),
         package_ids: std.sync.Shared.new_mutex(Map.new<str, PackageId>()),
-        module_cache: std.sync.Shared.new_mutex<Map<ModuleCacheKey, ResolvedModule>>(Map.new<ModuleCacheKey, ResolvedModule>()),
+        root_patterns: match options.compiler_options.paths {
+            .Some(paths) => try_parse_patterns(paths),
+            .None => ParsedPatterns {},
+        },
+        module_cache: move modules,
         type_ref_cache: std.sync.Shared.new_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>(Map.new<TypeRefCacheKey, ResolvedTypeReferenceDirective>()),
         patterns_cache: std.sync.Shared.new_mutex<Map<str, ParsedPatterns>>(Map.new<str, ParsedPatterns>()),
     }
@@ -782,7 +799,9 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
 pub fn Resolver.close(move r: Resolver) {
     std.sync.Shared.release_mutex(move r.package_json_cache)
     std.sync.Shared.release_mutex(move r.package_ids)
-    std.sync.Shared.release_mutex(move r.module_cache)
+    r.module_cache.drain_with { move shard =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard))
+    }
     std.sync.Shared.release_mutex(move r.type_ref_cache)
     std.sync.Shared.release_mutex(move r.patterns_cache)
 }
@@ -860,17 +879,13 @@ pub fn Resolver.set_package_json_cache(r: Resolver, package_directory: PackageDi
 }
 
 pub fn Resolver.get_module_cache(r: Resolver, key: ModuleCacheKey) -> Option<ResolvedModule> {
-    std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, Option<ResolvedModule>>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| -> Option<ResolvedModule> {
-        s.lookup(key)
-    })
+    r.module_cache[module_shard(key)].value.with { mut s => s.lookup(key) }
 }
 
 pub fn Resolver.set_module_cache(r: Resolver, key: ModuleCacheKey, value: ResolvedModule) {
-    std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, ()>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| {
-        if !s.contains(key) {
-            s.insert(key.clone(), value.clone())
-        }
-    })
+    r.module_cache[module_shard(key)].value.with { mut s =>
+        if !s.contains(key) { s.insert(key.clone(), value.clone()) }
+    }
 }
 
 pub fn Resolver.get_type_ref_cache(r: Resolver, key: TypeRefCacheKey) -> Option<ResolvedTypeReferenceDirective> {
@@ -946,6 +961,7 @@ pub fn get_redirect_config_name(redirect: Option<view ProjectReference>) -> str 
 }
 
 pub struct ResolutionState {
+    priv use_root_patterns: bool = false
     pub resolver: view Resolver,
     pub name: str,
     pub containing_directory: str,
@@ -1097,37 +1113,67 @@ pub fn ResolutionState.package_directory(r: ResolutionState, directory: view str
     new_package_directory(directory, r.resolver.case_sensitivity)
 }
 
-pub fn get_package_scope_for_path(r: Resolver, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
-    let tracer: Tracer = new_tracer(false)
-    let current: PackageDirectory = new_package_directory(directory, r.case_sensitivity)
-    let current_dir: PackageDirectory = current
-    loop {
-        match get_package_json_info(r, current_dir.clone(), mut tracer) {
-            .Some(e) => return .Some(e),
-            .None => {},
-        }
-        if current_dir.name == r.typings_location { return .None }
-        let parent: PackageDirectory = current_dir.parent()
-        if parent.name == current_dir.name { return .None }
-        current_dir = parent
+// Most scope queries need only the module format or the package's own
+// name. Project those fields under the lock instead of copying entire
+// dependency and export maps for every source file and every import.
+pub struct PackageScope {
+    pub directory: str
+    pub module_type: str = ""
+    priv self_name: Option<str> = .None
+}
+
+priv fn scope_summary(entry: InfoCacheEntry, directory: view str) -> Option<PackageScope> {
+    let .Some(pkg) = entry.contents else { return .None }
+    let fields = pkg.fields
+    let summary = PackageScope { directory: directory.to_owned() }
+    if fields.type_field.valid { summary.module_type = fields.type_field.value.clone() }
+    if fields.name.valid && !fields.exports.is_falsy() { summary.self_name = .Some(fields.name.value.clone()) }
+    .Some(move summary)
+}
+
+priv fn cached_summary(r: Resolver, dir: PackageDirectory) -> Option<Option<PackageScope>> {
+    r.package_json_cache.with_mutex { mut cache =>
+        let .Some(entry) = cache.get_view(dir.key) else { return .None }
+        .Some(scope_summary(entry, dir.name))
     }
-    .None
+}
+
+pub fn Resolver.package_scope(r: Resolver, directory: view str) -> Option<PackageScope> needs { base.vfs.Files } {
+    let dir = new_package_directory(directory, r.case_sensitivity)
+    loop {
+        if cached_summary(r, dir) is .Some(hit) {
+            if hit.is_some() { return hit }
+        } else {
+            let tracer = new_tracer(false)
+            if get_package_json_info(r, dir, mut tracer) is .Some(entry) {
+                return scope_summary(entry, dir.name)
+            }
+        }
+        if dir.name == r.typings_location { return .None }
+        let parent = dir.parent()
+        if parent.name == dir.name { return .None }
+        dir = move parent
+    }
+}
+
+priv fn find_scope(r: Resolver, directory: view str, mut tracer: Tracer) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    let dir = new_package_directory(directory, r.case_sensitivity)
+    loop {
+        if get_package_json_info(r, dir, mut tracer) is .Some(entry) { return .Some(move entry) }
+        if dir.name == r.typings_location { return .None }
+        let parent = dir.parent()
+        if parent.name == dir.name { return .None }
+        dir = move parent
+    }
+}
+
+pub fn get_package_scope_for_path(r: Resolver, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
+    let tracer = new_tracer(false)
+    find_scope(r, directory, mut tracer)
 }
 
 pub fn ResolutionState.get_package_scope_for_path(r: ResolutionState, mut tracer: Tracer, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
-    let current_dir: PackageDirectory = new_package_directory(directory, r.resolver.case_sensitivity)
-    let cur: PackageDirectory = current_dir
-    loop {
-        match get_package_json_info(r.resolver, cur.clone(), mut tracer) {
-            .Some(e) => return .Some(e),
-            .None => {},
-        }
-        if cur.name == r.resolver.typings_location { return .None }
-        let parent: PackageDirectory = cur.parent()
-        if parent.name == cur.name { return .None }
-        cur = parent
-    }
-    .None
+    find_scope(r.resolver, directory, mut tracer)
 }
 
 pub fn Resolver.get_package_scope_for_path(r: Resolver, directory: view str) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
@@ -1190,6 +1236,7 @@ pub fn Resolver.resolve_module_name_worker(r: Resolver, module_name: view str, c
     let result: ResolvedModule = match module_resolution {
         .Node16 | .NodeNext | .Bundler => {
             let state = new_resolution_state(module_name, containing_directory, false, resolution_mode, compiler_options, redirect, r)
+            state.use_root_patterns = redirect.is_none()
             let res: ResolvedModule = state.resolve_node_like(mut tracer)
             if !res.is_resolved() {
                 let res2: ResolvedModule = res
@@ -1635,15 +1682,17 @@ pub fn ResolutionState.resolve_node_like_worker(mut r: ResolutionState, mut trac
 }
 
 pub fn ResolutionState.load_module_from_self_name_reference(mut r: ResolutionState, mut tracer: Tracer) -> Option<Resolved> needs { base.vfs.Files } {
-    let containing_dir: str = r.containing_directory.clone()
-    let scope_opt: Option<InfoCacheEntry> = r.get_package_scope_for_path(mut tracer, containing_dir)
-    let .Some(scope) = scope_opt else { return continue_searching() }
-    let .Some(pkg) = scope.contents else { return continue_searching() }
-    if pkg.fields.exports.is_falsy() {
-        return continue_searching()
+    let full: Option<InfoCacheEntry> = .None
+    let summary: Option<PackageScope> = .None
+    if tracer.enabled {
+        full = r.get_package_scope_for_path(mut tracer, r.containing_directory)
+        let .Some(entry) = full else { return continue_searching() }
+        summary = scope_summary(entry, entry.package_directory.name)
+    } else {
+        summary = r.resolver.package_scope(r.containing_directory)
     }
-    let name_opt: Option<view str> = pkg.fields.name.get_value()
-    let .Some(name) = name_opt else { return continue_searching() }
+    let .Some(details) = summary else { return continue_searching() }
+    let .Some(name) = details.self_name else { return continue_searching() }
     let parts: Vec<str> = base.path.get_path_components(r.name)
     let name_parts: Vec<str> = base.path.get_path_components(name)
     if parts.len() < name_parts.len() {
@@ -1652,6 +1701,10 @@ pub fn ResolutionState.load_module_from_self_name_reference(mut r: ResolutionSta
     for i in 0..name_parts.len() {
         if name_parts[i] != parts[i] { return continue_searching() }
     }
+    if full.is_none() {
+        full = get_package_json_info(r.resolver, r.package_directory(details.directory), mut tracer)
+    }
+    let .Some(scope) = full else { return continue_searching() }
     let trailing_len: u64 = parts.len() - name_parts.len()
     let subpath: str = if trailing_len > 0 {
         let combined: Vec<str> = Vec.with_capacity<str>(trailing_len + 1u64)
@@ -2293,10 +2346,15 @@ pub fn ResolutionState.try_load_module_using_paths_if_eligible(mut r: Resolution
     if tracer.enabled {
         tracer.write(diag.X_PATHS_OPTION_IS_SPECIFIED_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_0, [r.name.clone()])
     }
+    // Reject misses without serializing the same path map and cloning its
+    // patterns on every non-relative import. Redirects have their own options.
+    if r.use_root_patterns && !match_pattern_or_exact(r.resolver.root_patterns, r.name).is_valid() {
+        return continue_searching()
+    }
     let base_directory: str = r.compiler_options.get_paths_base_path(r.resolver.base_directory)
     let paths_opt: Option<std.OrderedMap<str, Vec<str>>> = r.compiler_options.paths.clone()
     let .Some(paths) = paths_opt else { return continue_searching() }
-    let path_patterns: ParsedPatterns = r.resolver.get_parsed_patterns_for_paths(paths.clone())
+    let path_patterns: ParsedPatterns = r.resolver.get_parsed_patterns_for_paths(paths)
     let empty_file: ResolutionCandidate = ResolutionCandidate {}
     let exts: u8 = r.extensions
     let name_copy: str = r.name.clone()

@@ -160,11 +160,9 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
 }
 
 priv struct Visit {
-    key: str
     index: u64
     finish: bool = false
     reason: Reason
-    package_id: str = ""
 }
 
 priv struct Collection {
@@ -180,26 +178,31 @@ priv struct Collection {
     sources: Vec<u64> = []
 }
 
-priv fn enqueue(mut c: Collection, edges: [Edge]) {
-    let i = edges.len()
-    while i > 0 {
-        i -= 1
-        let e = edges[i]
+// The graph walk owns the edges now. Pop them in reverse so the stack
+// visits them in source order and can transfer each reason without copying.
+priv fn enqueue(mut c: Collection, move edges: Vec<Edge>) {
+    while (try edges.pop()).ok() is .Some(e) {
         if e.replacement is .Some(rep) && !c.replacements.contains(rep.meta.key) {
-            c.replacements.insert(rep.meta.key.clone(), rep.clone())
+            c.replacements.insert(rep.meta.key.clone(), move rep)
         }
         if c.lookup.lookup_str(e.work.name) is .Some(index) {
-            c.stack.push(Visit { key: c.tasks[index].task.meta.key.clone(), index, reason: e.reason.clone(), package_id: c.package_ids.lookup_str(e.work.name) ?? "" })
+            c.stack.push(Visit { index, reason: move e.reason })
         }
     }
 }
 
-priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs: base.path.CaseSensitivity) -> (Graph, Vec<ast.File>) {
-    let c = Collection {}
+priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Config, cs: base.path.CaseSensitivity) -> (Graph, Vec<ast.File>) {
+    let count: u64 = 0
+    for w in workers { count += w.files.len() }
+    let c = Collection {
+        tasks: Vec.with_capacity(count),
+        lookup: Map.with_capacity(count),
+        seen: Map.with_capacity(count)
+    }
     for w in move workers {
         for f in move w.files {
-            for edge in f.task.children {
-                if edge.package_id != "" { c.package_ids.insert(edge.work.name.clone(), edge.package_id.clone()) }
+            for edge in mut f.task.children {
+                if cfg.deduplicate_packages && edge.package_id != "" { c.package_ids.insert(edge.work.name.clone(), std.mem.take(mut edge.package_id)) }
             }
             if c.lookup.lookup_str(f.task.meta.name) is .Some(previous) {
                 if c.tasks[previous].depth > f.depth { c.tasks[previous] = move f }
@@ -209,8 +212,12 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
             }
         }
     }
-    let g = Graph { cs, rewrites: cfg.rewrites.clone(), automatic: Metadata { name: "", key: "" } }
-    enqueue(mut c, roots)
+    let g = Graph {
+        cs, files: Vec.with_capacity(count), vertices: Vec.with_capacity(count),
+        by_path: Map.with_capacity(count), rewrites: cfg.rewrites.clone(),
+        automatic: Metadata { name: "", key: "" }
+    }
+    enqueue(mut c, move roots)
     while !c.stack.is_empty() {
         let v = c.stack.pop() ?? { break }
         let j = v.index
@@ -218,30 +225,31 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
             if c.tasks[j].task.meta.library { c.libs.push(j) } else { c.sources.push(j) }
             continue
         }
-        if c.seen.lookup_str(v.key) is .Some(first) {
+        if c.seen.lookup_str(c.tasks[j].task.meta.key) is .Some(first) {
             c.tasks[first].task.meta.reasons.push(move v.reason)
             continue
         }
-        c.seen.insert(v.key.clone(), j)
+        c.seen.insert(c.tasks[j].task.meta.key.clone(), j)
         let automatic = v.reason.kind == 6 && v.reason.from == ""
         let children = std.mem.take(mut c.tasks[j].task.children)
         g.trace.append_move(std.mem.take(mut c.tasks[j].task.trace))
         if automatic {
-            g.automatic = std.mem.replace(mut c.tasks[j].task.meta, Metadata { name: "", key: "" })
+            let key = c.tasks[j].task.meta.key.clone()
+            g.automatic = std.mem.replace(mut c.tasks[j].task.meta, Metadata { name: "", key: move key })
         } else {
             if c.tasks[j].task.file.is_none() && c.tasks[j].task.vertex.nodes == 0 { continue }
-            if cfg.deduplicate_packages && v.package_id != "" {
-                if c.packages.lookup_str(v.package_id) is .Some(original) {
+            if c.package_ids.get_view_str(c.tasks[j].task.meta.name) is .Some(package_id) {
+                if c.packages.lookup_str(package_id) is .Some(original) {
                     c.tasks[j].task.meta.reasons.push(move v.reason)
                     c.redirects.push((c.sources.len(),j,original))
                     continue
                 }
-                c.packages.insert(v.package_id.clone(), j)
+                c.packages.insert(package_id.to_owned(), j)
             }
             c.tasks[j].task.meta.reasons.push(move v.reason)
-            c.stack.push(Visit { key: "", index: j, finish: true, reason: Reason { kind: 0 } })
+            c.stack.push(Visit { index: j, finish: true, reason: Reason { kind: 0 } })
         }
-        enqueue(mut c, children)
+        enqueue(mut c, move children)
     }
     let keys = c.replacements.keys()
     keys.sort()
@@ -339,7 +347,7 @@ pub fn inspect_with_mapper<H: MapperHost + std.Shareable>(host: H, cfg: Config, 
     let (workers,roots,issues) = process_files(host,cache,cfg,r)
     let cs = r.case_sensitivity
     r.close()
-    let (graph, files) = collect_files(move workers, roots, cfg, cs)
+    let (graph, files) = collect_files(move workers, move roots, cfg, cs)
     graph.root_issues = move issues
     let start = std.perf.now_ns()
     let syntax = ast.Program.freeze(move files)
