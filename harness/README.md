@@ -101,8 +101,9 @@ are replaced between requests. A partial library hit reloads the whole
 program. Projects using replacement libraries or content mappers take the
 ordinary loader path.
 
-The checker stages compare pre-emit diagnostics and query the same checkers
-for types and symbols. The extra checks that compare pre- and post-emit
-diagnostics and recompile generated declarations depend on completed
-transformers. To look for a symbol-only failure behind an earlier type
+The checker stages run import elision's reference queries before checking
+and use those checkers for types and symbols. Emit starts with fresh
+checkers except when noEmitOnError requires checking first. Reconciliation
+of pre- and post-emit diagnostics and recompilation of generated
+declarations depend on completed transformers. To look for a symbol-only failure behind an earlier type
 trap, run the `symbols` stage separately.
