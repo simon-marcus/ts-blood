@@ -12,10 +12,16 @@ pub struct MappedOutput {
     pub extension: str = ".ts"
     pub text: Vec<u8> = []
     pub segments: Vec<ast.SpanMapSegment> = []
-    pub directives: Vec<ast.MappedDiagnosticDirective> = []
+    pub source: str = ""
+    pub directives: Vec<Directive> = []
+    pub unused: Vec<UnusedDiagnostic> = []
+    normalized: Vec<ast.MappedDiagnosticDirective> = []
 }
 
+priv const MAX_FAILURES: u32 = 5
+
 pub struct Transform {
+    pub initialize_failed: bool = false
     pub output: MappedOutput = MappedOutput {}
     pub identity: str = ""
     pub supplemental: Vec<MappedOutput> = []
@@ -31,16 +37,16 @@ pub trait MapperHost {
 priv struct Unavailable {}
 impl MapperHost for Unavailable {
     fn transform(h: Unavailable, index: u64, path: str, text: [u8]) -> Transform {
-        Transform { failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_COULD_NOT_BE_STARTED_OR_INITIALIZED }) }
+        Transform { initialize_failed: true, failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_COULD_NOT_BE_STARTED_OR_INITIALIZED }) }
     }
 }
 
-priv fn output_problem(o: MappedOutput, original: [u8]) -> Option<ast.FileDiagnostic> {
+priv fn output_problem(mut o: MappedOutput, original: [u8]) -> Option<ast.FileDiagnostic> {
     if diag.validate_segments(o.segments, o.text, original).is_some() {
         return .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST })
     }
     match o.extension {
-        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".json" => .None,
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".json" => normalize_directives(mut o,original),
         _ => .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_RETURNED_AN_OUTPUT_WITH_UNSUPPORTED_VIRTUAL_EXTENSION_0, args: [o.extension.clone()] })
     }
 }
@@ -50,10 +56,10 @@ priv fn parse_output(move o: MappedOutput, opts: ast.ParseOptions, meta: Metadat
     let force = opts.force || base.path.file_extension_is_one_of(name, [".mjs",".mts",".cjs",".cts"])
     let virtual = ast.ParseOptions { script_kind: script_kind(name), force, ..opts }
     let f = syntax.parse.parse_owned(move o.text, virtual, meta.name.clone(), meta.key.clone())
-    let mapping: Option<Vec<ast.SpanMapSegment>> = if meta.failure.is_some() || meta.unavailable { .None } else { .Some(move o.segments) }
+    let mapping: Option<Vec<ast.SpanMapSegment>> = if meta.failure.is_some() || meta.unavailable || meta.disabled { .None } else { .Some(move o.segments) }
     f.info.set_content_mapper_info(ast.ContentMapperSourceFileInfo {
         content_mapper: meta.mapper_identity.clone(), transform_identity: identity.clone(), parse_options: opts, virtual_file_name: move name,
-        original_text: move original, span_map: move mapping, diagnostic_directives: move o.directives
+        original_text: move original, span_map: move mapping, diagnostic_directives: move o.normalized
     })
     f
 }
@@ -66,15 +72,19 @@ fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec
     if cfg.mappers is .Some(m) && m.file_matcher is .Some(matcher) {
         task.meta.extension = base.path.get_longest_extension_from_path(task.meta.name, matcher.mappers[index].extensions, r.case_sensitivity)
     }
+    if d.failures[index].load(.Acquire) >= MAX_FAILURES {
+        task.meta.disabled = true
+        return parse_output(MappedOutput {},opts,task.meta,move text,"",false)
+    }
     let result = if cfg.run_external_code { host.transform(index, task.meta.name, text) } else {
         task.meta.unavailable = true
         Transform {}
     }
-    if result.failure.is_none() { result.failure = output_problem(result.output, text) }
+    if result.failure.is_none() { result.failure = output_problem(mut result.output, text) }
     if result.failure.is_none() {
         for i in 0..result.supplemental.len() {
+            result.failure = output_problem(mut result.supplemental[i], text)
             let out = result.supplemental[i]
-            result.failure = output_problem(out, text)
             if result.failure.is_some() { break }
             let path = "${task.meta.name}.$i${out.extension}"
             if base.vfs.Files.file_exists(path) {
@@ -84,7 +94,13 @@ fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec
         }
     }
     if result.failure.is_some() {
-        task.meta.failure = move result.failure
+        let prior = d.failures[index].fetch_add(if result.initialize_failed { MAX_FAILURES } else { 1 },.AcqRel)
+        if prior >= MAX_FAILURES { task.meta.disabled = true }
+        else {
+            task.meta.failure = move result.failure
+            task.meta.initialize_failed = result.initialize_failed
+            task.meta.last_failure = prior+1 == MAX_FAILURES
+        }
         return parse_output(MappedOutput {}, opts, task.meta, move text, "", false)
     }
     let i = 0u64
@@ -104,11 +120,24 @@ fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec
 fn mapper_diagnostics(mut ds: Diagnostics, file: u32, f: ast.FileRec, g: Graph, cfg: Config) {
     let .Some(index) = g.by_path.lookup_str(f.path_key) else { return }
     let meta = g.files[index.to_u64()]
+    if meta.disabled { return }
     if meta.unavailable {
-        let _ = ds.error(diag.CONTENT_MAPPERS_REQUIRE_THE_RUNEXTERNALCODE_COMMAND_LINE_FLAG_TO_BE_ENABLED, [])
+        let d = ds.error(diag.CONTENT_MAPPERS_REQUIRE_THE_RUNEXTERNALCODE_COMMAND_LINE_FLAG_TO_BE_ENABLED, [])
+        ds.mapper_globals.push(d)
         return
     }
     if meta.failure is .Some(failure) {
+        if meta.initialize_failed {
+            let d = ds.error(diag.THE_CONTENT_MAPPER_0_COULD_NOT_BE_INITIALIZED,[meta.mapper.clone()])
+            let child = ds.sink.new_diagnostic_args(0,std.u32.MAX,0,failure.message,failure.args)
+            ds.sink.add_chain(d,child)
+            ds.mapper_globals.push(d)
+            return
+        }
+        if meta.last_failure {
+            let d = ds.error(diag.THE_CONTENT_MAPPER_0_FAILED_1_TIMES_AND_WILL_NOT_BE_USED,[meta.mapper.clone(),"$MAX_FAILURES"])
+            ds.mapper_globals.push(d)
+        }
         let d = ds.sink.new_diagnostic1(file, 0, 0, diag.THE_CONTENT_MAPPER_0_FAILED_TO_TRANSFORM_THIS_FILE, meta.mapper)
         let child = ds.sink.new_diagnostic_args(0, std.u32.MAX, 0, failure.message, failure.args)
         ds.sink.add_chain(d,child)
