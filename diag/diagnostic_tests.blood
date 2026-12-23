@@ -1,0 +1,253 @@
+namespace diag
+
+struct TestFile {
+    name: Vec<u8>
+    text: Vec<u8>
+    lines: Vec<u32>
+}
+
+struct TestFiles {
+    files: Vec<TestFile>
+}
+
+fn TestFiles.new() -> TestFiles {
+    TestFiles { files: Vec.new<TestFile>() }
+}
+
+fn TestFiles.add(mut tf: TestFiles, name: str, text: str) -> u32 {
+    let nb = std.bytes.of_str(name)
+    let tb = std.bytes.of_str(text)
+    let lines = compute_ecma_line_starts(tb.view_of())
+    tf.files.push(TestFile { name: nb, text: tb, lines: lines })
+    tf.files.len().to_u32()
+}
+
+impl Files for TestFiles {
+    fn file_name(f: TestFiles, file: u32) -> [u8] {
+        f.files[(file - 1).to_u64()].name.view_of()
+    }
+    fn file_text(f: TestFiles, file: u32) -> [u8] {
+        f.files[(file - 1).to_u64()].text.view_of()
+    }
+    fn file_line_starts(f: TestFiles, file: u32) -> [u32] {
+        f.files[(file - 1).to_u64()].lines.view_of()
+    }
+}
+
+test "diagnostic compact fields and collection deduplication" {
+    let files = TestFiles.new()
+    let sink = Diagnostics.new()
+
+    let first_rel = sink.new_compiler1(X_0_IS_DECLARED_HERE, "first")
+    let first = sink.new_compiler1(CANNOT_FIND_NAME_0, "x")
+    sink.add_related(first, first_rel)
+
+    let second_rel = sink.new_compiler1(X_0_IS_DECLARED_HERE, "first")
+    let second = sink.new_compiler1(CANNOT_FIND_NAME_0, "x")
+    sink.add_related(second, second_rel)
+
+    let different_rel = sink.new_compiler1(X_0_IS_DECLARED_HERE, "second")
+    let different = sink.new_compiler1(CANNOT_FIND_NAME_0, "x")
+    sink.add_related(different, different_rel)
+
+    let first_added = sink.collect(first)
+    assert first_added == first
+    let canonical = sink.collect(second)
+    assert canonical == first
+    let different_added = sink.collect(different)
+    assert different_added == different
+    assert different_added != first
+
+    let third = sink.new_compiler1(X_0_IS_DECLARED_HERE, "third")
+    sink.add_related(canonical, third)
+    let collected = sink.get_global_diagnostics(files)
+    assert collected.len() == 2
+    assert sink.related_count(first) == 2
+    assert sink.file(first) == 0
+    assert sink.code(first) == 2304
+    assert sink.category(first) == Category.Error
+    assert sink.message(first) == CANNOT_FIND_NAME_0
+    assert sink.arg_count(first) == 1
+    assert sink.arg_text(first, 0).to_str()? == "x"
+}
+
+test "diagnostics collection preserves distinct ad-hoc messages" {
+    let sink = Diagnostics.new()
+    let files = TestFiles.new()
+    let first = sink.new_ad_hoc(0, 0, 0, "first")
+    let second = sink.new_ad_hoc(0, 0, 0, "second")
+    let a = sink.collect(first)
+    let b = sink.collect(second)
+    assert a == first
+    assert b == second
+    assert a != b
+    assert sink.get_global_diagnostics(files).len() == 2
+    assert sink.code(first) == -1
+    assert sink.code(second) == -1
+}
+
+test "diagnostics collection gets diagnostics for a file" {
+    let files = TestFiles.new()
+    let file = files.add("/src/file.ts", "let x = 1\n")
+    let sink = Diagnostics.new()
+    let diagnostic = sink.add1(file, 4, 1, CANNOT_FIND_NAME_0, "x")
+    let collected = sink.get_diagnostics_for_file(files, file)
+    assert collected.len() == 1
+    assert collected[0] == diagnostic
+    assert sink.get_diagnostics_for_file(files, 2).len() == 0
+}
+
+test "external diagnostic identity" {
+    let files = TestFiles.new()
+    let sink = Diagnostics.new()
+    let file = files.add("/src/file.vue", "let x = 1\n")
+    let first = sink.new_external(file, 1, 1, "mapper-a", Category.Error, 0, "first")
+    let second = sink.new_external(file, 1, 1, "mapper-a", Category.Error, 0, "second")
+    let third = sink.new_external(file, 1, 1, "mapper-b", Category.Error, 0, "first")
+    let fourth = sink.new_external(file, 1, 1, "mapper-a", Category.Warning, 0, "first")
+    let a = sink.collect(first)
+    let b = sink.collect(second)
+    let c = sink.collect(third)
+    let d = sink.collect(fourth)
+    assert a == first && b == second && c == third && d == fourth
+    assert !equal_diagnostics_no_related_info(sink, first, second)
+    assert !equal_diagnostics_no_related_info(sink, first, third)
+    assert !equal_diagnostics_no_related_info(sink, first, fourth)
+    assert compare_diagnostics(sink, files, first, second) != 0
+    assert compare_diagnostics(sink, files, first, third) != 0
+    assert compare_diagnostics(sink, files, first, fourth) != 0
+    assert sink.get_diagnostics(files).len() == 4
+}
+
+test "compare diagnostics follows Go field order" {
+    let files = TestFiles.new()
+    let f1 = files.add("a.ts", "0123456789\n0123456789\n")
+    let f2 = files.add("b.ts", "0123456789\n")
+    let sink = Diagnostics.new()
+    let base = sink.new_diagnostic(f1, 2, 1, IDENTIFIER_EXPECTED)
+    // file path
+    let other_file = sink.new_diagnostic(f2, 2, 1, IDENTIFIER_EXPECTED)
+    assert compare_diagnostics(sink, files, base, other_file) < 0
+    // pos
+    let later_pos = sink.new_diagnostic(f1, 3, 1, IDENTIFIER_EXPECTED)
+    assert compare_diagnostics(sink, files, base, later_pos) < 0
+    // length/end
+    let longer = sink.new_diagnostic(f1, 2, 2, IDENTIFIER_EXPECTED)
+    assert compare_diagnostics(sink, files, base, longer) < 0
+    // code
+    let other_code = sink.new_diagnostic(f1, 2, 1, X_0_EXPECTED)
+    assert compare_diagnostics(sink, files, base, other_code) < 0
+    // category
+    let warning = sink.new_diagnostic(f1, 2, 1, IDENTIFIER_EXPECTED)
+    sink.set_category(warning, Category.Warning)
+    assert compare_diagnostics(sink, files, warning, base) < 0
+    // source
+    let ext_a = sink.new_external(f1, 2, 1, "a", Category.Error, 1, "t")
+    let ext_b = sink.new_external(f1, 2, 1, "b", Category.Error, 1, "t")
+    assert compare_diagnostics(sink, files, ext_a, ext_b) < 0
+    // args
+    let a0 = sink.new_diagnostic1(f1, 2, 1, CANNOT_FIND_NAME_0, "a")
+    let a1 = sink.new_diagnostic1(f1, 2, 1, CANNOT_FIND_NAME_0, "b")
+    assert compare_diagnostics(sink, files, a0, a1) < 0
+    // message identity text
+    let t1 = sink.new_ad_hoc(f1, 2, 1, "alpha")
+    let t2 = sink.new_ad_hoc(f1, 2, 1, "beta")
+    assert compare_diagnostics(sink, files, t1, t2) < 0
+    // related info count is compared last
+    let with_rel = sink.new_diagnostic(f1, 2, 1, IDENTIFIER_EXPECTED)
+    sink.add_related(with_rel, other_file)
+    assert compare_diagnostics(sink, files, base, with_rel) != 0
+    // equality ignores reportsUnnecessary/deprecated flags
+    let flagged = sink.new_diagnostic(f1, 2, 1, IDENTIFIER_EXPECTED)
+    sink.set_skipped_on_no_emit(flagged)
+    assert equal_diagnostics(sink, base, flagged)
+    assert equal_diagnostics(sink, base, base)
+}
+
+test "sort and deduplicate merges related information like Go" {
+    let files = TestFiles.new()
+    let f1 = files.add("a.ts", "let x = 1\n")
+    let sink = Diagnostics.new()
+    let base = sink.new_diagnostic(f1, 4, 1, CANNOT_FIND_NAME_0)
+    sink.push_arg(base, "x")
+    let d1 = sink.new_diagnostic(f1, 4, 1, CANNOT_FIND_NAME_0)
+    sink.push_arg(d1, "x")
+    let d2 = sink.new_diagnostic(f1, 4, 1, CANNOT_FIND_NAME_0)
+    sink.push_arg(d2, "x")
+
+    let r1 = sink.new_diagnostic(f1, 0, 1, X_0_IS_DECLARED_HERE)
+    sink.push_arg(r1, "r1")
+    let r2 = sink.new_diagnostic(f1, 1, 1, X_0_IS_DECLARED_HERE)
+    sink.push_arg(r2, "r2")
+    let r1_dup = sink.new_diagnostic(f1, 0, 1, X_0_IS_DECLARED_HERE)
+    sink.push_arg(r1_dup, "r1")
+    sink.add_related(d1, r2)
+    sink.add_related(d2, r1)
+    sink.add_related(d2, r1_dup)
+
+    let ids = Vec.new<Diag>()
+    ids.push(d2)
+    ids.push(d1)
+    ids.push(base)
+    let result = sink.sort_and_deduplicate(files, move ids)
+    assert result.len() == 1
+    assert result[0] != base
+    assert sink.related_count(result[0]) == 2
+    assert sink.code(sink.related_at(result[0], 0)) == 2728
+    assert sink.arg_text(sink.related_at(result[0], 0), 0).to_str()? == "r1"
+    assert sink.arg_text(sink.related_at(result[0], 1), 0).to_str()? == "r2"
+    // the original diagnostics were not mutated
+    assert sink.related_count(base) == 0
+    assert sink.related_count(d1) == 1
+    assert sink.related_count(d2) == 2
+}
+
+test "sort and deduplicate orders by file, pos and code" {
+    let files = TestFiles.new()
+    let fb = files.add("b.ts", "abcdefghij\n")
+    let fa = files.add("a.ts", "abcdefghij\n")
+    let sink = Diagnostics.new()
+    let b1 = sink.new_diagnostic(fb, 1, 1, IDENTIFIER_EXPECTED)
+    let a2 = sink.new_diagnostic(fa, 5, 1, IDENTIFIER_EXPECTED)
+    let a1 = sink.new_diagnostic(fa, 2, 1, X_0_EXPECTED)
+    let ids = Vec.new<Diag>()
+    ids.push(b1)
+    ids.push(a2)
+    ids.push(a1)
+    let result = sink.sort_and_deduplicate(files, move ids)
+    assert result.len() == 3
+    let expected = [a1, a2, b1]
+    let i: u64 = 0
+    while i < 3 {
+        assert result[i] == expected[i]
+        i += 1
+    }
+}
+
+test "line starts and UTF-16 positions match Go helpers" {
+    let text = "ab\ncd\r\nef\rgh\n"
+    let starts = compute_ecma_line_starts(text)
+    assert starts.len() == 5
+    assert starts[0] == 0
+    assert starts[1] == 3
+    assert starts[2] == 7
+    assert starts[3] == 10
+    assert starts[4] == 13
+    assert line_of_position(starts, 0) == 0
+    assert line_of_position(starts, 2) == 0
+    assert line_of_position(starts, 3) == 1
+    assert line_of_position(starts, 13) == 4
+
+    // UTF-16 code units: "😀" (4 UTF-8 bytes, 2 UTF-16 units) counts as 2.
+    let utf = "a😀b\n"
+    let us = compute_ecma_line_starts(utf)
+    let (l0, c0) = line_and_utf16_character(us, utf, 0)
+    assert l0 == 0 && c0 == 0
+    let (l1, c1) = line_and_utf16_character(us, utf, 1)
+    assert l1 == 0 && c1 == 1
+    let (l2, c2) = line_and_utf16_character(us, utf, 5)
+    assert l2 == 0 && c2 == 3
+    let (l3, c3) = line_and_utf16_character(us, utf, 6)
+    assert l3 == 0 && c3 == 4
+    assert position_of_line_and_byte_offset(us, 1, 0) == 7
+}

@@ -1,0 +1,1349 @@
+/// Diagnostics as compact records in a shared `Diagnostics` sink.
+namespace diag
+
+/// Handle of one diagnostic in a `Diagnostics` sink; 0 is none.
+@derive(Copy, Eq)
+pub struct Diag {
+    id: u32
+}
+
+const CATEGORY_FROM_MESSAGE: u8 = 255
+
+pub const DIAG_FLAG_REPORTS_UNNECESSARY: u8 = 1
+pub const DIAG_FLAG_REPORTS_DEPRECATED: u8 = 2
+pub const DIAG_FLAG_SKIPPED_ON_NO_EMIT: u8 = 4
+
+const EXTRA_EXTERNAL: u8 = 0
+const EXTRA_AD_HOC: u8 = 1
+const EXTRA_SERIALIZED: u8 = 2
+
+/// The compact data of one diagnostic.  Texts (arguments, ad-hoc/external
+/// text, source prefix and serialized keys) live in the sink's shared byte
+/// buffer, so adding a diagnostic never allocates outside shared Vecs.
+@derive(Copy, Eq)
+pub struct Diagnostic {
+    pub file: u32
+    pub start: u32
+    pub length: u32
+    pub message: Message
+    pub args_start: u32
+    pub args_len: u32
+    pub chain_start: u32
+    pub chain_len: u32
+    pub related_start: u32
+    pub related_len: u32
+    pub category: u8
+    pub flags: u8
+    pub extra: u32
+}
+
+/// Only the text-only diagnostics (ad-hoc, external, serialized) use an Extra.
+@derive(Copy)
+struct Extra {
+    code: i32
+    kind: u8
+    text: TextSpan
+    source: TextSpan
+    key: TextSpan
+}
+
+struct FileGroup {
+    file: u32
+    ids: Vec<u32>
+}
+
+/// Owns every diagnostic, its argument bytes/spans and tree references.
+pub struct Diagnostics {
+    diags: Vec<Diagnostic>
+    bytes: std.bytes.Bytes
+    args: Vec<TextSpan>
+    chain_refs: Vec<u32>
+    related_refs: Vec<u32>
+    extras: Vec<Extra>
+    // Collection indices: exact-duplicate hash index and per-file groups.
+    buckets: Vec<u32>
+    hash_next: Vec<u32>
+    added: Vec<u32>
+    global_ids: Vec<u32>
+    file_groups: Vec<FileGroup>
+}
+
+pub fn Diagnostics.new() -> Diagnostics {
+    Diagnostics {
+        diags: Vec.new<Diagnostic>()
+        bytes: std.bytes.Bytes.new()
+        args: Vec.new<TextSpan>()
+        chain_refs: Vec.new<u32>()
+        related_refs: Vec.new<u32>()
+        extras: Vec.new<Extra>()
+        buckets: Vec.new<u32>()
+        hash_next: Vec.new<u32>()
+        added: Vec.new<u32>()
+        global_ids: Vec.new<u32>()
+        file_groups: Vec.new<FileGroup>()
+    }
+}
+
+pub fn Diag.none() -> Diag {
+    Diag { id: 0 }
+}
+
+pub fn Diag.is_none(d: Diag) -> bool {
+    d.id == 0
+}
+
+pub fn Diag.id(d: Diag) -> u32 {
+    d.id
+}
+
+fn category_byte(c: Category) -> u8 {
+    match c {
+        .Warning => 0
+        .Error => 1
+        .Suggestion => 2
+        .Message => 3
+    }
+}
+
+fn category_from_byte(b: u8) -> Category {
+    match b {
+        0 => .Warning
+        1 => .Error
+        2 => .Suggestion
+        3 => .Message
+        _ => .Error
+    }
+}
+
+fn category_ordinal(c: Category) -> i32 {
+    match c {
+        .Warning => 0
+        .Error => 1
+        .Suggestion => 2
+        .Message => 3
+    }
+}
+
+fn record(s: Diagnostics, d: Diag) -> Diagnostic {
+    s.diags[(d.id - 1).to_u64()]
+}
+
+fn set_record(mut s: Diagnostics, d: Diag, rec: Diagnostic) {
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+fn append_str_span(mut s: Diagnostics, text: str) -> TextSpan {
+    let start = s.bytes.len()
+    s.bytes.push_str(text)
+    TextSpan { start: start.to_u32(), len: text.len().to_u32() }
+}
+
+fn append_bytes_span(mut s: Diagnostics, bytes: [u8]) -> TextSpan {
+    let start = s.bytes.len()
+    s.bytes.push_bytes(bytes)
+    TextSpan { start: start.to_u32(), len: bytes.len().to_u32() }
+}
+
+fn empty_span() -> TextSpan {
+    TextSpan { start: 0, len: 0 }
+}
+
+fn span_bytes(s: Diagnostics, span: TextSpan) -> [u8] {
+    if span.len == 0 {
+        return s.bytes.view_range(0, 0)
+    }
+    let start = span.start.to_u64()
+    s.bytes.view_range(start, start + span.len.to_u64())
+}
+
+/// Create a diagnostic with no args and do not add it to the collection.
+pub fn Diagnostics.new_diagnostic(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message) -> Diag {
+    let flags: u8 = if message.is_none() {
+        0
+    } else {
+        (if Message.reports_unnecessary(message) { DIAG_FLAG_REPORTS_UNNECESSARY } else { 0 })
+            | (if Message.reports_deprecated(message) { DIAG_FLAG_REPORTS_DEPRECATED } else { 0 })
+    }
+    let cat: u8 = if message.is_none() {
+        category_byte(.Error)
+    } else {
+        CATEGORY_FROM_MESSAGE
+    }
+    let rec = Diagnostic {
+        file: file
+        start: start
+        length: length
+        message: message
+        args_start: s.args.len().to_u32()
+        args_len: 0
+        chain_start: s.chain_refs.len().to_u32()
+        chain_len: 0
+        related_start: s.related_refs.len().to_u32()
+        related_len: 0
+        category: cat
+        flags: flags
+        extra: 0
+    }
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    Diag { id: s.diags.len().to_u32() }
+}
+
+pub fn Diagnostics.new_diagnostic1(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str) -> Diag {
+    let d = s.new_diagnostic(file, start, length, message)
+    s.push_arg(d, a)
+    d
+}
+
+pub fn Diagnostics.new_diagnostic2(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str, b: str) -> Diag {
+    let d = s.new_diagnostic(file, start, length, message)
+    s.push_arg(d, a)
+    s.push_arg(d, b)
+    d
+}
+
+pub fn Diagnostics.new_diagnostic3(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str, b: str, c: str) -> Diag {
+    let d = s.new_diagnostic(file, start, length, message)
+    s.push_arg(d, a)
+    s.push_arg(d, b)
+    s.push_arg(d, c)
+    d
+}
+
+pub fn Diagnostics.new_diagnostic_args(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, args: [str]) -> Diag {
+    let d = s.new_diagnostic(file, start, length, message)
+    for arg in args {
+        s.push_arg(d, arg)
+    }
+    d
+}
+
+fn ensure_arg_contiguous(mut s: Diagnostics, d: Diag) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.args_len == 0 {
+        return
+    }
+    if rec.args_start + rec.args_len == s.args.len().to_u32() {
+        return
+    }
+    let new_start = s.args.len().to_u32()
+    let i: u64 = 0
+    while i < rec.args_len.to_u64() {
+        let sp = s.args[(rec.args_start.to_u64()) + i]
+        s.args.push(sp)
+        i += 1
+    }
+    let updated = s.diags[(d.id - 1).to_u64()]
+    updated.args_start = new_start
+    s.diags[(d.id - 1).to_u64()] = updated
+}
+
+/// Append one string argument (borrows it; no per-argument allocation).
+pub fn Diagnostics.push_arg(mut s: Diagnostics, d: Diag, text: str) {
+    ensure_arg_contiguous(mut s, d)
+    let span = append_str_span(mut s, text)
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.args_len == 0 {
+        rec.args_start = s.args.len().to_u32()
+    }
+    s.args.push(span)
+    rec.args_len += 1
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+/// Append one raw byte argument (invalid UTF-8 is allowed; formatting
+/// replaces invalid runs with U+FFFD like Go).
+pub fn Diagnostics.push_arg_bytes(mut s: Diagnostics, d: Diag, bytes: [u8]) {
+    ensure_arg_contiguous(mut s, d)
+    let span = append_bytes_span(mut s, bytes)
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.args_len == 0 {
+        rec.args_start = s.args.len().to_u32()
+    }
+    s.args.push(span)
+    rec.args_len += 1
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+fn ensure_chain_contiguous(mut s: Diagnostics, d: Diag) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.chain_len == 0 {
+        return
+    }
+    if rec.chain_start + rec.chain_len == s.chain_refs.len().to_u32() {
+        return
+    }
+    let new_start = s.chain_refs.len().to_u32()
+    let i: u64 = 0
+    while i < rec.chain_len.to_u64() {
+        let ref_id = s.chain_refs[(rec.chain_start.to_u64()) + i]
+        s.chain_refs.push(ref_id)
+        i += 1
+    }
+    let updated = s.diags[(d.id - 1).to_u64()]
+    updated.chain_start = new_start
+    s.diags[(d.id - 1).to_u64()] = updated
+}
+
+/// Add a message chain entry (Go's `AddMessageChain`).
+pub fn Diagnostics.add_chain(mut s: Diagnostics, d: Diag, child: Diag) {
+    if child.is_none() {
+        return
+    }
+    ensure_chain_contiguous(mut s, d)
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.chain_len == 0 {
+        rec.chain_start = s.chain_refs.len().to_u32()
+    }
+    s.chain_refs.push(child.id)
+    rec.chain_len += 1
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+/// Replace the message chain with `children`.
+pub fn Diagnostics.set_chain(mut s: Diagnostics, d: Diag, children: [Diag]) {
+    let start = s.chain_refs.len().to_u32()
+    for child in children {
+        s.chain_refs.push(child.id)
+    }
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.chain_start = start
+    rec.chain_len = children.len().to_u32()
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+fn ensure_related_contiguous(mut s: Diagnostics, d: Diag) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.related_len == 0 {
+        return
+    }
+    if rec.related_start + rec.related_len == s.related_refs.len().to_u32() {
+        return
+    }
+    let new_start = s.related_refs.len().to_u32()
+    let i: u64 = 0
+    while i < rec.related_len.to_u64() {
+        let ref_id = s.related_refs[(rec.related_start.to_u64()) + i]
+        s.related_refs.push(ref_id)
+        i += 1
+    }
+    let updated = s.diags[(d.id - 1).to_u64()]
+    updated.related_start = new_start
+    s.diags[(d.id - 1).to_u64()] = updated
+}
+
+/// Add a related-information entry (Go's `AddRelatedInfo`).
+pub fn Diagnostics.add_related(mut s: Diagnostics, d: Diag, related: Diag) {
+    if related.is_none() {
+        return
+    }
+    ensure_related_contiguous(mut s, d)
+    let rec = s.diags[(d.id - 1).to_u64()]
+    if rec.related_len == 0 {
+        rec.related_start = s.related_refs.len().to_u32()
+    }
+    s.related_refs.push(related.id)
+    rec.related_len += 1
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+/// Replace the related-information list with `related`.
+pub fn Diagnostics.set_related(mut s: Diagnostics, d: Diag, related: [Diag]) {
+    let start = s.related_refs.len().to_u32()
+    for r in related {
+        s.related_refs.push(r.id)
+    }
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.related_start = start
+    rec.related_len = related.len().to_u32()
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+/// Ad-hoc message diagnostic (Go's `NewDiagnostic` with `NewAdHocMessage`):
+/// code -1, error category, literal text formatted with args.
+pub fn Diagnostics.new_ad_hoc(mut s: Diagnostics, file: u32, start: u32, length: u32, text: str) -> Diag {
+    let text_span = append_str_span(mut s, text)
+    s.extras.push(Extra {
+        code: -1
+        kind: EXTRA_AD_HOC
+        text: text_span
+        source: empty_span()
+        key: empty_span()
+    })
+    let extra_id = s.extras.len().to_u32()
+    let rec = Diagnostic {
+        file: file
+        start: start
+        length: length
+        message: Message.none()
+        args_start: s.args.len().to_u32()
+        args_len: 0
+        chain_start: s.chain_refs.len().to_u32()
+        chain_len: 0
+        related_start: s.related_refs.len().to_u32()
+        related_len: 0
+        category: category_byte(.Error)
+        flags: 0
+        extra: extra_id
+    }
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    Diag { id: s.diags.len().to_u32() }
+}
+
+/// Go's `NewExternalDiagnostic`: already-localized text with a source prefix.
+pub fn Diagnostics.new_external(mut s: Diagnostics, file: u32, start: u32, length: u32, source: str, category: Category, code: i32, text: str) -> Diag {
+    let text_span = append_str_span(mut s, text)
+    let source_span = append_str_span(mut s, source)
+    s.extras.push(Extra {
+        code: code
+        kind: EXTRA_EXTERNAL
+        text: text_span
+        source: source_span
+        key: empty_span()
+    })
+    let extra_id = s.extras.len().to_u32()
+    let rec = Diagnostic {
+        file: file
+        start: start
+        length: length
+        message: Message.none()
+        args_start: s.args.len().to_u32()
+        args_len: 0
+        chain_start: s.chain_refs.len().to_u32()
+        chain_len: 0
+        related_start: s.related_refs.len().to_u32()
+        related_len: 0
+        category: category_byte(category)
+        flags: 0
+        extra: extra_id
+    }
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    Diag { id: s.diags.len().to_u32() }
+}
+
+/// Go's `NewDiagnosticFromText`: literal text with an explicit code/category.
+pub fn Diagnostics.new_text(mut s: Diagnostics, file: u32, start: u32, length: u32, code: i32, category: Category, text: str) -> Diag {
+    let text_span = append_str_span(mut s, text)
+    s.extras.push(Extra {
+        code: code
+        kind: EXTRA_AD_HOC
+        text: text_span
+        source: empty_span()
+        key: empty_span()
+    })
+    let extra_id = s.extras.len().to_u32()
+    let rec = Diagnostic {
+        file: file
+        start: start
+        length: length
+        message: Message.none()
+        args_start: s.args.len().to_u32()
+        args_len: 0
+        chain_start: s.chain_refs.len().to_u32()
+        chain_len: 0
+        related_start: s.related_refs.len().to_u32()
+        related_len: 0
+        category: category_byte(category)
+        flags: 0
+        extra: extra_id
+    }
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    Diag { id: s.diags.len().to_u32() }
+}
+
+/// Go's `NewDiagnosticFromSerialized`: message text is resolved from `key`.
+pub fn Diagnostics.new_serialized(
+    mut s: Diagnostics,
+    file: u32,
+    start: u32,
+    length: u32,
+    code: i32,
+    category: Category,
+    key: str,
+    args: [str],
+    flags: u8,
+) -> Diag {
+    let key_span = append_str_span(mut s, key)
+    s.extras.push(Extra {
+        code: code
+        kind: EXTRA_SERIALIZED
+        text: empty_span()
+        source: empty_span()
+        key: key_span
+    })
+    let extra_id = s.extras.len().to_u32()
+    let rec = Diagnostic {
+        file: file
+        start: start
+        length: length
+        message: Message.none()
+        args_start: s.args.len().to_u32()
+        args_len: 0
+        chain_start: s.chain_refs.len().to_u32()
+        chain_len: 0
+        related_start: s.related_refs.len().to_u32()
+        related_len: 0
+        category: category_byte(category)
+        flags: flags
+        extra: extra_id
+    }
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    let d = Diag { id: s.diags.len().to_u32() }
+    for arg in args {
+        s.push_arg(d, arg)
+    }
+    d
+}
+
+/// Go's `NewCompilerDiagnostic`: fileless diagnostic at zero location.
+pub fn Diagnostics.new_compiler(mut s: Diagnostics, message: Message) -> Diag {
+    s.new_diagnostic(0, 0, 0, message)
+}
+
+pub fn Diagnostics.new_compiler1(mut s: Diagnostics, message: Message, a: str) -> Diag {
+    s.new_diagnostic1(0, 0, 0, message, a)
+}
+
+pub fn Diagnostics.new_compiler2(mut s: Diagnostics, message: Message, a: str, b: str) -> Diag {
+    s.new_diagnostic2(0, 0, 0, message, a, b)
+}
+
+pub fn Diagnostics.new_compiler3(mut s: Diagnostics, message: Message, a: str, b: str, c: str) -> Diag {
+    s.new_diagnostic3(0, 0, 0, message, a, b, c)
+}
+
+pub fn Diagnostics.set_category(mut s: Diagnostics, d: Diag, category: Category) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.category = category_byte(category)
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+pub fn Diagnostics.set_skipped_on_no_emit(mut s: Diagnostics, d: Diag) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.flags |= DIAG_FLAG_SKIPPED_ON_NO_EMIT
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+pub fn Diagnostics.set_file(mut s: Diagnostics, d: Diag, file: u32) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.file = file
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+pub fn Diagnostics.set_location(mut s: Diagnostics, d: Diag, start: u32, length: u32) {
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.start = start
+    rec.length = length
+    s.diags[(d.id - 1).to_u64()] = rec
+}
+
+/// Clone `d` with a new related-information list, appending the clone to the
+/// sink (used when merging duplicates; the original stays unchanged).
+pub fn Diagnostics.clone_with_related(mut s: Diagnostics, d: Diag, related: [Diag]) -> Diag {
+    let start = s.related_refs.len().to_u32()
+    for r in related {
+        s.related_refs.push(r.id)
+    }
+    let rec = s.diags[(d.id - 1).to_u64()]
+    rec.related_start = start
+    rec.related_len = related.len().to_u32()
+    s.diags.push(rec)
+    s.hash_next.push(0)
+    Diag { id: s.diags.len().to_u32() }
+}
+
+pub fn Diagnostics.file(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).file
+}
+
+pub fn Diagnostics.pos(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).start
+}
+
+pub fn Diagnostics.len(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).length
+}
+
+pub fn Diagnostics.end(s: Diagnostics, d: Diag) -> u64 {
+    let rec = record(s, d)
+    rec.start.to_u64() + rec.length.to_u64()
+}
+
+pub fn Diagnostics.message(s: Diagnostics, d: Diag) -> Message {
+    record(s, d).message
+}
+
+pub fn Diagnostics.arg_count(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).args_len
+}
+
+pub fn Diagnostics.arg_span(s: Diagnostics, d: Diag, i: u64) -> TextSpan {
+    let rec = record(s, d)
+    s.args[(rec.args_start.to_u64()) + i]
+}
+
+pub fn Diagnostics.arg_text(s: Diagnostics, d: Diag, i: u64) -> [u8] {
+    span_bytes(s, s.arg_span(d, i))
+}
+
+pub fn Diagnostics.chain_count(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).chain_len
+}
+
+pub fn Diagnostics.chain_at(s: Diagnostics, d: Diag, i: u64) -> Diag {
+    let rec = record(s, d)
+    Diag { id: s.chain_refs[(rec.chain_start.to_u64()) + i] }
+}
+
+pub fn Diagnostics.related_count(s: Diagnostics, d: Diag) -> u32 {
+    record(s, d).related_len
+}
+
+pub fn Diagnostics.related_at(s: Diagnostics, d: Diag, i: u64) -> Diag {
+    let rec = record(s, d)
+    Diag { id: s.related_refs[(rec.related_start.to_u64()) + i] }
+}
+
+pub fn Diagnostics.code(s: Diagnostics, d: Diag) -> i32 {
+    let rec = record(s, d)
+    if rec.extra != 0 {
+        return s.extras[(rec.extra - 1).to_u64()].code
+    }
+    if rec.message.is_none() {
+        return -1
+    }
+    Message.code(rec.message)
+}
+
+pub fn Diagnostics.category(s: Diagnostics, d: Diag) -> Category {
+    let rec = record(s, d)
+    if rec.category == CATEGORY_FROM_MESSAGE {
+        if rec.message.is_none() {
+            return .Error
+        }
+        return Message.category(rec.message)
+    }
+    category_from_byte(rec.category)
+}
+
+fn source_span(s: Diagnostics, rec: Diagnostic) -> TextSpan {
+    if rec.extra == 0 {
+        return empty_span()
+    }
+    s.extras[(rec.extra - 1).to_u64()].source
+}
+
+pub fn Diagnostics.source_bytes(s: Diagnostics, d: Diag) -> [u8] {
+    let rec = record(s, d)
+    span_bytes(s, source_span(s, rec))
+}
+
+fn extra_of(s: Diagnostics, rec: Diagnostic) -> Extra {
+    s.extras[(rec.extra - 1).to_u64()]
+}
+
+fn identity_kind(s: Diagnostics, rec: Diagnostic) -> u8 {
+    if !rec.message.is_none() {
+        return 0 // message table key
+    }
+    if rec.extra != 0 {
+        let ex = extra_of(s, rec)
+        if ex.kind == EXTRA_AD_HOC {
+            return 1 // text
+        }
+        if ex.kind == EXTRA_EXTERNAL && ex.text.len != 0 {
+            return 1 // messageText
+        }
+        return 2 // serialized/external key
+    }
+    2
+}
+
+fn identity_span(s: Diagnostics, rec: Diagnostic) -> TextSpan {
+    if rec.extra == 0 {
+        return empty_span()
+    }
+    let ex = extra_of(s, rec)
+    if ex.kind == EXTRA_AD_HOC || (ex.kind == EXTRA_EXTERNAL && ex.text.len != 0) {
+        return ex.text
+    }
+    ex.key
+}
+
+fn cmp_i32(a: i32, b: i32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    match std.bytes.cmp(a, b) {
+        .Less => -1
+        .Greater => 1
+        .Equal => 0
+    }
+}
+
+fn cmp_text_bytes(a: str, b: [u8]) -> i32 {
+    cmp_bytes(a, b)
+}
+
+fn compare_args(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> i32 {
+    let n1 = r1.args_len.to_u64()
+    let n2 = r2.args_len.to_u64()
+    let n = if n1 < n2 { n1 } else { n2 }
+    let i: u64 = 0
+    while i < n {
+        let sp1 = s.args[(r1.args_start.to_u64()) + i]
+        let sp2 = s.args[(r2.args_start.to_u64()) + i]
+        let c = cmp_bytes(span_bytes(s, sp1), span_bytes(s, sp2))
+        if c != 0 {
+            return c
+        }
+        i += 1
+    }
+    if n1 < n2 { -1 } else if n1 > n2 { 1 } else { 0 }
+}
+
+fn equal_args(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> bool {
+    if r1.args_len != r2.args_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < r1.args_len.to_u64() {
+        let sp1 = s.args[(r1.args_start.to_u64()) + i]
+        let sp2 = s.args[(r2.args_start.to_u64()) + i]
+        if !std.bytes.eq(span_bytes(s, sp1), span_bytes(s, sp2)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Go's `getDiagnosticMessageIdentity` comparison.
+fn compare_identity(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> i32 {
+    let k1 = identity_kind(s, r1)
+    let k2 = identity_kind(s, r2)
+    if k1 == 0 && k2 == 0 {
+        return cmp_i32(0, 0) + compare_key_strings(Message.key(r1.message), Message.key(r2.message))
+    }
+    if k1 == 0 {
+        return cmp_text_bytes(Message.key(r1.message), span_bytes(s, identity_span(s, r2)))
+    }
+    if k2 == 0 {
+        return -cmp_text_bytes(Message.key(r2.message), span_bytes(s, identity_span(s, r1)))
+    }
+    cmp_bytes(span_bytes(s, identity_span(s, r1)), span_bytes(s, identity_span(s, r2)))
+}
+
+fn compare_key_strings(a: str, b: str) -> i32 {
+    match std.text.cmp(a, b) {
+        .Less => -1
+        .Greater => 1
+        .Equal => 0
+    }
+}
+
+fn equal_identity(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> bool {
+    let k1 = identity_kind(s, r1)
+    let k2 = identity_kind(s, r2)
+    if k1 == 0 && k2 == 0 {
+        return Message.key(r1.message) == Message.key(r2.message)
+    }
+    if k1 == 0 {
+        return std.bytes.eq(Message.key(r1.message), span_bytes(s, identity_span(s, r2)))
+    }
+    if k2 == 0 {
+        return std.bytes.eq(Message.key(r2.message), span_bytes(s, identity_span(s, r1)))
+    }
+    std.bytes.eq(span_bytes(s, identity_span(s, r1)), span_bytes(s, identity_span(s, r2)))
+}
+
+fn equal_source(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> bool {
+    let a = source_span(s, r1)
+    let b = source_span(s, r2)
+    if a.len == 0 && b.len == 0 {
+        return true
+    }
+    std.bytes.eq(span_bytes(s, a), span_bytes(s, b))
+}
+
+fn compare_source(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> i32 {
+    let a = source_span(s, r1)
+    let b = source_span(s, r2)
+    if a.len == 0 && b.len == 0 {
+        return 0
+    }
+    cmp_bytes(span_bytes(s, a), span_bytes(s, b))
+}
+
+pub fn Diagnostics.equal_no_related(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    if a.id == b.id {
+        return true
+    }
+    let r1 = record(s, a)
+    let r2 = record(s, b)
+    if r1.file != r2.file || r1.start != r2.start || r1.length != r2.length {
+        return false
+    }
+    if s.code(a) != s.code(b) {
+        return false
+    }
+    if category_ordinal(s.category(a)) != category_ordinal(s.category(b)) {
+        return false
+    }
+    if !equal_source(s, r1, r2) {
+        return false
+    }
+    if !equal_identity(s, r1, r2) {
+        return false
+    }
+    if !equal_args(s, r1, r2) {
+        return false
+    }
+    let c1 = r1.chain_len.to_u64()
+    let c2 = r2.chain_len.to_u64()
+    if c1 != c2 {
+        return false
+    }
+    let i: u64 = 0
+    while i < c1 {
+        let child1 = Diag { id: s.chain_refs[(r1.chain_start.to_u64()) + i] }
+        let child2 = Diag { id: s.chain_refs[(r2.chain_start.to_u64()) + i] }
+        if !equal_message_chain_child(s, child1, child2) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Go's `equalMessageChain`: handle equality, then code, args and nested chain.
+fn equal_message_chain_child(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    if a.id == b.id {
+        return true
+    }
+    if s.code(a) != s.code(b) {
+        return false
+    }
+    let r1 = record(s, a)
+    let r2 = record(s, b)
+    if !equal_args(s, r1, r2) {
+        return false
+    }
+    let c1 = r1.chain_len.to_u64()
+    let c2 = r2.chain_len.to_u64()
+    if c1 != c2 {
+        return false
+    }
+    let i: u64 = 0
+    while i < c1 {
+        let n1 = Diag { id: s.chain_refs[(r1.chain_start.to_u64()) + i] }
+        let n2 = Diag { id: s.chain_refs[(r2.chain_start.to_u64()) + i] }
+        if !equal_message_chain_child(s, n1, n2) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn Diagnostics.equal(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    if a.id == b.id {
+        return true
+    }
+    if !s.equal_no_related(a, b) {
+        return false
+    }
+    let r1 = record(s, a)
+    let r2 = record(s, b)
+    let n1 = r1.related_len.to_u64()
+    let n2 = r2.related_len.to_u64()
+    if n1 != n2 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n1 {
+        let x = Diag { id: s.related_refs[(r1.related_start.to_u64()) + i] }
+        let y = Diag { id: s.related_refs[(r2.related_start.to_u64()) + i] }
+        if !s.equal(x, y) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn compare_chain_size(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> i32 {
+    let l1 = r1.chain_len.to_i64()
+    let l2 = r2.chain_len.to_i64()
+    if l1 != l2 {
+        return if l2 < l1 { -1 } else { 1 }
+    }
+    let count = r1.chain_len.to_u64()
+    let i: u64 = 0
+    while i < count {
+        let c1 = record(s, Diag { id: s.chain_refs[(r1.chain_start.to_u64()) + i] })
+        let c2 = record(s, Diag { id: s.chain_refs[(r2.chain_start.to_u64()) + i] })
+        let c = compare_chain_size(s, c1, c2)
+        if c != 0 {
+            return c
+        }
+        i += 1
+    }
+    0
+}
+
+fn compare_chain_content(s: Diagnostics, r1: Diagnostic, r2: Diagnostic) -> i32 {
+    let count = r1.chain_len.to_u64()
+    let i: u64 = 0
+    while i < count {
+        let id1 = Diag { id: s.chain_refs[(r1.chain_start.to_u64()) + i] }
+        let id2 = Diag { id: s.chain_refs[(r2.chain_start.to_u64()) + i] }
+        let c1 = record(s, id1)
+        let c2 = record(s, id2)
+        let c = compare_args(s, c1, c2)
+        if c != 0 {
+            return c
+        }
+        if c1.chain_len != 0 {
+            let nested = compare_chain_content(s, c1, c2)
+            if nested != 0 {
+                return nested
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+fn compare_diagnostics_rec<F: Files>(s: Diagnostics, files: F, a: Diag, b: Diag) -> i32 {
+    if a.id == b.id {
+        return 0
+    }
+    let r1 = record(s, a)
+    let r2 = record(s, b)
+    if r1.file != r2.file {
+        let p1: [u8] = if r1.file == 0 { b"" } else { files.file_name(r1.file) }
+        let p2: [u8] = if r2.file == 0 { b"" } else { files.file_name(r2.file) }
+        let c = cmp_bytes(p1, p2)
+        if c != 0 {
+            return c
+        }
+    }
+    if r1.start != r2.start {
+        return if r1.start < r2.start { -1 } else { 1 }
+    }
+    let e1 = r1.start.to_u64() + r1.length.to_u64()
+    let e2 = r2.start.to_u64() + r2.length.to_u64()
+    if e1 != e2 {
+        return if e1 < e2 { -1 } else { 1 }
+    }
+    let c1 = s.code(a)
+    let c2 = s.code(b)
+    if c1 != c2 {
+        return cmp_i32(c1, c2)
+    }
+    let cat1 = category_ordinal(s.category(a))
+    let cat2 = category_ordinal(s.category(b))
+    if cat1 != cat2 {
+        return cmp_i32(cat1, cat2)
+    }
+    let csrc = compare_source(s, r1, r2)
+    if csrc != 0 {
+        return csrc
+    }
+    let cid = compare_identity(s, r1, r2)
+    if cid != 0 {
+        return cid
+    }
+    let cargs = compare_args(s, r1, r2)
+    if cargs != 0 {
+        return cargs
+    }
+    let csize = compare_chain_size(s, r1, r2)
+    if csize != 0 {
+        return csize
+    }
+    let ccontent = compare_chain_content(s, r1, r2)
+    if ccontent != 0 {
+        return ccontent
+    }
+    let n1 = r1.related_len.to_u64()
+    let n2 = r2.related_len.to_u64()
+    if n1 != n2 {
+        return if n2 < n1 { -1 } else { 1 }
+    }
+    let i: u64 = 0
+    while i < n1 {
+        let x = Diag { id: s.related_refs[(r1.related_start.to_u64()) + i] }
+        let y = Diag { id: s.related_refs[(r2.related_start.to_u64()) + i] }
+        let c = compare_diagnostics_rec(s, files, x, y)
+        if c != 0 {
+            return c
+        }
+        i += 1
+    }
+    0
+}
+
+/// Go's `ast.CompareDiagnostics`, with file names supplied by `Files`.
+pub fn compare_diagnostics<F: Files>(s: Diagnostics, files: F, a: Diag, b: Diag) -> i32 {
+    compare_diagnostics_rec(s, files, a, b)
+}
+
+/// Go's `ast.EqualDiagnostics`.
+pub fn equal_diagnostics(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    s.equal(a, b)
+}
+
+/// Go's `ast.EqualDiagnosticsNoRelatedInfo`.
+pub fn equal_diagnostics_no_related_info(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    s.equal_no_related(a, b)
+}
+
+@overflow(wrap)
+fn hash_diag_key(file: u32, start: u32, length: u32, code: i32) -> u32 {
+    let h: u32 = 2166136261
+    h = (h ^ file) * 16777619
+    h = (h ^ start) * 16777619
+    h = (h ^ length) * 16777619
+    let code_bits = code.to_i64().to_u64().to_u32()
+    h = (h ^ code_bits) * 16777619
+    h ^ (h >> 16)
+}
+
+fn same_location_key(s: Diagnostics, a: Diag, b: Diag) -> bool {
+    let r1 = record(s, a)
+    let r2 = record(s, b)
+    r1.file == r2.file && r1.start == r2.start && r1.length == r2.length && s.code(a) == s.code(b)
+}
+
+fn rehash(mut s: Diagnostics) {
+    let new_len = s.buckets.len() * 2
+    let new_buckets = Vec.new<u32>()
+    let i: u64 = 0
+    while i < new_len {
+        new_buckets.push(0)
+        i += 1
+    }
+    let mask = (new_len - 1).to_u32()
+    let j: u64 = 0
+    while j < s.added.len() {
+        let id = s.added[j]
+        let rec = record(s, Diag { id: id })
+        let h = hash_diag_key(rec.file, rec.start, rec.length, s.code(Diag { id: id }))
+        let b = (h & mask).to_u64()
+        s.hash_next[(id - 1).to_u64()] = new_buckets[b]
+        new_buckets[b] = id
+        j += 1
+    }
+    s.buckets = new_buckets
+}
+
+/// Add `d` to the collection, deduplicating exact diagnostics like Go's
+/// `DiagnosticsCollection.Add`; returns the canonical handle.
+pub fn Diagnostics.collect(mut s: Diagnostics, d: Diag) -> Diag {
+    if s.buckets.len() == 0 {
+        let i: u64 = 0
+        while i < 64 {
+            s.buckets.push(0)
+            i += 1
+        }
+    }
+    let rec = record(s, d)
+    let code = s.code(d)
+    let h = hash_diag_key(rec.file, rec.start, rec.length, code)
+    let mask = (s.buckets.len() - 1).to_u32()
+    let b = (h & mask).to_u64()
+    let start_id = s.buckets[b]
+    let id = start_id
+    while id != 0 {
+        let existing = Diag { id: id }
+        if same_location_key(s, existing, d) && s.equal(existing, d) {
+            return existing
+        }
+        id = s.hash_next[(id - 1).to_u64()]
+    }
+    s.hash_next[(d.id - 1).to_u64()] = s.buckets[b]
+    s.buckets[b] = d.id
+    s.added.push(d.id)
+    if s.added.len() * 10 >= s.buckets.len() * 7 {
+        rehash(mut s)
+    }
+    if rec.file != 0 {
+        let k: u64 = 0
+        while k < s.file_groups.len() {
+            if s.file_groups[k].file == rec.file {
+                s.file_groups[k].ids.push(d.id)
+                return d
+            }
+            k += 1
+        }
+        let group = FileGroup { file: rec.file, ids: Vec.new<u32>() }
+        group.ids.push(d.id)
+        s.file_groups.push(group)
+    } else {
+        s.global_ids.push(d.id)
+    }
+    d
+}
+
+/// Create and collect a diagnostic with no args.
+pub fn Diagnostics.add(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message) -> Diag {
+    let d = s.new_diagnostic(file, start, length, message)
+    s.collect(d)
+}
+
+pub fn Diagnostics.add1(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str) -> Diag {
+    let d = s.new_diagnostic1(file, start, length, message, a)
+    s.collect(d)
+}
+
+pub fn Diagnostics.add2(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str, b: str) -> Diag {
+    let d = s.new_diagnostic2(file, start, length, message, a, b)
+    s.collect(d)
+}
+
+pub fn Diagnostics.add3(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, a: str, b: str, c: str) -> Diag {
+    let d = s.new_diagnostic3(file, start, length, message, a, b, c)
+    s.collect(d)
+}
+
+pub fn Diagnostics.add_args(mut s: Diagnostics, file: u32, start: u32, length: u32, message: Message, args: [str]) -> Diag {
+    let d = s.new_diagnostic_args(file, start, length, message, args)
+    s.collect(d)
+}
+
+fn diag_vec_from_ids(ids: Vec<u32>) -> Vec<Diag> {
+    let out = Vec.new<Diag>()
+    let i: u64 = 0
+    while i < ids.len() {
+        out.push(Diag { id: ids[i] })
+        i += 1
+    }
+    out
+}
+
+/// Go's `DiagnosticsCollection.GetGlobalDiagnostics` (sorted stable copy).
+pub fn Diagnostics.get_global_diagnostics<F: Files>(s: Diagnostics, files: F) -> Vec<Diag> {
+    let out = diag_vec_from_ids(s.global_ids)
+    out.sort_by { a, b => ordering_of(compare_diagnostics_rec(s, files, a, b)) }
+    out
+}
+
+/// Go's `DiagnosticsCollection.GetDiagnosticsForFile` (sorted stable copy).
+pub fn Diagnostics.get_diagnostics_for_file<F: Files>(s: Diagnostics, files: F, file: u32) -> Vec<Diag> {
+    let out = Vec.new<Diag>()
+    let gi: u64 = 0
+    while gi < s.file_groups.len() {
+        if s.file_groups[gi].file == file {
+            let ids = s.file_groups[gi].ids
+            let i: u64 = 0
+            while i < ids.len() {
+                out.push(Diag { id: ids[i] })
+                i += 1
+            }
+            break
+        }
+        gi += 1
+    }
+    out.sort_by { a, b => ordering_of(compare_diagnostics_rec(s, files, a, b)) }
+    out
+}
+
+/// Go's `DiagnosticsCollection.GetDiagnostics` (sort of all collected).
+pub fn Diagnostics.get_diagnostics<F: Files>(s: Diagnostics, files: F) -> Vec<Diag> {
+    let out = diag_vec_from_ids(s.global_ids)
+    let gi: u64 = 0
+    while gi < s.file_groups.len() {
+        let ids = s.file_groups[gi].ids
+        let i: u64 = 0
+        while i < ids.len() {
+            out.push(Diag { id: ids[i] })
+            i += 1
+        }
+        gi += 1
+    }
+    out.sort_by { a, b => ordering_of(compare_diagnostics_rec(s, files, a, b)) }
+    out
+}
+
+/// Go's `DiagnosticsCollection.Lookup`.
+pub fn Diagnostics.lookup<F: Files>(s: Diagnostics, files: F, probe: Diag) -> Option<Diag> {
+    let file = record(s, probe).file
+    let ids = if file != 0 {
+        s.get_diagnostics_for_file(files, file)
+    } else {
+        s.get_global_diagnostics(files)
+    }
+    let lo: u64 = 0
+    let hi: u64 = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = compare_diagnostics_rec(s, files, ids[mid], probe)
+        if c < 0 {
+            lo = mid + 1
+        } else if c > 0 {
+            hi = mid
+        } else {
+            return .Some(ids[mid])
+        }
+    }
+    .None
+}
+
+fn ordering_of(c: i32) -> std.Ordering {
+    if c < 0 {
+        .Less
+    } else if c > 0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Go's `compiler.SortAndDeduplicateDiagnostics`: sort by CompareDiagnostics,
+/// merge runs equal without related info by concatenating, sorting and
+/// deduplicating their related information.
+pub fn Diagnostics.sort_and_deduplicate<F: Files>(mut s: Diagnostics, files: F, move ids: Vec<Diag>) -> Vec<Diag> {
+    ids.sort_by { a, b => ordering_of(compare_diagnostics_rec(s, files, a, b)) }
+    let result = Vec.new<Diag>()
+    let i: u64 = 0
+    while i < ids.len() {
+        let d = ids[i]
+        let n: u64 = 1
+        while i + n < ids.len() && s.equal_no_related(d, ids[i + n]) {
+            n += 1
+        }
+        let out_d = d
+        if n > 1 {
+            let related = Vec.new<Diag>()
+            let k: u64 = 0
+            while k < n {
+                let r = record(s, ids[i + k])
+                let ri: u64 = 0
+                while ri < r.related_len.to_u64() {
+                    related.push(Diag { id: s.related_refs[(r.related_start.to_u64()) + ri] })
+                    ri += 1
+                }
+                k += 1
+            }
+            if related.len() > 0 {
+                related.sort_by { a, b => ordering_of(compare_diagnostics_rec(s, files, a, b)) }
+                let compact = Vec.new<Diag>()
+                let q: u64 = 0
+                while q < related.len() {
+                    if q == 0 || !s.equal(related[q - 1], related[q]) {
+                        compact.push(related[q])
+                    }
+                    q += 1
+                }
+                out_d = s.clone_with_related(d, compact.view_of())
+            }
+        }
+        result.push(out_d)
+        i += n
+    }
+    result
+}
+
+/// Append the localized message and its whole message chain to `out`, like
+/// Go's `WriteFlattenedDiagnosticMessage` (indent level starts at 0).
+pub fn Diagnostics.write_flattened_message_into(
+    s: Diagnostics,
+    d: Diag,
+    mut out: std.bytes.Bytes,
+    new_line: str,
+    locale: Locale,
+    localized: LocalizedTexts,
+) {
+    let rec = record(s, d)
+    let arg_data = s.bytes.view_of()
+    let arg_spans: [TextSpan] = if rec.args_len == 0 {
+        []
+    } else {
+        let start = rec.args_start.to_u64()
+        s.args.view_of()[start..start + rec.args_len.to_u64()]
+    }
+    if !rec.message.is_none() {
+        Message.localize_into(rec.message, mut out, locale, localized, arg_data, arg_spans)
+    } else if rec.extra != 0 {
+        let ex = extra_of(s, rec)
+        if ex.kind == EXTRA_EXTERNAL {
+            let text = span_bytes(s, ex.text)
+            out.push_bytes(text)
+        } else if ex.kind == EXTRA_AD_HOC {
+            let text = span_bytes(s, ex.text)
+            format_spans_into(mut out, text, arg_data, arg_spans)
+        } else {
+            let key_bytes = span_bytes(s, ex.key)
+            let key = std.text.from_utf8_slice(key_bytes) ?? ""
+            if message_by_key(key) is .Some(m) {
+                Message.localize_into(m, mut out, locale, localized, arg_data, arg_spans)
+            } else {
+                out.push_bytes(key_bytes)
+            }
+        }
+    }
+    let count = rec.chain_len.to_u64()
+    let i: u64 = 0
+    while i < count {
+        let child = Diag { id: s.chain_refs[(rec.chain_start.to_u64()) + i] }
+        write_chain_into(s, child, mut out, new_line, locale, localized, 1)
+        i += 1
+    }
+}
+
+fn write_chain_into(
+    s: Diagnostics,
+    d: Diag,
+    mut out: std.bytes.Bytes,
+    new_line: str,
+    locale: Locale,
+    localized: LocalizedTexts,
+    level: u64,
+) {
+    let rec = record(s, d)
+    out.push_str(new_line)
+    let q: u64 = 0
+    while q < level {
+        out.push_str("  ")
+        q += 1
+    }
+    let arg_data = s.bytes.view_of()
+    let arg_spans: [TextSpan] = if rec.args_len == 0 {
+        []
+    } else {
+        let start = rec.args_start.to_u64()
+        s.args.view_of()[start..start + rec.args_len.to_u64()]
+    }
+    if !rec.message.is_none() {
+        Message.localize_into(rec.message, mut out, locale, localized, arg_data, arg_spans)
+    } else if rec.extra != 0 {
+        let ex = extra_of(s, rec)
+        if ex.kind == EXTRA_EXTERNAL {
+            out.push_bytes(span_bytes(s, ex.text))
+        } else if ex.kind == EXTRA_AD_HOC {
+            format_spans_into(mut out, span_bytes(s, ex.text), arg_data, arg_spans)
+        } else {
+            let key_bytes = span_bytes(s, ex.key)
+            let key = std.text.from_utf8_slice(key_bytes) ?? ""
+            if message_by_key(key) is .Some(m) {
+                Message.localize_into(m, mut out, locale, localized, arg_data, arg_spans)
+            } else {
+                out.push_bytes(key_bytes)
+            }
+        }
+    }
+    let count = rec.chain_len.to_u64()
+    let i: u64 = 0
+    while i < count {
+        let child = Diag { id: s.chain_refs[(rec.chain_start.to_u64()) + i] }
+        write_chain_into(s, child, mut out, new_line, locale, localized, level + 1)
+        i += 1
+    }
+}
