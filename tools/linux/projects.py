@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out/linux"
 
 
-def checkout(cwd, slug, sha, manager_dir):
+def checkout(cwd, slug, sha, manager_dir, npm_flags=()):
     """Fetches one commit and installs its locked dependencies. No script of the project runs."""
     cwd.mkdir(parents=True)
 
@@ -53,7 +53,7 @@ def checkout(cwd, slug, sha, manager_dir):
         pnpm = modules / (f"@pnpm/exe.{system}/pnpm" if manager.startswith("pnpm@12.") else ".bin/pnpm")
         run(pnpm, "install", "--ignore-scripts", "--ignore-pnpmfile", "--frozen-lockfile")
     else:
-        run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+        run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", *npm_flags)
 
 
 def install(name):

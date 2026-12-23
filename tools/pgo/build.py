@@ -85,7 +85,8 @@ def projects():
         if not folder.exists():
             part = folder.with_suffix(".part")
             shutil.rmtree(part, ignore_errors=True)
-            checkout(part, slug, sha, OUT / "manager")
+            # The lock file decides anyway, and npm's versions disagree about Nest's peer dependencies.
+            checkout(part, slug, sha, OUT / "manager", ["--legacy-peer-deps"])
             part.rename(folder)
         yield name, folder
 
