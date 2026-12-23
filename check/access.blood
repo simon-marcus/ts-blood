@@ -154,22 +154,166 @@ pub fn Checker.is_in_ambient_or_type_node(c: Checker, p: ast.Program, node: ast.
 
 // checker.go:11519
 pub fn Checker.check_property_access_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32, write_only: bool) -> ast.Ty {
-    base.todo("check: checkPropertyAccessExpression")
+    if (p.flags(node) & ast.NF_OPTIONAL_CHAIN) != 0 { return c.check_property_access_chain(p, node, check_mode) }
+    let expr = p.tree.expression(node)
+    c.check_property_access_expression_or_qualified_name(p, node, expr, c.check_non_null_expression(p, expr),
+        p.property_access_expression_name(node), check_mode, write_only)
 }
 
 // checker.go:11527
 pub fn Checker.check_property_access_chain(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkPropertyAccessChain")
+    let expr = p.tree.expression(node)
+    let left = c.check_expression(p, expr)
+    let non_optional = c.get_optional_expression_type(p, left, expr)
+    let t = c.check_property_access_expression_or_qualified_name(p, node, expr, c.check_non_null_type(p, non_optional, expr),
+        p.tree.name(node), check_mode, false)
+    c.propagate_optional_type_marker(p, t, node, non_optional != left)
 }
 
 // checker.go:11533
 pub fn Checker.check_property_access_expression_or_qualified_name(mut c: Checker, p: ast.Program, node: ast.Node, left: ast.Node, left_type: ast.Ty, right: ast.Node, check_mode: u32, write_only: bool) -> ast.Ty {
-    base.todo("check: checkPropertyAccessExpressionOrQualifiedName")
+    let parent = c.get_resolved_symbol_or_nil(p, left)
+    let assignment = get_assignment_target_kind(p, node)
+    let widened = if assignment != .None || c.is_method_access_for_call(p, node) { c.get_widened_type(p, left_type) } else { left_type }
+    let apparent = c.get_apparent_type(p, widened)
+    let any_like = c.is_type_any(p, apparent) || apparent == c.silent_never_type
+    let prop = ast.Sym {}
+    let name = p.tree.text(right)
+    if p.kind(right) == .PrivateIdentifier {
+        if c.language_version.value() < ScriptTarget.ES2022.value() || c.language_version.value() < ScriptTarget.ESNext.value() ||
+            !c.options.use_define_for_class_fields {
+            if assignment != .None { c.check_external_emit_helpers(p, node, ast.HELPER_CLASS_PRIVATE_FIELD_SET) }
+            if assignment != .Definite { c.check_external_emit_helpers(p, node, ast.HELPER_CLASS_PRIVATE_FIELD_GET) }
+        }
+        let lexical = c.lookup_symbol_for_private_identifier_declaration(p, name, right)
+        if assignment != .None && lexical.id != 0 && c.sym_value_declaration(p, lexical).id != 0 &&
+            p.kind(c.sym_value_declaration(p, lexical)) == .MethodDeclaration {
+            let _ = c.grammar_error_on_node(p, right, diag.CANNOT_ASSIGN_TO_PRIVATE_METHOD_0_PRIVATE_METHODS_ARE_NOT_WRITABLE, [.Atom(name)])
+        }
+        if any_like {
+            if lexical.id != 0 {
+                if c.is_error_type(p, apparent) { return c.error_type }
+                return apparent
+            }
+            if get_containing_class_excluding_class_decorators(p, right).id == 0 {
+                let _ = c.grammar_error_on_node(p, right, diag.PRIVATE_IDENTIFIERS_ARE_NOT_ALLOWED_OUTSIDE_CLASS_BODIES, [])
+                return c.any_type
+            }
+        }
+        if lexical.id != 0 { prop = c.get_private_identifier_property_of_type(p, left_type, lexical) }
+        if prop.id == 0 {
+            if c.check_private_identifier_property_access(p, left_type, right, lexical) { return c.error_type }
+            let class_node = get_containing_class_excluding_class_decorators(p, right)
+            if class_node.id != 0 && p.file_of(class_node).is_plain_js_file(if c.options.check_js == .Unknown { 0 } else { 1 }) {
+                let _ = c.grammar_error_on_node(p, right, diag.PRIVATE_FIELD_0_MUST_BE_DECLARED_IN_AN_ENCLOSING_CLASS, [.Atom(name)])
+            }
+        } else {
+            let flags = c.sym_flags(p, prop)
+            if (flags & ast.SF_SET_ACCESSOR) != 0 && (flags & ast.SF_GET_ACCESSOR) == 0 && assignment != .Definite {
+                let _ = c.error(p, node, diag.PRIVATE_ACCESSOR_WAS_DEFINED_WITHOUT_A_GETTER, [])
+            }
+        }
+    } else {
+        if any_like {
+            if p.kind(left) == .Identifier && parent.id != 0 { c.mark_linked_references(p, node, .Property, ast.Sym {}, left_type) }
+            if c.is_error_type(p, apparent) { return c.error_type }
+            return apparent
+        }
+        prop = c.get_property_of_type_ex(p, apparent, name, c.is_const_enum_object_type(p, apparent), p.kind(node) == .QualifiedName)
+    }
+    c.mark_linked_references(p, node, .Property, prop, left_type)
+    let prop_type = ast.Ty {}
+    if prop.id == 0 {
+        let index = IndexInfo {}
+        if p.kind(right) != .PrivateIdentifier && (assignment == .None || !c.is_generic_object_type(p, left_type) ||
+            c.is_this_type_parameter(p, left_type)) {
+            index = c.get_applicable_index_info_for_name(p, apparent, name)
+        }
+        if index.id == 0 {
+            let unchecked = c.is_unchecked_js_suggestion(p, node, c.type_symbol(left_type), true)
+            if !unchecked && c.is_js_literal_type(p, left_type) { return c.any_type }
+            if c.type_symbol(left_type) == c.global_this_symbol {
+                let global = c.table_get(p, c.sym_exports(p, c.global_this_symbol), name)
+                if global.id != 0 && (c.sym_flags(p, global) & ast.SF_BLOCK_SCOPED) != 0 {
+                    let _ = c.error(p, right, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Atom(name), .Text(c.type_to_string(p, left_type, ast.Node {}))])
+                } else if c.no_implicit_any {
+                    let _ = c.error(p, right, diag.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_TYPE_0_HAS_NO_INDEX_SIGNATURE, [.Text(c.type_to_string(p, left_type, ast.Node {}))])
+                }
+                return c.any_type
+            }
+            // Printing the type now could introduce a circularity.
+            if c.atom_text(p, name).len() != 0 && !c.check_and_report_error_for_extending_interface(p, node) {
+                let owner = if c.is_this_type_parameter(p, left_type) { apparent } else { left_type }
+                c.add_deferred_diagnostic(.NonexistentProperty { prop_node: right, containing_type: owner, is_unchecked_js: unchecked })
+            }
+            return c.error_type
+        }
+        let info = c.index_info(index)
+        if info.is_readonly && (p.tree.is_assignment_target(node) || is_delete_target(p, node)) {
+            let _ = c.error(p, node, diag.INDEX_SIGNATURE_IN_TYPE_0_ONLY_PERMITS_READING, [.Text(c.type_to_string(p, apparent, ast.Node {}))])
+        }
+        prop_type = info.value_type
+        if c.options.no_unchecked_indexed_access && get_assignment_target_kind(p, node) != .Definite {
+            prop_type = c.get_union_type(p, [prop_type, c.missing_type])
+        }
+        if c.options.no_property_access_from_index_signature && p.kind(node) == .PropertyAccessExpression {
+            let _ = c.error(p, right, diag.PROPERTY_0_COMES_FROM_AN_INDEX_SIGNATURE_SO_IT_MUST_BE_ACCESSED_WITH_0, [.Atom(name)])
+        }
+        if info.declaration.id != 0 && c.is_deprecated_declaration(p, info.declaration) {
+            let _ = c.add_deprecated_suggestion(p, right, c.nodes([info.declaration]), name)
+        }
+    } else {
+        let target = c.resolve_alias_with_deprecation_check(p, prop, right)
+        if c.is_deprecated_symbol(p, target) && c.is_uncalled_function_reference(p, node, target) && !c.sym_declarations(p, target).is_nil() {
+            let _ = c.add_deprecated_suggestion(p, right, c.sym_declarations(p, target), name)
+        }
+        c.check_property_not_used_before_declaration(p, prop, node, right)
+        c.mark_property_as_referenced(p, prop, node, c.is_self_type_access(p, left, parent))
+        c.symbol_node_links.set(node.id, prop)
+        let _ = c.check_property_accessibility(p, node, p.kind(left) == .SuperKeyword, p.tree.is_write_access(node), apparent, prop)
+        if c.is_assignment_to_readonly_entity(p, node, prop, assignment) {
+            let _ = c.error(p, right, diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY, [.Atom(name)])
+            return c.error_type
+        }
+        prop_type = if c.is_this_property_access_in_constructor(p, node, prop) { c.auto_type }
+            else if write_only || p.tree.is_write_only_access(node) { c.get_write_type_of_symbol(p, prop) }
+            else { c.get_type_of_symbol(p, prop) }
+    }
+    c.get_flow_type_of_access_expression(p, node, prop, prop_type, right, check_mode)
 }
 
 // checker.go:11667
 pub fn Checker.get_flow_type_of_access_expression(mut c: Checker, p: ast.Program, node: ast.Node, prop: ast.Sym, prop_type: ast.Ty, error_node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: getFlowTypeOfAccessExpression")
+    let assignment = get_assignment_target_kind(p, node)
+    if assignment == .Definite {
+        return c.remove_missing_type(p, prop_type, prop.id != 0 && (c.sym_flags(p, prop) & ast.SF_OPTIONAL) != 0)
+    }
+    if prop.id != 0 && (c.sym_flags(p, prop) & (ast.SF_VARIABLE | ast.SF_PROPERTY | ast.SF_ACCESSOR)) == 0 &&
+        !((c.sym_flags(p, prop) & ast.SF_METHOD) != 0 && (c.flags(prop_type) & ast.TF_UNION) != 0) { return prop_type }
+    if prop_type == c.auto_type { return c.get_flow_type_of_property(p, node, prop) }
+    let t = c.get_narrowable_type_for_reference(p, prop_type, node, check_mode)
+    let uninitialized = false
+    if c.strict_null_checks && prop.id != 0 {
+        let decl = c.sym_value_declaration(p, prop)
+        if decl.id != 0 {
+            if c.strict_property_initialization && p.tree.is_access_expression(node) && p.kind(p.tree.expression(node)) == .ThisKeyword {
+                if c.is_property_without_initializer(p, decl) && !p.tree.is_static(decl) {
+                    let container = c.get_control_flow_container(p, node)
+                    if p.kind(container) == .Constructor && p.parent(container) == p.parent(decl) && (p.flags(decl) & ast.NF_AMBIENT) == 0 {
+                        uninitialized = true
+                    }
+                }
+            } else if p.kind(decl) == .BinaryExpression && p.kind(p.binary_expression_left(decl)) == .PropertyAccessExpression &&
+                c.get_control_flow_container(p, node) == c.get_control_flow_container(p, decl) { uninitialized = true }
+        }
+    }
+    let flow = c.get_flow_type_of_reference_ex(p, node, t, c.add_optionality_ex(p, t, false, uninitialized), ast.Node {}, ast.Flow {})
+    if uninitialized && !c.contains_undefined_type(p, t) && c.contains_undefined_type(p, flow) {
+        let _ = c.error(p, error_node, diag.PROPERTY_0_IS_USED_BEFORE_BEING_ASSIGNED, [.Text(c.symbol_to_string(p, prop))])
+        return t
+    }
+    if assignment != .None { return c.get_base_type_of_literal_type(p, flow) }
+    flow
 }
 
 // checker.go:11714
@@ -182,27 +326,51 @@ pub fn Checker.get_control_flow_container(c: Checker, p: ast.Program, node: ast.
 
 // checker.go:11720
 pub fn Checker.get_flow_type_of_property(mut c: Checker, p: ast.Program, reference: ast.Node, prop: ast.Sym) -> ast.Ty {
-    base.todo("check: getFlowTypeOfProperty")
+    let initial = c.undefined_type
+    if prop.id != 0 && c.sym_value_declaration(p, prop).id != 0 &&
+        (!c.is_auto_typed_property(p, prop) || (p.tree.modifier_flags(c.sym_value_declaration(p, prop)) & ast.MF_AMBIENT) != 0) {
+        let inherited = c.get_type_of_property_in_base_class(p, prop)
+        if inherited.id != 0 { initial = inherited }
+    }
+    c.get_flow_type_of_reference_ex(p, reference, c.auto_type, initial, ast.Node {}, ast.Flow {})
 }
 
 // checker.go:11731
 pub fn Checker.get_type_of_property_in_base_class(mut c: Checker, p: ast.Program, property: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfPropertyInBaseClass")
+    let class_type = c.get_declaring_class(p, property)
+    if class_type.id != 0 {
+        let bases = c.get_base_types(p, class_type)
+        if bases.len() != 0 { return c.get_type_of_property_of_type(p, bases.at(c, 0), c.sym_name(p, property)) }
+    }
+    ast.Ty {}
 }
 
 // checker.go:11742
 pub fn Checker.is_method_access_for_call(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isMethodAccessForCall")
+    let n = node
+    while p.kind(p.parent(n)) == .ParenthesizedExpression { n = p.parent(n) }
+    p.tree.is_call_or_new_expression(p.parent(n)) && p.tree.expression(p.parent(n)) == n
 }
 
 // checker.go:11750
 pub fn Checker.lookup_symbol_for_private_identifier_declaration(mut c: Checker, p: ast.Program, prop_name: ast.Atom, location: ast.Node) -> ast.Sym {
-    base.todo("check: lookupSymbolForPrivateIdentifierDeclaration")
+    let class_node = get_containing_class_excluding_class_decorators(p, location)
+    let buf = std.bytes.Bytes.new()
+    while class_node.id != 0 {
+        let symbol = p.symbol(class_node)
+        let name = bind.get_symbol_name_for_private_identifier(p, symbol, prop_name, mut buf)
+        let member = c.table_get(p, c.sym_members(p, symbol), name)
+        if member.id != 0 { return member }
+        let exported = c.table_get(p, c.sym_exports(p, symbol), name)
+        if exported.id != 0 { return exported }
+        class_node = p.tree.get_containing_class(class_node)
+    }
+    ast.Sym {}
 }
 
 // checker.go:11766
 pub fn Checker.get_private_identifier_property_of_type(mut c: Checker, p: ast.Program, left_type: ast.Ty, lexically_scoped_identifier: ast.Sym) -> ast.Sym {
-    base.todo("check: getPrivateIdentifierPropertyOfType")
+    c.get_property_of_type(p, left_type, c.sym_name(p, lexically_scoped_identifier))
 }
 
 // checker.go:11770
@@ -257,7 +425,19 @@ pub fn Checker.get_entity_name_for_extending_interface(c: Checker, p: ast.Progra
 
 // checker.go:11970
 pub fn Checker.is_uncalled_function_reference(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym) -> bool {
-    base.todo("check: isUncalledFunctionReference")
+    if (c.sym_flags(p, symbol) & (ast.SF_FUNCTION | ast.SF_METHOD)) != 0 {
+        let parent = p.tree.find_ancestor(p.parent(node), { n => !p.tree.is_access_expression(n) })
+        if parent.id == 0 { parent = p.parent(node) }
+        if p.tree.is_call_like_expression(parent) {
+            return p.tree.is_call_or_new_expression(parent) && p.kind(node) == .Identifier && c.has_matching_argument(p, parent, node)
+        }
+        let decls = c.sym_declarations(p, symbol)
+        for i in 0..decls.len() {
+            let decl = decls.at(c, p, i)
+            if p.tree.is_function_like(decl) && !c.is_deprecated_declaration(p, decl) { return false }
+        }
+    }
+    true
 }
 
 // checker.go:11986
