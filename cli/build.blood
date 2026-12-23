@@ -14,10 +14,11 @@ fn build(mut sys: System, cmd: options.ParsedBuildCommandLine) -> ExitStatus nee
     }
     if o.watch.is_true() { start_watch(mut sys,fmt,o) }
     sys.building = true
+    sys.cached_errors = 0
     let result = build_projects(mut sys,fmt,cmd)
     if sys.building {
         let summary = sys.build_summary
-        if sys.watch.active { sys.watch.count = summary.len() }
+        if sys.watch.active { sys.watch.count = summary.len() + sys.cached_errors }
         else if sys.pretty(o) { diag.write_error_summary_text(summary.sink,summary.items,summary,mut sys.output,fmt) }
     }
     sys.build_summary = options.Diagnostics.new()
@@ -132,6 +133,8 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
     let status = ExitStatus.Success
     let upstream = Map.new<str,DependencyStatus>()
     let failures: Set<str> = Set.new()
+    let rebuilt = Set.new<str>()
+    let changed = Map.new<str,str>()
     let next_errors = Map.new<str,Map<str,i64>>()
     let skipped: Set<str> = Set.new()
     let deletes = ""
@@ -155,6 +158,27 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
                 report_diagnostics(mut sys,fmt,o,config.errors,config.errors.sink,config.errors.items)
                 if status is .Success { status = .DiagnosticsPresent_OutputsSkipped }
                 let _ = failures.insert(cs.canonicalize(task.path))
+            }
+            continue
+        }
+        // An unchanged failed task retains its last report until its own
+        // inputs or a scheduled dependency invalidate it.
+        let retained = sys.watch.resuming && still_failed(sys,task.path,config)
+        let notified = for dep in task.dependencies {
+            if rebuilt.contains(dep) && !(b.stop_build_on_errors.is_true() && failures.contains(dep)) { break true }
+        } else { false }
+        if retained && !notified && sys.watched_diagnostics.get_view(task.path) is .Some(report) {
+            sys.output.push_str(report.0)
+            sys.cached_errors += report.1
+            let _ = failures.insert(cs.canonicalize(task.path))
+            if status is .Success { status = .DiagnosticsPresent_OutputsGenerated }
+            register_build(mut sys.watch,config,sys.default_library_path)
+            if sys.previous_errors.remove(task.path) is .Some(inputs) {
+                for path in inputs.keys_view() {
+                    sys.watch.files.insert(path.clone(),inputs.lookup_str(path) ?? 0)
+                    if path.ends_with("/package.json") { watch_manifest(mut sys.watch,path) }
+                }
+                next_errors.insert(task.path.clone(),move inputs)
             }
             continue
         }
@@ -182,8 +206,18 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
             }
         }
         let decision = if b.force.is_true() { BuildDecision { message: diag.PROJECT_0_IS_BEING_FORCIBLY_REBUILT } }
-            else if sys.watch.resuming && still_failed(sys,task.path,config) { BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_IT_HAS_ERRORS } }
+            else if retained { BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_IT_HAS_ERRORS } }
             else { decide_build(sys,config,upstream) }
+        if sys.watch.resuming && decision.message == diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_OUTPUT_1_IS_OLDER_THAN_INPUT_2 &&
+            sys.watched_output.get_view(task.path) is .Some(output) {
+            for dep in task.dependencies {
+                if changed.get_view(dep) is .Some(input) &&
+                    (decision.paths[1] == input || base.path.is_declaration_file_name(decision.paths[1])) {
+                    decision.paths = [output.to_owned(),input.to_owned()]
+                    break
+                }
+            }
+        }
         upstream.insert(cs.canonicalize(task.path),DependencyStatus { newest: decision.newest, info: config.get_build_info_file_name() })
         if b.verbose.is_true() && !(sys.watch.resuming && decision.skip && !decision.touch && config.errors.is_empty()) {
             let args: Vec<str> = [name.clone()]
@@ -224,6 +258,11 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
         sys.force = b.force.is_true()
         let r = compile(mut sys,fmt,o,config,0)
         sys.force = false
+        if sys.watch.active {
+            let _ = rebuilt.insert(cs.canonicalize(task.path))
+            if sys.changed_declarations { changed.insert(cs.canonicalize(task.path),task.path.clone()) }
+            if !sys.emitted.is_empty() { sys.watched_output.insert(task.path.clone(),sys.emitted[0].clone()) }
+        }
         if (!config.compiler_options().no_emit_on_error.is_true() || r is .Success) &&
             (!sys.emitted.is_empty() || decision.message != diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THAT_PROGRAM_NEEDS_TO_REPORT_ERRORS) {
             let missing = pending_outputs(config,sys.emitted)

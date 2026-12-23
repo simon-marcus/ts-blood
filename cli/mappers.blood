@@ -8,7 +8,8 @@ fn configure_mappers(mut cfg: program.Config, parsed: options.ParsedCommandLine)
     })
     for m in mappers {
         cfg.mapper_names.push(m.package.clone())
-        cfg.mapper_ids.push(if m.version == "" { m.name.clone() } else { "${m.name}@${m.version}" })
+        cfg.mapper_labels.push(if m.version == "" { m.name.clone() } else { "${m.name}@${m.version}" })
+        cfg.mapper_ids.push(mapper_identity(m,parsed))
     }
     cfg.rewrites = parsed.content_mapper_extension_rewrites()
 }
@@ -17,6 +18,7 @@ fn configure_mappers(mut cfg: program.Config, parsed: options.ParsedCommandLine)
 /// memory replay host opts into these. Never execute a fixture command.
 struct TestMapperHost {
     commands: Vec<str> = []
+    identities: Vec<str> = []
 }
 
 priv fn copy_text(text: [u8]) -> Vec<u8> { [b for b in text] }
@@ -33,14 +35,15 @@ priv fn mapped_text(text: [u8]) -> program.MappedOutput {
 impl program.MapperHost for TestMapperHost {
     fn transform(host: TestMapperHost, index: u64, path: str, text: [u8]) -> program.Transform {
         let command = if index < host.commands.len() { host.commands[index].clone() } else { "" }
+        let identity = if index < host.identities.len() { host.identities[index].clone() } else { "" }
         if command == "verbatim-mapper" || command == "dynamic-verbatim-mapper" {
-            return program.Transform { output: mapped_text(text) }
+            return program.Transform { identity, output: mapped_text(text) }
         }
         if command == "supplemental-mapper" {
-            return program.Transform { output: program.MappedOutput { text: copy_text("export {};") }, supplemental: [mapped_text(text)] }
+            return program.Transform { identity, output: program.MappedOutput { text: copy_text("export {};") }, supplemental: [mapped_text(text)] }
         }
         if command == "synthesizing-mapper" {
-            return program.Transform { output: program.MappedOutput { text: copy_text("export const el = jsxRuntime(Widget);\n") } }
+            return program.Transform { identity, output: program.MappedOutput { text: copy_text("export const el = jsxRuntime(Widget);\n") } }
         }
         if command == "failing-mapper" {
             return program.Transform { failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC,
@@ -54,7 +57,7 @@ impl program.MapperHost for TestMapperHost {
 
 fn load_program(cfg: program.Config, parsed: options.ParsedCommandLine, testing: bool) -> program.Program needs { base.vfs.Files, std.tasks.Tasks } {
     if testing && parsed.parsed_config.content_mappers is .Some(mappers) {
-        let host = TestMapperHost {}
+        let host = TestMapperHost { identities: cfg.mapper_ids.clone() }
         for m in mappers { host.commands.push(if m.exec.is_empty() { "" } else { m.exec[0].clone() }) }
         return program.load_with_mapper(host,cfg)
     }
@@ -91,4 +94,69 @@ fn mapper_option_diagnostics(mut ds: program.Diagnostics, parsed: options.Parsed
         }
         ds.config.push(ds.sink.new_external(file,start,len,"mapper",.Error,123,"Option 'name' requires a string."))
     }
+}
+
+/// Include the manifest, options, transform contract and dynamic project
+/// identity, in the same order as contentmapper.combinedIdentity.
+fn mapper_identity(m: options.ContentMapper, parsed: options.ParsedCommandLine) -> str {
+    let name = if m.version == "" { m.name.clone() } else { "${m.name}@${m.version}" }
+    let opts: Vec<u8> = match m.options_json { .Some(v) => base.json.marshal(v) ?? [], .None => [] }
+    let declared = base.json.Writer.new()
+    declared.begin_object()
+    if !m.compiler_options.is_empty() {
+        let w = base.json.Writer.new()
+        options.write_compiler_options_json(mut w,parsed.compiler_options())
+        let fields = base.json.parse(w.finish_bytes()) ?? base.json.Value.Null
+        for key in m.compiler_options {
+            if fields.get_view(key) is .Some(value) {
+                declared.key(key)
+                declared.write_value(value) ?? { return "" }
+            }
+        }
+    }
+    declared.end_object()
+    let transform = std.bytes.Bytes.new()
+    transform.push_str(name)
+    transform.push_byte(0)
+    transform.push_bytes(opts)
+    transform.push_byte(0)
+    transform.push_bytes(declared.finish_bytes())
+    if !m.output_extensions.is_empty() {
+        let keys = m.output_extensions.keys()
+        keys.sort()
+        let w = base.json.Writer.new()
+        w.begin_object()
+        for key in keys {
+            w.key(key)
+            w.str_bytes(m.output_extensions.get_cloned(key.clone()) ?? "")
+        }
+        w.end_object()
+        transform.push_byte(0)
+        transform.push_bytes(w.finish_bytes())
+    }
+    if m.include is .Some(patterns) {
+        let w = base.json.Writer.new()
+        w.begin_array()
+        for pattern in patterns { w.str_bytes(pattern) }
+        w.end_array()
+        transform.push_byte(0)
+        transform.push_bytes(w.finish_bytes())
+    }
+    if !m.dynamic_config { return "$name:${incremental.compute_hash_of_bytes(transform.view_of(),false)}" }
+    let digest = incremental.hash128(transform.view_of())
+    let combined = std.bytes.Bytes.new()
+    combined.push_str(name)
+    combined.push_byte(0)
+    combined.push_bytes(opts)
+    combined.push_byte(0)
+    if m.dynamic_config && !m.exec.is_empty() && m.exec[0] == "dynamic-verbatim-mapper" {
+        combined.push_str(parsed.config_file_name())
+        combined.push_byte(':')
+        combined.push_bytes(opts)
+    }
+    combined.push_byte(0)
+    for word in [digest.hi,digest.lo] {
+        for i in 0..8u64 { combined.push_byte((word >> (56-8*i)).to_u8()) }
+    }
+    "$name:${incremental.compute_hash_of_bytes(combined.view_of(),false)}"
 }

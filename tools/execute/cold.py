@@ -55,7 +55,10 @@ def diagnostics(chunk):
     # The primary baseline keeps the full reports and every emitted byte.
     text = chunk.partition(b'\nOutput::\n')[2]
     text = re.split(rb'(?m)^//// \[|^Watch Registrations::|^SemanticDiagnostics::', text, 1)[0]
-    text = text.removesuffix(b'\n')
+    # A snapshot starts with the first file record. Without one, the
+    # runner appends a separator before registrations or end-of-step.
+    if b'HH:MM:SS AM' in text or text.endswith(b'\n\n\n'):
+        text = text.removesuffix(b'\n')
     lines = []
     status = False
     for line in text.splitlines(keepends=True):
