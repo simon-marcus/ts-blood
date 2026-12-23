@@ -14,7 +14,6 @@ import concurrent.futures
 import json
 import os
 import re
-import resource
 import subprocess
 from pathlib import Path
 
@@ -31,8 +30,8 @@ parser.add_argument("names", nargs="*")
 args = parser.parse_args()
 
 # text_bench runs on the main thread, tsc on a big one: without this, deep but finite recursion is a trap here only.
-hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+# By the shell, since macOS refuses setrlimit for the stack from Python.
+BIG_STACK = ["sh", "-c", 'ulimit -s "$(ulimit -Hs)" && exec "$@"', "sh"]
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
@@ -80,7 +79,7 @@ def run(shard):
     got, stopped, at = {}, {}, 0
     while at < len(mine):
         try:
-            r = subprocess.run([out / "blood", listing, mode, str(at)], capture_output=True, timeout=1200)
+            r = subprocess.run([*BIG_STACK, out / "blood", listing, mode, str(at)], capture_output=True, timeout=1200)
             code, stdout, stderr = r.returncode, r.stdout, r.stderr.decode(errors="replace")
         except subprocess.TimeoutExpired as e:
             code, stdout, stderr = 1, e.stdout or b"", "timeout"
