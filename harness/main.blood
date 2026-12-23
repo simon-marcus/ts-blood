@@ -1,0 +1,121 @@
+namespace harness
+
+pub struct Difference { pub category: str, pub message: str }
+struct Job {
+    input: Input
+    difference: Option<Difference> = .None
+    nodes: u64 = 0
+}
+
+fn preview(value: [u8]) -> str {
+    let limit = if value.len() > 180 { 180u64 } else { value.len() }
+    let part = value[0..limit]
+    let s = std.bytes.to_str(part) ?? "<binary ${value.len()} bytes>"
+    s.replace("\n", "\\n")
+}
+
+fn classify(key: str, expected: [u8], actual: [u8]) -> str {
+    if key != "node" && key != "list" && key != "modifiers" { return key.clone() }
+    let i: u64 = 0
+    let column: u32 = 0
+    while i < expected.len() && i < actual.len() && expected[i] == actual[i] {
+        if expected[i] == 32 { column += 1 }
+        if expected[i] == 10 { column = 6
+            break }
+        i += 1
+    }
+    if key == "node" {
+        return match column { 0 => "node.id", 1 => "node.depth", 2 => "node.kind", 3 => "node.pos", 4 => "node.end", 5 => "node.flags", _ => "node.text" }
+    }
+    match column { 0 => "list.depth", 1 => "list.pos", 2 => "list.end", 3 => "list.trailing", _ => "list.count" }
+}
+
+/// Equality is byte-for-byte. Decode only a failing pair, including field boundaries.
+pub fn compare(expected: [u8], actual: [u8]) -> Option<Difference> {
+    if expected.eq(actual) { return .None }
+    let left: u64 = 0
+    let right: u64 = 0
+    let ordinal: u64 = 0
+    while left < expected.len() && right < actual.len() {
+        ordinal += 1
+        let a = read_field(expected, mut left) ?? { break }
+        let b = read_field(actual, mut right) ?? { break }
+        let x = a.value.bytes(expected)
+        let y = b.value.bytes(actual)
+        let same = a.key.bytes(expected).eq(b.key.bytes(actual))
+        if same && x.eq(y) { continue }
+        let key = a.key.string(expected)
+        let got = b.key.string(actual)
+        let category = if same { classify(key, x, y) } else { "$key->$got" }
+        return .Some(Difference { category: move category, message: "field $ordinal expected $key [${preview(x)}] got $got [${preview(y)}]" })
+    }
+    .Some(Difference { category: "length", message: "after field $ordinal, expected ${expected.len()} bytes got ${actual.len()}" })
+}
+
+fn run_ast(data: [u8], mut job: Job, bench: bool) {
+    let input: view Input = job.input
+    let file = syntax.parse.parse_source_file(input.text.bytes(data), input.options, input.file_name, input.path_key)
+    job.nodes = file.info.node_count.to_u64()
+    if bench { return }
+    syntax.parse.materialize_jsdoc(mut file)
+    let dump = dump_ast(file)
+    job.difference = compare(job.input.expected.bytes(data), dump.view_of())
+}
+
+struct Count { name: str, count: u64 }
+fn report(jobs: [Job]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let totals: Vec<Count> = []
+    let passed: u64 = 0
+    for job in jobs {
+        if job.difference is .Some(diff) {
+            std.sys.Stdio.write_out("${job.input.path} ${diff.category} ${diff.message}\n")?
+            let pos: u64 = 0
+            while pos < totals.len() && totals[pos].name != diff.category { pos += 1 }
+            if pos == totals.len() { totals.push(Count { name: diff.category.clone(), count: 0 }) }
+            totals[pos].count += 1
+        } else { passed += 1 }
+    }
+    for t in totals { std.sys.Stdio.write_out("${t.name} ${t.count}\n")? }
+    std.sys.Stdio.write_out("passed $passed/${jobs.len()}, differences ${jobs.len() - passed}\n")?
+    if passed == jobs.len() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 || !(args[0] == "ast" || args[0] == "bench" || args[0] == "bench1") {
+        std.sys.Stdio.write_err_bytes("usage: harness ast|bench|bench1 PACK [FILTER]\n")?
+        return 2
+    }
+    let bench = args[0] != "ast"
+    let parallel = args[0] != "bench1"
+    let data = std.sys.Fs.read(args[1])?
+    let pack = read_pack(data) ?? { std.sys.Stdio.write_err_bytes("invalid oracle pack\n")?
+        return 2 }
+    if pack.stage != "ast" { std.sys.Stdio.write_err_bytes("expected ast pack\n")?
+        return 2 }
+    let jobs: Vec<Job> = []
+    let size: u64 = 0
+    for item in pack.entries {
+        if !item.key.starts_with("file ") { continue }
+        let info = input(data, item.record) ?? { std.sys.Stdio.write_err_bytes("bad input ${item.key}\n")?
+            return 2 }
+        if args.len() >= 3 && !info.path.contains(args[2]) && !item.key.contains(args[2]) { continue }
+        size += info.text.end - info.text.at
+        jobs.push(Job { input: move info })
+    }
+    if jobs.len() == 0 { std.sys.Stdio.write_err_bytes("no matching files\n")?
+        return 2 }
+    let repeats = if bench { 10u64 } else { 1u64 }
+    let start = std.perf.now_ns()
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..repeats {
+            run_jobs(mut jobs, parallel) { _, mut chunk => run_ast(data, mut chunk[0], bench) }
+        }
+    }
+    let dt = std.perf.now_ns() - start
+    if !bench { return report(jobs)? }
+    let nodes: u64 = 0
+    for job in jobs { nodes += job.nodes }
+    std.sys.Stdio.write_out("files=${jobs.len()} passes=$repeats bytes=${size * repeats} nodes=${nodes * repeats} ns=$dt MB/s=${size * repeats * 1000 / dt} nodes/s=${nodes * repeats * 1000000000 / dt}\n")?
+    0
+}

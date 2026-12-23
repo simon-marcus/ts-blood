@@ -1,0 +1,154 @@
+namespace harness
+
+pub struct Dump {
+    pub bytes: std.bytes.Bytes
+    pub ids: Vec<u32>
+    pub next: u32 = 0
+}
+
+pub fn Dump.new(file: ast.File) -> Dump {
+    let count = file.tree.nodes.len()
+    Dump { bytes: std.bytes.Bytes.with_capacity(count * 48), ids: [0u32 for _ in 0..count] }
+}
+
+pub fn field(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    out.push_str("@field $key ${value.len()}\n")
+    out.push_bytes(value)
+    out.push_byte(10)
+}
+
+pub fn Dump.write(mut d: Dump, key: str, payload: [u8]) { field(mut d.bytes, key, payload) }
+
+fn Dump.with_text(mut d: Dump, key: str, head: str, tail: [u8]) {
+    d.bytes.push_str("@field $key ${head.len() + 1 + tail.len()}\n$head\n")
+    d.bytes.push_bytes(tail)
+    d.bytes.push_byte(10)
+}
+
+fn position(pos: u32) -> i64 { if pos == 0xffffffff { -1 } else { pos.to_i64() } }
+
+fn kind_name(k: ast.Kind) -> str {
+    let raw = k.name()
+    let short: view str = raw[4..]
+    short.to_owned()
+}
+
+fn Dump.list(mut d: Dump, f: ast.File, list: ast.List, depth: u32, mods: bool) {
+    let span = f.tree.list_span(list)
+    let n = f.tree.list_len(list)
+    let trailing = f.tree.has_trailing_comma(list)
+    d.write(if mods { "modifiers" } else { "list" }, "$depth ${position(span.pos)} ${position(span.end)} $trailing $n")
+    for i in 0..n { d.walk(f, f.tree.list_at(list, i), depth) }
+}
+
+/// The oracle numbers JSDoc before ordinary children and reports each list even when empty.
+pub fn Dump.walk(mut d: Dump, f: ast.File, node: ast.Node, depth: u32) {
+    let at = node.id.to_u64()
+    if d.ids[at] != 0 {
+        d.write("reuse", "$depth ${d.ids[at]}")
+        return
+    }
+    d.next += 1
+    d.ids[at] = d.next
+    let rec = f.tree.record(node)
+    let span = f.tree.span(node)
+    let kind = rec.kind
+    let header = "${d.next} $depth ${kind_name(kind)} ${position(span.pos)} ${position(span.end)} ${rec.flags}"
+    if kind is .JSDocText | .JSDocLink | .JSDocLinkCode | .JSDocLinkPlain {
+        let parts = match kind {
+            .JSDocText => f.tree.jsdoc_text_text(node),
+            .JSDocLink => f.tree.jsdoc_link_text(node),
+            .JSDocLinkCode => f.tree.jsdoc_link_code_text(node),
+            _ => f.tree.jsdoc_link_plain_text(node),
+        }
+        let text = std.bytes.Bytes.new()
+        for i in 0..f.tree.atom_list_len(parts) { text.push_bytes(f.atoms.text(f.tree.atom_list_at(parts, i))) }
+        d.with_text("node", header, text.view_of())
+    } else if (kind is .Identifier | .PrivateIdentifier) || kind.is_literal_token() || kind.is_template_token() {
+        d.with_text("node", header, f.atoms.text(f.tree.text(node)))
+    } else {
+        d.with_text("node", header, "")
+    }
+    if (rec.flags & ast.NF_HAS_JSDOC) != 0 {
+        let docs = f.info.jsdoc(node)
+        for j in 0..f.tree.list_len(docs) { d.walk(f, f.tree.list_at(docs, j), depth + 1) }
+    }
+    let c = f.tree.children(node)
+    for i in 0..c.layout.syntax {
+        let j = if c.swap && (i == 1 || i == 3) { 4 - i } else { i }
+        let slot = c.layout.slot(j)
+        if !slot.child { continue }
+        let id = f.tree.slot(node, j)
+        if id == 0 { continue }
+        if slot.tag is .Node { d.walk(f, ast.Node { id }, depth + 1) }
+        else if kind == ast.Kind.JSDocTypeLiteral {
+            // Go visits this slice with SameMap, without a NodeList event.
+            let list = ast.List { id }
+            for index in 0..f.tree.list_len(list) { d.walk(f, f.tree.list_at(list, index), depth + 1) }
+        } else { d.list(f, ast.List { id }, depth + 1, f.tree.modifiers(node).id == id) }
+    }
+}
+
+pub fn Dump.diagnostics(mut d: Dump, key: str, ds: [ast.FileDiagnostic]) {
+    for item in ds {
+        let span = item.span
+        d.with_text(key, "${item.message.code()} ${span.pos} ${span.end - span.pos} 0", item.message.format(item.args))
+    }
+}
+
+fn Dump.imports(mut d: Dump, f: ast.File, key: str, nodes: [ast.Node]) {
+    for n in nodes {
+        let span = f.tree.span(n)
+        d.with_text(key, "${d.ids[n.id.to_u64()]} ${position(span.pos)} ${position(span.end)}", f.atoms.text(f.tree.text(n)))
+    }
+}
+
+fn Dump.refs(mut d: Dump, key: str, refs: [ast.FileReference]) {
+    for r in refs {
+        d.with_text(key, "${r.span.pos} ${r.span.end} ${r.resolution_mode} ${r.preserve}", r.file_name)
+    }
+}
+
+fn Dump.facts(mut d: Dump, f: ast.File) {
+    d.write("languageVariant", if f.info.options.language_variant == 1 { "LanguageVariantJSX" } else { "LanguageVariantStandard" })
+    d.write("isDeclarationFile", "${f.info.is_declaration_file}")
+    d.write("externalModuleIndicator", "${d.ids[f.info.external_module_indicator.id.to_u64()]}")
+    d.write("commonJSModuleIndicator", "${d.ids[f.info.common_js_module_indicator.id.to_u64()]}")
+    d.imports(f, "import", f.info.imports)
+    d.imports(f, "augmentation", f.info.module_augmentations)
+    for a in f.info.ambient_module_names { d.write("ambient", f.atoms.text(a)) }
+    d.refs("reference", f.info.referenced_files)
+    d.refs("typeReference", f.info.type_reference_directives)
+    d.refs("libReference", f.info.lib_reference_directives)
+    for pragma in f.info.pragmas {
+        let nested = std.bytes.Bytes.new()
+        field(mut nested, "name", pragma.name)
+        let c = pragma.comment
+        field(mut nested, "range", "${c.span.pos} ${c.span.end} ${kind_name(c.kind)} ${c.has_trailing_new_line}")
+        let order: Vec<u64> = [i for i in 0..pragma.args.len()]
+        order.sort_by({ a, b => pragma.args[a].name.cmp(pragma.args[b].name) })
+        for i in order {
+            let a: view ast.PragmaArgument = pragma.args[i]
+            field(mut nested, "arg", "${a.name} ${a.span.pos} ${a.span.end}\n${a.value}")
+        }
+        d.write("pragma", nested.view_of())
+    }
+    for c in f.info.comment_directives {
+        let k = match c.kind { .Unknown => 0u32, .ExpectError => 1u32, .Ignore => 2u32 }
+        d.write("commentDirective", "${c.span.pos} ${c.span.end} $k")
+    }
+    if f.info.check_js_directive is .Some(check) {
+        d.write("checkJs", "${check.comment.span.pos} ${check.comment.span.end} ${check.enabled}")
+    }
+    d.write("identifierCount", "${f.info.identifier_count}")
+}
+
+pub fn dump_ast(f: ast.File) -> std.bytes.Bytes {
+    let d = Dump.new(f)
+    d.walk(f, f.info.root, 0)
+    d.diagnostics("diagnostic", f.info.diagnostics)
+    d.diagnostics("jsDiagnostic", f.info.js_diagnostics)
+    d.diagnostics("jsdocDiagnostic", f.info.jsdoc_diagnostics)
+    d.facts(f)
+    move d.bytes
+}

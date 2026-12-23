@@ -1,0 +1,112 @@
+namespace harness
+
+/// All ranges point into the same immutable pack buffer, including binary parser input.
+@derive(Copy)
+pub struct Range { pub at: u64, pub end: u64 }
+pub fn Range.bytes(r: Range, data: [u8]) -> [u8] from { data } { data[r.at..r.end] }
+pub fn Range.string(r: Range, data: [u8]) -> str { std.bytes.to_str(r.bytes(data)) ?? "<invalid UTF-8>" }
+
+@derive(Copy)
+pub struct Field { pub key: Range, pub value: Range }
+pub struct Entry { pub key: str, pub record: Range }
+pub struct Pack { pub stage: str, pub entries: Vec<Entry> }
+
+priv fn until(data: [u8], mut pos: u64, delim: u8) -> Range fails { std.Malformed } {
+    let at = pos
+    while pos < data.len() && data[pos] != delim { pos += 1 }
+    if pos == data.len() { fail std.Malformed { at } }
+    let end = pos
+    pos += 1
+    Range { at, end }
+}
+
+priv fn decimal(data: [u8], mut pos: u64, delim: u8) -> u64 fails { std.Malformed } {
+    let range = until(data, mut pos, delim)?
+    if range.at == range.end { fail std.Malformed { at: range.at } }
+    let n: u64 = 0
+    for i in range.at..range.end {
+        if data[i] < 48 || data[i] > 57 || n > data.len() { fail std.Malformed { at: i } }
+        n = n * 10 + data[i].to_u64() - 48
+    }
+    n
+}
+
+pub fn read_field(data: [u8], mut pos: u64) -> Field fails { std.Malformed } {
+    if pos > data.len() || !data[pos..].starts_with("@field ") { fail std.Malformed { at: pos } }
+    pos += 7
+    let key = until(data, mut pos, 32)?
+    let size = decimal(data, mut pos, 10)?
+    let end = pos + size
+    if end >= data.len() || data[end] != 10 { fail std.Malformed { at: pos } }
+    let value = Range { at: pos, end }
+    pos = end + 1
+    Field { key, value }
+}
+
+pub fn read_value(data: [u8], mut pos: u64, name: str) -> Range fails { std.Malformed } {
+    let f = read_field(data, mut pos)?
+    if !f.key.bytes(data).eq(name) { fail std.Malformed { at: f.key.at } }
+    f.value
+}
+
+pub fn read_pack(data: [u8]) -> Pack fails { std.Malformed } {
+    let pos: u64 = 0
+    let stage = read_value(data, mut pos, "stage")?.string(data)
+    let table = read_value(data, mut pos, "index")?
+    let entries: Vec<Entry> = []
+    let i = table.at
+    while i < table.end {
+        let key = until(data, mut i, 9)?.string(data)
+        let at = pos + decimal(data, mut i, 9)?
+        let end = at + decimal(data, mut i, 10)?
+        if i > table.end || end > data.len() { fail std.Malformed { at: i } }
+        entries.push(Entry { key: move key, record: Range { at, end } })
+    }
+    Pack { stage: move stage, entries: move entries }
+}
+
+/// Jobs have disjoint output slots. Reports are consumed in index order even when workers finish out of order.
+pub fn run_jobs<T: std.Portable>(mut jobs: Vec<T>, parallel: bool, work: (u64, mut [T]) -> () from {}) needs { std.tasks.Tasks } {
+    if parallel {
+        std.tasks.par_for_chunks_mut(mut jobs, 1, work)
+    } else {
+        for i in 0..jobs.len() { work(i, mut jobs[i..i + 1]) }
+    }
+}
+
+pub struct Input {
+    pub path: str
+    pub file_name: str
+    pub path_key: str
+    pub options: ast.ParseOptions
+    pub text: Range
+    pub expected: Range
+}
+
+pub fn input(data: [u8], record: Range) -> Input fails { std.Malformed } {
+    let pos = record.at
+    let path = read_value(data, mut pos, "path")?.string(data)
+    let opts = read_value(data, mut pos, "parseOptions")?
+    let kind = read_value(data, mut pos, "scriptKind")?.string(data)
+    let script_kind = match kind {
+        "ScriptKindTS" => syntax.parse.TS,
+        "ScriptKindTSX" => syntax.parse.TSX,
+        "ScriptKindJS" => syntax.parse.JS,
+        "ScriptKindJSX" => syntax.parse.JSX,
+        "ScriptKindJSON" => syntax.parse.JSON,
+        _ => fail std.Malformed { at: pos },
+    }
+    let json = base.json.parse(opts.bytes(data)) ?? { fail std.Malformed { at: opts.at } }
+    let .Some(file) = json.get_view("FileName") else { fail std.Malformed { at: opts.at } }
+    let .Some(key) = json.get_view("PathKey") else { fail std.Malformed { at: opts.at } }
+    let .Some(flags) = json.get_view("ExternalModuleIndicatorOptions") else { fail std.Malformed { at: opts.at } }
+    let .Some(j) = flags.get_view("JSX") else { fail std.Malformed { at: opts.at } }
+    let .Some(f) = flags.get_view("Force") else { fail std.Malformed { at: opts.at } }
+    let .Some(file_name) = file.as_str_view() else { fail std.Malformed { at: opts.at } }
+    let .Some(path_key) = key.as_str_view() else { fail std.Malformed { at: opts.at } }
+    let text = read_value(data, mut pos, "text")?
+    if pos > record.end { fail std.Malformed { at: pos } }
+    Input { path: move path, file_name: file_name.to_owned(), path_key: path_key.to_owned(),
+        options: ast.ParseOptions { script_kind, jsx: j.as_bool() == .Some(true), force: f.as_bool() == .Some(true) },
+        text, expected: Range { at: pos, end: record.end } }
+}
