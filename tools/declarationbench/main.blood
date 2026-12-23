@@ -6,6 +6,7 @@ struct Replay {
     calls: Vec<u8>
     index: u64 = 0
     bad: bool = false
+    implicit: bool = false
 }
 fn word(bytes: [u8], pos: u64) -> u32 {
     bytes[pos].to_u32() | bytes[pos+1].to_u32() << 8 | bytes[pos+2].to_u32() << 16 | bytes[pos+3].to_u32() << 24
@@ -31,9 +32,85 @@ fn alias_at(t: ast.Tree,n: ast.Node,span: ast.Span) -> ast.Node {
     }
     ast.Node {}
 }
+fn fallback_node(t: ast.Tree,n: ast.Node,span: ast.Span,kind: ast.Kind) -> ast.Node {
+    let loc = t.span(n)
+    if loc.pos > span.pos || loc.end < span.end { return ast.Node {} }
+    if loc.pos == span.pos && loc.end == span.end && t.kind(n) == kind { return n }
+    let cursor = t.children(n)
+    loop {
+        let child = t.next_child(mut cursor)
+        if child.id == 0 { break }
+        let found = fallback_node(t,child,span,kind)
+        if found.id != 0 { return found }
+    }
+    ast.Node {}
+}
+
+fn Replay.event_node(mut rs: Replay,p: ast.Program) -> ast.Node {
+    let i = rs.index
+    rs.index += 12
+    let kind = word(rs.calls,i+8)
+    if kind == 0 { return ast.Node {} }
+    let span = ast.Span { pos: word(rs.calls,i),end: word(rs.calls,i+4) }
+    let n = fallback_node(p.tree,p.files[0].root,span,ast.Kind.from_value(kind))
+    if n.id == 0 { rs.bad = true }
+    n
+}
+fn Replay.string_answer(mut rs: Replay) -> str {
+    let i = rs.index
+    rs.index += 5 + word(rs.calls,i+1).to_u64()
+    std.text.from_utf8_lossy(rs.calls.view_of()[i+5..rs.index])
+}
+
+fn Replay.events(mut rs: Replay,p: ast.Program,mut tracker: transform.declarations.Tracker) {
+    while !rs.bad && rs.index < rs.calls.len() {
+        if rs.calls[rs.index] == 26 {
+            rs.index += 1
+            let node = rs.event_node(p)
+            let unnameable = rs.calls[rs.index] == 1
+            let symbol = rs.string_answer()
+            let module = rs.string_answer()
+            let _ = tracker.visibility_error(p,node,unnameable,move symbol,move module)
+            continue
+        }
+        if rs.calls[rs.index] == 27 {
+            rs.index += 1
+            tracker.inaccessible_type(p,"this")
+            continue
+        }
+        if rs.calls[rs.index] & 127 != 24 { break }
+        let i = rs.index
+        let span = ast.Span { pos: word(rs.calls,i+1), end: word(rs.calls,i+5) }
+        let n = fallback_node(p.tree,p.files[0].root,span,ast.Kind.from_value(word(rs.calls,i+9)))
+        rs.implicit = rs.calls[i] >= 128
+        rs.index += 13
+        if n.id == 0 { rs.bad = true; return }
+        tracker.inference(mut rs,p,n)
+    }
+}
+
+fn diagnostic(mut out: std.bytes.Bytes,d: ast.FileDiagnostic) {
+    out.push_i64(d.message.code().to_i64())
+    out.push_str(" ${d.span.pos} ${d.span.end} ${d.args.len()} ")
+    for arg in d.args {
+        out.push_u64(arg.len())
+        out.push_byte(':')
+        out.push_str(arg)
+    }
+    out.push_str(" ${d.related.len()}\n")
+    for r in d.related { diagnostic(mut out,r) }
+}
+
 impl transform.declarations.Resolver for Replay {
+    fn expando_unlocked(mut rs: Replay,p: ast.Program,n: ast.Node) -> bool { rs.query(p,n,28) }
+    fn value_unlocked(mut rs: Replay,p: ast.Program,n: ast.Node) -> ast.Node { if rs.query(p,n,29) && !rs.bad { rs.event_node(p) } else { ast.Node {} } }
     fn expando_scope(mut rs: Replay,p: ast.Program,parent: ast.Node,host: ast.Sym,ns: ast.Atom,local: [u8],symbol: ast.Sym) -> ast.Node { parent }
-    fn expando_properties(mut rs: Replay,p: ast.Program,n: ast.Node) -> Vec<ast.Node> { assert false; [] }
+    fn expando_properties(mut rs: Replay,p: ast.Program,n: ast.Node) -> Vec<ast.Node> {
+        if !rs.query(p,n,25) || rs.bad { return [] }
+        let count = word(rs.calls,rs.index)
+        rs.index += 4
+        [rs.event_node(p) for _ in 0..count]
+    }
     fn referenced_member(mut rs: Replay,p: ast.Program,n: ast.Node) -> ast.Node { if rs.query(p,n,21) { n } else { ast.Node {} } }
     fn redundant_this(mut rs: Replay,p: ast.Program,n: ast.Node) -> bool { rs.query(p,n,22) }
     fn referenced_value(mut rs: Replay, p: ast.Program, n: ast.Node) -> ast.Node {
@@ -55,13 +132,14 @@ impl transform.declarations.Resolver for Replay {
     fn effective_flags(mut rs: Replay, p: ast.Program, n: ast.Node, mask: u32) -> u32 { if rs.query(p,n,if mask == ast.MF_PRIVATE { 2 } else { 3 }) { mask } else { 0 } }
     fn implementation(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,4) }
     fn optional_parameter(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,5) }
-    fn implicit_undefined(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node) -> bool { rs.query(p,n,6) }
+    fn implicit_undefined(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node) -> bool { if enclosing.id == 0 { rs.implicit } else { rs.query(p,n,6) } }
     fn literal_const(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,7) }
     fn expando_function(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,8) }
     fn required_by_augmentation(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,9) }
     fn late_bound(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,10) }
     fn global_symbol_object(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,11) }
     fn entity_visibility(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) {
+        rs.events(p,mut tracker)
         if !rs.query(p,n,12) || rs.bad { return }
         let count = word(rs.calls,rs.index)
         rs.index += 4
@@ -74,8 +152,15 @@ impl transform.declarations.Resolver for Replay {
         }
     }
     fn serialize(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, kind: transform.declarations.Serialization, mut tracker: transform.declarations.Tracker) -> ast.Node {
+        rs.events(p,mut tracker)
         let op: u8 = match kind { .EnumMember => 15, .Literal => 16, .Declaration => 17, .Return => 18, .Expression => 19, .JsType => 20, _ => { rs.bad = true; return ast.Node {} } }
-        if !rs.query(p,n,op) || rs.bad { return ast.Node {} }
+        let present = rs.query(p,n,op)
+        if rs.bad { return ast.Node {} }
+        if kind is .EnumMember {
+            tracker.enum_references(p,n,rs.calls[rs.index] != 0)
+            rs.index += 1
+        }
+        if !present { return ast.Node {} }
         let i = rs.index
         let start = i+5
         rs.index = start + word(rs.calls,i+1).to_u64()
@@ -92,7 +177,7 @@ impl transform.declarations.Resolver for Replay {
             _ => { rs.bad = true; ast.Node {} }
         }
     }
-    fn late_indexes(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) -> Vec<ast.Node> { let _ = rs.query(p,n,13); [] }
+    fn late_indexes(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) -> Vec<ast.Node> { rs.events(p,mut tracker); let _ = rs.query(p,n,13); [] }
 }
 @derive(Copy)
 struct Host {}
@@ -130,6 +215,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         assert field.key.bytes(wanted).eq("calls")
         let text = harness.read_value(wanted,mut pos,"text") ?? { return 2 }
         let map = harness.read_value(wanted,mut pos,"map") ?? { return 2 }
+        let expected_errors = harness.read_value(wanted,mut pos,"diagnostics") ?? { return 2 }
         let input = harness.input(data,item.record) ?? { return 2 }
         if args.len() > 2 { std.sys.Stdio.write_out("$at ${input.path}\n")? }
         let f = syntax.parse.parse_source_file(input.text.bytes(data),input.options,input.file_name,input.path_key)
@@ -148,10 +234,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         let calls = !rs.bad && rs.index == rs.calls.len()
         let dt = harness.compare(text.bytes(wanted),got)
         let dm = harness.compare(map.bytes(wanted),actual)
-        if calls && diags.is_empty() && dt.is_none() && dm.is_none() { equal += 1 }
+        let errors = std.bytes.Bytes.new()
+        for d in diags { diagnostic(mut errors,d) }
+        let dd = harness.compare(expected_errors.bytes(wanted),errors.view_of())
+        if calls && dd.is_none() && dt.is_none() && dm.is_none() { equal += 1 }
         else {
             different += 1
             std.sys.Stdio.write_out("difference $at ${input.path} queries=$calls diagnostics=${diags.len()}\n")?
+            if dd is .Some(d) { std.sys.Stdio.write_out("errors ${d.message} expected=${expected_errors.string(wanted)} actual=${std.text.from_utf8_lossy(errors.view_of())}\n")? }
             if dt is .Some(d) { std.sys.Stdio.write_out("text ${d.message}\n")? }
             if dm is .Some(d) { std.sys.Stdio.write_out("map ${d.message}\n")? }
         }
