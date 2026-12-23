@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +87,9 @@ func main() {
 		in.kind = kind
 		in.text = string(field(&record, "text"))
 		inputs = append(inputs, in)
+	}
+	if runtime.GOMAXPROCS(0) > 1 && len(inputs) < 256 { // the largest file first, as in the harness
+		slices.SortStableFunc(inputs, func(a, b input) int { return len(b.text) - len(a.text) })
 	}
 	const passes = 10
 	files := make([]*ast.SourceFile, len(inputs))

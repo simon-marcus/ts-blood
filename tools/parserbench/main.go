@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +93,9 @@ func main() {
 	var size int
 	for _, f := range files {
 		size += len(f.text)
+	}
+	if workers > 1 { // the largest file first, as in the harness
+		slices.SortStableFunc(files, func(a, b source) int { return len(b.text) - len(a.text) })
 	}
 	parse := func(i int) { f := &files[i]; counts[i] = parser.ParseSourceFile(f.opts, f.text, f.kind).NodeCount }
 	const repeats = 10
