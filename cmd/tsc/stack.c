@@ -14,11 +14,28 @@ int pthread_attr_setstacksize(pthread_attr_t *attr, size_t bytes) {
 extern int stk_program(void);
 struct job { int (*program)(void); int status; };
 static void *deep_main(void *p) { struct job *j = p; j->status = j->program(); return NULL; }
+
+#ifdef __GLIBC__
+#include <malloc.h>
+/* The heap of a thread grows by as many pages as the next allocation needs, with a system call each time that makes the
+ * page faults of all threads wait: 75,000 calls to load tRPC. A thread gets 64 MiB of address space for its heap anyway.
+ * With this much padding all of it is usable from the start, and untouched pages still cost nothing. The other two are
+ * limits that glibc would adjust itself if nobody set the padding. Go's runtime also takes memory in pieces of 64 MiB. */
+static void tune_malloc(void) {
+    mallopt(M_TOP_PAD, 64 << 20);
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+}
+#else
+static void tune_malloc(void) {}
+#endif
+
 /* Runs the program on a thread with a big stack, since the size of the main thread's can't be chosen. */
 int tsb_run_deep(void) {
     struct job job = { stk_program, 1 };
     pthread_attr_t attr;
     pthread_t thread;
+    tune_malloc();
     if (pthread_attr_init(&attr) != 0) return 1;
     if (pthread_attr_setstacksize(&attr, (size_t)1 << 30) != 0) return 1;
     if (pthread_create(&thread, &attr, deep_main, &job) != 0) return 1;
