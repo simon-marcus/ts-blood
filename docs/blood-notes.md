@@ -265,3 +265,18 @@ the implementation and the call sites.
 - `let` locals are mutable; `mut` parameters are references and cannot be returned directly (return a clone). Pattern bindings cannot be handed where two arguments alias the same mutable place; clone one side.
 - A free function and `T.method` cannot share a name: the method body resolves the bare name to itself. Rename the free helper.
 - In strings, `$$` escapes the interpolation dollar (`"$${configDir}"`), and `\"`/`\\` are the escapes for JSON test literals. String slices are owned for method lookup in this grammar (`.clone()` on owned, `.to_owned()` on views).
+
+## No `impl` among functions that call each other (why `blood check check` took 90 s)
+
+The stage "access" solves functions that can all reach each other as one group. For `check` that is a group of 1,600. A group of functions is solved
+in parallel, each member again only when something it reads has changed. But if one member is an `impl` (or a `layer`, a `service`, a trait with
+default bodies), Blood 0.0.19 gives this up for the whole group and solves all members again, on one core, until nothing changes: 18 rounds, 90 s
+instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was enough.
+
+- In `check/` never call something that needs an `impl` whose methods call the checker again. A closure is fine: `bind.NameResolver.resolve_with` takes
+  the hooks as closures, and `resolve`, for everybody else, hands the methods of the trait to it.
+- A dot call can do it unseen: `c.lookup(...)` is the method of `impl bind.Hooks for Checker`. Inside the package call `c.hook_lookup(...)`.
+- An `impl` for `Checker` that only other packages use costs nothing, and so does one whose methods don't lead back (`Eq`, `Ord`).
+- To see whether it has come back: `BLOOD_QUERY_PROFILE=1 blood check check 2>&1 | grep 'access ring'` after an edit. `done` must be equal to `attempts`;
+  if it is smaller, a group with an `impl` in it was solved the slow way, and `max` is the size of the largest one.
+- A closure that takes `mut h: H` of a generic type wants `H: std.Storable`, or `h` counts as holding views of everything else it was given.

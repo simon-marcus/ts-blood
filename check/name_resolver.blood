@@ -13,7 +13,7 @@ priv fn Checker.resolve_name_with(mut c: Checker, p: ast.Program, lookup: NameLo
     let before = c.name_lookup
     c.name_lookup = lookup
     let names = c.name_resolver()
-    let s = if c.is_made(q.location) { c.resolve_name_from_made(p, names, q) } else { names.resolve(mut c, p, q) }
+    let s = if c.is_made(q.location) { c.resolve_name_from_made(p, names, q) } else { c.walk_scopes(p, names, q) }
     c.name_lookup = before
     s
 }
@@ -24,7 +24,7 @@ priv fn Checker.resolve_name_from_made(mut c: Checker, p: ast.Program, names: bi
     while c.is_made(location) {
         let locals = c.locals_of(p, location)
         if locals.id != 0 {
-            let s = c.lookup(p, locals, q.name, .Some(q.meaning))
+            let s = c.hook_lookup(p, locals, q.name, .Some(q.meaning))
             if s.id != 0 {
                 if q.is_use { c.symbol_referenced(p, s, q.meaning) }
                 return s
@@ -35,7 +35,14 @@ priv fn Checker.resolve_name_from_made(mut c: Checker, p: ast.Program, names: bi
     let rest = q
     rest.location = location
     rest.from_synthesized = true
-    names.resolve(mut c, p, rest)
+    c.walk_scopes(p, names, rest)
+}
+/// `names.resolve(mut c, p, q)` without `impl bind.Hooks for Checker`: see `resolve_with`.
+priv fn Checker.walk_scopes(mut c: Checker, p: ast.Program, names: bind.NameResolver, q: bind.NameQuery) -> ast.Sym {
+    names.resolve_with(mut c, p, q,
+        { c, s => c.hook_record(p, s) }, { c, s, i => c.hook_declaration_at(p, s, i) },
+        { mut c, table, name, meaning => c.hook_lookup(p, table, name, meaning) }, { mut c, request => c.hook_symbol(p, request) },
+        { mut c, n, write => c.hook_scope_change(p, n, write) }, { mut c, q, event => c.hook_notify(p, q, event) })
 }
 priv fn Checker.name_resolver(c: Checker) -> bind.NameResolver {
     bind.NameResolver {
@@ -47,75 +54,85 @@ priv fn Checker.name_resolver(c: Checker) -> bind.NameResolver {
 /// Go: emitresolver.go getReferenceResolver: `let r = c.reference_resolver()`, `r.get_referenced_value_declaration(mut c, p, n)`.
 pub fn Checker.reference_resolver(c: Checker) -> bind.ReferenceResolver { bind.ReferenceResolver { names: c.name_resolver() } }
 
+priv fn Checker.hook_record(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.SymRec {
+    if symbol.id <= c.symbol_base { return p.symbols.records[symbol.id.to_u64()] }
+    ast.SymRec {
+        flags: c.sym_flags(p, symbol), name: c.sym_name(p, symbol), parent: c.sym_parent(p, symbol),
+        value_declaration: c.sym_value_declaration(p, symbol), export_symbol: c.sym_export_symbol(p, symbol),
+        declarations: ast.Run { len: c.sym_declarations(p, symbol).len() },
+        members: c.sym_members(p, symbol), exports: c.sym_exports(p, symbol)
+    }
+}
+priv fn Checker.hook_declaration_at(c: Checker, p: ast.Program, symbol: ast.Sym, index: u32) -> ast.Node {
+    c.sym_declarations(p, symbol).at(c, p, index)
+}
+priv fn Checker.hook_lookup(mut c: Checker, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym {
+    match meaning {
+        .None => c.table_get(p, table, name),
+        .Some(m) => if c.name_lookup == .Suggestion { c.get_suggestion_for_symbol_name_lookup(p, table, name, m) }
+            else { c.get_symbol(p, table, name, m) }
+    }
+}
+priv fn Checker.hook_symbol(mut c: Checker, p: ast.Program, request: bind.SymbolRequest) -> Option<ast.Sym> {
+    match request {
+        .Declaration(n) => .Some(c.get_symbol_of_declaration(p, n)),
+        .Resolved(n) => .Some(c.get_resolved_symbol_or_nil(p, n)),
+        .Merged(s) => .Some(c.get_merged_symbol(p, s)),
+        .Parent(s) => .Some(c.get_parent_of_symbol(p, s)),
+        .ExportedValue(s) => .Some(c.get_export_symbol_of_value_symbol_if_exported(p, s)),
+        .Resolve(_) => .None,
+        .Arguments => .Some(c.arguments_symbol)
+    }
+}
+priv fn Checker.hook_scope_change(mut c: Checker, p: ast.Program, function: ast.Node, write: Option<bool>) -> Option<bool> {
+    if write is .Some(v) {
+        c.set_requires_scope_change_cache(p, function, if v { .True } else { .False })
+        return write
+    }
+    match c.get_requires_scope_change_cache(p, function) { .Unknown => .None, .False => .Some(false), .True => .Some(true) }
+}
+priv fn Checker.hook_notify(mut c: Checker, p: ast.Program, q: bind.NameQuery, event: bind.ResolutionEvent) -> bool {
+    match event {
+        .Referenced { symbol, meaning } => c.symbol_referenced(p, symbol, meaning),
+        .InvalidInitializer { declaration, result } => {
+            return c.name_lookup == .Symbol && c.check_and_report_error_for_invalid_initializer(p, q.location, q.name, declaration, result)
+        }
+        .Failed => if c.name_lookup == .Symbol { c.on_failed_to_resolve_symbol(p, q.location, q.name, q.meaning, q.not_found) },
+        .Resolved { result, last, associated, deferred } => if c.name_lookup == .Symbol {
+            c.on_successfully_resolved_symbol(p, q.location, result, q.meaning, last, associated, deferred)
+        },
+        .Error { message, enum_name, verbatim } => {
+            if enum_name.id == 0 {
+                let _ = c.error(p, q.location, message, [])
+                return false
+            }
+            let member = std.bytes.Bytes.with_capacity(32)
+            member.push_bytes(c.atom_text(p, enum_name))
+            member.push_byte('.')
+            member.push_bytes(c.atom_text(p, q.name))
+            let flag = c.text(if verbatim { "verbatimModuleSyntax" } else { "isolatedModules" })
+            let shown = c.text(member)
+            let _ = c.error(p, q.location, message, [.Atom(q.name), .Text(flag), .Text(shown)])
+        }
+    }
+    false
+}
+priv fn Checker.hook_type_only_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym, include: u32) -> Option<bool> {
+    .Some(c.get_type_only_alias_declaration_ex(p, symbol, include).id != 0)
+}
+priv fn Checker.hook_element_name(mut c: Checker, p: ast.Program, expression: ast.Node) -> ast.Atom {
+    let (name, _) = c.try_get_element_access_expression_name(p, expression)
+    name
+}
+
+/// For the resolvers that others run on a checker. Nothing in this package may call something with it: see `resolve_with`.
 impl bind.Hooks for Checker {
-    fn record(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.SymRec {
-        if symbol.id <= c.symbol_base { return p.symbols.records[symbol.id.to_u64()] }
-        ast.SymRec {
-            flags: c.sym_flags(p, symbol), name: c.sym_name(p, symbol), parent: c.sym_parent(p, symbol),
-            value_declaration: c.sym_value_declaration(p, symbol), export_symbol: c.sym_export_symbol(p, symbol),
-            declarations: ast.Run { len: c.sym_declarations(p, symbol).len() },
-            members: c.sym_members(p, symbol), exports: c.sym_exports(p, symbol)
-        }
-    }
-    fn declaration_at(c: Checker, p: ast.Program, symbol: ast.Sym, index: u32) -> ast.Node {
-        c.sym_declarations(p, symbol).at(c, p, index)
-    }
-    fn lookup(mut c: Checker, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym {
-        match meaning {
-            .None => c.table_get(p, table, name),
-            .Some(m) => if c.name_lookup == .Suggestion { c.get_suggestion_for_symbol_name_lookup(p, table, name, m) }
-                else { c.get_symbol(p, table, name, m) }
-        }
-    }
-    fn symbol(mut c: Checker, p: ast.Program, request: bind.SymbolRequest) -> Option<ast.Sym> {
-        match request {
-            .Declaration(n) => .Some(c.get_symbol_of_declaration(p, n)),
-            .Resolved(n) => .Some(c.get_resolved_symbol_or_nil(p, n)),
-            .Merged(s) => .Some(c.get_merged_symbol(p, s)),
-            .Parent(s) => .Some(c.get_parent_of_symbol(p, s)),
-            .ExportedValue(s) => .Some(c.get_export_symbol_of_value_symbol_if_exported(p, s)),
-            .Resolve(_) => .None,
-            .Arguments => .Some(c.arguments_symbol)
-        }
-    }
-    fn scope_change(mut c: Checker, p: ast.Program, function: ast.Node, write: Option<bool>) -> Option<bool> {
-        if write is .Some(v) {
-            c.set_requires_scope_change_cache(p, function, if v { .True } else { .False })
-            return write
-        }
-        match c.get_requires_scope_change_cache(p, function) { .Unknown => .None, .False => .Some(false), .True => .Some(true) }
-    }
-    fn notify(mut c: Checker, p: ast.Program, q: bind.NameQuery, event: bind.ResolutionEvent) -> bool {
-        match event {
-            .Referenced { symbol, meaning } => c.symbol_referenced(p, symbol, meaning),
-            .InvalidInitializer { declaration, result } => {
-                return c.name_lookup == .Symbol && c.check_and_report_error_for_invalid_initializer(p, q.location, q.name, declaration, result)
-            }
-            .Failed => if c.name_lookup == .Symbol { c.on_failed_to_resolve_symbol(p, q.location, q.name, q.meaning, q.not_found) },
-            .Resolved { result, last, associated, deferred } => if c.name_lookup == .Symbol {
-                c.on_successfully_resolved_symbol(p, q.location, result, q.meaning, last, associated, deferred)
-            },
-            .Error { message, enum_name, verbatim } => {
-                if enum_name.id == 0 {
-                    let _ = c.error(p, q.location, message, [])
-                    return false
-                }
-                let member = std.bytes.Bytes.with_capacity(32)
-                member.push_bytes(c.atom_text(p, enum_name))
-                member.push_byte('.')
-                member.push_bytes(c.atom_text(p, q.name))
-                let flag = c.text(if verbatim { "verbatimModuleSyntax" } else { "isolatedModules" })
-                let shown = c.text(member)
-                let _ = c.error(p, q.location, message, [.Atom(q.name), .Text(flag), .Text(shown)])
-            }
-        }
-        false
-    }
-    fn type_only_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym, include: u32) -> Option<bool> {
-        .Some(c.get_type_only_alias_declaration_ex(p, symbol, include).id != 0)
-    }
-    fn element_name(mut c: Checker, p: ast.Program, expression: ast.Node) -> ast.Atom {
-        let (name, _) = c.try_get_element_access_expression_name(p, expression)
-        name
-    }
+    fn record(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.SymRec { c.hook_record(p, symbol) }
+    fn declaration_at(c: Checker, p: ast.Program, symbol: ast.Sym, index: u32) -> ast.Node { c.hook_declaration_at(p, symbol, index) }
+    fn lookup(mut c: Checker, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym { c.hook_lookup(p, table, name, meaning) }
+    fn symbol(mut c: Checker, p: ast.Program, request: bind.SymbolRequest) -> Option<ast.Sym> { c.hook_symbol(p, request) }
+    fn scope_change(mut c: Checker, p: ast.Program, function: ast.Node, write: Option<bool>) -> Option<bool> { c.hook_scope_change(p, function, write) }
+    fn notify(mut c: Checker, p: ast.Program, q: bind.NameQuery, event: bind.ResolutionEvent) -> bool { c.hook_notify(p, q, event) }
+    fn type_only_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym, include: u32) -> Option<bool> { c.hook_type_only_alias(p, symbol, include) }
+    fn element_name(mut c: Checker, p: ast.Program, expression: ast.Node) -> ast.Atom { c.hook_element_name(p, expression) }
 }
