@@ -1,0 +1,197 @@
+namespace ast
+
+@derive(Copy)
+pub struct Run { pub at: u32 = 0, pub len: u32 = 0, pub capacity: u32 = 0 }
+
+@derive(Copy)
+pub struct SymRec {
+    pub flags: u32 = 0
+    pub check_flags: u32 = 0
+    pub name: Atom = Atom {}
+    pub parent: Sym = Sym {}
+    pub value_declaration: Node = Node {}
+    pub declarations: Run = Run {}
+    pub members: Table = Table {}
+    pub exports: Table = Table {}
+    pub export_symbol: Sym = Sym {}
+}
+
+@derive(Copy)
+pub struct Entry { pub key: Atom = Atom {}, pub symbol: Sym = Sym {} }
+
+@derive(Copy)
+pub struct TableRec { pub entries: Run = Run {}, pub index: Run = Run {} }
+
+pub struct Symbols {
+    pub records: Vec<SymRec>
+    pub declarations: Vec<Node>
+    pub tables: Vec<TableRec>
+    pub entries: Vec<Entry>
+    pub index: Vec<u32>
+}
+
+pub fn Symbols.new() -> Symbols {
+    Symbols { records: [SymRec {}], declarations: [], tables: [TableRec {}], entries: [], index: [] }
+}
+
+pub fn Symbols.new_symbol(mut s: Symbols, name: Atom, flags: u32) -> Sym {
+    let id = s.records.len().to_u32()
+    s.records.push(SymRec { name, flags })
+    Sym { id }
+}
+pub fn Symbols.record(s: Symbols, sym: Sym) -> SymRec { s.records[sym.id.to_u64()] }
+pub fn Symbols.set_record(mut s: Symbols, sym: Sym, r: SymRec) {
+    assert sym.id != 0
+    s.records[sym.id.to_u64()] = r
+}
+
+/// Grow a contiguous run geometrically. Reuse the tail when nothing intervened.
+priv fn grow<T: Copy>(mut items: Vec<T>, r: Run, empty: T) -> Run {
+    if r.len < r.capacity { return r }
+    let at = r.at
+    let cap = std.num.max(1, r.capacity * 2)
+    if r.at.to_u64() + r.len.to_u64() != items.len() {
+        at = items.len().to_u32()
+        for i in 0..r.len {
+            let v = items[(r.at + i).to_u64()].clone()
+            items.push(move v)
+        }
+    }
+    for _ in r.len..cap { items.push(empty.clone()) }
+    Run { at, len: r.len, capacity: cap }
+}
+
+pub fn Symbols.add_declaration(mut s: Symbols, sym: Sym, n: Node) {
+    let old = s.record(sym).declarations
+    let r = grow(mut s.declarations, old, Node {})
+    s.declarations[(r.at + r.len).to_u64()] = n
+    r.len += 1
+    s.records[sym.id.to_u64()].declarations = r
+}
+pub fn Symbols.declaration_at(s: Symbols, sym: Sym, i: u32) -> Node {
+    let r = s.record(sym).declarations
+    assert i < r.len
+    s.declarations[(r.at + i).to_u64()]
+}
+pub fn Symbols.new_table(mut s: Symbols) -> Table {
+    let id = s.tables.len().to_u32()
+    s.tables.push(TableRec {})
+    Table { id }
+}
+pub fn Symbols.get_members(mut s: Symbols, sym: Sym) -> Table {
+    if s.record(sym).members.id == 0 {
+        let table = s.new_table()
+        s.records[sym.id.to_u64()].members = table
+    }
+    s.record(sym).members
+}
+pub fn Symbols.get_exports(mut s: Symbols, sym: Sym) -> Table {
+    if s.record(sym).exports.id == 0 {
+        let table = s.new_table()
+        s.records[sym.id.to_u64()].exports = table
+    }
+    s.record(sym).exports
+}
+pub fn Symbols.table_len(s: Symbols, table: Table) -> u32 { s.tables[table.id.to_u64()].entries.len }
+pub fn Symbols.entry_at(s: Symbols, table: Table, i: u32) -> Entry {
+    let r = s.tables[table.id.to_u64()].entries
+    assert i < r.len
+    s.entries[(r.at + i).to_u64()]
+}
+
+@overflow(wrap)
+priv fn bucket(key: Atom, mask: u32) -> u32 {
+    let h = key.id * 2654435769
+    (h ^ (h >> 16)) & mask
+}
+
+pub fn Symbols.find(s: Symbols, table: Table, key: Atom) -> Option<u32> {
+    let r = s.tables[table.id.to_u64()]
+    if r.index.len == 0 {
+        for i in 0..r.entries.len {
+            if s.entries[(r.entries.at + i).to_u64()].key == key { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = r.index.len - 1
+    let i = bucket(key, mask)
+    loop {
+        let v = s.index[(r.index.at + i).to_u64()]
+        if v == 0 { return .None }
+        if s.entries[(r.entries.at + v - 1).to_u64()].key == key { return .Some(v - 1) }
+        i = (i + 1) & mask
+    }
+}
+
+pub fn Symbols.get(s: Symbols, table: Table, key: Atom) -> Sym {
+    if s.find(table, key) is .Some(i) { return s.entry_at(table, i).symbol }
+    Sym {}
+}
+priv fn insert_index(mut s: Symbols, r: TableRec, i: u32) {
+    let mask = r.index.len - 1
+    let key = s.entries[(r.entries.at + i).to_u64()].key
+    let b = bucket(key, mask)
+    while s.index[(r.index.at + b).to_u64()] != 0 { b = (b + 1) & mask }
+    s.index[(r.index.at + b).to_u64()] = i + 1
+}
+priv fn reindex(mut s: Symbols, table: Table) {
+    let r = s.tables[table.id.to_u64()]
+    if r.entries.len <= 16 {
+        r.index = Run {}
+    } else {
+        let size: u32 = 32
+        while size.to_u64() * 3 < r.entries.len.to_u64() * 4 { size *= 2 }
+        if r.index.len < size {
+            r.index = Run { at: s.index.len().to_u32(), len: size, capacity: size }
+            for _ in 0..size { s.index.push(0) }
+        } else {
+            for i in 0..r.index.len { s.index[(r.index.at + i).to_u64()] = 0 }
+        }
+        for i in 0..r.entries.len { insert_index(mut s, r, i) }
+    }
+    s.tables[table.id.to_u64()] = r
+}
+priv fn set_or_add(mut s: Symbols, table: Table, key: Atom, symbol: Sym, replace: bool) -> bool {
+    assert table.id != 0
+    let r = s.tables[table.id.to_u64()]
+    if s.find(table, key) is .Some(i) {
+        if replace { s.entries[(r.entries.at + i).to_u64()].symbol = symbol }
+        return false
+    }
+    r.entries = grow(mut s.entries, r.entries, Entry {})
+    s.entries[(r.entries.at + r.entries.len).to_u64()] = Entry { key, symbol }
+    r.entries.len += 1
+    s.tables[table.id.to_u64()] = r
+    if r.entries.len > 16 {
+        if r.entries.len.to_u64() * 4 > r.index.len.to_u64() * 3 { reindex(mut s, table) }
+        else { insert_index(mut s, r, r.entries.len - 1) }
+    }
+    true
+}
+pub fn Symbols.set(mut s: Symbols, table: Table, key: Atom, symbol: Sym) {
+    let _ = set_or_add(mut s, table, key, symbol, true)
+}
+pub fn Symbols.add_if_absent(mut s: Symbols, table: Table, key: Atom, symbol: Sym) -> bool {
+    set_or_add(mut s, table, key, symbol, false)
+}
+pub fn Symbols.delete(mut s: Symbols, table: Table, key: Atom) {
+    let .Some(i) = s.find(table, key) else { return }
+    let r = s.tables[table.id.to_u64()].entries
+    for j in (i + 1)..r.len {
+        let at = (r.at + j).to_u64()
+        let v = s.entries[at]
+        s.entries[at - 1] = v
+    }
+    s.tables[table.id.to_u64()].entries.len -= 1
+    reindex(mut s, table)
+}
+pub fn Symbols.clear(mut s: Symbols, table: Table) { s.tables[table.id.to_u64()] = TableRec {} }
+pub fn Symbols.clone_table(mut s: Symbols, table: Table) -> Table {
+    if table.id == 0 { return table }
+    let result = s.new_table()
+    for i in 0..s.table_len(table) {
+        let e = s.entry_at(table, i)
+        s.set(result, e.key, e.symbol)
+    }
+    result
+}
