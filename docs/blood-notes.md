@@ -279,4 +279,8 @@ instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was e
 - An `impl` for `Checker` that only other packages use costs nothing, and so does one whose methods don't lead back (`Eq`, `Ord`).
 - To see whether it has come back: `BLOOD_QUERY_PROFILE=1 blood check check 2>&1 | grep 'access ring'` after an edit. `done` must be equal to `attempts`;
   if it is smaller, a group with an `impl` in it was solved the slow way, and `max` is the size of the largest one.
+- Two more things send the group the slow way with 0.0.19, and code can't avoid them: a type error or an ownership error in any of its functions
+  (about 93 s and 160 s where a clean check takes 10), so expect a check that finds a mistake in `check/` to take long, and correct all it lists at once.
+- Don't run `blood load` in a workspace where you edit `check/`: with its store an edit there took 117 s, without it 10. If you have run it, delete
+  that workspace's `.blood`.
 - A closure that takes `mut h: H` of a generic type wants `H: std.Storable`, or `h` counts as holding views of everything else it was given.
