@@ -472,6 +472,8 @@ def predicates(layouts):
     for field, method in [("Symbol", "is_declaration_node"), ("Locals", "is_locals_container")]:
         keys = ["." + k for k, (_, _, slots, _, _) in layouts.items() if field in slots]
         out.append(f"pub fn Tree.{method}(t: Tree, n: Node) -> bool {{ t.kind(n) is " + " | ".join(keys) + " }")
+    # Asked for every token.
+    out = [("@inline\n" + l if re.match(r"pub fn (is_modifier_kind|is_assignment_operator)\(", l) else l) for l in out]
     write("predicates", out)
 
 
