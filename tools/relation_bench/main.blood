@@ -1,0 +1,141 @@
+/// `relation_bench LIB FILES [errors] [FROM]`: for every file that the text FILES names, a checker over LIB and the file, the
+/// types of its type nodes, and which pairs of them are related in each relation. With `errors` also the messages for
+/// the pairs that are not assignable. zz_relations.go prints the same lines from Go; compare.py runs both.
+namespace relation_bench
+
+const TYPES: u64 = 24
+const FAILURES: u32 = 60
+
+struct Pool { types: Vec<ast.Ty> = [] }
+
+priv fn collect(mut c: check.Checker, p: ast.Program, n: ast.Node, mut pool: Pool) {
+    if pool.types.len() >= TYPES { return }
+    if p.tree.is_type_node(n) {
+        let t = c.get_type_from_type_node(p, n)
+        let known = false
+        for u in pool.types { if u == t { known = true } }
+        if !known { pool.types.push(t) }
+    }
+    let cursor = p.children(n)
+    loop {
+        let child = p.next_child(mut cursor)
+        if child.id == 0 { break }
+        collect(mut c, p, child, mut pool)
+    }
+}
+
+priv fn put(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte(' ')
+    out.push_i64(n)
+}
+
+priv fn put_state(c: check.Checker, name: str, mut out: std.bytes.Bytes) {
+    out.push_bytes(name)
+    put(mut out, c.type_count().to_i64())
+    put(mut out, c.symbol_count().to_i64())
+    put(mut out, c.signature_count().to_i64())
+    for r in [check.RelationKind.Subtype, check.RelationKind.StrictSubtype, check.RelationKind.Assignable, check.RelationKind.Comparable, check.RelationKind.Identity] {
+        put(mut out, c.relation(r).size().to_i64())
+    }
+    out.push_byte('\n')
+}
+
+priv fn put_diagnostic(c: check.Checker, p: ast.Program, d: check.Diagnostic, depth: u32, mut out: std.bytes.Bytes) {
+    let r = c.diagnostic(d)
+    for _ in 0..depth { out.push_byte(' ') }
+    out.push_i64(r.message.code().to_i64())
+    put(mut out, r.span.pos.to_i64())
+    put(mut out, r.span.end.to_i64())
+    for i in 0..r.args.len() {
+        out.push_bytes(" | ")
+        let text: Vec<u8> = []
+        c.push_arg(p, r.args.at(c, i), mut text)
+        for b in text { out.push_byte(if b == '\n' { ' ' } else { b }) }
+    }
+    out.push_byte('\n')
+    for i in 0..r.message_chain.len() { put_diagnostic(c, p, r.message_chain.at(c, i), depth + 1, mut out) }
+    for i in 0..r.related_information.len() {
+        out.push_bytes("related ")
+        put_diagnostic(c, p, r.related_information.at(c, i), depth + 1, mut out)
+    }
+}
+
+priv fn write(out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+}
+
+priv fn parse(path: str) -> ast.File needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = syntax.parse.parse_source_file(std.sys.Fs.read(path)?, ast.ParseOptions { script_kind: syntax.parse.TS }, path, path)
+    if f.info.diagnostics.len() == 0 { bind.bind_file(mut f, bind.Options {}) }
+    f
+}
+
+priv fn run(lib: str, path: str, index: u64, errors: bool) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.with_capacity(128)
+    head.push_bytes("@ $index $path\n")
+    write(head)?
+    let file = parse(path)?
+    if file.info.diagnostics.len() != 0 { return }
+    let p = ast.Program.freeze([parse(lib)?, move file])
+    let c = check.Checker.new(p, check.Options {}, check.Host {})
+    let pool = Pool {}
+    collect(mut c, p, p.files[1].root, mut pool)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    put_state(c, "collected", mut out)
+    for s in pool.types {
+        out.push_i64(s.id.to_i64())
+        put(mut out, c.flags(s).to_i64())
+        put(mut out, c.object_flags(s).to_i64())
+        out.push_byte('\n')
+    }
+    write(out)?
+    let failed: Vec<(ast.Ty, ast.Ty)> = []
+    for s in pool.types {
+        let line = std.bytes.Bytes.with_capacity(256)
+        line.push_i64(s.id.to_i64())
+        line.push_byte(':')
+        for t in pool.types {
+            let bits = 0i64
+            if c.is_type_related_to(p, s, t, .Subtype) { bits |= 1 }
+            if c.is_type_related_to(p, s, t, .StrictSubtype) { bits |= 2 }
+            if c.is_type_related_to(p, s, t, .Assignable) { bits |= 4 } else { failed.push((s, t)) }
+            if c.is_type_related_to(p, s, t, .Comparable) { bits |= 8 }
+            if c.is_type_related_to(p, s, t, .Identity) { bits |= 16 }
+            put(mut line, bits)
+        }
+        line.push_byte('\n')
+        write(line)?
+    }
+    let end = std.bytes.Bytes.with_capacity(128)
+    put_state(c, "related", mut end)
+    write(end)?
+    if !errors { return }
+    let node = p.files[1].root
+    let done = 0u32
+    for (s, t) in failed {
+        if done == FAILURES { break }
+        done += 1
+        let line = std.bytes.Bytes.with_capacity(256)
+        line.push_bytes("error ${s.id} ${t.id}\n")
+        let output = c.open_output()
+        let _ = c.check_type_related_to_ex(p, s, t, .Assignable, node, diag.Message.none(), output)
+        for d in c.close_output(output) { put_diagnostic(c, p, d, 1, mut line) }
+        write(line)?
+    }
+    let last = std.bytes.Bytes.with_capacity(128)
+    put_state(c, "reported", mut last)
+    write(last)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let paths = std.text.from_utf8_lossy(std.sys.Fs.read(args[1])?)
+    let from = if args.len() > 3 { std.text.parse_u64(args[3]) ?? 0 } else { 0 }
+    let i = 0u64
+    for path in paths.lines() {
+        if i >= from && path.len() != 0 {
+            provide { std.tasks.PoolTasks } { run(args[0], path, i, args[2] == "errors")? }
+        }
+        i += 1
+    }
+}
