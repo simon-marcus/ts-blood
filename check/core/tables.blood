@@ -4,13 +4,15 @@ namespace check
 
 /// A Go `map[SomeKey]*T` whose value is a small `Copy` id. A miss gives `none`, like Go's nil.
 pub struct KeyMap<V> {
-    priv keys: Vec<Key>
-    priv values: Vec<V>
+    priv entries: Vec<KeyEntry<V>>
     priv count: u64
     priv none: V
 }
+/// Key and value side by side, so that a hit reads one cache line.
+@derive(Copy)
+priv struct KeyEntry<V> { key: Key, value: V }
 
-pub fn KeyMap.new<V>(move none: V) -> KeyMap<V> { KeyMap { keys: [], values: [], count: 0, none } }
+pub fn KeyMap.new<V>(move none: V) -> KeyMap<V> { KeyMap { entries: [], count: 0, none } }
 
 @inline
 @overflow(wrap)
@@ -22,12 +24,12 @@ priv fn key_hash(k: Key) -> u64 {
 @inline
 pub fn KeyMap.get<V: Copy>(m: KeyMap<V>, k: Key) -> V {
     if m.count == 0 { return m.none }
-    let mask = m.keys.len() - 1
+    let mask = m.entries.len() - 1
     let i = key_hash(k) & mask
     loop {
-        let have = m.keys[i]
-        if have == k { return m.values[i] }
-        if have.lo == 0 && have.hi == 0 { return m.none }
+        let have = m.entries[i].key
+        if have.same(k) { return m.entries[i].value }
+        if have.is_zero() { return m.none }
         i = (i + 1) & mask
     }
 }
@@ -36,40 +38,35 @@ pub fn KeyMap.get<V: Copy>(m: KeyMap<V>, k: Key) -> V {
 pub fn KeyMap.has<V>(m: KeyMap<V>, k: Key) -> bool {
     if m.count == 0 { return false }
     let i = m.place(k)
-    m.keys[i] == k
+    m.entries[i].key.same(k)
 }
 
 priv fn KeyMap.place<V>(m: KeyMap<V>, k: Key) -> u64 {
-    let mask = m.keys.len() - 1
+    let mask = m.entries.len() - 1
     let i = key_hash(k) & mask
     loop {
-        let have = m.keys[i]
-        if have == k || (have.lo == 0 && have.hi == 0) { return i }
+        let have = m.entries[i].key
+        if have.same(k) || have.is_zero() { return i }
         i = (i + 1) & mask
     }
 }
 
 pub fn KeyMap.set<V: Copy + std.Storable>(mut m: KeyMap<V>, k: Key, v: V) {
     assert !k.is_zero()
-    if (m.count + 1) * 4 > m.keys.len() * 3 { m.grow() }
+    if (m.count + 1) * 4 > m.entries.len() * 3 { m.grow() }
     let i = m.place(k)
-    if m.keys[i] != k {
-        m.keys[i] = k
-        m.count += 1
-    }
-    m.values[i] = v
+    if !m.entries[i].key.same(k) { m.count += 1 }
+    m.entries[i] = KeyEntry { key: k, value: v }
 }
 
 priv fn KeyMap.grow<V: Copy + std.Storable>(mut m: KeyMap<V>) {
-    let size = if m.keys.len() == 0 { 16 } else { m.keys.len() * 2 }
+    let size = if m.entries.len() == 0 { 16 } else { m.entries.len() * 2 }
     let none = m.none
-    let keys = std.mem.replace(mut m.keys, [Key {} for _ in 0..size])
-    let values = std.mem.replace(mut m.values, [none.clone() for _ in 0..size])
-    for i in 0..keys.len() {
-        if keys[i].is_zero() { continue }
-        let at = m.place(keys[i])
-        m.keys[at] = keys[i]
-        m.values[at] = values[i].clone()
+    let old = std.mem.replace(mut m.entries, [KeyEntry { key: Key {}, value: none } for _ in 0..size])
+    for i in 0..old.len() {
+        if old[i].key.is_zero() { continue }
+        let at = m.place(old[i].key)
+        m.entries[at] = old[i].clone()
     }
 }
 
@@ -77,23 +74,21 @@ priv fn KeyMap.grow<V: Copy + std.Storable>(mut m: KeyMap<V>) {
 @overflow(wrap)
 pub fn KeyMap.remove<V: Copy + std.Storable>(mut m: KeyMap<V>, k: Key) {
     if m.count == 0 { return }
-    let mask = m.keys.len() - 1
+    let mask = m.entries.len() - 1
     let hole = m.place(k)
-    if m.keys[hole] != k { return }
+    if !m.entries[hole].key.same(k) { return }
     let i = hole
     loop {
         i = (i + 1) & mask
-        let have = m.keys[i]
+        let have = m.entries[i].key
         if have.is_zero() { break }
         // `have` may move to the hole if its own place isn't between the two.
         if ((i - key_hash(have)) & mask) >= ((i - hole) & mask) {
-            let v = m.values[i].clone()
-            m.keys[hole] = have
-            m.values[hole] = v.clone()
+            m.entries[hole] = m.entries[i].clone()
             hole = i
         }
     }
-    m.keys[hole] = Key {}
+    m.entries[hole].key = Key {}
     m.count -= 1
 }
 
@@ -102,7 +97,7 @@ pub fn KeyMap.len<V>(m: KeyMap<V>) -> u64 { m.count }
 pub fn KeyMap.clear<V>(mut m: KeyMap<V>) {
     if m.count == 0 { return }
     m.count = 0
-    for k in mut m.keys { k = Key {} }
+    for e in mut m.entries { e.key = Key {} }
 }
 
 /// Go: clearablemap.go: emptied in no time, whatever its size. An entry counts only in the generation in which it was
@@ -125,7 +120,7 @@ pub fn ClearableMap.get<V: Copy>(m: ClearableMap<V>, k: Key) -> V {
     loop {
         let e = m.entries[i]
         if e.generation != m.generation { return m.none }
-        if e.key == k { return e.value }
+        if e.key.same(k) { return e.value }
         i = (i + 1) & mask
     }
 }
@@ -136,7 +131,7 @@ pub fn ClearableMap.set<V: Copy + std.Storable>(mut m: ClearableMap<V>, k: Key, 
     loop {
         let e = m.entries[i]
         if e.generation != m.generation { m.count += 1; break }
-        if e.key == k { break }
+        if e.key.same(k) { break }
         i = (i + 1) & mask
     }
     m.entries[i] = ClearableEntry { key: k, value, generation: m.generation }
@@ -148,15 +143,35 @@ priv fn ClearableMap.grow<V: Copy + std.Storable>(mut m: ClearableMap<V>) {
     m.count = 0
     for i in 0..old.len() { if old[i].generation == m.generation { m.set(old[i].key, old[i].value.clone()) } }
 }
+/// For a value that can itself be the zero value.
 pub fn ClearableMap.has<V>(m: ClearableMap<V>, k: Key) -> bool {
     if m.count == 0 { return false }
     let mask = m.entries.len() - 1
     let i = key_hash(k) & mask
-    loop {
-        if m.entries[i].generation != m.generation { return false }
-        if m.entries[i].key == k { return true }
+    while m.entries[i].generation == m.generation {
+        if m.entries[i].key.same(k) { return true }
         i = (i + 1) & mask
     }
+    false
+}
+/// Go's `delete(m, k)`, as KeyMap.remove. No entry has the generation 0.
+@overflow(wrap)
+pub fn ClearableMap.remove<V: Copy + std.Storable>(mut m: ClearableMap<V>, k: Key) {
+    if !m.has(k) { return }
+    let mask = m.entries.len() - 1
+    let hole = key_hash(k) & mask
+    while !m.entries[hole].key.same(k) || m.entries[hole].generation != m.generation { hole = (hole + 1) & mask }
+    let i = hole
+    loop {
+        i = (i + 1) & mask
+        if m.entries[i].generation != m.generation { break }
+        if ((i - key_hash(m.entries[i].key)) & mask) >= ((i - hole) & mask) {
+            m.entries[hole] = m.entries[i].clone()
+            hole = i
+        }
+    }
+    m.entries[hole].generation = 0
+    m.count -= 1
 }
 pub fn ClearableMap.len<V>(m: ClearableMap<V>) -> u64 { m.count }
 pub fn ClearableMap.clear<V>(mut m: ClearableMap<V>) {
@@ -183,6 +198,14 @@ pub fn KeySet.add_if_absent(mut s: KeySet, k: Key) -> bool {
 pub fn KeySet.remove(mut s: KeySet, k: Key) { s.map.remove(k) }
 pub fn KeySet.len(s: KeySet) -> u64 { s.map.len() }
 pub fn KeySet.clear(mut s: KeySet) { s.map.clear() }
+
+/// A set that is emptied often.
+pub struct ClearableSet { priv map: ClearableMap<bool> }
+pub fn ClearableSet.new() -> ClearableSet { ClearableSet { map: ClearableMap.new(false) } }
+pub fn ClearableSet.has(s: ClearableSet, k: Key) -> bool { s.map.get(k) }
+pub fn ClearableSet.add(mut s: ClearableSet, k: Key) { s.map.set(k, true) }
+pub fn ClearableSet.remove(mut s: ClearableSet, k: Key) { s.map.remove(k) }
+pub fn ClearableSet.clear(mut s: ClearableSet) { s.map.clear() }
 
 /// Go: relater.go Relation. Results of one relation (`REL_*` flags). Nearly every key is a pair of ids and a state: it
 /// fits in one word together with the result, `source 26 | target 26 | state 2 | result 8`, with a mark. Hashes of generic
