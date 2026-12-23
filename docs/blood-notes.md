@@ -196,3 +196,12 @@ See `base/vfs/cached.blood`.
 - A closure given to `Mutex.with` that returns `Option<str>` is refused inside a layer's function
   (`unsupported closure`); the same closure in a named `fn` that takes `view Mutex<T>` is fine.
 - Build keys and hash before taking the lock, not inside it.
+
+## Notes from the JSDoc port
+
+- A `[u8]` is compared with a literal by `bytes.eq("x")`; `bytes == "x"` isn't accepted.
+- Interpolation is `"$name"` or `"${expr}"`. `"{name}"` is plain text and gives no error.
+- A closure that reads `p` can't be passed while a field of `p` is changed. Take the `Vec` out with
+  `std.mem.take(mut p.items)`, work on it, and put it back.
+- `provide` works only in `main` and `test`. A test helper that freezes a program says `needs { std.tasks.Tasks }`.
+- `blood check | head` returns the exit code of `head`. Say `set -o pipefail` before you check and push.

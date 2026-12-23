@@ -1,0 +1,208 @@
+/// Go's tests of JSDoc in internal/parser/parser_test.go, and some of our own.
+namespace syntax.parse
+
+priv fn parse_text(text: str, kind: u32) -> ast.File {
+    parse_source_file(text, ast.ParseOptions { script_kind: kind }, "/index.js", "/index.js")
+}
+
+priv fn freeze_one(move f: ast.File) -> ast.Program needs { std.tasks.Tasks } { ast.Program.freeze([move f]) }
+
+priv fn statement(t: ast.Tree, f: ast.FileRec, i: u32) -> ast.Node { t.list_at(t.statements(f.root), i) }
+
+priv fn text_of(t: ast.Tree, f: ast.FileRec, n: ast.Node) -> str {
+    std.text.from_utf8_lossy(syntax.scan.get_text_of_node_from_source_text(t, f.text, n, false))
+}
+
+/// The only tag of the only comment of the first statement, parsed on request.
+priv fn only_tag(p: ast.Program, mut o: ast.Overlay, mut l: LazyJSDoc) -> ast.Node {
+    let docs = l.get(p, mut o, statement(p.tree, p.files[0], 0))
+    let r = ast.Reader.new(p, o)
+    assert r.list_len(docs) == 1
+    let tags = r.jsdoc_tags(r.list_at(docs, 0))
+    assert r.list_len(tags) == 1
+    r.list_at(tags, 0)
+}
+
+test "inline links where a type is optional" {
+    provide { std.tasks.PoolTasks } {
+        for tag in ["throws", "returns", "param value"] {
+            for (link, kind) in [("link", ast.Kind.JSDocLink), ("linkcode", ast.Kind.JSDocLinkCode), ("linkplain", ast.Kind.JSDocLinkPlain)] {
+                let p = freeze_one(parse_text("/** @$tag {@$link C} */\nfunction f(value) {}", TS))
+                let o = ast.Overlay.new(p)
+                let l = LazyJSDoc.new()
+                let n = only_tag(p, mut o, mut l)
+                let r = ast.Reader.new(p, o)
+                assert r.type_expression(n).id == 0
+                let comment = r.comment(n)
+                assert comment.id != 0
+                let links: u32 = 0
+                for i in 0..r.list_len(comment) {
+                    if r.kind(r.list_at(comment, i)) is .JSDocText { continue }
+                    links += 1
+                    assert r.kind(r.list_at(comment, i)) == kind
+                }
+                assert links == 1
+            }
+        }
+    }
+}
+
+test "types where a type is optional" {
+    provide { std.tasks.PoolTasks } {
+        for tag in ["throws", "returns", "param value"] {
+            let p = freeze_one(parse_text("/** @$tag {C} description */\nfunction f(value) {}", TS))
+            let o = ast.Overlay.new(p)
+            let l = LazyJSDoc.new()
+            let n = only_tag(p, mut o, mut l)
+            let r = ast.Reader.new(p, o)
+            let t = r.jsdoc_type_expression_type(r.type_expression(n))
+            let span = r.span(t)
+            assert p.files[0].text[span.pos.to_u64()..span.end.to_u64()].eq("C")
+            assert r.atom_text(r.identifier_text(r.type_reference_type_name(t))).eq("C")
+        }
+    }
+}
+
+test "imports in reparsed types belong to the file, and no clone is there twice" {
+    let object = "(/** @type {typeof import(\"a\")} */ ({}))"
+    let name = "(/** @type {typeof import(\"a\")} */ a)"
+    let source = ""
+    for body in [";$object", ";$name", "$object\n  ;$object", "$name\n  ;$name", "$object\n  ;$object"] {
+        source = "${source}test(\"\", async function () {\n  $body\n})\n\n"
+    }
+    let f = parse_text(source, JS)
+    let clones = f.info.reparsed_clones.len()
+    assert clones > 0
+    for i in 1..clones {
+        let a = f.info.reparsed_clones[i - 1]
+        let b = f.info.reparsed_clones[i]
+        assert f.tree.span(a) != f.tree.span(b) || f.tree.kind(a) != f.tree.kind(b)
+    }
+    assert f.info.imports.len() == 5
+    for n in f.info.imports {
+        let reparsed = f.tree.get_reparsed_node_for_node(f.info, n)
+        assert f.tree.get_source_file_of_node(reparsed) == f.info.root
+    }
+}
+
+test "the text of a type stays the same when reparsed" {
+    let f = parse_text("/**\n * @typedef {(\n *   \"a\" |\n *   \"b\"\n * )[]} T\n */\nconst value = 0;", JS)
+    let statements = f.tree.statements(f.info.root)
+    let alias = ast.Node {}
+    for i in 0..f.tree.list_len(statements) {
+        if alias.id == 0 && f.tree.is_js_type_alias_declaration(f.tree.list_at(statements, i)) { alias = f.tree.list_at(statements, i) }
+    }
+    assert alias.id != 0
+    let docs = f.info.jsdoc(alias)
+    assert f.tree.list_len(docs) == 1
+    let tags = f.tree.jsdoc_tags(f.tree.list_at(docs, 0))
+    assert f.tree.list_len(tags) == 1
+    let original = f.tree.jsdoc_type_expression_type(f.tree.type_expression(f.tree.list_at(tags, 0)))
+    let want = "(\n\"a\" |\n\"b\"\n)[]"
+    assert text_of(f.tree, f.info, original) == want
+    assert text_of(f.tree, f.info, f.tree.type_node(alias)) == want
+}
+
+test "the text of a type stays the same in a parameter made from a tag" {
+    let source = "/**\n * @param {{\n *   value: string\n * }} options\n */\nfunction foo(options) {}"
+    let f = parse_text(source, JS)
+    let parameters = f.tree.parameters(statement(f.tree, f.info, 0))
+    assert f.tree.list_len(parameters) == 1
+    let t = f.tree.type_node(f.tree.list_at(parameters, 0))
+    assert (f.tree.flags(t) & ast.NF_REPARSED) != 0
+    assert text_of(f.tree, f.info, t) == "{\nvalue: string\n}"
+    // Behind the first of the two braces.
+    assert syntax.scan.get_token_pos_of_node(f.tree, t, f.info.text) == 15
+}
+
+test "@extends gives type arguments to the base class if it is the same" {
+    for (expression, name, augments) in [
+        ("A", "A", true), ("ns.A", "ns.A", true), ("A.extend()", "A", true), ("mixin(A)", "A", true),
+        ("ns[\"A\"]", "A", true), ("(cond ? A : A)", "A", true), ("(A)", "A", true), ("null", "A", false),
+        ("A", "Other", false), ("ns.A", "ns.Other", false),
+    ] {
+        let f = parse_text("/** @extends {$name<string>} */\nclass B extends $expression {}", JS)
+        assert f.info.diagnostics.len() == 0 && f.info.jsdoc_diagnostics.len() == 0 && f.info.js_diagnostics.len() == 0
+        let class = statement(f.tree, f.info, 0)
+        let base = f.tree.list_at(f.tree.heritage_clause_types(f.tree.list_at(f.tree.heritage_clauses(class), 0)), 0)
+        assert text_of(f.tree, f.info, f.tree.expression_with_type_arguments_expression(base)) == expression
+        let tag = f.tree.list_at(f.tree.jsdoc_tags(f.tree.list_at(f.info.jsdoc(class), 0)), 0)
+        assert f.tree.is_jsdoc_augments_tag(tag)
+        let source = f.tree.type_reference_type_arguments(f.tree.class_name(tag))
+        assert f.tree.list_len(source) == 1
+        let original = f.tree.list_at(source, 0)
+        let arguments = f.tree.expression_with_type_arguments_type_arguments(base)
+        let found = f.tree.get_reparsed_node_for_node(f.info, original)
+        if augments {
+            assert f.tree.list_len(arguments) == 1
+            let argument = f.tree.list_at(arguments, 0)
+            assert f.tree.kind(argument) is .StringKeyword
+            assert (f.tree.flags(argument) & ast.NF_REPARSED) != 0
+            assert f.tree.parent(argument) == base
+            assert text_of(f.tree, f.info, argument) == "string"
+            assert found == argument
+        } else {
+            assert arguments.id == 0
+            assert found == original
+        }
+    }
+}
+
+test "what makes a file a CommonJS module" {
+    for (name, source, want) in [
+        ("/a.js", "const x = require(\"x\");", true),
+        ("/a.js", "module.exports = {};", true),
+        ("/a.js", "exports.x = 1;", true),
+        ("/a.js", "module.exports.x = 1;", true),
+        ("/a.js", "Object.defineProperty(exports, \"x\", { value: 1 });", true),
+        ("/a.js", "function f() { exports.x = 1; }", true),
+        ("/a.js", "var x = 1; foo(x);", false),
+        ("/a.js", "/** @type {{ [require(\"x\")]: number }} */ var x;", true),
+        ("/a.js", "/** @param {number} [x=require(\"x\")] */ function f(x) {}", false),
+        ("/a.js", "/**\n * @type {{ [require('x')]: () => void }}\n * @type {() => void}\n */\nfunction f() {}", false),
+        ("/a.js", "/**\n * @type {{ [require('x')]: number }}\n * @type {number}\n */\nthis.x = 1;", false),
+        ("/a.js", "/**\n * @template {{ [require('x')]: number }} T\n * @typedef\n */\nfunction f() {}", false),
+        ("/a.js", "exports.x = 1; export {};", false),
+        ("/a.js", "export const y = require(\"x\");", false),
+        ("/a.js", "/** @satisfies {any} */ module.exports = exports;", true),
+        ("/a.js", "await / import.meta / 1;\nawait / require('x') / 1;", false),
+        ("/a.js", "await / 1 ; export {}; / ; require('x');", true),
+        ("/a.cjs", "exports.x = 1;", true),
+        ("/a.cjs", "await / 1 ; export {}; / ; require('x');", true),
+        ("/a.mjs", "await /require(\"x\")/;", false),
+        ("/a.ts", "exports.x = 1; const y = require(\"x\");", false),
+    ] {
+        let options = ast.ParseOptions { script_kind: if name == "/a.ts" { TS } else { JS }, force: name == "/a.cjs" || name == "/a.mjs" }
+        let f = parse_source_file(source, options, name, name)
+        assert (f.info.common_js_module_indicator.id != 0) == want
+    }
+}
+
+test "JSDoc on request is the same list each time, and none for a node without the mark" {
+    provide { std.tasks.PoolTasks } {
+        let p = freeze_one(parse_text("/** A name: \"none before\". @template T */\ntype A = { /** inner {@link x} */ b: 1 };\nlet c;", TS))
+        let o = ast.Overlay.new(p)
+        let l = LazyJSDoc.new()
+        let first = statement(p.tree, p.files[0], 0)
+        let docs = l.get(p, mut o, first)
+        assert docs.id != 0
+        let count = o.node_count()
+        assert l.get(p, mut o, first) == docs
+        assert o.node_count() == count
+        assert ast.Reader.new(p, o).parent(ast.Reader.new(p, o).list_at(docs, 0)) == first
+        assert l.get(p, mut o, statement(p.tree, p.files[0], 1)).id == 0
+        // The parser has the comment with the link already.
+        let member = p.tree.list_at(p.tree.members(p.tree.type_node(first)), 0)
+        assert l.get(p, mut o, member) == p.files[0].jsdoc(member)
+        assert o.node_count() == count
+    }
+}
+
+test "names of parameters that can't be names" {
+    let f = parse_text("/**\n * @callback cb\n * @param {number} \n * @param {number} this\n */\nlet x;", JS)
+    let alias = statement(f.tree, f.info, 0)
+    assert f.tree.is_js_type_alias_declaration(alias)
+    let parameters = f.tree.parameters(f.tree.type_node(alias))
+    assert f.tree.list_len(parameters) == 2
+    assert f.atoms.text(f.tree.identifier_text(f.tree.name(f.tree.list_at(parameters, 0)))).eq("_0")
+}
