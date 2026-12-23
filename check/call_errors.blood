@@ -3,125 +3,544 @@ namespace check
 
 // checker.go:9654
 pub fn Checker.infer_type_arguments(mut c: Checker, p: ast.Program, node: ast.Node, signature: ast.Sig, args: Nodes, check_mode: u32, context: InferenceContext) -> Tys {
-    base.todo("check: inferTypeArguments")
+    if p.tree.is_jsx_opening_like_element(node) { return c.infer_jsx_type_arguments(p, node, signature, check_mode, context) }
+    let at = context.id.to_u64()
+    let infos = c.inference_contexts[at].inferences
+    if p.kind(node) != .Decorator && p.kind(node) != .BinaryExpression {
+        let parameters = c.sig_type_parameters(signature)
+        let skip = true
+        for i in 0..parameters.len() {
+            if c.get_default_from_type_parameter(p, parameters.at(c, i)).id == 0 { skip = false; break }
+        }
+        let contextual = c.get_contextual_type(p, node, if skip { ast.CTX_SKIP_BINDING_PATTERNS } else { ast.CTX_NONE })
+        if contextual.id != 0 {
+            let target = c.get_return_type_of_signature(p, signature)
+            if c.could_contain_type_variables(p, target) {
+                let outer = c.get_inference_context(p, node)
+                if skip || c.get_contextual_type(p, node, ast.CTX_SKIP_BINDING_PATTERNS) == contextual {
+                    let cloned = c.clone_inference_context(p, outer, ast.INF_NO_DEFAULT)
+                    let mapper = c.get_mapper_from_context(p, cloned)
+                    let source = c.instantiate_type(p, contextual, mapper)
+                    let sig = c.get_single_call_signature(p, source)
+                    if sig.id != 0 && c.sig_type_parameters(sig).len() != 0 {
+                        let instantiated = c.get_signature_instantiation_without_filling_in_type_arguments(p, sig, c.sig_type_parameters(sig))
+                        source = c.get_or_create_type_from_signature(p, instantiated)
+                    }
+                    c.infer_types(p, infos, source, target, ast.PRIORITY_RETURN_TYPE, false)
+                }
+                let flags = c.inference_contexts[at].flags
+                let returns = c.new_inference_context(p, parameters, signature, flags, .Assignable)
+                let mapper = if outer.id != 0 { c.create_outer_return_mapper(p, outer) } else { ast.Mapper {} }
+                let source = c.instantiate_type(p, contextual, mapper)
+                let return_infos = c.inference_contexts[returns.id.to_u64()].inferences
+                c.infer_types(p, return_infos, source, target, ast.PRIORITY_RETURN_TYPE, false)
+                let result = ast.Mapper {}
+                for i in 0..return_infos.len() {
+                    if c.has_inference_candidates(p, return_infos.at(c, i)) {
+                        let part = c.clone_inferred_part_of_context(p, returns)
+                        result = c.get_mapper_from_context(p, part)
+                        break
+                    }
+                }
+                c.inference_contexts[at].return_mapper = result
+            }
+        }
+    }
+    let rest = c.get_non_array_rest_type(p, signature)
+    let count = args.len()
+    if rest.id != 0 { count = std.num.min(c.get_parameter_count(p, signature) - 1, count) }
+    if rest.id != 0 && (c.flags(rest) & ast.TF_TYPE_PARAMETER) != 0 {
+        for i in 0..infos.len() {
+            let k = infos.at(c, i).id.to_u64()
+            if c.inference_info_records[k].type_parameter == rest {
+                if c.get_spread_argument_index(p, args.slice(count, args.len())) < 0 {
+                    c.inference_info_records[k].implied_arity = (args.len() - count).to_i32()
+                }
+                break
+            }
+        }
+    }
+    let this_type = c.get_this_type_of_signature(p, signature)
+    if this_type.id != 0 && c.could_contain_type_variables(p, this_type) {
+        let arg = c.get_this_argument_of_call(p, node)
+        let source = c.get_this_argument_type(p, arg)
+        c.infer_types(p, infos, source, this_type, ast.PRIORITY_NONE, false)
+    }
+    for i in 0..count {
+        let arg = args.at(c, p, i)
+        if c.read(p).kind(arg) != .OmittedExpression {
+            let param = c.get_type_at_position(p, signature, i.to_i32())
+            if c.could_contain_type_variables(p, param) {
+                let source = c.check_expression_with_contextual_type(p, arg, param, context, check_mode)
+                c.infer_types(p, infos, source, param, ast.PRIORITY_NONE, false)
+            }
+        }
+    }
+    if rest.id != 0 && c.could_contain_type_variables(p, rest) {
+        let spread = c.get_spread_argument_type(p, args, count.to_i32(), args.len().to_i32(), rest, context, check_mode)
+        c.infer_types(p, infos, spread, rest, ast.PRIORITY_NONE, false)
+    }
+    c.get_inferred_types(p, context)
 }
 
 // checker.go:9762
 pub fn Checker.get_candidate_for_overload_failure(mut c: Checker, p: ast.Program, node: ast.Node, candidates: Sigs, args: Nodes, has_candidates_out_array: bool, check_mode: u32) -> ast.Sig {
-    base.todo("check: getCandidateForOverloadFailure")
+    c.check_node_deferred(p, node)
+    if has_candidates_out_array || candidates.len() == 1 || c.some_signature(p, candidates, { c, p, sig => c.sig_type_parameters(sig).len() != 0 }) {
+        return c.pick_longest_candidate_signature(p, node, candidates, args, check_mode)
+    }
+    c.create_union_of_signatures_for_overload_failure(p, candidates)
 }
 
 // checker.go:9774
 pub fn Checker.pick_longest_candidate_signature(mut c: Checker, p: ast.Program, node: ast.Node, candidates: Sigs, args: Nodes, check_mode: u32) -> ast.Sig {
-    base.todo("check: pickLongestCandidateSignature")
+    let count = if c.apparent_argument_count >= 0 { c.apparent_argument_count.to_u32() } else { args.len() }
+    let index = c.get_longest_candidate_index(p, candidates, count).to_u32()
+    let candidate = candidates.at(c, index)
+    let parameters = c.sig_type_parameters(candidate)
+    if parameters.len() == 0 { return candidate }
+    let nodes = if c.call_like_expression_may_have_type_arguments(p, node) { nodes_of(p, p.type_arguments(node)) } else { Nodes {} }
+    let instantiated = if nodes.len() != 0 {
+        let types = c.get_type_arguments_from_nodes(p, nodes, parameters)
+        c.create_signature_instantiation(p, candidate, types)
+    } else {
+        c.infer_signature_instantiation_for_overload_failure(p, node, parameters, candidate, args, check_mode)
+    }
+    candidates.set(mut c, index, instantiated)
+    instantiated
 }
 
 // checker.go:9805
 pub fn Checker.get_longest_candidate_index(mut c: Checker, p: ast.Program, candidates: Sigs, args_count: u32) -> i32 {
-    base.todo("check: getLongestCandidateIndex")
+    let index: i32 = -1
+    let longest: i32 = -1
+    for i in 0..candidates.len() {
+        let candidate = candidates.at(c, i)
+        let count = c.get_parameter_count(p, candidate)
+        if c.has_effective_rest_parameter(p, candidate) || count >= args_count { return i.to_i32() }
+        if count.to_i32() > longest { longest = count.to_i32(); index = i.to_i32() }
+    }
+    index
 }
 
 // checker.go:9821
 pub fn Checker.get_type_arguments_from_nodes(mut c: Checker, p: ast.Program, type_argument_nodes: Nodes, type_parameters: Tys) -> Tys {
-    base.todo("check: getTypeArgumentsFromNodes")
+    let types: Vec<ast.Ty> = []
+    for i in 0..std.num.min(type_argument_nodes.len(), type_parameters.len()) {
+        types.push(c.get_type_from_type_node(p, type_argument_nodes.at(c, p, i)))
+    }
+    while types.len().to_u32() < type_parameters.len() {
+        let param = type_parameters.at(c, types.len().to_u32())
+        let t = c.get_default_from_type_parameter(p, param)
+        if t.id == 0 { t = c.get_constraint_of_type_parameter(p, param) }
+        if t.id == 0 { t = c.unknown_type }
+        types.push(t)
+    }
+    c.tys(types)
 }
 
 // checker.go:9839
 pub fn Checker.infer_signature_instantiation_for_overload_failure(mut c: Checker, p: ast.Program, node: ast.Node, type_parameters: Tys, candidate: ast.Sig, args: Nodes, check_mode: u32) -> ast.Sig {
-    base.todo("check: inferSignatureInstantiationForOverloadFailure")
+    let flags = if p.tree.is_in_js_file(node) { ast.INF_ANY_DEFAULT } else { ast.INF_NONE }
+    let context = c.new_inference_context(p, type_parameters, candidate, flags, .Assignable)
+    let types = c.infer_type_arguments(p, node, candidate, args, check_mode | ast.MODE_SKIP_CONTEXT_SENSITIVE | ast.MODE_SKIP_GENERIC_FUNCTIONS, context)
+    c.create_signature_instantiation(p, candidate, types)
 }
 
 // checker.go:9845
 pub fn Checker.create_union_of_signatures_for_overload_failure(mut c: Checker, p: ast.Program, candidates: Sigs) -> ast.Sig {
-    base.todo("check: createUnionOfSignaturesForOverloadFailure")
+    let receivers: Vec<ast.Sym> = []
+    for i in 0..candidates.len() {
+        let receiver = c.sig_this_parameter(candidates.at(c, i))
+        if receiver.id != 0 { receivers.push(receiver) }
+    }
+    let receiver = ast.Sym {}
+    if receivers.len() != 0 {
+        let types: Vec<ast.Ty> = []
+        for sym in receivers { types.push(c.get_type_of_parameter(p, sym)) }
+        receiver = c.create_combined_symbol_from_types(p, c.syms(receivers), c.tys(types))
+    }
+    let low = c.get_non_rest_parameter_count(p, candidates.at(c, 0))
+    let high = low
+    for i in 1..candidates.len() {
+        let count = c.get_non_rest_parameter_count(p, candidates.at(c, i))
+        low = std.num.min(low, count)
+        high = std.num.max(high, count)
+    }
+    let parameters: Vec<ast.Sym> = []
+    for i in 0..high {
+        let symbols: Vec<ast.Sym> = []
+        for j in 0..candidates.len() {
+            let sig = candidates.at(c, j)
+            let params = c.signature(sig).parameters
+            if i < params.len() { symbols.push(params.at(c, i)) }
+            else if c.signature_has_rest_parameter(p, sig) && params.len() != 0 { symbols.push(params.at(c, params.len() - 1)) }
+        }
+        let types: Vec<ast.Ty> = []
+        for j in 0..candidates.len() {
+            let t = c.try_get_type_at_position(p, candidates.at(c, j), i.to_i32())
+            if t.id != 0 { types.push(t) }
+        }
+        parameters.push(c.create_combined_symbol_from_types(p, c.syms(symbols), c.tys(types)))
+    }
+    let rests: Vec<ast.Sym> = []
+    for i in 0..candidates.len() {
+        let sig = candidates.at(c, i)
+        let params = c.signature(sig).parameters
+        if c.signature_has_rest_parameter(p, sig) && params.len() != 0 { rests.push(params.at(c, params.len() - 1)) }
+    }
+    let flags = ast.SIG_IS_SIGNATURE_CANDIDATE_FOR_OVERLOAD_FAILURE
+    if rests.len() != 0 {
+        let types: Vec<ast.Ty> = []
+        for i in 0..candidates.len() {
+            let t = c.try_get_rest_type_of_signature(p, candidates.at(c, i))
+            if t.id != 0 { types.push(t) }
+        }
+        let t = c.create_array_type(p, c.get_union_type_ex(p, types, .Subtype, TypeAlias {}, ast.Ty {}))
+        parameters.push(c.create_combined_symbol_for_overload_failure(p, c.syms(rests), t))
+        flags |= ast.SIG_HAS_REST_PARAMETER
+    }
+    if c.some_signature(p, candidates, { c, p, sig => c.signature_has_literal_types(p, sig) }) { flags |= ast.SIG_HAS_LITERAL_TYPES }
+    let returns: Vec<ast.Ty> = []
+    for i in 0..candidates.len() { returns.push(c.get_return_type_of_signature(p, candidates.at(c, i))) }
+    let result = c.get_intersection_type(p, returns)
+    c.new_signature(flags, c.signature(candidates.at(c, 0)).declaration, Tys {}, receiver, c.syms(parameters), result, TypePredicate {}, low.to_i32())
 }
 
 // checker.go:9886
 pub fn Checker.create_combined_symbol_from_types(mut c: Checker, p: ast.Program, sources: Syms, types: Tys) -> ast.Sym {
-    base.todo("check: createCombinedSymbolFromTypes")
+    let t = c.get_union_type_ex(p, types.to_vec(c), .Subtype, TypeAlias {}, ast.Ty {})
+    c.create_combined_symbol_for_overload_failure(p, sources, t)
 }
 
 // checker.go:9890
 pub fn Checker.create_combined_symbol_for_overload_failure(mut c: Checker, p: ast.Program, sources: Syms, t: ast.Ty) -> ast.Sym {
-    base.todo("check: createCombinedSymbolForOverloadFailure")
+    let first = if sources.len() != 0 { sources.at(c, 0) } else { ast.Sym {} }
+    c.create_symbol_with_type(p, first, t)
 }
 
 // checker.go:9899
 pub fn Checker.try_get_rest_type_of_signature(mut c: Checker, p: ast.Program, signature: ast.Sig) -> ast.Ty {
-    base.todo("check: tryGetRestTypeOfSignature")
+    if !c.signature_has_rest_parameter(p, signature) { return ast.Ty {} }
+    let parameters = c.signature(signature).parameters
+    let rest = c.get_type_of_symbol(p, parameters.at(c, parameters.len() - 1))
+    if c.is_tuple_type(p, rest) {
+        rest = c.get_rest_type_of_tuple_type(p, rest)
+        if rest.id == 0 { return ast.Ty {} }
+    }
+    c.get_index_type_of_type(p, rest, c.number_type)
 }
 
 // checker.go:9913
 pub fn Checker.report_call_resolution_errors(mut c: Checker, p: ast.Program, node: ast.Node, s: CallState, signatures: Sigs, head_message: diag.Message) {
-    base.todo("check: reportCallResolutionErrors")
+    let count = s.candidates_for_argument_error.len()
+    if count != 0 {
+        let last = s.candidates_for_argument_error[count - 1]
+        let output = c.open_output()
+        let _ = c.is_signature_applicable(p, s.node, s.args, last, .Assignable, ast.MODE_NORMAL, true, output)
+        let diagnostics = c.close_output(output)
+        for original in diagnostics {
+            let d = original
+            if count > 1 {
+                d = c.new_diagnostic_chain(d, diag.THE_LAST_OVERLOAD_GAVE_THE_FOLLOWING_ERROR, [])
+                d = c.new_diagnostic_chain(d, diag.NO_OVERLOAD_MATCHES_THIS_CALL, [])
+            }
+            if !head_message.is_none() { d = c.new_diagnostic_chain(d, head_message, []) }
+            let decl = c.signature(last).declaration
+            if decl.id != 0 && count > 1 { c.add_related_info(d, c.new_diagnostic_for_node(p, decl, diag.THE_LAST_OVERLOAD_IS_DECLARED_HERE, [])) }
+            c.add_implementation_success_elaboration(p, s, last, d)
+            let _ = c.add_diagnostic(p, d)
+        }
+    } else if s.candidate_for_argument_arity_error.id != 0 {
+        let d = c.get_argument_arity_error(p, s.node, c.sigs([s.candidate_for_argument_arity_error]), s.args, head_message)
+        let _ = c.add_diagnostic(p, d)
+    } else if s.candidate_for_type_argument_error.id != 0 {
+        let _ = c.check_type_arguments(p, s.candidate_for_type_argument_error, nodes_of(p, p.type_arguments(s.node)), true, head_message)
+    } else if p.kind(node) != .JsxOpeningFragment {
+        let matching: Vec<ast.Sig> = []
+        for i in 0..signatures.len() {
+            let sig = signatures.at(c, i)
+            if c.has_correct_type_argument_arity(p, sig, s.type_arguments) { matching.push(sig) }
+        }
+        let d = if matching.len() == 0 { c.get_type_argument_arity_error(p, s.node, signatures, s.type_arguments, head_message) }
+            else { c.get_argument_arity_error(p, s.node, c.sigs(matching), s.args, head_message) }
+        let _ = c.add_diagnostic(p, d)
+    }
 }
 
 // checker.go:9949
 pub fn Checker.add_implementation_success_elaboration(mut c: Checker, p: ast.Program, s: CallState, failed: ast.Sig, diagnostic: Diagnostic) {
-    base.todo("check: addImplementationSuccessElaboration")
+    let decl = c.signature(failed).declaration
+    if decl.id == 0 { return }
+    let sym = c.read(p).symbol(decl)
+    if sym.id == 0 { return }
+    let declarations = c.sym_declarations(p, sym)
+    if declarations.len() <= 1 { return }
+    for i in 0..declarations.len() {
+        let d = declarations.at(c, p, i)
+        if c.read(p).is_function_like_declaration(d) && c.read(p).node_is_present(c.read(p).body(d)) {
+            let candidate = c.get_signature_from_declaration(p, d)
+            // chooseOverload starts by clearing all three error slots.
+            let local = CallState {
+                node: s.node, type_arguments: s.type_arguments, args: s.args, candidates: [candidate],
+                arg_check_mode: s.arg_check_mode, is_single_non_generic_candidate: c.sig_type_parameters(candidate).len() == 0,
+                signature_help_trailing_comma: s.signature_help_trailing_comma, recursive_resolution: s.recursive_resolution
+            }
+            if c.choose_overload(p, mut local, .Assignable).id != 0 {
+                c.add_related_info(diagnostic, c.new_diagnostic_for_node(p, d, diag.THE_CALL_WOULD_HAVE_SUCCEEDED_AGAINST_THIS_IMPLEMENTATION_BUT_IMPLEMENTATION_SIGNATURES_OF_OVERLOADS_ARE_NOT_EXTERNALLY_VISIBLE, []))
+            }
+            return
+        }
+    }
 }
 
 // checker.go:9969
 pub fn Checker.get_argument_arity_error(mut c: Checker, p: ast.Program, node: ast.Node, signatures: Sigs, args: Nodes, head_message: diag.Message) -> Diagnostic {
-    base.todo("check: getArgumentArityError")
+    let spread = c.get_spread_argument_index(p, args)
+    if spread >= 0 { return c.new_diagnostic_for_node(p, args.at(c, p, spread.to_u32()), diag.A_SPREAD_ARGUMENT_MUST_EITHER_HAVE_A_TUPLE_TYPE_OR_BE_PASSED_TO_A_REST_PARAMETER, []) }
+    let count = args.len().to_i32()
+    let low: i32 = 2147483647
+    let high: i32 = -1
+    let below: i32 = -1
+    let above: i32 = 2147483647
+    let closest = ast.Sig {}
+    for i in 0..signatures.len() {
+        let sig = signatures.at(c, i)
+        let min_count = c.get_min_argument_count(p, sig)
+        let max_count = c.get_parameter_count(p, sig).to_i32()
+        if min_count < low { low = min_count; closest = sig }
+        high = std.num.max(high, max_count)
+        if min_count < count && min_count > below { below = min_count }
+        if count < max_count && max_count < above { above = max_count }
+    }
+    let rest = c.some_signature(p, signatures, { c, p, sig => c.has_effective_rest_parameter(p, sig) })
+    let expected = c.argument_range(low, if rest { low } else { high })
+    let promise = !rest && low == 1 && high <= 1 && count == 0 && c.is_promise_resolve_arity_error(p, node)
+    let target = get_error_node_for_call_node(p, node)
+    if promise && p.tree.is_in_js_file(node) {
+        return c.new_diagnostic_for_node(p, target, diag.EXPECTED_1_ARGUMENT_BUT_GOT_0_NEW_PROMISE_NEEDS_A_JSDOC_HINT_TO_PRODUCE_A_RESOLVE_THAT_CAN_BE_CALLED_WITHOUT_ARGUMENTS, [])
+    }
+    let message = if p.kind(node) == .Decorator {
+        if rest { diag.THE_RUNTIME_WILL_INVOKE_THE_DECORATOR_WITH_1_ARGUMENTS_BUT_THE_DECORATOR_EXPECTS_AT_LEAST_0 }
+        else { diag.THE_RUNTIME_WILL_INVOKE_THE_DECORATOR_WITH_1_ARGUMENTS_BUT_THE_DECORATOR_EXPECTS_0 }
+    } else if rest { diag.EXPECTED_AT_LEAST_0_ARGUMENTS_BUT_GOT_1 }
+    else if promise { diag.EXPECTED_0_ARGUMENTS_BUT_GOT_1_DID_YOU_FORGET_TO_INCLUDE_VOID_IN_YOUR_TYPE_ARGUMENT_TO_PROMISE }
+    else { diag.EXPECTED_0_ARGUMENTS_BUT_GOT_1 }
+    let d = if low < count && count < high {
+        c.new_diagnostic_for_node(p, target, diag.NO_OVERLOAD_EXPECTS_0_ARGUMENTS_BUT_OVERLOADS_DO_EXIST_THAT_EXPECT_EITHER_1_OR_2_ARGUMENTS, [.Int(count.to_i64()), .Int(below.to_i64()), .Int(above.to_i64())])
+    } else if count < low || high >= count {
+        c.new_diagnostic_for_node(p, target, message, [.Text(expected), .Int(count.to_i64())])
+    } else {
+        let file = p.get_source_file_of_node(node)
+        let pos = c.read(p).span(args.at(c, p, high.to_u32())).pos
+        let end = c.read(p).span(args.at(c, p, args.len() - 1)).end
+        if end == pos { end += 1 }
+        pos = syntax.scan.skip_trivia(p.file_of(node).text, pos)
+        c.new_diagnostic(file, ast.Span { pos, end: std.num.max(pos, end) }, message, [.Text(expected), .Int(count.to_i64())])
+    }
+    if !head_message.is_none() { d = c.new_diagnostic_chain(d, head_message, []) }
+    if count < low && closest.id != 0 && c.signature(closest).declaration.id != 0 {
+        let params = c.read(p).parameters(c.signature(closest).declaration)
+        let index = args.len()
+        if c.sig_this_parameter(closest).id != 0 { index += 1 }
+        if index < c.read(p).list_len(params) {
+            let param = c.read(p).list_at(params, index)
+            let name = c.read(p).name(param)
+            let related = if c.read(p).is_binding_pattern(name) {
+                c.new_diagnostic_for_node(p, param, diag.AN_ARGUMENT_MATCHING_THIS_BINDING_PATTERN_WAS_NOT_PROVIDED, [])
+            } else if is_rest_parameter(p, param) {
+                c.new_diagnostic_for_node(p, param, diag.ARGUMENTS_FOR_THE_REST_PARAMETER_0_WERE_NOT_PROVIDED, [.Atom(c.read(p).text(name))])
+            } else {
+                c.new_diagnostic_for_node(p, param, diag.AN_ARGUMENT_FOR_0_WAS_NOT_PROVIDED, [.Atom(c.read(p).text(name))])
+            }
+            c.add_related_info(d, related)
+        }
+    }
+    d
 }
 
 // checker.go:10087
 pub fn Checker.is_promise_resolve_arity_error(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isPromiseResolveArityError")
+    if p.kind(node) != .CallExpression || p.kind(p.expression(node)) != .Identifier { return false }
+    let expr = p.expression(node)
+    let sym = c.resolve_name(p, expr, p.text(expr), ast.SF_VALUE, diag.Message.none(), false, false)
+    if sym.id == 0 { return false }
+    let decl = c.sym_value_declaration(p, sym)
+    if decl.id == 0 || p.kind(decl) != .Parameter || !p.tree.is_function_expression_or_arrow_function(p.parent(decl)) { return false }
+    let parent = p.parent(p.parent(decl))
+    if p.kind(parent) != .NewExpression || p.kind(p.expression(parent)) != .Identifier { return false }
+    let promise = c.global_symbol(p, .PromiseConstructorOrNil)
+    promise.id != 0 && c.get_resolved_symbol(p, p.expression(parent)) == promise
 }
 
 // checker.go:10107
 pub fn get_error_node_for_call_node(p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getErrorNodeForCallNode")
+    if p.kind(node) != .CallExpression { return node }
+    let expr = p.expression(node)
+    if p.kind(expr) == .PropertyAccessExpression { p.name(expr) } else { expr }
 }
 
 // checker.go:10117
 pub fn Checker.get_type_argument_arity_error(mut c: Checker, p: ast.Program, node: ast.Node, signatures: Sigs, type_arguments: Nodes, head_message: diag.Message) -> Diagnostic {
-    base.todo("check: getTypeArgumentArityError")
+    let count = type_arguments.len()
+    let file = p.get_source_file_of_node(node)
+    let loc = p.list_span(p.type_arguments(node))
+    loc.pos = syntax.scan.skip_trivia(p.file_of(node).text, loc.pos)
+    let d = Diagnostic {}
+    if signatures.len() == 1 {
+        let parameters = c.sig_type_parameters(signatures.at(c, 0))
+        let expected = c.argument_range(c.get_min_type_argument_count(p, parameters).to_i32(), parameters.len().to_i32())
+        d = c.new_diagnostic(file, loc, diag.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [.Text(expected), .Int(count.to_i64())])
+    } else {
+        let below: i32 = -1
+        let above: i32 = 2147483647
+        for i in 0..signatures.len() {
+            let parameters = c.sig_type_parameters(signatures.at(c, i))
+            let min_count = c.get_min_type_argument_count(p, parameters)
+            if min_count > count { above = std.num.min(above, min_count.to_i32()) }
+            else if parameters.len() < count { below = std.num.max(below, parameters.len().to_i32()) }
+        }
+        if below >= 0 && above != 2147483647 {
+            d = c.new_diagnostic(file, loc, diag.NO_OVERLOAD_EXPECTS_0_TYPE_ARGUMENTS_BUT_OVERLOADS_DO_EXIST_THAT_EXPECT_EITHER_1_OR_2_TYPE_ARGUMENTS, [.Int(count.to_i64()), .Int(below.to_i64()), .Int(above.to_i64())])
+        } else {
+            let expected = if below < 0 { above } else { below }
+            d = c.new_diagnostic(file, loc, diag.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [.Int(expected.to_i64()), .Int(count.to_i64())])
+        }
+    }
+    if !head_message.is_none() { d = c.new_diagnostic_chain(d, head_message, []) }
+    d
 }
 
 // checker.go:10158
 pub fn Checker.report_cannot_invoke_possibly_null_or_undefined_error(mut c: Checker, p: ast.Program, node: ast.Node, facts: u32) {
-    base.todo("check: reportCannotInvokePossiblyNullOrUndefinedError")
+    let message = if (facts & ast.FACT_IS_UNDEFINED) != 0 {
+        if (facts & ast.FACT_IS_NULL) != 0 { diag.CANNOT_INVOKE_AN_OBJECT_WHICH_IS_POSSIBLY_NULL_OR_UNDEFINED }
+        else { diag.CANNOT_INVOKE_AN_OBJECT_WHICH_IS_POSSIBLY_UNDEFINED }
+    } else { diag.CANNOT_INVOKE_AN_OBJECT_WHICH_IS_POSSIBLY_NULL }
+    let _ = c.error(p, node, message, [])
 }
 
 // checker.go:10166
 pub fn Checker.resolve_untyped_call(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sig {
-    base.todo("check: resolveUntypedCall")
+    if c.call_like_expression_may_have_type_arguments(p, node) { c.check_source_elements(p, nodes_of(p, p.type_arguments(node))) }
+    match p.kind(node) {
+        .TaggedTemplateExpression => { let _ = c.check_expression(p, p.tagged_template_expression_template(node)) },
+        .JsxOpeningElement | .JsxSelfClosingElement => { let _ = c.check_expression(p, p.attributes(node)) },
+        .BinaryExpression => { let _ = c.check_expression(p, p.binary_expression_left(node)) },
+        .CallExpression | .NewExpression => {
+            let args = p.arguments(node)
+            for i in 0..p.list_len(args) { let _ = c.check_expression(p, p.list_at(args, i)) }
+        },
+        _ => {}
+    }
+    c.any_signature
 }
 
 // checker.go:10187
 pub fn Checker.resolve_error_call(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sig {
-    base.todo("check: resolveErrorCall")
+    let _ = c.resolve_untyped_call(p, node)
+    c.unknown_signature
 }
 
 // checker.go:10197
 pub fn Checker.is_untyped_function_call(mut c: Checker, p: ast.Program, func_type: ast.Ty, apparent_func_type: ast.Ty, num_call_signatures: u32, num_construct_signatures: u32) -> bool {
-    base.todo("check: isUntypedFunctionCall")
+    c.is_type_any(p, func_type) || (c.is_type_any(p, apparent_func_type) && (c.flags(func_type) & ast.TF_TYPE_PARAMETER) != 0) ||
+        (num_call_signatures == 0 && num_construct_signatures == 0 && (c.flags(apparent_func_type) & ast.TF_UNION) == 0 &&
+            (c.flags(c.get_reduced_type(p, apparent_func_type)) & ast.TF_NEVER) == 0 && c.is_type_assignable_to(p, func_type, c.global_function_type))
 }
 
 // checker.go:10204
 pub fn Checker.invocation_error_details(mut c: Checker, p: ast.Program, error_target: ast.Node, apparent_type: ast.Ty, kind: SignatureKind) -> Diagnostic {
-    base.todo("check: invocationErrorDetails")
+    let d = Diagnostic {}
+    let call = kind == .Call
+    let awaited = c.get_awaited_type(p, apparent_type)
+    let missing_await = awaited.id != 0 && c.get_signatures_of_type(p, awaited, kind).len() > 0
+    let parent = p.parent(error_target)
+    let target = if p.kind(error_target) == .PropertyAccessExpression && p.kind(parent) == .CallExpression { p.name(error_target) } else { error_target }
+    let no_signatures = if call { diag.TYPE_0_HAS_NO_CALL_SIGNATURES } else { diag.TYPE_0_HAS_NO_CONSTRUCT_SIGNATURES }
+    if (c.flags(apparent_type) & ast.TF_UNION) != 0 {
+        let types = c.types_of(apparent_type)
+        let has_signatures = false
+        for i in 0..types.len() {
+            let t = types.at(c, i)
+            if c.get_signatures_of_type(p, t, kind).len() != 0 {
+                has_signatures = true
+                if d.id != 0 { break }
+            } else {
+                if d.id == 0 {
+                    let text = c.type_to_string(p, t, ast.Node {})
+                    d = c.new_diagnostic_for_node(p, target, no_signatures, [.Text(text)])
+                    let message = if call { diag.NOT_ALL_CONSTITUENTS_OF_TYPE_0_ARE_CALLABLE } else { diag.NOT_ALL_CONSTITUENTS_OF_TYPE_0_ARE_CONSTRUCTABLE }
+                    let whole = c.type_to_string(p, apparent_type, ast.Node {})
+                    d = c.new_diagnostic_chain_for_node(p, d, target, message, [.Text(whole)])
+                }
+                if has_signatures { break }
+            }
+        }
+        if !has_signatures {
+            let message = if call { diag.NO_CONSTITUENT_OF_TYPE_0_IS_CALLABLE } else { diag.NO_CONSTITUENT_OF_TYPE_0_IS_CONSTRUCTABLE }
+            let text = c.type_to_string(p, apparent_type, ast.Node {})
+            d = c.new_diagnostic_for_node(p, target, message, [.Text(text)])
+        }
+        if d.id == 0 {
+            let message = if call { diag.EACH_MEMBER_OF_THE_UNION_TYPE_0_HAS_SIGNATURES_BUT_NONE_OF_THOSE_SIGNATURES_ARE_COMPATIBLE_WITH_EACH_OTHER }
+                else { diag.EACH_MEMBER_OF_THE_UNION_TYPE_0_HAS_CONSTRUCT_SIGNATURES_BUT_NONE_OF_THOSE_SIGNATURES_ARE_COMPATIBLE_WITH_EACH_OTHER }
+            let text = c.type_to_string(p, apparent_type, ast.Node {})
+            d = c.new_diagnostic_for_node(p, target, message, [.Text(text)])
+        }
+    } else {
+        let text = c.type_to_string(p, apparent_type, ast.Node {})
+        d = c.new_diagnostic_chain_for_node(p, d, target, no_signatures, [.Text(text)])
+    }
+    let head = if call { diag.THIS_EXPRESSION_IS_NOT_CALLABLE } else { diag.THIS_EXPRESSION_IS_NOT_CONSTRUCTABLE }
+    if p.kind(parent) == .CallExpression && p.list_len(p.arguments(parent)) == 0 {
+        let sym = c.get_resolved_symbol_or_nil(p, error_target)
+        if sym.id != 0 && (c.sym_flags(p, sym) & ast.SF_GET_ACCESSOR) != 0 {
+            head = diag.THIS_EXPRESSION_IS_NOT_CALLABLE_BECAUSE_IT_IS_A_GET_ACCESSOR_DID_YOU_MEAN_TO_USE_IT_WITHOUT
+        }
+    }
+    d = c.new_diagnostic_chain_for_node(p, d, target, head, [])
+    if missing_await { c.add_related_info(d, c.new_diagnostic_for_node(p, error_target, diag.DID_YOU_FORGET_TO_USE_AWAIT, [])) }
+    d
 }
 
 // checker.go:10260
 pub fn Checker.invocation_error(mut c: Checker, p: ast.Program, error_target: ast.Node, apparent_type: ast.Ty, kind: SignatureKind, related_information: Diagnostic) {
-    base.todo("check: invocationError")
+    let d = c.invocation_error_details(p, error_target, apparent_type, kind)
+    if related_information.id != 0 { c.add_related_info(d, related_information) }
+    d = c.add_diagnostic(p, d)
+    c.invocation_error_recovery(p, apparent_type, kind, d)
 }
 
 // checker.go:10269
 pub fn Checker.invocation_error_recovery(mut c: Checker, p: ast.Program, apparent_type: ast.Ty, kind: SignatureKind, diagnostic: Diagnostic) {
-    base.todo("check: invocationErrorRecovery")
+    let sym = c.type_symbol(apparent_type)
+    if sym.id == 0 { return }
+    let links = c.export_type_links.get(sym.id)
+    let node = links.originating_import
+    if node.id != 0 && !p.tree.is_import_call(node) {
+        let t = c.get_type_of_symbol(p, links.target)
+        if c.get_signatures_of_type(p, t, kind).len() == 0 { return }
+        c.add_related_info(diagnostic, c.new_diagnostic_for_node(p, node, diag.TYPE_ORIGINATES_AT_THIS_IMPORT_A_NAMESPACE_STYLE_IMPORT_CANNOT_BE_CALLED_OR_CONSTRUCTED_AND_WILL_CAUSE_A_FAILURE_AT_RU_786b12f27, []))
+    }
 }
 
 // checker.go:10285
 pub fn Checker.is_generic_function_returning_function(mut c: Checker, p: ast.Program, signature: ast.Sig) -> bool {
-    base.todo("check: isGenericFunctionReturningFunction")
+    c.sig_type_parameters(signature).len() != 0 && c.is_function_type(p, c.get_return_type_of_signature(p, signature))
 }
 
 // checker.go:10289
 pub fn Checker.skipped_generic_function(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) {
-    base.todo("check: skippedGenericFunction")
+    if (check_mode & ast.MODE_INFERENTIAL) != 0 {
+        let context = c.get_inference_context(p, node)
+        c.inference_contexts[context.id.to_u64()].flags |= ast.INF_SKIPPED_GENERIC_FUNCTION
+    }
+}
+
+priv fn Checker.argument_range(mut c: Checker, low: i32, high: i32) -> Text {
+    let b = std.bytes.Bytes.with_capacity(22)
+    b.push_i64(low.to_i64())
+    if low < high { b.push_byte('-'); b.push_i64(high.to_i64()) }
+    c.text(std.bytes.Bytes.into_vec(move b))
 }
