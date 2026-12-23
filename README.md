@@ -44,23 +44,23 @@ The missing cases (18 in the first three rows, 5 of them again in the fourth) ne
 
 ## Speed
 
-On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `4e56827`.
-Both print the same errors. On average (geometric mean) ts-blood is 1.49 times as fast as Go's `tsc` 7.1.2.
+On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `dd6b2df`.
+Both print the same errors. On average (geometric mean) ts-blood is 1.62 times as fast as Go's `tsc` 7.1.2.
 
 | Project | Go `tsc` | ts-blood | Times as fast | Memory, Go | Memory, ts-blood |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Excalidraw | 2.11 s | 1.30 s | 1.62 | 808 MiB | 607 MiB |
-| tRPC | 2.56 s | 1.67 s | 1.54 | 1,239 MiB | 1,172 MiB |
-| T3 Code, mobile | 8.90 s | 5.83 s | 1.53 | 2,424 MiB | 2,006 MiB |
-| T3 Code, server | 18.71 s | 12.28 s | 1.52 | 4,579 MiB | 3,704 MiB |
-| T3 Code, client runtime | 5.88 s | 3.90 s | 1.51 | 1,587 MiB | 1,189 MiB |
-| Playwright | 1.28 s | 0.86 s | 1.50 | 647 MiB | 561 MiB |
-| tRPC server | 0.37 s | 0.24 s | 1.50 | 216 MiB | 185 MiB |
-| Sentry | 18.55 s | 12.45 s | 1.49 | 3,277 MiB | 3,329 MiB |
-| T3 Code, web | 11.89 s | 8.12 s | 1.46 | 3,010 MiB | 2,666 MiB |
-| TypeORM | 1.91 s | 1.33 s | 1.44 | 466 MiB | 468 MiB |
-| VS Code | 28.79 s | 20.26 s | 1.42 | 7,681 MiB | 7,325 MiB |
-| T3 Code, shared | 1.93 s | 1.39 s | 1.39 | 659 MiB | 559 MiB |
+| tRPC server | 0.61 s | 0.35 s | 1.74 | 215 MiB | 178 MiB |
+| Excalidraw | 1.83 s | 1.07 s | 1.71 | 827 MiB | 576 MiB |
+| T3 Code, mobile | 11.86 s | 7.17 s | 1.66 | 2,419 MiB | 1,687 MiB |
+| T3 Code, server | 25.75 s | 15.54 s | 1.66 | 4,502 MiB | 3,342 MiB |
+| tRPC | 4.27 s | 2.59 s | 1.65 | 1,241 MiB | 1,110 MiB |
+| T3 Code, client runtime | 7.84 s | 4.74 s | 1.65 | 1,615 MiB | 1,105 MiB |
+| T3 Code, shared | 2.62 s | 1.62 s | 1.61 | 655 MiB | 525 MiB |
+| T3 Code, web | 15.85 s | 9.95 s | 1.59 | 3,138 MiB | 2,297 MiB |
+| TypeORM | 1.46 s | 0.93 s | 1.58 | 460 MiB | 421 MiB |
+| Playwright | 1.57 s | 1.01 s | 1.55 | 654 MiB | 522 MiB |
+| VS Code | 28.54 s | 18.78 s | 1.52 | 7,563 MiB | 6,622 MiB |
+| Sentry | 14.31 s | 9.56 s | 1.50 | 3,326 MiB | 2,918 MiB |
 
 Measure it yourself with the [bench workflow](.github/workflows/bench.yml), described in [docs/LINUX.md](docs/LINUX.md).
 
