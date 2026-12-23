@@ -1,0 +1,77 @@
+//! Go: tstransforms/importelision_test.go. Replay the alias answers recorded
+//! from its checker, including the extra source file in the re-export cases.
+namespace transform.ts
+
+priv struct AliasCase { title: str, input: str, output: str, other: str = "", calls: str = "" }
+priv const ALIAS_CASES: [AliasCase; 20] = [
+    AliasCase { title: "ImportEquals#1", input: "import x = require(\"other\"); x;", output: "import x = require(\"other\");\nx;", calls: "I" },
+    AliasCase { title: "ImportEquals#2", input: "import x = require(\"other\");", output: "", calls: "i" },
+    AliasCase { title: "ImportDeclaration#1", input: "import \"m\";", output: "import \"m\";" },
+    AliasCase { title: "ImportDeclaration#2", input: "import * as x from \"other\"; x;", output: "import * as x from \"other\";\nx;", calls: "cN" },
+    AliasCase { title: "ImportDeclaration#3", input: "import x from \"other\"; x;", output: "import x from \"other\";\nx;", calls: "C" },
+    AliasCase { title: "ImportDeclaration#4", input: "import { x } from \"other\"; x;", output: "import { x } from \"other\";\nx;", calls: "cS" },
+    AliasCase { title: "ImportDeclaration#5", input: "import * as x from \"other\";", output: "", calls: "cn" },
+    AliasCase { title: "ImportDeclaration#6", input: "import x from \"other\";", output: "", calls: "c" },
+    AliasCase { title: "ImportDeclaration#7", input: "import { x } from \"other\";", output: "", calls: "cs" },
+    AliasCase { title: "ExportDeclaration#1", input: "export * from \"other\";", other: "export let x;", output: "export * from \"other\";" },
+    AliasCase { title: "ExportDeclaration#2", input: "export * as x from \"other\";", other: "export let x;", output: "export * as x from \"other\";" },
+    AliasCase { title: "ExportDeclaration#3", input: "export * from \"other\";", other: "export let x;", output: "export * from \"other\";" },
+    AliasCase { title: "ExportDeclaration#4", input: "export * as x from \"other\";", other: "export let x;", output: "export * as x from \"other\";" },
+    AliasCase { title: "ExportDeclaration#5", input: "export { x } from \"other\";", other: "export let x;", output: "export { x } from \"other\";", calls: "E" },
+    AliasCase { title: "ExportDeclaration#6", input: "export { x } from \"other\";", other: "export type x = any;", output: "", calls: "e" },
+    AliasCase { title: "ExportDeclaration#7", input: "export { x }; let x;", output: "export { x };\nlet x;", calls: "E" },
+    AliasCase { title: "ExportDeclaration#8", input: "export { x }; type x = any;", output: "", calls: "e" },
+    AliasCase { title: "ExportDeclaration#9", input: "import { x } from \"other\"; export { x };", other: "export type x = any;", output: "", calls: "cse" },
+    AliasCase { title: "ExportAssignment#1", input: "let x; export default x;", output: "let x;\nexport default x;", calls: "A" },
+    AliasCase { title: "ExportAssignment#2", input: "type x = any; export default x;", output: "", calls: "a" },
+]
+
+priv struct AliasAnswers { calls: str, index: u64 = 0, marked: bool = false }
+priv fn AliasAnswers.answer(mut h: AliasAnswers, kind: u8) -> bool {
+    assert h.marked && h.index < h.calls.len()
+    let bytes: [u8] = h.calls
+    let code = bytes[h.index]
+    h.index += 1
+    assert (code | 32) == kind
+    code != kind
+}
+impl AliasResolver for AliasAnswers {
+    fn mark_links(mut h: AliasAnswers, p: ast.Program, n: ast.Node) {
+        assert !h.marked && n == p.files[0].root
+        h.marked = true
+    }
+    fn referenced_alias(mut h: AliasAnswers, p: ast.Program, n: ast.Node) -> bool {
+        h.answer(match p.kind(n) {
+            .ImportClause => 'c', .NamespaceImport => 'n', .ImportSpecifier => 's', .ImportEqualsDeclaration => 'i', _ => 0u8,
+        })
+    }
+    fn value_alias(mut h: AliasAnswers, p: ast.Program, n: ast.Node) -> bool {
+        h.answer(if p.kind(n) is .ExportAssignment { 'a' } else { 'e' })
+    }
+    fn top_level_value_import(mut h: AliasAnswers, _p: ast.Program, _n: ast.Node) -> bool { h.answer('t') }
+}
+
+priv fn alias_file(text: [u8], name: str) -> ast.File {
+    let f = syntax.parse.parse_source_file(text, ast.ParseOptions { script_kind: syntax.parse.TS }, name, name)
+    assert f.info.diagnostics.len() == 0
+    bind.bind_file(mut f, bind.Options {})
+    let _ = f.tree.aggregate_subtree_facts(f.info.root)
+    move f
+}
+test "import elision preserves side effects and removes type-only and unused aliases" {
+    for rec in ALIAS_CASES {
+        let files: Vec<ast.File> = [alias_file(rec.input, "/main.ts")]
+        if rec.other.len() != 0 { files.push(alias_file(rec.other, "/other.ts")) }
+        let p = provide { std.tasks.PoolTasks } { ast.Program.freeze(move files) }
+        let c = emit.EmitContext.new(p)
+        let h = AliasAnswers { calls: rec.calls.clone() }
+        let file = erase_types(mut c, p, p.files[0].root, transform.Options {})
+        let root = elide_imports(mut c, p, file, mut h, transform.Options {})
+        assert h.marked && h.index == h.calls.len()
+        let printer = emit.printer.Printer.new(emit.printer.Options {})
+        let actual = printer.emit_file(emit.printer.Source.new(p, c), root)
+        let expected = if rec.output.len() == 0 { "" } else { "${rec.output}\n" }
+        if !actual[..].eq(expected) { let _ = dbg(rec.title.clone()) }
+        assert actual[..].eq(expected)
+    }
+}
