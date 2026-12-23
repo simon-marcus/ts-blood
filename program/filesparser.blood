@@ -5,6 +5,11 @@ namespace program
 // A shard protects only path discovery, never reads, resolution or binding.
 priv struct Shard {
     depths: Map<str, u32> = Map.new<str, u32>()
+    // The number of each string seen: names and keys of files, package ids.
+    // The workers hash them here, so that the walk over the graph, which one
+    // thread does, only indexes arrays. The order of the numbers is chance;
+    // nothing may depend on it.
+    numbers: Map<str, u32> = Map.new<str, u32>()
     // Only external files can be rediscovered at a shallower depth.
     // Cache their outgoing work, never their text or syntax.
     outgoing: Map<str, Vec<Work>> = Map.new<str, Vec<Work>>()
@@ -14,12 +19,13 @@ priv struct Queue {
     jobs: std.sync.Channel<Work>
     pending: std.sync.Atomic<u64>
     shards: Vec<std.sync.Mutex<Shard>>
+    numbered: std.sync.Atomic<u32>
 }
 
 priv fn Queue.new() -> Queue {
     let shards: Vec<std.sync.Mutex<Shard>> = Vec.with_capacity(64)
     for _ in 0..64 { shards.push(std.sync.Mutex.new(Shard {})) }
-    Queue { jobs: std.sync.Channel.unbounded<Work>(), pending: std.sync.Atomic.new(1u64), shards: move shards }
+    Queue { jobs: std.sync.Channel.unbounded<Work>(), pending: std.sync.Atomic.new(1u64), shards: move shards, numbered: std.sync.Atomic.new(0u32) }
 }
 
 priv fn Queue.close(move q: Queue) {
@@ -36,12 +42,37 @@ priv fn Queue.finish(q: Queue) {
     if q.pending.fetch_sub(1, .AcqRel) == 1 { q.jobs.close() }
 }
 
-priv fn Queue.schedule(q: Queue, work: Work, depth: u32, limit: u32) {
+priv fn number_in(mut shard: Shard, q: Queue, text: str) -> u32 {
+    if shard.numbers.lookup_str(text) is .Some(n) { return n }
+    let n = q.numbered.fetch_add(1,.Relaxed)+1
+    shard.numbers.insert(text.clone(),n)
+    n
+}
+
+/// Equal strings get equal numbers, from 1.
+fn number(q: Queue, text: str) -> u32 {
+    q.shards[std.hash.xxh64(text,0) % q.shards.len()].with { mut state => number_in(mut state,q,text) }
+}
+
+fn number_paths(q: Queue, mut task: Loaded, cs: base.path.CaseSensitivity) {
+    let m = task.meta
+    task.key_id = if m.key == m.name { task.name_id } else { number(q,m.key) }
+    task.folded_id = if cs.is_case_insensitive() { task.key_id } else {
+        let folded = base.path.to_file_name_lower_case(m.name)
+        if folded == m.name { task.name_id } else { number(q,folded) }
+    }
+}
+
+priv fn Queue.schedule(q: Queue, mut work: Work, depth: u32, limit: u32) {
     // Depth above the last traversable JavaScript level is equivalent.
     let d = std.num.min(depth.to_u64()+work.depth.to_u64(),std.num.min(limit.to_u64()+1,0xffffffffu64)).to_u32()
-    if work.elide && d > limit { return }
+    if work.elide && d > limit {
+        work.id = number(q,work.name)
+        return
+    }
     let shard = std.hash.xxh64(work.name,0) % q.shards.len()
     let (fresh, replay) = q.shards[shard].with { mut state =>
+        if work.id == 0 { work.id = number_in(mut state,q,work.name) }
         let old = state.depths.lookup_str(work.name)
         let children: Vec<Work> = []
         if old is .Some(n) {
@@ -59,7 +90,7 @@ priv fn Queue.schedule(q: Queue, work: Work, depth: u32, limit: u32) {
     }
     // A decrease after the file was parsed is propagated without reopening
     // it. A decrease during parsing is observed when publish takes the lock.
-    for child in replay { q.schedule(child,d,limit) }
+    for child in mut replay { q.schedule(mut child,d,limit) }
 }
 
 // Each successful resolution wakes a worker immediately. Retain the edge
@@ -72,8 +103,10 @@ priv struct Discovery {
     limit: u32
 }
 
+fn package_number(d: Discovery, id: str) -> u32 { if id == "" { 0 } else { number(d.q,id) } }
+
 fn start_edge(d: Discovery, mut edges: Vec<Edge>, move edge: Edge) {
-    d.q.schedule(edge.work,d.depth,d.limit)
+    d.q.schedule(mut edge.work,d.depth,d.limit)
     edges.push(move edge)
 }
 
@@ -91,7 +124,11 @@ priv fn Queue.publish(q: Queue, job: Work, edges: [Edge], max_depth: u32) {
         }
     }
     if depth < job.depth {
-        for e in edges { if e.reason.kind != 7 { q.schedule(e.work,depth,max_depth) } }
+        for e in edges {
+            if e.reason.kind == 7 { continue }
+            let work = e.work.clone()
+            q.schedule(mut work,depth,max_depth)
+        }
     }
 }
 
@@ -102,7 +139,7 @@ priv struct Worker {
     issues: Vec<ast.FileDiagnostic> = []
 }
 
-priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver) -> (Vec<Worker>,Vec<Edge>,Vec<ast.FileDiagnostic>) needs { ExternalMapper, base.vfs.Files, std.tasks.Tasks } {
+priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver) -> (Vec<Worker>,Vec<Edge>,Vec<ast.FileDiagnostic>,u64) needs { ExternalMapper, base.vfs.Files, std.tasks.Tasks } {
     let q = Queue.new()
     defer q.close()
     // The initial outstanding task discovers roots. It contributes one to
@@ -166,59 +203,141 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
             file.depth = lowest ?? file.depth
         }
     }
-    (move workers,move roots,move issues)
+    (move workers,move roots,move issues,q.numbered.load(.Acquire).to_u64()+1)
 }
 
-priv struct Visit {
-    index: u64
-    finish: bool = false
-    reason: Reason
-}
+// Where a task lies: the walk leaves it with the worker that loaded it.
+@derive(Copy)
+priv struct Place { worker: u32, file: u32 }
+
+// The walk goes over the edges of a file, the roots at the bottom.
+@derive(Copy)
+priv struct Frame { task: u32, next: u32 = 0 }
+
+priv const NONE: u32 = 0xffffffff
+priv const ROOTS: u32 = 0xffffffff
 
 priv struct Collection {
-    lookup: Map<str, u64> = Map.new<str, u64>()
-    tasks: Vec<ResultFile> = []
-    stack: Vec<Visit> = []
-    seen: Map<str, u64> = Map.new<str, u64>()
-    package_ids: Map<str, str> = Map.new<str, str>()
+    workers: Vec<Worker>
+    roots: Vec<Edge>
+    tasks: Vec<Place>
+    stack: Vec<Frame> = []
+    // By the number of a name, a key, a folded name or a package id.
+    by_name: Vec<u32>
+    by_key: Vec<u32>
+    spellings: Vec<u32>
+    packages: Vec<u32>
     replacements: Map<str, Replacement> = Map.new<str, Replacement>()
-    packages: Map<str, u64> = Map.new<str, u64>()
     redirects: Vec<(u64, u64, u64)> = []
     libs: Vec<u64> = []
     sources: Vec<u64> = []
 }
 
-// The graph walk owns the edges now. Pop them in reverse so the stack
-// visits them in source order and can transfer each reason without copying.
-priv fn enqueue(mut c: Collection, move edges: Vec<Edge>) {
-    while (try edges.pop()).ok() is .Some(e) {
-        if e.replacement is .Some(rep) && !c.replacements.contains(rep.meta.key) {
-            c.replacements.insert(rep.meta.key.clone(), move rep)
-        }
-        if c.lookup.lookup_str(e.work.name) is .Some(index) {
-            c.stack.push(Visit { index, reason: move e.reason })
+priv fn Collection.task(c: Collection, j: u64) -> view ResultFile from { c } {
+    let at = c.tasks[j]
+    let worker: view Worker = c.workers[at.worker.to_u64()]
+    worker.files[at.file.to_u64()]
+}
+
+// Index the workers directly in the two below: an element or a field of a
+// view that a call returns is copied, here with a whole syntax tree.
+priv fn Collection.edge_count(c: Collection, task: u32) -> u64 {
+    if task == ROOTS { return c.roots.len() }
+    let at = c.tasks[task.to_u64()]
+    c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.children.len()
+}
+
+priv fn Collection.target(c: Collection, from: Frame) -> u32 {
+    let k = from.next.to_u64()
+    let name = if from.task == ROOTS { c.roots[k].work.id } else {
+        let at = c.tasks[from.task.to_u64()]
+        c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.children[k].work.id
+    }
+    c.by_name[name.to_u64()]
+}
+
+// Go's tasks are pointers in a map by path; an edge's file has a number here.
+priv fn Collection.place_tasks(mut c: Collection) {
+    for w in 0..c.workers.len() {
+        for i in 0..c.workers[w].files.len() {
+            let name = c.workers[w].files[i].task.name_id.to_u64()
+            let place = Place { worker: w.to_u32(), file: i.to_u32() }
+            if c.by_name[name] != NONE {
+                let previous = c.by_name[name].to_u64()
+                if c.task(previous).depth > c.workers[w].files[i].depth { c.tasks[previous] = place }
+            } else {
+                c.by_name[name] = c.tasks.len().to_u32()
+                c.tasks.push(place)
+            }
         }
     }
 }
 
-priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Config, cs: base.path.CaseSensitivity) -> (Graph, Vec<ast.File>) {
+priv fn Collection.take_reason(mut c: Collection, from: Frame) -> Reason {
+    let k = from.next.to_u64()
+    if from.task == ROOTS { return std.mem.replace(mut c.roots[k].reason, Reason { kind: 0 }) }
+    let at = c.tasks[from.task.to_u64()]
+    std.mem.replace(mut c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.children[k].reason, Reason { kind: 0 })
+}
+
+priv fn Collection.add_reason(mut c: Collection, j: u64, move reason: Reason) {
+    let at = c.tasks[j]
+    c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.meta.reasons.push(move reason)
+}
+
+priv fn Collection.take_meta(mut c: Collection, j: u64, move left: Metadata) -> Metadata {
+    let at = c.tasks[j]
+    std.mem.replace(mut c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.meta, move left)
+}
+
+priv fn note_replacements(mut found: Map<str, Replacement>, edges: [Edge]) {
+    let i = edges.len()
+    while i > 0 {
+        i -= 1
+        if edges[i].replacement is .Some(rep) && !found.contains(rep.meta.key) { found.insert(rep.meta.key.clone(), rep.clone()) }
+    }
+}
+
+// What the walk asks of a task before it may change the collection.
+@derive(Copy)
+priv struct Visited { named: bool, missing: bool, name: u64, key: u64, folded: u64 }
+
+priv fn Collection.visit(c: Collection, j: u64) -> Visited {
+    let at = c.tasks[j]
+    let worker: view Worker = c.workers[at.worker.to_u64()]
+    let t: view Loaded = worker.files[at.file.to_u64()].task
+    Visited {
+        named: t.meta.name != "" && !t.meta.library && t.file.is_some(),
+        missing: t.file.is_none() && t.vertex.nodes == 0,
+        name: t.name_id.to_u64(), key: t.key_id.to_u64(), folded: t.folded_id.to_u64()
+    }
+}
+
+priv fn Collection.case_conflict(c: Collection, first: u32, second: u32) -> CaseConflict {
+    let a = c.tasks[first.to_u64()]
+    let b = c.tasks[second.to_u64()]
+    let original: view Metadata = c.workers[a.worker.to_u64()].files[a.file.to_u64()].task.meta
+    let current: view Metadata = c.workers[b.worker.to_u64()].files[b.file.to_u64()].task.meta
+    let index = if original.key == current.key { original.reasons.len() } else { 0u64 }
+    CaseConflict { original: original.key.clone(), current: current.name.clone(), reason_index: index }
+}
+
+/// Go: getProcessedFiles, a depth-first walk over the loaded files in the order
+/// of the sources. The third result is what is left of the tasks, to be freed.
+priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, numbers: u64, cfg: Config, cs: base.path.CaseSensitivity) -> (Graph, Vec<ast.File>, Collection) needs { std.tasks.Tasks } {
     let count: u64 = 0
     for w in workers { count += w.files.len() }
     let c = Collection {
-        tasks: Vec.with_capacity(count),
-        lookup: Map.with_capacity(count),
-        seen: Map.with_capacity(count)
+        workers: move workers, roots: move roots, tasks: Vec.with_capacity(count),
+        by_name: Vec.filled(numbers,NONE), by_key: Vec.filled(numbers,NONE), spellings: Vec.filled(numbers,NONE),
+        packages: Vec.filled(numbers,NONE)
     }
-    for w in move workers {
-        for f in move w.files {
-            for edge in mut f.task.children {
-                if cfg.deduplicate_packages && edge.package_id != "" { c.package_ids.insert(edge.work.name.clone(), std.mem.take(mut edge.package_id)) }
-            }
-            if c.lookup.lookup_str(f.task.meta.name) is .Some(previous) {
-                if c.tasks[previous].depth > f.depth { c.tasks[previous] = move f }
-            } else {
-                c.lookup.insert(f.task.meta.name.clone(), c.tasks.len())
-                c.tasks.push(move f)
+    c.place_tasks()
+    let package_of = Vec.filled(numbers,0u32)
+    if cfg.deduplicate_packages {
+        for w in c.workers {
+            for f in w.files {
+                for edge in f.task.children { if edge.package != 0 { package_of[edge.work.id.to_u64()] = edge.package } }
             }
         }
     }
@@ -227,51 +346,61 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Con
         by_path: Map.with_capacity(count), rewrites: cfg.rewrites.clone(),
         automatic: Metadata { name: "", key: "" }
     }
-    let spellings: Map<str,u64> = Map.new()
-    enqueue(mut c, move roots)
+    let automatic = NONE
+    let replaces = cfg.resolution.lib_replacement.is_true()
+    c.stack.push(Frame { task: ROOTS })
     while !c.stack.is_empty() {
-        let v = c.stack.pop() ?? { break }
-        let j = v.index
-        if v.finish {
-            if c.tasks[j].task.meta.library { c.libs.push(j) } else { c.sources.push(j) }
+        let top = c.stack.len()-1
+        let from = c.stack[top]
+        if from.next.to_u64() == c.edge_count(from.task) {
+            c.stack.truncate(top)
+            if from.task == ROOTS || from.task == automatic { continue }
+            let j = from.task.to_u64()
+            if c.task(j).task.meta.library { c.libs.push(j) } else { c.sources.push(j) }
             continue
         }
-        let name = c.tasks[j].task.meta.name
-        if name != "" && !c.tasks[j].task.meta.library && c.tasks[j].task.file.is_some() {
-            let folded = base.path.to_file_name_lower_case(name)
-            if spellings.lookup_str(folded) is .Some(previous) {
-                if previous != j {
-                    let original = c.tasks[previous].task.meta
-                    let index = if original.key == c.tasks[j].task.meta.key { original.reasons.len() } else { 0u64 }
-                    g.case_conflicts.push(CaseConflict { original: original.key.clone(), current: name.clone(), reason_index: index })
-                }
-            } else { spellings.insert(move folded,j) }
+        if from.next == 0 && replaces {
+            if from.task == ROOTS { note_replacements(mut c.replacements, c.roots.view_of()) }
+            else {
+                let at = c.tasks[from.task.to_u64()]
+                note_replacements(mut c.replacements, c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.children.view_of())
+            }
         }
-        if c.seen.lookup_str(c.tasks[j].task.meta.key) is .Some(first) {
-            c.tasks[first].task.meta.reasons.push(move v.reason)
+        c.stack[top].next += 1
+        let target = c.target(from)
+        if target == NONE { continue }
+        let j = target.to_u64()
+        let v = c.visit(j)
+        let package = package_of[v.name].to_u64()
+        if v.named {
+            let first = c.spellings[v.folded]
+            if first == NONE { c.spellings[v.folded] = target }
+            else if first != target { g.case_conflicts.push(c.case_conflict(first, target)) }
+        }
+        let reason = c.take_reason(from)
+        if c.by_key[v.key] != NONE {
+            c.add_reason(c.by_key[v.key].to_u64(), move reason)
             continue
         }
-        c.seen.insert(c.tasks[j].task.meta.key.clone(), j)
-        let automatic = v.reason.kind == 6 && v.reason.from == ""
-        let children = std.mem.take(mut c.tasks[j].task.children)
-        g.trace.append_move(std.mem.take(mut c.tasks[j].task.trace))
-        if automatic {
-            let key = c.tasks[j].task.meta.key.clone()
-            g.automatic = std.mem.replace(mut c.tasks[j].task.meta, Metadata { name: "", key: move key })
+        c.by_key[v.key] = target
+        let at = c.tasks[j]
+        g.trace.append_move(std.mem.take(mut c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.trace))
+        if reason.kind == 6 && reason.from == "" {
+            automatic = target
+            let key = c.task(j).task.meta.key.clone()
+            g.automatic = c.take_meta(j, Metadata { name: "", key: move key })
         } else {
-            if c.tasks[j].task.file.is_none() && c.tasks[j].task.vertex.nodes == 0 { continue }
-            if c.package_ids.get_view_str(c.tasks[j].task.meta.name) is .Some(package_id) {
-                if c.packages.lookup_str(package_id) is .Some(original) {
-                    c.tasks[j].task.meta.reasons.push(move v.reason)
-                    c.redirects.push((c.sources.len(),j,original))
+            if v.missing { continue }
+            c.add_reason(j, move reason)
+            if package != 0 {
+                if c.packages[package] != NONE {
+                    c.redirects.push((c.sources.len(),j,c.packages[package].to_u64()))
                     continue
                 }
-                c.packages.insert(package_id.to_owned(), j)
+                c.packages[package] = target
             }
-            c.tasks[j].task.meta.reasons.push(move v.reason)
-            c.stack.push(Visit { index: j, finish: true, reason: Reason { kind: 0 } })
         }
-        enqueue(mut c, move children)
+        c.stack.push(Frame { task: target })
     }
     let keys = c.replacements.keys()
     keys.sort()
@@ -281,27 +410,27 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Con
             g.replacements.push(move rep.meta)
         }
     }
-    let tasks = std.mem.take(mut c.tasks)
     let libs = std.mem.take(mut c.libs)
     libs.sort_by { a, b =>
-        let left = library_priority(base.path.get_base_file_name_from_normalized(tasks[a].task.meta.name))
-        let right = library_priority(base.path.get_base_file_name_from_normalized(tasks[b].task.meta.name))
+        let left = library_priority(base.path.get_base_file_name_from_normalized(c.task(a).task.meta.name))
+        let right = library_priority(base.path.get_base_file_name_from_normalized(c.task(b).task.meta.name))
         if left < right { .Less } else if left > right { .Greater } else { .Equal }
     }
     let lib_count = libs.len()
-    libs.append_move(move c.sources)
+    libs.append_move(std.mem.take(mut c.sources))
     let files: Vec<ast.File> = Vec.with_capacity(libs.len())
     let emit_names: Vec<str> = []
     for index in libs {
-        let meta = std.mem.replace(mut tasks[index].task.meta, Metadata { name: "", key: "" })
-        meta.external = tasks[index].depth > 0
-        if std.mem.replace(mut tasks[index].task.file, .None) is .Some(f) {
+        let meta = c.take_meta(index, Metadata { name: "", key: "" })
+        let at = c.tasks[index]
+        meta.external = c.task(index).depth > 0
+        if std.mem.replace(mut c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.file, .None) is .Some(f) {
             meta.emit = source_file_may_be_emitted(f.info,meta,cfg,cs,emit.sourcemap.ForceEmitPaths {})
             if meta.emit { emit_names.push(meta.name.clone()) }
             files.push(move f)
         }
         g.by_path.insert(meta.key.clone(), g.files.len().to_u32())
-        g.vertices.push(std.mem.replace(mut tasks[index].task.vertex, Vertex { nodes: 0, bytes: 0, imports: 0, declaration: false }))
+        g.vertices.push(std.mem.replace(mut c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.vertex, Vertex { nodes: 0, bytes: 0, imports: 0, declaration: false }))
         g.files.push(move meta)
     }
     if !cfg.mapper_names.is_empty() {
@@ -323,29 +452,30 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Con
         }
     }
     if !c.redirects.is_empty() {
-        let positions = Vec.filled(tasks.len(),0u32)
+        let positions = Vec.filled(c.tasks.len(),0u32)
         for i in 0..libs.len() { positions[libs[i]] = i.to_u32() }
-        for (before,j,original) in c.redirects {
-            let meta = std.mem.replace(mut tasks[j].task.meta, Metadata { name: "", key: "" })
+        for (before,j,original) in std.mem.take(mut c.redirects) {
+            let meta = c.take_meta(j, Metadata { name: "", key: "" })
             let target = positions[original]
             g.by_path.insert(meta.key.clone(),target)
             g.aliases.push(PackageAlias { before: lib_count+before, target, meta: move meta })
         }
     }
-    for i in 0..g.files.len() {
-        for entry in g.files[i].modules {
-            if !entry.result.is_resolved() { continue }
-            if g.by_path.lookup_str(entry.result.resolved_path.as_string()) is .Some(j) && j.to_u64() != i {
-                g.vertices[i].adjacent.push(j)
-                g.vertices[j.to_u64()].adjacent.push(i.to_u32())
-            }
+    let imported: Vec<Vec<u32>> = std.tasks.par_map(g.files) { m =>
+        [g.by_path.lookup_str(entry.result.resolved_path.as_string()) ?? NONE for entry in m.modules if entry.result.is_resolved()]
+    }
+    for i in 0..imported.len() {
+        for j in imported[i] {
+            if j == NONE || j.to_u64() == i { continue }
+            g.vertices[i].adjacent.push(j)
+            g.vertices[j.to_u64()].adjacent.push(i.to_u32())
         }
     }
     g.common = if cfg.resolution.root_dir != "" { cfg.resolution.root_dir.clone() }
         else if cfg.resolution.config_file_path != "" { base.path.get_directory_path(cfg.resolution.config_file_path) }
         else if emit_names.is_empty() { cfg.base_directory.clone() }
         else { cs.common_directory_of_files(emit_names) }
-    (move g, move files)
+    (move g, move files, move c)
 }
 
 pub fn load(cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
@@ -378,9 +508,9 @@ pub fn load_with_transform(cfg: Config) -> Program needs { ExternalMapper, base.
 
 priv fn inspect_with_transform<H: MapperHost + std.Shareable>(cfg: Config, cache: LibraryCache, host: H) -> (Graph, ast.Program) needs { ExternalMapper, base.vfs.Files, std.tasks.Tasks } {
     let r = resolve.new_resolver(resolve.ResolverOptions { base_directory: cfg.base_directory.clone(), compiler_options: cfg.resolution.clone(), content_mappers: cfg.mappers.clone() })
-    let (workers,roots,issues) = process_files(host,cache,cfg,r)
+    let (workers,roots,issues,numbers) = process_files(host,cache,cfg,r)
     let cs = r.case_sensitivity
-    let (graph, files) = collect_files(move workers, move roots, cfg, cs)
+    let (graph, files, _) = collect_files(move workers, move roots, numbers, cfg, cs)
     for (_, entry) in r.package_json_cache_entries() {
         graph.package_json_entries.push(PackageJsonEntry {
             directory: entry.package_directory.name.clone(),
@@ -400,13 +530,16 @@ priv fn inspect_with_transform<H: MapperHost + std.Shareable>(cfg: Config, cache
 test "shallower path replays depth-limited imports without reparsing their parent" {
     let q = Queue.new()
     defer q.close()
-    q.schedule(Work { name: "/lib.ts", depth: 1 },0,1)
+    let lib = Work { name: "/lib.ts", depth: 1 }
+    q.schedule(mut lib,0,1)
     let job = q.jobs.recv() ?? { base.todo("missing library task") }
     let edge = Edge { work: Work { name: "/child.js", depth: 1, elide: true }, reason: Reason { kind: 0 } }
-    q.schedule(edge.work,job.depth,1)
+    q.schedule(mut edge.work,job.depth,1)
     q.publish(job,[edge],1)
     q.finish()
-    q.schedule(Work { name: "/lib.ts" },0,1)
+    let again = Work { name: "/lib.ts" }
+    q.schedule(mut again,0,1)
+    assert again.id == lib.id && again.id != 0
     q.finish()
     let child = q.jobs.recv() ?? { base.todo("missing lowered child") }
     assert child.name == "/child.js" && child.depth == 1
