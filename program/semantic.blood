@@ -68,6 +68,131 @@ priv fn Diagnostics.file_semantic(mut ds: Diagnostics, p: ast.Program, cfg: Conf
     result
 }
 
+/// Go: getBindAndCheckDiagnosticsWithChecker + filterAndSortDiagnostics.
+/// Returns per-file FileDiagnostics before noEmit filtering and without include
+/// processor diagnostics, preserving repopulate metadata for incremental caching.
+pub fn filter_semantic_file_diagnostics(p: ast.Program, cfg: Config, g: Graph, i: u64, checked: [ast.FileDiagnostic]) -> Vec<ast.FileDiagnostic> {
+    let f = p.files[i]
+    let file = i.to_u32() + 1
+    let .Some(index) = g.by_path.lookup_str(f.path_key) else { return [] }
+    if g.files[index.to_u64()].skip { return [] }
+    let js = match cfg.resolution.check_js { .Unknown => 0u32, .False => 1u32, .True => 2u32 }
+    let raw: Vec<ast.FileDiagnostic> = []
+    for d in f.bind_diagnostics { raw.push(d.clone()) }
+    for d in checked { raw.push(d.clone()) }
+    if f.is_plain_js_file(js) {
+        let kept: Vec<ast.FileDiagnostic> = []
+        for d in move raw {
+            let code = if d.external_code != 0 { d.external_code } else { d.message.code() }
+            if plain_js_error(code) { kept.push(move d) }
+        }
+        return sort_and_dedup_file_diagnostics(p, cfg, file, move kept)
+    }
+    if f.is_source_file_js() && f.is_check_js_enabled_for_file(js) {
+        for d in f.jsdoc_diagnostics { raw.push(d.clone()) }
+    }
+    let after_directives = apply_preceding_directives_to_file_diagnostics(f, file, move raw)
+    let after_mapper = apply_mapper_directives_to_file_diagnostics(f, file, move after_directives)
+    sort_and_dedup_file_diagnostics(p, cfg, file, move after_mapper)
+}
+
+priv fn apply_preceding_directives_to_file_diagnostics(f: ast.FileRec, file: u32, move items: Vec<ast.FileDiagnostic>) -> Vec<ast.FileDiagnostic> {
+    if f.comment_directives.is_empty() { return items }
+    let lines: Map<u32, u64> = Map.new()
+    let directives = f.comment_directives.clone()
+    for i in 0..directives.len() { lines.insert(syntax.scan.compute_line_of_position(f.line_starts, directives[i].span.pos), i) }
+    let result: Vec<ast.FileDiagnostic> = []
+    for d in move items {
+        let ignore = false
+        let target = d.file ?? file
+        if target == file {
+            let line = syntax.scan.compute_line_of_position(f.line_starts, d.span.pos)
+            while line != 0 {
+                line -= 1
+                if lines.lookup(line) is .Some(idx) {
+                    directives[idx].kind = .Ignore
+                    ignore = true
+                    break
+                }
+                if !comment_or_blank_text(f.text, f.line_starts[line.to_u64()]) { break }
+            }
+        }
+        if !ignore { result.push(move d) }
+    }
+    for i in lines.values_view() {
+        let d = directives[i]
+        if d.kind is .ExpectError {
+            result.push(ast.FileDiagnostic { file: .Some(file), span: d.span, message: diag.UNUSED_TS_EXPECT_ERROR_DIRECTIVE })
+        }
+    }
+    result
+}
+
+priv fn comment_or_blank_text(text: [u8], start: u32) -> bool {
+    let i = start.to_u64()
+    while i < text.len() && (text[i] == 32 || text[i] == 9) { i += 1 }
+    i == text.len() || text[i] == 13 || text[i] == 10 || (i + 1 < text.len() && text[i] == 47 && text[i + 1] == 47)
+}
+
+priv fn apply_mapper_directives_to_file_diagnostics(f: ast.FileRec, file: u32, move items: Vec<ast.FileDiagnostic>) -> Vec<ast.FileDiagnostic> {
+    let .Some(info) = f.content_mapper_info else { return items }
+    let used = Vec.filled(info.diagnostic_directives.len(), false)
+    let sink = diag.Diagnostics.new()
+    let out: Vec<ast.FileDiagnostic> = []
+    for d in move items {
+        let suppress = false
+        let target = d.file ?? file
+        if target == file && d.source == "" {
+            for i in 0..info.diagnostic_directives.len() {
+                let r = info.diagnostic_directives[i].virtual_range
+                if d.span.pos >= r.pos && d.span.pos < r.end {
+                    used[i] = true
+                    suppress = true
+                    break
+                }
+            }
+            if !suppress && !d.message.is_none() && d.message.reports_unnecessary() {
+                if info.span_map is .Some(map) {
+                    let diag_id = add_file_diagnostic(mut sink, file, d)
+                    if sink.original_span(diag_id, map).fidelity is .None { suppress = true }
+                }
+            }
+        }
+        if !suppress { out.push(move d) }
+    }
+    for i in 0..info.diagnostic_directives.len() {
+        let item = info.diagnostic_directives[i]
+        if !used[i] && item.policy is .Expect {
+            out.push(ast.FileDiagnostic {
+                file: .Some(file),
+                span: item.original_range,
+                message: diag.Message.none(),
+                category: .Some(.Error),
+                source: item.source.clone(),
+                message_text: item.unused_message_text.clone(),
+                external_code: item.unused_code,
+            })
+        }
+    }
+    out
+}
+
+priv fn sort_and_dedup_file_diagnostics(p: ast.Program, cfg: Config, file: u32, move items: Vec<ast.FileDiagnostic>) -> Vec<ast.FileDiagnostic> {
+    if items.len() < 2 { return items }
+    let sink = diag.Diagnostics.new()
+    let by_id: Map<u32, ast.FileDiagnostic> = Map.new()
+    for item in move items {
+        let d = add_file_diagnostic(mut sink, file, item)
+        if sink.collect(d) == d { by_id.insert(d.id(), move item) }
+    }
+    let out: Vec<ast.FileDiagnostic> = []
+    for d in sink.get_diagnostics(Sources { p, config: cfg.syntax }) {
+        let .Some(item) = by_id.remove(d.id()) else { continue }
+        out.push(move item)
+    }
+    out
+}
+
 pub struct CheckerDiagnostics {
     pub globals: Vec<ast.FileDiagnostic> = []
     pub files: Vec<Vec<ast.FileDiagnostic>> = []

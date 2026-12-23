@@ -107,6 +107,16 @@ priv fn export_diagnostic(c: check.Checker, p: ast.Program, id: check.Diagnostic
     let file = if d.file.id == 0 { 0u32 } else { p.file_index(d.file) + 1 }
     let out = ast.FileDiagnostic { file: .Some(file), span: d.span, message: d.message,
         category: .Some(d.category), skipped_on_no_emit: d.skipped_on_no_emit }
+    match d.repopulate {
+        .None => {},
+        .ModeMismatch => { out.repopulate_kind = 1 },
+        .ModuleNotFound(mod_ref, mode, pkg) => {
+            out.repopulate_kind = 2
+            out.repopulate_module_reference = std.bytes.to_str(c.atom_text(p, mod_ref)) ?? ""
+            out.repopulate_mode = mode.value()
+            out.repopulate_package_name = if pkg.id != 0 { std.bytes.to_str(c.atom_text(p, pkg)) ?? "" } else { "" }
+        },
+    }
     for i in 0..d.args.len() {
         let text: Vec<u8> = []
         c.push_arg(p, d.args.at(c, i), mut text)
@@ -189,4 +199,50 @@ pub fn Program.check_one(p: Program, mut workers: Vec<check.Checker>, i: u64) ->
     let j = p.assignment.checker[i].to_u64()
     let ids = workers[j].get_diagnostics(p.syntax, p.syntax.files[i].root)
     [export_diagnostic(workers[j], p.syntax, d) for d in ids]
+}
+
+/// Go: Program.GetSemanticDiagnosticsForIncremental (checker part).
+/// Checks the requested file indices and captures any newly produced deferred
+/// global diagnostics alongside each file's diagnostics.
+pub fn Program.check_files_for_incremental(p: Program, mut workers: Vec<check.Checker>, indices: [u64]) -> Vec<Vec<ast.FileDiagnostic>> needs { std.tasks.Tasks } {
+    assert workers.len() == p.assignment.count
+    let groups: Vec<CheckBatch> = []
+    let pool = std.mem.take(mut workers)
+    for c in move pool { groups.push(CheckBatch { worker: move c }) }
+    let pos_by_file: Map<u64, u64> = Map.with_capacity(indices.len())
+    for k in 0..indices.len() {
+        let i = indices[k]
+        pos_by_file.insert(i, k)
+        if !p.graph.files[i].skip { groups[p.assignment.checker[i].to_u64()].indices.push(i) }
+    }
+    std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut chunk =>
+        for j in 0..chunk[0].indices.len() {
+            let i = chunk[0].indices[j]
+            chunk[0].worker.produce_deferred_diagnostics(p.syntax)
+            let prev = chunk[0].worker.sorted_diagnostics(p.syntax, ast.Node {}, false)
+            let file = p.syntax.files[i].root
+            let result = chunk[0].worker.get_diagnostics(p.syntax, file)
+            chunk[0].worker.produce_deferred_diagnostics(p.syntax)
+            let curr = chunk[0].worker.sorted_diagnostics(p.syntax, ast.Node {}, false)
+            if curr.len() > prev.len() {
+                for d in curr {
+                    let found = false
+                    for old in prev {
+                        if chunk[0].worker.compare_diagnostics(p.syntax, old, d) is .Equal { found = true; break }
+                    }
+                    if !found { result.push(d) }
+                }
+            }
+            chunk[0].results.push(move result)
+        }
+    }
+    let out: Vec<Vec<ast.FileDiagnostic>> = [[] for _ in 0..indices.len()]
+    for group in move groups {
+        for j in 0..group.indices.len() {
+            let k = pos_by_file.lookup(group.indices[j]) ?? 0
+            for d in group.results[j] { out[k].push(export_diagnostic(group.worker, p.syntax, d)) }
+        }
+        workers.push(move group.worker)
+    }
+    out
 }
