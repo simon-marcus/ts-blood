@@ -284,3 +284,18 @@ instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was e
 - Don't run `blood load` in a workspace where you edit `check/`: with its store an edit there took 117 s, without it 10. If you have run it, delete
   that workspace's `.blood`.
 - A closure that takes `mut h: H` of a generic type wants `H: std.Storable`, or `h` counts as holding views of everything else it was given.
+
+## Notes from making the parts around the check fast
+
+- `let x = f(y).field`, where `f` returns a view, copies the field with everything below it. So does a `let` of a field
+  whose owner changes later. Nothing in the source shows it. Index the owner directly or write `let x: view T`. The
+  copies show up under `tools/threadprof/report.py ... --callers blood_retain`.
+- `Vec.filled(n, 0)` and `Vec.zeroed_atomic_u64(n)` take zeroed pages from the system and touch none of them;
+  `[Atomic.new(0) for _ in 0..n]` writes all of them on one thread.
+- The jobs of `fork` and `all` only borrow. To give one something to consume, put it into a `Mutex<Option<T>>`.
+  Only `par_for_chunks_mut` hands out disjoint mutable parts of a vector.
+- If `blood check` of one package takes minutes although a fresh copy of the tree takes seconds, the incremental store
+  is at fault: delete the worktree's `.blood`.
+- Blood allocates with `malloc`. What a profile on macOS says about memory doesn't hold for Linux: there most of what
+  runs outside the check is page faults, and the exit takes 0.05 to 0.1 ms per MB. `cmd/tsc/stack.c` sets up glibc's
+  heaps, since the runtime only does so in a program that has one thread by then.
