@@ -18,8 +18,10 @@ def compare(cwd, *flags):
     expected = run(GO)
     actual = run(BLOOD)
     if actual != expected or expected[0] not in (0, 1, 2):
-        raise ValueError((flags, expected, actual))
+        print(flags, "different", expected, actual)
+        return False
     print(flags, "equal", expected[0], len(expected[1]), "bytes")
+    return True
 
 
 def watch(cwd, exe):
@@ -71,11 +73,14 @@ with tempfile.TemporaryDirectory() as temp:
     (root / "tsconfig.json").write_text('{"compilerOptions":{"noEmit":true,"skipLibCheck":true}}')
     for file in ("z.ts", "B.ts", "a.ts", "b.ts"):
         (root / file).write_text("export {};")
-    compare(root, "--showConfig")
-    compare(root, "--listFilesOnly")
+    matches = compare(root, "--showConfig")
+    matches &= compare(root, "--listFilesOnly")
     (root / "main.ts").write_text('import "./Z";')
-    compare(root)
+    matches &= compare(root)
     (root / "b.ts").unlink()
+    matches &= compare(root)
     for compiler in (GO, BLOOD):
         (root / "main.ts").write_text("const x: number = 1;")
         watch(root, compiler)
+    if not matches:
+        raise SystemExit(1)

@@ -41,7 +41,7 @@ The missing cases (18 in the first three rows, 5 of them again in the fourth) ne
 
 - There is no language server and no JavaScript API.
 - Speed is about level with Go's `tsc` on real projects, on macOS. Proper benchmarks will follow.
-- Only macOS on Apple Silicon has been tested.
+- Tested on macOS (Apple Silicon) and [Linux x86-64](docs/LINUX.md).
 
 ## License
 
