@@ -113,8 +113,16 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
     let workers: Vec<Worker> = [Worker {} for _ in 0..width]
     std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut row =>
         let binder = bind.Binder.new()
+        // Go's single-threaded work group pops the newest job first.
+        // This affects mapper failures, which are capped per project.
+        let ready: Vec<Work> = []
         loop {
-            let job = q.jobs.recv() ?? { break }
+            let job = if cfg.single_threaded {
+                while ready.len() < q.pending.load(.Acquire) {
+                    ready.push(q.jobs.recv() ?? base.todo("file queue closed before its last job"))
+                }
+                ready.pop() ?? { break }
+            } else { q.jobs.recv() ?? { break } }
             let d = Discovery { q, failures: failures.view_of(), depth: job.depth, limit: cfg.max_js_depth }
             if job.name == "" {
                 let roots = root_tasks(d,cfg,r,mut row[0].issues)
@@ -218,7 +226,6 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Con
         automatic: Metadata { name: "", key: "" }
     }
     let spellings: Map<str,u64> = Map.new()
-    let mismatches: Set<u64> = Set.new()
     enqueue(mut c, move roots)
     while !c.stack.is_empty() {
         let v = c.stack.pop() ?? { break }
@@ -231,7 +238,7 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, cfg: Con
         if name != "" && !c.tasks[j].task.meta.library && c.tasks[j].task.file.is_some() {
             let folded = base.path.to_file_name_lower_case(name)
             if spellings.lookup_str(folded) is .Some(previous) {
-                if previous != j && mismatches.insert(j) {
+                if previous != j {
                     let original = c.tasks[previous].task.meta
                     let index = if original.key == c.tasks[j].task.meta.key { original.reasons.len() } else { 0u64 }
                     g.case_conflicts.push(CaseConflict { original: original.key.clone(), current: name.clone(), reason_index: index })

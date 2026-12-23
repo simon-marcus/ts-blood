@@ -27,7 +27,7 @@ fn emit_options(o: options.CompilerOptions, cfg: program.Config) -> program.Emit
 }
 
 fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOptions,
-    parsed: options.ParsedCommandLine, config_ns: u64) -> ExitStatus needs { base.vfs.Files, std.tasks.Tasks } {
+    parsed: options.ParsedCommandLine, config_ns: u64) -> ExitStatus needs { std.sys.Process, std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } {
     let o = parsed.compiler_options()
     let times = CompileTimes { config_ns }
     let start = std.perf.now_ns()
@@ -38,12 +38,19 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
     trace.event("E","program","createProgram",o.config_file_path)
     times.parse_ns = std.perf.now_ns() - start
     if o.trace_resolution.is_true() {
+        // Test traces derive cache hits from the serialized lookup order.
+        // Parallel build tasks have separate writers and log uncached lookups.
+        let seen: Set<str> = Set.new()
         for line in p.graph.trace {
             let msg = line.message
-            // tsctests uses uncached wording since cache hits depend on the build order.
-            if sys.testing {
-                if msg == diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS { msg = diag.FOUND_PACKAGE_JSON_AT_0 }
-                else if msg == diag.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS { msg = diag.FILE_0_DOES_NOT_EXIST }
+            if sys.testing && !line.args.is_empty() {
+                let hit = msg == diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS || msg == diag.FOUND_PACKAGE_JSON_AT_0
+                let miss = msg == diag.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS || msg == diag.FILE_0_DOES_NOT_EXIST
+                if hit || miss {
+                    let cached = !sys.building && !seen.insert(p.graph.cs.canonicalize(line.args[0]))
+                    if hit { msg = if cached { diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS } else { diag.FOUND_PACKAGE_JSON_AT_0 } }
+                    else { msg = if cached { diag.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS } else { diag.FILE_0_DOES_NOT_EXIST } }
+                }
             }
             sys.output.push_str(msg.localize(fmt.locale,fmt.localized,line.args))
             sys.output.push_byte(10)
@@ -100,11 +107,12 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
     }
     let sources = program.Sources { p: p.syntax, config: cfg.syntax }
     let sorted = ds.sink.sort_and_deduplicate(sources, ids)
-    if cfg.mappers.is_some() && !sorted.is_empty() {
+    if !cfg.mapper_names.is_empty() && !sorted.is_empty() {
         if sys.building { collect_build_errors(mut sys,sources,ds.sink,sorted) }
         if !cmd.quiet.is_true() {
             let pretty = sys.pretty(cmd)
             program.write_display_diagnostics(mut sys.output,sources,ds.sink,sorted,fmt,pretty)
+            if pretty { sys.output.push_byte(10) }
         }
     } else { report_diagnostics(mut sys, fmt, cmd, sources, ds.sink, sorted) }
     if o.list_emitted_files.is_true() {
@@ -122,5 +130,8 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
         statistics(mut sys.output, p, workers, times)
     }
     if !trace.finish(o,p,mut workers) { sys.output.push_str("Warning: Failed to stop tracing: cannot write trace files\n") }
-    if sorted.is_empty() { .Success } else if result.emit_skipped { .DiagnosticsPresent_OutputsSkipped } else { .DiagnosticsPresent_OutputsGenerated }
+    let status: ExitStatus = if sorted.is_empty() { .Success } else if result.emit_skipped { .DiagnosticsPresent_OutputsSkipped } else { .DiagnosticsPresent_OutputsGenerated }
+    // All writes have joined. Let the OS reclaim the graph and checker arenas.
+    if sys.owns_process && !sys.watch.active && !sys.building { sys.finish_process(status) }
+    status
 }
