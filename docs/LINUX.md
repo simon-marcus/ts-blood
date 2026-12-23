@@ -31,7 +31,27 @@ python3 tools/linux/native.py
 
 Each compiler thread reserves 1 GiB of virtual stack. On hosts with strict commit limits,
 lower `BLOOD_THREADS` and the harness worker count. The native watch loop uses inotify
-to wake up on writes and renames, with a periodic rescan for missed events and new directories.
+to wake up on writes and renames, with recursive directory registration and a polling fallback on backend failure.
+
+## Linux CLI checks
+
+Build the native compiler with Blood 0.0.19 and prepare the matching Go
+compiler with `tools/setup.sh`. From the repository root run
+
+```sh
+mkdir -p out/cli-live
+blood build --dev tsc.main -o out/cli-live/tsc
+python3 tools/execute/live_watch.py out/cli-live/tsc
+```
+
+The watch test runs 32 changes through each executable, including moves,
+atomic saves, bursts, config and node_modules changes. Check that all 32
+match fresh Go diagnostics and outputs and the retained output trees agree.
+The idle CPU sample should stay at zero. Confirm the Blood process has an
+`anon_inode:inotify` descriptor in /proc/PID/fd and blocks in epoll_wait
+when idle. Also exercise a low inotify watch quota in an isolated runner
+and check that edits still rebuild via the polling fallback. Test moving
+a populated directory into the source tree, then editing a nested file.
 
 ## Benchmarks
 

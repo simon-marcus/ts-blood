@@ -1,0 +1,60 @@
+namespace tsc
+
+// Small trees can use vnode events directly. Fall back to a recursive
+// FSEvents stream when the tree or the descriptor budget makes this costly.
+priv fn subscribe(kq: i32, path: str, mut fds: Vec<i32>) -> bool needs { std.os.Libc, std.os.KqueueSys } {
+    if fds.len() >= 1024 { return false }
+    // O_EVTONLY | O_CLOEXEC
+    let fd = std.os.Libc.open(path,0x01008000,0) ?? { return false }
+    fds.push(fd)
+    // EVFILT_VNODE: delete, write, extend, attrib, link, rename, revoke
+    let change = std.os.Kevent64 { ident: fd.to_u64(), filter: -4, flags: std.os.EV_ADD | std.os.EV_CLEAR, fflags: 127, udata: 0 }
+    let event = std.os.Kevent64.zero()
+    let _ = std.os.KqueueSys.kevent64_one(kq,change,1,mut event,0,0,.None) ?? { return false }
+    true
+}
+
+priv fn release_queue(fds: Vec<i32>) needs { std.os.Libc } {
+    for fd in fds { let _ = try std.os.close(std.os.from_raw(fd)) }
+}
+
+fn wait_for_vnodes(w: cli.Watches, roots: Map<str,bool>, mut last: u64) -> bool needs { std.os.Libc, std.os.KqueueSys, base.vfs.Files } {
+    if std.os.target() is .MacOs {
+        loop {
+            let kq = std.os.KqueueSys.kqueue() ?? { return false }
+            let fds: Vec<i32> = [kq]
+            defer release_queue(fds)
+            let dirs = roots.keys()
+            let expanded = Set.new<str>()
+            let i = 0u64
+            while i < dirs.len() {
+                let dir = dirs[i].clone()
+                i += 1
+                if !subscribe(kq,dir,mut fds) { return false }
+                if i <= roots.len() && !(roots.lookup_str(dir) ?? false) { continue }
+                if !expanded.insert(dir.clone()) { continue }
+                let entries = base.vfs.Files.get_accessible_entries(dir)
+                for child in entries.directories {
+                    if !entries.contains_symlink(child) { dirs.push(base.path.rooted_directory_path_resolve_file(dir,child)) }
+                }
+            }
+            for file in w.files.keys_view() {
+                if (w.files.lookup_str(file) ?? 0) != 0 && !subscribe(kq,file,mut fds) { return false }
+            }
+            if w.changed() { return true }
+            let timeout: Option<std.os.Timespec> = .None
+            loop {
+                let event = std.os.Kevent64.zero()
+                let n = std.os.KqueueSys.kevent64_one(kq,std.os.Kevent64.zero(),0,mut event,1,0,timeout) ?? { return false }
+                let ms = coalesce(last)
+                if n == 0 || ms == 0 { break }
+                timeout = .Some(std.os.Timespec { sec: 0, nsec: ms.to_i64()*1000000 })
+            }
+            last = std.perf.now_ns()
+            if w.changed() { return true }
+            // A moved or replaced vnode no longer watches its old name.
+            // Re-arm even if the edit did not affect this compilation.
+        }
+    }
+    false
+}

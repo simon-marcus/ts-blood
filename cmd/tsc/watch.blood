@@ -1,35 +1,167 @@
 namespace tsc
 
-// Subscribe before checking for edits made during compilation. A directory watch
-// survives atomic saves. Notifications only wake the same change detector used
-// by polling, including after overflow, loss of a directory or a watch limit.
-fn wait_for_change(w: cli.Watches) needs { std.sys.Fs, std.sys.Clock, base.vfs.Files } {
-    if std.os.target() is .Linux {
-        let opened = try std.sys.pal_watch_linux_open()
-        if opened is .Ok(h) {
-            defer std.sys.pal_watch_linux_close(h.ifd, h.ep)
-            // ATTRIB, CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
-            let mask = 0x0fccu32
-            let dirs = Set.new<str>()
-            for dir in w.dirs.keys_view() { let _ = dirs.insert(dir.clone()) }
-            // inotify is not recursive. Cover parents under wildcard roots too.
-            for path in w.files.keys_view() { let _ = dirs.insert(base.path.get_directory_path(path)) }
-            for dir in dirs.items_view() {
-                let _ = std.sys.pal_watch_linux_add_watch(h.ifd, dir, mask)
-            }
-            let buf = [0u8; 16384]
-            loop {
-                if w.changed() { return }
-                // A periodic scan covers new subdirectories without registrations.
-                let ready = std.sys.pal_watch_linux_wait(h.ep, 250) ?? { break }
-                if ready {
-                    let _ = std.sys.pal_watch_linux_read(h.ifd, mut buf)
-                }
-            }
+// The directory set covers wildcard inputs. Also arm parents of resolution
+// probes (including failed imports) even when there is no wildcard at all.
+priv fn watch_roots(w: cli.Watches) -> Map<str,bool> needs { base.vfs.Files } {
+    let roots = Map.new<str,bool>()
+    let parents = Set.new<str>()
+    for dir in w.dirs.keys_view() { let _ = parents.insert(dir.clone()) }
+    for file in w.files.keys_view() {
+        let dir = base.path.get_directory_path(file)
+        let parts = base.path.get_path_components(dir)
+        if parts.len() > 4 || (parts.len() == 4 && parts[1] == "workspaces") {
+            let _ = parents.insert(move dir)
         }
     }
+    for parent in parents.items_view() {
+        let dir = parent.clone()
+        while dir != "" && !base.vfs.Files.directory_exists(dir) {
+            let next = base.path.get_directory_path(dir)
+            if next == dir { break }
+            dir = move next
+        }
+        if dir == "" || (dir == "/" && !w.dirs.contains(dir)) { continue }
+        let path = base.vfs.Files.realpath(dir)
+        let deep = dir == parent && (w.dirs.lookup_str(parent) ?? false)
+        if deep || !roots.contains(path) { roots.insert(move path,deep) }
+    }
+    roots
+}
+
+// fswatch/debounce.go fires immediately after a quiet interval. Within
+// 500ms of the previous delivery, wait for a 50ms gap between events.
+fn coalesce(last: u64) -> i32 {
+    let gap = std.perf.now_ns() - last
+    if gap >= 500000000 { return 0 }
+    std.num.min(50u64,(500999999-gap)/1000000).to_i32()
+}
+
+priv enum Wake { Changed, Rearm, Fallback }
+
+// FSEvents streams are recursive even for shallow watches. Subscribe
+// only to outermost roots, then filter descendants against the logical set.
+priv fn darwin_wait(mut sys: cli.System, roots: Map<str,bool>, mut last: u64, next: (mut cli.System) -> ()) -> Wake needs { std.sys.Fs, base.vfs.Files } {
+    let h = std.sys.pal_watch_darwin_open() ?? { return .Fallback }
+    let streams: Vec<std.sys.DarwinWatchCtx> = []
+    defer close_streams(move h,move streams)
+    for dir in roots.keys_view() {
+        let parent = base.path.get_directory_path(dir)
+        while parent != "/" && parent != "" && !roots.contains(parent) {
+            let ancestor = base.path.get_directory_path(parent)
+            if ancestor == parent { break }
+            parent = move ancestor
+        }
+        if parent != dir && roots.contains(parent) { continue }
+        let .Some(stream) = std.sys.pal_watch_darwin_stream_open(h,dir) else { return .Fallback }
+        streams.push(move stream)
+    }
+    if sys.watch.changed() { return .Changed }
+    let path = std.bytes.Bytes.new()
+    let wait = -1i32
     loop {
-        std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
-        if w.changed() { return }
+        let ready = std.sys.pal_watch_darwin_wait(h,wait) ?? { return .Fallback }
+        if ready {
+            let relevant = false
+            for j in 0..streams.len() {
+                let stream: view std.sys.DarwinWatchCtx = streams[j]
+                if std.sys.pal_watch_darwin_take_overrun(stream) > 0 { return .Changed }
+                while std.sys.pal_watch_darwin_next(stream,mut path) is .Some(event) {
+                    if event.flags & std.sys.PAL_WATCH_DARWIN_LOST != 0 { return .Changed }
+                    let name = path.to_str() ?? { return .Changed }
+                    let dir = base.path.get_directory_path(name)
+                    if roots.contains(dir) || roots.contains(name) { relevant = true; continue }
+                    while dir != "" && dir != "/" {
+                        if roots.lookup_str(dir) ?? false { relevant = true; break }
+                        dir = base.path.get_directory_path(dir)
+                    }
+                }
+            }
+            if !relevant && wait < 0 { continue }
+            wait = coalesce(last)
+            if wait > 0 { continue }
+        } else if wait < 0 { continue }
+        last = std.perf.now_ns()
+        if sys.watch.changed() {
+            next(mut sys)
+            if !sys.watch.active { return .Rearm }
+            let desired = watch_roots(sys.watch)
+            if desired.len() != roots.len() { return .Rearm }
+            for dir in desired.keys_view() {
+                if desired.lookup_str(dir) != roots.lookup_str(dir) { return .Rearm }
+            }
+        }
+        wait = -1
+    }
+}
+
+priv fn close_streams(move h: std.sys.DarwinWatchHandles, move streams: Vec<std.sys.DarwinWatchCtx>) needs { std.sys.Fs } {
+    for j in 0..streams.len() { std.sys.pal_watch_darwin_stream_stop(h,streams[j]) }
+    std.sys.pal_watch_darwin_queue_barrier(h)
+    for stream in move streams { std.sys.pal_watch_darwin_ctx_free(move stream) }
+    std.sys.pal_watch_darwin_close(move h)
+}
+
+priv fn linux_wait(w: cli.Watches, roots: Map<str,bool>, mut last: u64) -> Wake needs { std.sys.Fs, base.vfs.Files } {
+    let h = std.sys.pal_watch_linux_open() ?? { return .Fallback }
+    defer std.sys.pal_watch_linux_close(h.ifd,h.ep)
+    let dirs = roots.keys()
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        // ONLYDIR | DONT_FOLLOW | EXCL_UNLINK and all changes except access.
+        if std.sys.pal_watch_linux_add_watch(h.ifd,dir,0x07000fce) < 0 { return .Fallback }
+        if i <= roots.len() && !(roots.lookup_str(dir) ?? false) { continue }
+        if !seen.insert(dir.clone()) { continue }
+        let entries = base.vfs.Files.get_accessible_entries(dir)
+        for child in entries.directories {
+            if !entries.contains_symlink(child) { dirs.push(base.path.rooted_directory_path_resolve_file(dir,child)) }
+        }
+    }
+    if w.changed() { return .Changed }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let wait = -1i32
+    let rearm = false
+    loop {
+        let ready = std.sys.pal_watch_linux_wait(h.ep,wait) ?? { return .Fallback }
+        if ready {
+            let n = std.sys.pal_watch_linux_read(h.ifd,mut buf)
+            if n <= 0 { return .Fallback }
+            let at = 0u64
+            while at+16 <= n.to_u64() {
+                let mask = std.bytes.load_u32_le(buf,at+4)
+                if mask & 0x00004000 != 0 { return .Changed } // IN_Q_OVERFLOW
+                if mask & 0x4000ac00 != 0 { rearm = true } // directory, ignored, unmount, self
+                at += 16 + std.bytes.load_u32_le(buf,at+12).to_u64()
+            }
+            wait = coalesce(last)
+            if wait > 0 { continue }
+        } else if wait < 0 { continue }
+        last = std.perf.now_ns()
+        if w.changed() { return .Changed }
+        if rearm { return .Rearm }
+        wait = -1
+    }
+}
+
+/// Keep the kernel queue armed across the post-registration snapshot.
+/// Rebuild subscriptions when the directory tree changes, including an
+/// empty directory created before its first source file.
+fn watch_loop(mut sys: cli.System, next: (mut cli.System) -> ()) needs { std.os.Libc, std.os.KqueueSys, std.sys.Fs, std.sys.Clock, base.vfs.Files } {
+    let last = 0u64
+    while sys.watch.active {
+        base.vfs.Files.clear_cache()
+        let roots = watch_roots(sys.watch)
+        let wake = if roots.is_empty() { Wake.Fallback }
+            else if std.os.target() is .MacOs && wait_for_vnodes(sys.watch,roots,mut last) { Wake.Changed }
+            else if std.os.target() is .MacOs { darwin_wait(mut sys,roots,mut last,next) }
+            else if std.os.target() is .Linux { linux_wait(sys.watch,roots,mut last) }
+            else { Wake.Fallback }
+        if wake is .Changed { next(mut sys) }
+        if wake is .Fallback {
+            std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
+            if sys.watch.changed() { next(mut sys) }
+        }
     }
 }

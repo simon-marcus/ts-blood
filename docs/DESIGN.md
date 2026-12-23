@@ -143,3 +143,10 @@ straight from the program without making a node.
 | Emit | 12,541 `js` (with declarations), 153 `map`, 160 `sourcemap` baselines |
 | `tsc` | baselines of tsc, tsbuild and watch; real projects compared with `tsc` 7.1.2 |
 | Speed | the 11 projects of ts-rattle's benchmark, against `tsc`, ts-rust and others, on one machine |
+
+## Native CLI watches
+
+The CLI uses Blood's native inotify and FSEvents primitives. For small
+macOS watch sets the executable uses Blood's KqueueSys and Libc directly
+to subscribe to EVFILT_VNODE, avoiding FSEvents queue latency. The CLI
+owns descriptor cleanup and falls back to FSEvents on descriptor pressure.
