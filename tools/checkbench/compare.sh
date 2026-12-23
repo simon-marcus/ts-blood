@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compares the types that every checker has, in three sets of options, with Go's: id, flags, object flags, contents.
 # Left out: the types that initializeChecker finds in the global scope (global*, *ArrayType), see globals.sh.
+# `compare.sh deep /absolute/file.d.ts ...` compares members, signatures and constraints of the type of every type node.
 # `compare.sh bench` prints what the most frequent reads take in both, in ns, in order and scattered.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -19,7 +20,7 @@ fi
 blood build checkbench.main -o "$work/blood_types" --dev > /dev/null
 if [ "$#" -gt 1 ]; then
     unit=globals
-    if [ "$1" = nodes ]; then unit="type nodes"; fi
+    if [ "$1" = nodes ] || [ "$1" = deep ]; then unit="type nodes"; fi
     "$work/go_types" "$@" > "$work/go.txt"
     if ! "$work/blood_types" "$@" > "$work/blood.txt"; then
         count=$(wc -l < "$work/blood.txt")

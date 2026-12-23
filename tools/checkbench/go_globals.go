@@ -41,13 +41,17 @@ func DumpGlobals(mode string, paths []string) {
 		p.files = append(p.files, file)
 	}
 	c, _ := NewChecker(p, nil)
-	if mode == "nodes" {
+	if mode == "nodes" || mode == "deep" {
 		for i, f := range p.files {
 			var visit ast.Visitor
 			visit = func(n *ast.Node) bool {
 				if ast.IsTypeNode(n) || n.Kind == ast.KindExpressionWithTypeArguments {
 					fmt.Printf("%d %d %d %d", i, n.Pos(), n.End(), n.Kind)
-					dumpCheckbenchType(c, c.getTypeFromTypeNode(n), true)
+					if t := c.getTypeFromTypeNode(n); mode == "deep" {
+						dumpDeep(c, t)
+					} else {
+						dumpCheckbenchType(c, t, true)
+					}
 					fmt.Println()
 				}
 				return n.ForEachChild(visit)
