@@ -26,13 +26,25 @@ with tempfile.TemporaryDirectory() as tmp:
     src = (checker / "checker.go").read_text()
     assert src.count("\tc.initializeChecker()") == 1
     (work / "checker.go").write_text(src.replace("\tc.initializeChecker()", "\tc.dumpAlgebra()"))
-    (work / "main.go").write_text((here / "go_main.go").read_text().replace("checker.DumpTypes(options)", "checker.RunAlgebra(options)"))
+    (work / "main.go").write_text("""package main
+import (
+    "os"
+    "github.com/microsoft/TypeScript/tsc/internal/checker"
+    "github.com/microsoft/TypeScript/tsc/internal/core"
+)
+func main() {
+    options := &core.CompilerOptions{}
+    if os.Args[1] == "loose" { options.Strict = core.TSFalse }
+    if os.Args[1] == "exact" { options.ExactOptionalPropertyTypes = core.TSTrue }
+    checker.RunAlgebra(options)
+}
+""")
     (work / "program.go").write_text("""package checker
 import "github.com/microsoft/TypeScript/tsc/internal/core"
 func RunAlgebra(options *core.CompilerOptions) { NewChecker(&emptyProgram{options: options}, nil) }
 var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\n")
     overlay = {checker/"checker.go": work/"checker.go", checker/"zz_algebra.go": here/"algebra.go",
-               checker/"zz_program.go": work/"program.go", checker/"zz_reads.go": here/"reads.go",
+               checker/"zz_program.go": work/"program.go",
                checker/"zz_dump.go": here/"go_types.go", go/"zz_algebra/main.go": work/"main.go"}
     (work/"overlay.json").write_text(json.dumps({"Replace": {str(k): str(v) for k,v in overlay.items()}}))
     subprocess.run(["go", "build", "-overlay", work/"overlay.json", "-o", work/"go", "./zz_algebra"], cwd=go, check=True)
@@ -40,7 +52,7 @@ var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\n")
     failed = False
     for mode in ("strict", "loose", "exact"):
         expected = subprocess.check_output([work/"go", mode]).splitlines(keepends=True)
-        actual = subprocess.check_output([work/"blood", mode, *names]).splitlines(keepends=True)
+        actual = subprocess.check_output([work/"blood", mode, "--algebra", *names]).splitlines(keepends=True)
         assert len(expected) == 4096 * 4
         if actual != expected:
             failed = True
