@@ -1,0 +1,79 @@
+namespace program
+
+/// Declaration reference lookups use only the immutable files in this program.
+pub struct EmitHost {
+    pub p: view Program
+    pub cfg: view Config
+}
+
+priv fn EmitHost.with_redirect(h: EmitHost, name: str) -> Option<u32> {
+    let g = h.p.graph
+    if g.by_path.lookup_str(g.cs.canonicalize(name)) is .Some(file) { return .Some(file) }
+    let redirected = h.cfg.references.parse_name(name,g.cs)
+    g.by_path.lookup_str(g.cs.canonicalize(redirected))
+}
+
+impl transform.declarations.DeclarationEmitHost for EmitHost {
+    fn case_sensitivity(h: EmitHost) -> base.path.CaseSensitivity { h.p.graph.cs }
+    fn source_file_from_reference(h: EmitHost, file: u32, index: u64) -> Option<u32> {
+        let f = h.p.syntax.files[file.to_u64()]
+        let name = base.path.rooted_directory_path_resolve_file(base.path.get_directory_path(f.file_name),f.referenced_files[index].file_name)
+        let opts = h.cfg.resolution
+        if base.path.has_extension(name) {
+            let key = h.p.graph.cs.canonicalize(name)
+            if !h.cfg.allow_non_ts_extensions && !base.path.has_ts_file_extension(key) &&
+                !(opts.get_allow_js() && base.path.has_js_file_extension(key)) &&
+                !(opts.get_resolve_json_module() && base.path.has_json_file_extension(key)) {
+                let .Some(m) = h.cfg.mappers else { return .None }
+                let .Some(matcher) = m.file_matcher else { return .None }
+                if !matcher.get_mapper_for_file_name(key) { return .None }
+            }
+            return h.with_redirect(name)
+        }
+        if h.cfg.allow_non_ts_extensions && h.with_redirect(name) is .Some(target) { return .Some(target) }
+        for ext in [".ts",".tsx",".d.ts",".js",".jsx"] {
+            if !opts.get_allow_js() && (ext == ".js" || ext == ".jsx") { break }
+            if h.with_redirect("${name}${ext}") is .Some(target) { return .Some(target) }
+        }
+        .None
+    }
+    fn source_file_may_be_emitted(h: EmitHost, file: u32, force_dts: bool) -> bool {
+        let i = file.to_u64()
+        source_file_may_be_emitted(h.p.syntax.files[i],h.p.graph.files[i],h.cfg,h.p.graph.cs,emit.sourcemap.ForceEmitPaths { dts: force_dts })
+    }
+    fn output_paths_for(h: EmitHost, file: u32, force_dts: bool) -> emit.sourcemap.OutputPaths {
+        let f = h.p.syntax.files[file.to_u64()]
+        emit.sourcemap.get_output_paths_for(f.file_name,f.is_json_source_file(),f.content_mapper(),h.cfg.output_options(),h.p.graph,emit.sourcemap.ForceEmitPaths { dts: force_dts })
+    }
+}
+
+pub fn EmitHost.transform_declarations<R: transform.declarations.Resolver>(h: EmitHost, mut rs: R, mut c: emit.EmitContext, file: u32, path: view str, options: EmitOptions) -> (ast.Node, Vec<ast.FileDiagnostic>) {
+    let g = h.p.graph
+    let p = h.p.syntax
+    let f = p.files[file.to_u64()]
+    let opts = transform.declarations.Options {
+        isolated_declarations: h.cfg.isolated_declarations.is_true(), strip_internal: options.strip_internal,
+        rewrite_relative_import_extensions: h.cfg.resolution.rewrite_relative_import_extensions.is_true(),
+        case_sensitivity: g.cs, rewrites: g.rewrites.clone()
+    }
+    if opts.rewrite_relative_import_extensions && !g.rewrites.is_empty() {
+        let dir = base.path.get_directory_path(f.file_name)
+        for n in f.imports {
+            if !p.tree.is_string_literal(n) { continue }
+            let spec = base.path.to_module_specifier(std.text.from_utf8_lossy(p.atoms.text(p.tree.text(n))))
+            if !base.path.module_specifier_is_relative(spec) { continue }
+            let key = g.cs.canonicalize(base.path.rooted_directory_path_resolve_file(dir,spec))
+            if g.by_path.lookup_str(key) is .Some(i) { opts.extensions.insert(move key,g.files[i.to_u64()].extension.clone()) }
+        }
+    }
+    let refs = transform.declarations.collect_file_references(h,p,file,path)
+    if path != "" { transform.declarations.supplemental_references(h,f,path,options.force_paths().dts,mut refs) }
+    transform.declarations.transform_source_file(mut rs,mut c,p,file,move opts,move refs)
+}
+
+pub fn EmitHost.get_declaration_diagnostics<R: transform.declarations.Resolver>(h: EmitHost, mut rs: R, file: u32, options: EmitOptions) -> Vec<ast.FileDiagnostic> {
+    if h.p.syntax.files[file.to_u64()].is_json_source_file() || !h.source_file_may_be_emitted(file,false) { return [] }
+    let c = emit.EmitContext.new(h.p.syntax)
+    let (_,errors) = h.transform_declarations(mut rs,mut c,file,"",options)
+    move errors
+}
