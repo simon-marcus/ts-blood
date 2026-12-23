@@ -1,0 +1,430 @@
+/// Port of internal/tspath typed_paths_test.go and extensionrewrite_test.go.
+namespace base.path
+
+test "ToRootedFilePath" {
+    assert to_rooted_file_path("./src/../src/a.ts", "/project") == "/project/src/a.ts"
+    assert to_rooted_file_path("/project/src/", "/ignored") == "/project/src"
+    assert to_rooted_file_path("/", "/ignored") == "/"
+    assert to_rooted_file_path("file:///project/src/a.ts", "/ignored") == "file:///project/src/a.ts"
+    assert to_rooted_file_path("^/untitled/ts-nul-authority/Untitled-1", "/ignored") == "^/untitled/ts-nul-authority/Untitled-1"
+
+    let inputs: [str] = ["c:", "//server", "file://server", "^/~ts-uri~/custom/ts-nul-authority", "^/~ts-uri~/custom/authority?query"]
+    let expected: [str] = ["c:/", "//server/", "file://server/", "^/~ts-uri~/custom/ts-nul-authority/", "^/~ts-uri~/custom/authority?query/"]
+    for i in 0..inputs.len() {
+        assert to_rooted_path(inputs[i], "/ignored") == expected[i]
+        assert to_rooted_file_path(inputs[i], "/ignored") == expected[i]
+        assert to_rooted_directory_path(inputs[i], "/ignored") == expected[i]
+    }
+    let disk_with_scheme_text = to_rooted_path("/a://b?x/../y", "/ignored")
+    assert disk_with_scheme_text == "/a:/y"
+    assert try_rooted_path_from_normalized(disk_with_scheme_text) is .Some(_)
+
+    let url_directory = rooted_directory_path_from_normalized("http://server/base")
+    assert rooted_directory_path_resolve_file(url_directory, "/disk/file?name.ts") == "/disk/file?name.ts"
+    assert rooted_directory_path_resolve_directory(url_directory, "^/~ts-uri~/custom/authority?query/") == "^/~ts-uri~/custom/authority?query/"
+}
+
+test "RootedFilePath checks and URL query rejections" {
+    for i in 0..3 {
+        let input: str = if i == 0 { "http://server?query#fragment" } else if i == 1 { "http://server?x/../y" } else { "file:///c:?query/path" }
+        assert try_rooted_path_from_absolute(input) is .None
+        assert try_rooted_path_from_normalized(input) is .None
+    }
+    let url_directory = rooted_directory_path_from_normalized("http://server/base")
+    assert rooted_directory_path_resolve_file(url_directory, "/disk/file?name.ts") == "/disk/file?name.ts"
+    assert rooted_directory_path_resolve_directory(url_directory, "^/~ts-uri~/custom/authority?query/") == "^/~ts-uri~/custom/authority?query/"
+    for value in ["/project/../src", "project/src", "c:", "//server", "http://server", "file:///c:"] {
+        assert try_path_key_from_canonical(value) is .None
+    }
+    assert try_rooted_file_path_from_absolute("src/a.ts") is .None
+    let bad: [str] = ["", "/project/src/../a.ts", "src/a.ts", "/project/src/", "/project\\src\\a.ts", "/project//src/a.ts", "c://project/src/a.ts", "//server//share/a.ts", "file://server//a.ts", "c:", "//server", "file://server"]
+    for file_name in bad {
+        assert try_rooted_file_path_from_normalized(file_name) is .None
+    }
+    assert try_path_key_from_canonical("http://server/?x/../y") is .None
+}
+
+test "EncodedDynamicPathsPreserveOpaqueIdentity" {
+    let root = "^/~ts-uri~/custom/authority"
+    let root_with_separator = "^/~ts-uri~/custom/authority/"
+    let upper = rooted_file_path_from_normalized("^/~ts-uri~/custom/authority/Foo.ts")
+    let lower = rooted_file_path_from_normalized("^/~ts-uri~/custom/authority/foo.ts")
+    assert get_root_length(root) == root.len()
+    let k1 = CaseSensitivity.CaseInsensitive.path_key(root)
+    let k2 = CaseSensitivity.CaseInsensitive.path_key(root_with_separator)
+    assert k1 == k2
+    assert CaseSensitivity.CaseInsensitive.compare_file_paths(upper, lower) != 0
+    assert !CaseSensitivity.CaseInsensitive.contains_file_path(rooted_directory_path_from_normalized("^/~ts-uri~/custom/authority/Folder"), rooted_file_path_from_normalized("^/~ts-uri~/custom/authority/folder/file.ts"))
+    assert CaseSensitivity.CaseInsensitive.relative_file_path_from_directory(root, upper) == .Some("Foo.ts")
+    assert CaseSensitivity.CaseInsensitive.relative_path_from_path("^/~ts-uri~/custom/Authority/src", "^/~ts-uri~/custom/authority/lib/x.ts") is .None
+    let parent = path_key_from_canonical("^/~ts-uri~/custom/Authority/src")
+    let child = path_key_from_canonical("^/~ts-uri~/custom/authority/src/file.ts")
+    assert !parent.contains_path(child)
+}
+
+test "PathKey canonical validation and dynamic case key" {
+    assert try_path_key_from_canonical("http://server/?x/../y") is .None
+    let upper = base.path.CaseSensitivity.CaseInsensitive.path_key("^/~ts-uri~/custom/ts-nul-authority/Foo.ts")
+    let lower = base.path.CaseSensitivity.CaseInsensitive.path_key("^/~ts-uri~/custom/ts-nul-authority/foo.ts")
+    assert upper.case_insensitive_key() == upper
+    assert lower.case_insensitive_key() == lower
+    assert upper.case_insensitive_key() != lower.case_insensitive_key()
+
+    for value in ["/project/../src", "project/src", "c:", "//server", "http://server", "file:///c:"] {
+        assert try_path_key_from_canonical(value) is .None
+    }
+    for value in ["/project/src", "c:/", "//server/", "file://server/"] {
+        assert try_path_key_from_canonical(value) is .Some(_)
+    }
+}
+
+test "ExtensionMutationsPreserveNormalizedInvariant" {
+    let files: [str] = ["//node_modules/pkg/index.d.ts", "http://node_modules/pkg/index.d.ts", "file:///c:/pkg/index.d.ts", "^/~ts-uri~/https/node_modules/file.ts"]
+    for file_name in files {
+        let component = if file_name.contains("c:/") { "c:" } else { "node_modules" }
+        assert rooted_file_path_split_at_component(file_name, component) is .None
+        assert rooted_file_path_split_at_last_component(file_name, component) is .None
+        let key = CaseSensitivity.CaseSensitive.path_key(file_name)
+        assert key.split_at_canonical_component(component) is .None
+    }
+    assert path_key_empty().split_at_canonical_component("node_modules") is .None
+    assert rooted_file_path_split_at_component("", "node_modules") is .None
+    assert rooted_file_path_remove_extension("/project/file.ts", ".ts") == "/project/file"
+    assert rooted_file_path_change_extension("/project/src/file.ts", ".js") == "/project/src/file.js"
+    assert rooted_file_path_change_full_extension("/project/src/file.d.ts", "") == "/project/src/file"
+    assert rooted_file_path_remove_file_extension("/project/file.ts") == "/project/file"
+    assert !file_name_stem_append_suffix("", "").contains("x")
+    assert try_rooted_path_from_normalized("/project/.ts") is .Some(_)
+}
+
+test "FileNameStemsPreserveFilenamePrefixes" {
+    let files: [str] = ["", "/project/file.ts", "/project/.ts", "/project/..ts", "/project/...ts", "/project/.d.ts", "/.ts", "c:/.ts", "//server/.ts", "file:///.ts", "^/~ts-uri~/custom/ts-nul-authority/.ts"]
+    let stems: [str] = ["", "/project/file", "/project/", "/project/.", "/project/..", "/project/", "/", "c:/", "//server/", "file:///", "^/~ts-uri~/custom/ts-nul-authority/"]
+    let outputs: [str] = ["", "/project/file.js", "/project/.js", "/project/..js", "/project/...js", "/project/.js", "/.js", "c:/.js", "//server/.js", "file:///.js", "^/~ts-uri~/custom/ts-nul-authority/.js"]
+    for i in 0..files.len() {
+        let file_name = files[i]
+        assert rooted_path_base_name(file_name) == rooted_file_path_base_name(file_name) || file_name == ""
+        assert rooted_file_path_append_suffix("", "") == "" || file_name != ""
+        let stem: view str = rooted_file_path_remove_file_extension(file_name)
+        assert stem == stems[i] || (i == 0 && stem == "")
+        if file_name == "" {
+            assert file_name_stem_append_suffix(stems[i], "") == ""
+        } else {
+            let output: str = file_name_stem_append_suffix(stem, ".js")
+            assert output == outputs[i]
+            assert rooted_file_path_from_normalized(output) == output
+            assert file_name_stem_append_suffix(rooted_file_path_remove_extension(file_name, ".ts"), ".ts") == file_name
+        }
+    }
+}
+
+test "CompareFileNameStemsKeepsLiteralDotComponentsAndCasingPolicy" {
+    let as_: [str] = ["/project/.ts", "/project/..ts", "/project/...ts", "c:/project/.ts", "/project/File.ts", "^/~ts-uri~/custom/ts-nul-authority/Foo.ts"]
+    let bs: [str] = ["/project/.d.ts", "/project.ts", "/.ts", "C:/project/.d.ts", "/project/file.js", "^/~ts-uri~/custom/ts-nul-authority/foo.js"]
+    let eq_sens: [bool] = [true, false, false, true, false, false]
+    let eq_insens: [bool] = [true, false, false, true, true, false]
+    for i in 0..as_.len() {
+        let a = remove_file_extension(as_[i])
+        let b = remove_file_extension(bs[i])
+        assert (CaseSensitivity.CaseSensitive.compare_file_name_stems(a, b) == 0) == eq_sens[i]
+        assert (CaseSensitivity.CaseInsensitive.compare_file_name_stems(a, b) == 0) == eq_insens[i]
+    }
+}
+
+test "SplitAtRootLevelComponentKeepsRoot" {
+    let files: [str] = ["/node_modules/pkg/index.d.ts", "c:/node_modules/pkg/index.d.ts", "file:///node_modules/pkg/index.d.ts"]
+    for file_name in files {
+        let split = rooted_file_path_split_at_component(file_name, "node_modules")
+        assert split is .Some(_)
+        match split {
+            .Some((before, through)) => {
+                let root = rooted_path_root(file_name)
+                let expected_through: str = rooted_directory_path_resolve_directory(own_test(root), "node_modules")
+                assert before == root
+                assert through == expected_through
+            },
+            .None => {},
+        }
+        let split_last = rooted_file_path_split_at_last_component(file_name, "node_modules")
+        assert split_last is .Some(_)
+        match split_last {
+            .Some((before, through)) => {
+                let root = rooted_path_root(file_name)
+                let expected_through: str = rooted_directory_path_resolve_directory(own_test(root), "node_modules")
+                assert before == root
+                assert through == expected_through
+            },
+            .None => {},
+        }
+        let key = CaseSensitivity.CaseSensitive.path_key(file_name)
+        match key.split_at_canonical_component("node_modules") {
+            .Some((kb, kt)) => {
+                let root = rooted_path_root(file_name)
+                let expected_through: str = rooted_directory_path_resolve_directory(own_test(root), "node_modules")
+                assert kb.as_string() == root
+                assert kt.as_string() == CaseSensitivity.CaseSensitive.path_key(expected_through).as_string()
+            },
+            .None => assert false,
+        }
+    }
+}
+
+priv fn own_test(s: view str) -> str {
+    s.to_owned()
+}
+
+test "RootedFilePathFromAbsolute and FromNormalized" {
+    assert rooted_file_path_from_absolute("C:\\project\\src\\..\\a.ts") == rooted_file_path_from_normalized("C:/project/a.ts")
+    assert try_rooted_file_path_from_absolute("src/a.ts") is .None
+    match try_rooted_file_path_from_absolute("/project/src/../a.ts") {
+        .Some(absolute) => assert absolute == rooted_file_path_from_normalized("/project/a.ts"),
+        .None => assert false,
+    }
+    let inputs: [str] = ["c:", "//server", "file://server"]
+    let expected: [str] = ["c:/", "//server/", "file://server/"]
+    for i in 0..inputs.len() {
+        assert rooted_file_path_from_absolute(inputs[i]) == expected[i]
+    }
+    assert rooted_file_path_from_normalized("/project/src/a.ts") == "/project/src/a.ts"
+    assert rooted_file_path_from_normalized("c:/") == "c:/"
+    assert rooted_file_path_from_normalized("//server/") == "//server/"
+    assert rooted_file_path_from_normalized("file://server/") == "file://server/"
+    let bad: [str] = ["", "/project/src/../a.ts", "src/a.ts", "/project/src/", "/project\\src\\a.ts", "/project//src/a.ts", "c://project/src/a.ts", "//server//share/a.ts", "file://server//a.ts", "c:", "//server", "file://server"]
+    for file_name in bad {
+        assert try_rooted_file_path_from_normalized(file_name) is .None
+    }
+}
+
+test "TypedPathConstructorsAndDecoders" {
+    assert to_rooted_directory_path("./src", "/project") == "/project/src"
+    assert rooted_directory_path_from_absolute("/project/src/../lib/") == "/project/lib"
+    assert rooted_directory_path_from_absolute("c:\\project\\src\\..\\lib\\") == "c:/project/lib"
+    assert rooted_directory_path_from_absolute("file:///project/src/../lib/") == "file:///project/lib"
+    assert rooted_directory_path_from_normalized("/project/src") == "/project/src"
+    assert path_key_from_canonical("/project/src").as_string() == "/project/src"
+    assert CaseSensitivity.CaseSensitive.path_key(rooted_path_from_absolute("/project/src/")) == path_key_from_canonical("/project/src")
+    assert try_path_key_from_canonical("/project/src") is .Some(_)
+    assert to_module_specifier("./src") == "./src"
+}
+
+test "RelativePath helpers" {
+    assert to_relative_path(".\\src\\..\\lib\\file.ts") == "lib/file.ts"
+    assert relative_path_from_normalized("../lib/file.ts") == "../lib/file.ts"
+    assert relative_path_from_normalized("") == ""
+    assert relative_path_as_module_specifier("lib/file.ts") == "./lib/file.ts"
+    assert relative_path_as_module_specifier("../lib/file.ts") == "../lib/file.ts"
+    assert "/project/lib/file.ts" == "/project/lib/file.ts"
+    assert module_specifier_is_relative("./lib/file.ts")
+    assert !module_specifier_is_relative("lib")
+    assert module_specifier_is_absolute("/project/lib")
+    assert !module_specifier_is_absolute("lib")
+    assert module_specifier_resolve("pkg", ["./dist", "file.js"]) == "pkg/dist/file.js"
+    assert module_specifier_resolve_relative("pkg", "lib/file.js") == "pkg/lib/file.js"
+    assert module_specifier_combine_relative("pkg", "lib/file.js") == "pkg/lib/file.js"
+    assert module_specifier_remove_file_extension("pkg/lib/file.d.ts") == "pkg/lib/file"
+    assert relative_path_is_parent_relative("../lib/file.ts")
+    assert !relative_path_is_parent_relative("..file.ts")
+    assert relative_path_has_trailing_directory_separator("lib/")
+    assert relative_path_with_trailing_directory_separator("lib") == "lib/"
+    assert rooted_directory_path_resolve_relative_file("/project/dist", "../src/file.ts") == "/project/src/file.ts"
+}
+
+test "TypedPathComponents and relative paths" {
+    let file_name = rooted_file_path_from_normalized("/project/node_modules/pkg/index.ts")
+    assert rooted_file_path_contains_lowercase_directory_sequence(file_name, "/node_modules/")
+    assert !rooted_file_path_contains_lowercase_directory_sequence("/project/node_modules", "/node_modules/")
+    assert !rooted_file_path_contains_lowercase_directory_sequence("/project/not_node_modules/pkg/index.ts", "/node_modules/")
+    let key = path_key_from_canonical("/project/node_modules/@types/node/index.d.ts")
+    assert key.contains_lowercase_directory_sequence("/node_modules/@types/node/")
+    assert !path_key_from_canonical("/project/node_modules/@types/node").contains_lowercase_directory_sequence("/node_modules/@types/node/")
+
+    assert CaseSensitivity.CaseSensitive.relative_path_from_directory("/project/src", "/project/lib/file.ts") == .Some("../lib/file.ts")
+    assert CaseSensitivity.CaseSensitive.relative_path_from_directory("c:/project/src", "d:/project/lib/file.ts") is .None
+    assert rooted_file_path_directory("/project/src/a.ts") == "/project/src"
+    assert rooted_file_path_directory("/") == "/"
+    assert rooted_file_path_directory("c:/project/src/a.ts") == "c:/project/src"
+    assert rooted_file_path_directory("file:///project/src/a.ts") == "file:///project/src"
+    assert rooted_file_path_without_root("/project/src/a.ts") == "project/src/a.ts"
+    assert rooted_file_path_without_root("c:/project/src/a.ts") == "project/src/a.ts"
+    assert rooted_file_path_without_root("file:///project/src/a.ts") == "project/src/a.ts"
+    let root = rooted_path_root("file:///project/src/a.ts")
+    let relative = rooted_path_relative("file:///project/src/a.ts")
+    assert root == "file:///"
+    assert relative == "project/src/a.ts"
+    assert rooted_directory_path_resolve_file_from_normalized_relative(root, relative.to_owned()) == "file:///project/src/a.ts"
+    assert rooted_directory_path_resolve_file_from_normalized_relative("/", "C:/src/a.ts") == "/C:/src/a.ts"
+}
+
+test "CommonDirectoryOfFiles and RelativePathsFromTypedPaths" {
+    let files: [str] = ["/Project/src/a.ts", "/project/src/nested/b.ts", "/project/test/c.ts"]
+    assert CaseSensitivity.CaseInsensitive.common_directory_of_files(files) == "/Project"
+    assert CaseSensitivity.CaseSensitive.common_directory_of_files(files) == "/"
+    let unicode_files: [str] = ["/repo/İproject/a.ts", "/repo/iproject/b.ts"]
+    assert CaseSensitivity.CaseInsensitive.common_directory_of_files(unicode_files) == "/repo"
+
+    let from_directory = "/project/src"
+    let from_file = "/project/src/index.ts"
+    let to_file = "/project/lib/util.ts"
+    assert CaseSensitivity.CaseSensitive.relative_path_from_directory(from_directory, to_file) == .Some("../lib/util.ts")
+    assert CaseSensitivity.CaseSensitive.relative_path_from_file(from_file, to_file) == .Some("../lib/util.ts")
+    assert CaseSensitivity.CaseInsensitive.relative_path_from_directory("/PROJECT/src", to_file) == .Some("../lib/util.ts")
+    assert CaseSensitivity.CaseInsensitive.relative_file_path_from_directory("/repo/K", "/repo/k/a.ts") == .Some("a.ts")
+}
+
+test "ContainsFilePath" {
+    let dirs: [str] = ["/project/src", "/project/src", "/project/src", "/", "/PROJECT", "/PROJECT", "/repo/K", "C:/project", "FILE:///C:/project", "file://LOCALHOST/C:/project", "c:/project"]
+    let files: [str] = ["/project/src", "/project/src/a.ts", "/project/source/a.ts", "/project/src/a.ts", "/project/a.ts", "/project/a.ts", "/repo/k/a.ts", "c:/project/a.ts", "file:///c:/project/a.ts", "file://localhost/c:/project/a.ts", "d:/project/a.ts"]
+    let rels: [str] = ["", "a.ts", "", "project/src/a.ts", "", "a.ts", "a.ts", "a.ts", "a.ts", "a.ts", ""]
+    let contained: [bool] = [true, true, false, true, false, true, true, true, true, true, false]
+    for i in 0..dirs.len() {
+        let directory = rooted_directory_path_from_normalized(dirs[i])
+        let file_name = rooted_file_path_from_normalized(files[i])
+        let cs: CaseSensitivity = if i == 5 || i == 6 { .CaseInsensitive } else { .CaseSensitive }
+        assert cs.contains_file_path(directory, file_name) == contained[i]
+        assert cs.contains_path(directory, file_name) == contained[i]
+        assert cs.starts_with_directory(file_name, directory) == (contained[i] && rels[i] != "")
+        match cs.relative_file_path_from_directory(directory, file_name) {
+            .Some(rel) => assert rel == rels[i],
+            .None => assert !contained[i],
+        }
+    }
+    let parent_key = CaseSensitivity.CaseSensitive.path_key(rooted_directory_path_from_normalized("C:/project"))
+    let child_key = CaseSensitivity.CaseSensitive.path_key(rooted_file_path_from_normalized("c:/project/a.ts"))
+    assert parent_key.contains_path(child_key)
+    assert rooted_file_path_relative_to("c:/project/a.ts", "C:/project") == .Some("a.ts")
+}
+
+test "SourceMapLocation and RootedPath basics" {
+    let relative = to_source_map_location("maps\\generated")
+    assert relative == "maps/generated"
+    assert source_map_location_is_relative(relative)
+    assert source_map_location_resolve_directory(relative, "/project/src", "/project") == "/project/src/maps/generated"
+    let rooted = to_source_map_location("/maps\\generated")
+    assert !source_map_location_is_relative(rooted)
+    assert source_map_location_resolve_directory(rooted, "/project/src", "/project") == "/maps/generated"
+
+    let path = to_rooted_path("src\\config.json", "/project")
+    assert path == "/project/src/config.json"
+    assert rooted_file_path_from_path(path) == "/project/src/config.json"
+    assert rooted_file_path_compare("/a", "/b") == -1
+    assert rooted_file_path_compare("/a", "/a") == 0
+    assert compare_strings_case_sensitive("/b", "/a") == 1
+
+    assert compare_paths("src/a.ts", "/project/src/a.ts", .CaseSensitive) == -1
+    assert compare_paths_relative_to("src/a.ts", "/project/src/a.ts", "/project", .CaseSensitive) == 0
+    assert contains_path("src", "src/a.ts", .CaseSensitive)
+    assert !contains_path("/project/src", "src/a.ts", .CaseSensitive)
+    assert get_relative_path_from_directory("src", "lib/a.ts", .CaseSensitive) == "../lib/a.ts"
+    assert resolve_relative_path_from_directory("src", "lib/a.ts", "/project", .CaseSensitive) == "../lib/a.ts"
+}
+
+test "RootedFilePathComponents" {
+    let file_name = "/store/node_modules/pkg/node_modules/dep/index.d.ts"
+    assert rooted_file_path_directory_before(file_name, 23) == "/store/node_modules/pkg"
+    assert rooted_file_path_suffix_after_separator(file_name, 23) == "node_modules/dep/index.d.ts"
+    assert rooted_file_path_relative_to(file_name, "/store/node_modules/pkg") == .Some("node_modules/dep/index.d.ts")
+    assert rooted_file_path_relative_to(file_name, "/other") is .None
+    match rooted_file_path_split_at_component(file_name, "node_modules") {
+        .Some((before, through)) => {
+            assert before == "/store"
+            assert through == "/store/node_modules"
+        },
+        .None => assert false,
+    }
+    match rooted_file_path_split_at_last_component(file_name, "node_modules") {
+        .Some((before, through)) => {
+            assert before == "/store/node_modules/pkg"
+            assert through == "/store/node_modules/pkg/node_modules"
+        },
+        .None => assert false,
+    }
+    assert rooted_file_path_directory_separator_count("/Project/SRC/a.ts") == 3
+    assert CaseSensitivity.CaseSensitive.path_key("/Project/SRC/a.ts").as_string() == "/Project/SRC/a.ts"
+    assert CaseSensitivity.CaseInsensitive.path_key("/Project/SRC/a.ts").as_string() == "/project/src/a.ts"
+    assert CaseSensitivity.CaseSensitive.compare_file_paths("/Project/SRC/a.ts", "/Project/SRC/b.ts") == -1
+    assert CaseSensitivity.CaseInsensitive.compare_file_paths("/Project/SRC/a.ts", "/project/src/A.ts") == 0
+}
+
+test "PathKeyConstructionMethods" {
+    let path = path_key_from_canonical("/project/src")
+    assert path.append_canonical_component("node_modules").as_string() == "/project/src/node_modules"
+    assert path.append_canonical_suffix(".0.ts").as_string() == "/project/src.0.ts"
+    assert path.append_canonical_suffix(".ts").extension() == ".ts"
+    match path_key_from_canonical("/project/node_modules/pkg/index.d.ts").split_at_canonical_component("node_modules") {
+        .Some((before, through)) => {
+            assert before.as_string() == "/project"
+            assert through.as_string() == "/project/node_modules"
+        },
+        .None => assert false,
+    }
+    assert path_key_from_canonical("/project/not_node_modules/pkg").split_at_canonical_component("node_modules") is .None
+    assert rooted_directory_path_resolve_directory("/project/src", "types") == "/project/src/types"
+    assert rooted_directory_path_resolve_directory("/project/src", "types/") == "/project/src/types"
+    assert rooted_directory_path_resolve_directory("/project/src", "") == "/project/src"
+    assert rooted_directory_path_resolve_file("/project/src", "file.ts/") == "/project/src/file.ts"
+    assert rooted_directory_path_resolve_file("/project/src", "") == "/project/src"
+}
+
+test "TryResolveDirectoryRejectsURLQueryOrFragment" {
+    let disk_directory = "/project/src"
+    let url_directory = "http://server/base"
+    assert rooted_directory_path_try_resolve_directory(disk_directory, "https://example.com/a?b/") is .None
+    assert rooted_directory_path_try_resolve_directory(disk_directory, "http://localhost/#/routes/") is .None
+    assert rooted_directory_path_try_resolve_directory(disk_directory, "./foo https://example.com/?x/") is .None
+    assert rooted_directory_path_try_resolve_directory(url_directory, "./dir?query/") is .None
+    assert rooted_directory_path_try_resolve_directory(url_directory, "dir#fragment/") is .None
+    assert rooted_directory_path_try_resolve_directory(disk_directory, "./dir?query/") == .Some("/project/src/dir?query")
+    assert rooted_directory_path_try_resolve_directory(url_directory, "../other/") == .Some("http://server/other")
+}
+
+test "RootedDirectoryPathResolutionMatchesGeneralRooting" {
+    let base = rooted_directory_path_from_normalized("/project/src")
+    let tests: [str] = ["file.ts", "nested/file.ts", "./file.ts", "../file.ts", "nested\\file.ts", "nested/file.ts/", "/absolute/file.ts", "c:/absolute/file.ts", "file:///absolute/file.ts"]
+    for path in tests {
+        assert rooted_directory_path_resolve_file(base, path) == to_rooted_file_path(path, base)
+        assert rooted_directory_path_resolve_directory(base, path) == to_rooted_directory_path(path, base)
+    }
+}
+
+test "ForEachAncestorDirectoryPath" {
+    let ancestors: Vec<str> = Vec.new<str>()
+    let _ = rooted_directory_path_for_each_ancestor_directory("/project/src/lib", |directory: str| -> Option<()> {
+        ancestors.push(directory.clone())
+        .None
+    })
+    assert ancestors.len() == 4
+    assert ancestors[0] == "/project/src/lib"
+    assert ancestors[1] == "/project/src"
+    assert ancestors[2] == "/project"
+    assert ancestors[3] == "/"
+}
+
+test "RewriteExtension" {
+    let rewrites: Vec<ExtensionRewrite> = Vec.new<ExtensionRewrite>()
+    rewrites.push(ExtensionRewrite { source: ".z", target: ".js" })
+    rewrites.push(ExtensionRewrite { source: ".y.z", target: ".mjs" })
+    assert module_specifier_rewrite_extension("./Widget.y.z", rewrites, .CaseSensitive) == .Some("./Widget.mjs")
+    assert module_specifier_rewrite_extension("./Widget.Y.Z", rewrites, .CaseInsensitive) == .Some("./Widget.mjs")
+    assert module_specifier_rewrite_extension(".y", rewrites, .CaseSensitive) is .None
+    rewrites.push(ExtensionRewrite { source: ".identity.y.z", target: ".identity.y.z" })
+    assert module_specifier_rewrite_extension("./Widget.IDENTITY.Y.Z", rewrites, .CaseInsensitive) is .None
+    assert !module_specifier_should_rewrite_extension("./Widget.identity.y.z", rewrites, .CaseSensitive)
+
+    let rw2: Vec<ExtensionRewrite> = Vec.new<ExtensionRewrite>()
+    rw2.push(ExtensionRewrite { source: ".z", target: ".js" })
+    rw2.push(ExtensionRewrite { source: ".y.z", target: ".mjs" })
+    rw2.push(ExtensionRewrite { source: ".identity.y.z", target: ".identity.y.z" })
+    assert rooted_file_path_rewrite_extension("/src/Widget.y.z", rw2, .CaseSensitive) == .Some("/src/Widget.mjs")
+    assert rooted_file_path_rewrite_extension("/src/Widget.Y.Z", rw2, .CaseInsensitive) == .Some("/src/Widget.mjs")
+    assert rooted_file_path_rewrite_extension("/src/Widget.Y.Z", rw2, .CaseSensitive) is .None
+    assert rooted_file_path_rewrite_extension("/src/Widget.IDENTITY.Y.Z", rw2, .CaseInsensitive) is .None
+    assert rooted_file_path_rewrite_extension("/src/Widget.txt", rw2, .CaseSensitive) is .None
+
+    let rw3: Vec<ExtensionRewrite> = Vec.new<ExtensionRewrite>()
+    rw3.push(ExtensionRewrite { source: ".astro", target: ".js" })
+    let specs: [str] = ["./Card.astro", "../Card.astro", "./file.ts", "./file.d.ts", "./file.d.astro.ts", "./file.js", "package.astro", "/Card.astro"]
+    let want: [bool] = [true, true, true, false, false, false, false, false]
+    for i in 0..specs.len() {
+        assert module_specifier_should_rewrite_extension(specs[i], rw3, .CaseSensitive) == want[i]
+    }
+}

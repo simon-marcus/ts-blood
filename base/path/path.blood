@@ -1,0 +1,1192 @@
+/// Path strings and the operations of internal/tspath.
+///
+/// Internally a path is a `str` with `/` as the directory separator. Go keeps
+/// distinct string types for rooted paths, keys and specifiers; here paths are
+/// `str`, and `PathKey` is the one small struct kept to keep canonical keys
+/// apart from paths. Functions that only cut an existing path return `view str`.
+namespace base.path
+
+pub const DIRECTORY_SEPARATOR: u8 = '/'
+pub const URL_SCHEME_SEPARATOR: str = "://"
+
+// Path Tests
+
+/// Determines whether a byte corresponds to `/` or `\`.
+pub fn is_any_directory_separator(char: u8) -> bool {
+    char == '/' || char == '\\'
+}
+
+/// Determines whether a path starts with a URL scheme (e.g. starts with `http://`, `ftp://`, `file://`, etc.).
+pub fn is_url(path: view str) -> bool {
+    get_encoded_root_length(path) < 0
+}
+
+/// Determines whether a path is an absolute disk path (e.g. starts with `/`, or a dos path
+/// like `c:`, `c:\` or `c:/`).
+pub fn is_rooted_disk_path(path: view str) -> bool {
+    get_encoded_root_length(path) > 0
+}
+
+/// IsDynamicFileName returns true if the file name represents a dynamic/virtual file
+/// that doesn't exist on disk (e.g., untitled files with paths like "^/untitled/...").
+pub fn is_dynamic_file_name(file_name: view str) -> bool {
+    file_name.starts_with("^/")
+}
+
+/// Determines whether a path starts with an absolute path component (i.e. `/`, `c:/`, `file://`, etc.).
+pub fn path_is_absolute(path: view str) -> bool {
+    get_encoded_root_length(path) != 0
+}
+
+pub fn has_trailing_directory_separator(path: view str) -> bool {
+    path.len() > 0 && is_any_directory_separator(path.byte(path.len() - 1))
+}
+
+/// Combines paths. If a path is absolute, it replaces any previous path. Relative paths are not simplified.
+pub fn combine_paths(first_path: view str, paths: [str]) -> str {
+    let result: str = normalize_slashes(first_path)
+    for trailing_path in paths {
+        if trailing_path == "" { continue }
+        let trailing: str = normalize_slashes(trailing_path)
+        let result_is_empty: bool = result == ""
+        let trailing_is_rooted: bool = !result_is_empty && get_root_length(trailing) != 0
+        if result_is_empty || trailing_is_rooted {
+            result = trailing
+        } else {
+            if !has_trailing_directory_separator(result) { result.push("/") }
+            result.push(trailing)
+        }
+    }
+    result
+}
+
+pub fn get_path_components(path: view str) -> Vec<str> {
+    let normalized: str = normalize_slashes(path)
+    path_components(normalized, get_root_length(normalized))
+}
+
+priv fn resolve_path_components(path: view str, current_directory: view str) -> Vec<str> {
+    let combined: str = combine_path_with(current_directory, path)
+    path_components(combined, get_root_length(combined))
+}
+
+priv fn path_components(path: view str, root_length: u64) -> Vec<str> {
+    let result: Vec<str> = Vec.with_capacity<str>(4)
+    let root: view str = path[0..root_length]
+    result.push(root.to_owned())
+    let rest_len: u64 = path.len() - root_length
+    if rest_len == 0 {
+        return result
+    }
+    let at: u64 = root_length
+    let end: u64 = path.len()
+    while at <= end {
+        let slash: u64 = std.text.find_byte_in(path, at, end, '/')
+        result.push(own(path[at..slash]))
+        if slash == end {
+            // A trailing slash leaves one final empty component, dropped below.
+            break
+        }
+        at = slash + 1
+    }
+    // `strings.Split(rest, "/")` leaves one trailing "" only when the text ends with "/".
+    if rest_len > 0 && path.byte(end - 1) == '/' {
+        result.truncate(result.len() - 1)
+    }
+    result
+}
+
+pub fn is_volume_character(char: u8) -> bool {
+    char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z'
+}
+
+priv fn get_file_url_volume_separator_end(url: view str, start: u64) -> i64 {
+    let len: u64 = url.len()
+    if len <= start { return -1 }
+    let ch0: u8 = url.byte(start)
+    if ch0 == ':' { return (start + 1).to_i64() }
+    if ch0 == '%' && len > start + 2 && url.byte(start + 1) == '3' {
+        let ch2: u8 = url.byte(start + 2)
+        if ch2 == 'a' || ch2 == 'A' { return (start + 3).to_i64() }
+    }
+    -1
+}
+
+pub fn get_encoded_root_length(path: view str) -> i64 {
+    let ln: u64 = path.len()
+    if ln == 0 { return 0 }
+    let ch0: u8 = path.byte(0)
+
+    // POSIX or UNC
+    if ch0 == '/' || ch0 == '\\' {
+        if ln == 1 || path.byte(1) != ch0 { return 1 }
+        let offset: u64 = 2
+        let p1: u64 = std.text.find_byte_in(path, offset, ln, ch0)
+        if p1 == ln { return ln.to_i64() }
+        return (p1 + 1).to_i64()
+    }
+
+    // DOS
+    if is_volume_character(ch0) && ln > 1 && path.byte(1) == ':' {
+        if ln == 2 { return 2 }
+        let ch2: u8 = path.byte(2)
+        if ch2 == '/' || ch2 == '\\' { return 3 }
+    }
+
+    // Untitled paths (e.g., "^/untitled/ts-nul-authority/Untitled-1")
+    if ch0 == '^' && ln > 1 && path.byte(1) == '/' {
+        if path.starts_with(DYNAMIC_URI_FILE_NAME_PREFIX) {
+            let prefix_len: u64 = DYNAMIC_URI_FILE_NAME_PREFIX.len()
+            let scheme_end: u64 = std.text.find_byte_in(path, prefix_len, ln, '/')
+            if scheme_end < ln {
+                let authority_start: u64 = prefix_len + (scheme_end - prefix_len) + 1
+                let authority_end: u64 = std.text.find_byte_in(path, authority_start, ln, '/')
+                if authority_end < ln {
+                    return (authority_end + 1).to_i64()
+                }
+                return -ln.to_i64() - 1
+            }
+        }
+        return 2
+    }
+
+    // URL
+    let scheme_opt: Option<u64> = std.text.find_sub_in(path, 0, ln, URL_SCHEME_SEPARATOR)
+    if scheme_opt is .Some(scheme_end) {
+        let authority_start: u64 = scheme_end + URL_SCHEME_SEPARATOR.len()
+        let slash: u64 = std.text.find_byte_in(path, authority_start, ln, '/')
+        if slash < ln {
+            let authority_end: u64 = slash
+            let scheme: view str = path[0..scheme_end]
+            let authority: view str = path[authority_start..authority_end]
+            if std.text.eq_fold(scheme, "file")
+                && (authority == "" || std.text.eq_fold(authority, "localhost"))
+                && ln > authority_end + 2
+                && is_volume_character(path.byte(authority_end + 1))
+            {
+                let volume_separator_end: i64 = get_file_url_volume_separator_end(path, authority_end + 2)
+                if volume_separator_end != -1 {
+                    let vse: u64 = volume_separator_end.to_u64()
+                    if vse == ln { return -volume_separator_end - 1 }
+                    if path.byte(vse) == '/' { return -volume_separator_end - 2 }
+                }
+            }
+            return -(authority_end + 1).to_i64() - 1
+        }
+        return -ln.to_i64() - 1
+    }
+
+    // relative
+    0
+}
+
+pub fn get_root_length(path: view str) -> u64 {
+    let root_length: i64 = get_encoded_root_length(path)
+    if root_length < 0 { return (-root_length - 1).to_u64() }
+    root_length.to_u64()
+}
+
+pub fn get_directory_path(path: view str) -> str {
+    let normalized: str = normalize_slashes(path)
+    return get_directory_path_from_normalized(normalized).to_owned()
+}
+
+pub fn get_directory_path_from_normalized(path: view str) -> view str {
+    // If the path provided is itself a root, then return it.
+    let root_length: u64 = get_root_length(path)
+    if root_length == path.len() { return path }
+
+    // return the leading portion of the path up to the last (non-terminal) directory separator
+    // but not including any trailing directory separator.
+    let trimmed: view str = remove_trailing_directory_separator(path)
+    let last: u64 = last_index_byte(trimmed, '/')
+    let cut: u64 = if last < trimmed.len() && last > root_length { last } else { root_length }
+    return trimmed[0..cut]
+}
+
+priv fn last_index_byte_before(s: view str, limit: u64, byte: u8) -> u64 {
+    let at: u64 = if limit > s.len() { s.len() } else { limit }
+    while at > 0 {
+        at = at - 1
+        if s.byte(at) == byte { return at }
+    }
+    limit
+}
+
+priv fn last_index_byte(s: view str, byte: u8) -> u64 {
+    let n: u64 = s.len()
+    if n == 0 { return 0 }
+    let at: u64 = n
+    while at > 0 {
+        at = at - 1
+        if s.byte(at) == byte { return at }
+    }
+    return n
+}
+
+pub fn get_path_from_path_components(path_components: [str]) -> str {
+    if path_components.len() == 0 { return "" }
+    let root: str = if path_components[0] != "" { ensure_trailing_directory_separator(path_components[0]) } else { "" }
+    let out: str = root
+    for i in 1..path_components.len() {
+        if i > 1 { out.push("/") }
+        out.push(path_components[i])
+    }
+    out
+}
+
+pub fn normalize_slashes(path: view str) -> str {
+    let b: [u8] = path
+    let first: u64 = std.bytes.find_byte(b, 0, b.len, '\\')
+    if first == b.len { return path.to_owned() }
+    let out: str = std.text.with_capacity(b.len)
+    for c in path.chars() {
+        if c == '\\' { out.push_byte('/') } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+pub fn reduce_path_components(components: [str]) -> Vec<str> {
+    let result: Vec<str> = Vec.new<str>()
+    if components.len() == 0 { return result }
+    result.push(components[0].clone())
+    for i in 1..components.len() {
+        let component: str = components[i]
+        if component == "" { continue }
+        if component == "." { continue }
+        if component == ".." {
+            if result.len() > 1 {
+                let last: view str = result[result.len() - 1]
+                if last != ".." {
+                    result.truncate(result.len() - 1)
+                    continue
+                }
+            } else if result[0] != "" {
+                continue
+            }
+        }
+        result.push(component.clone())
+    }
+    result
+}
+
+/// Combines and resolves paths. If a path is absolute, it replaces any previous path. Any
+/// `.` and `..` path components are resolved. Trailing directory separators are preserved.
+pub fn resolve_path(path: view str, paths: [str]) -> str {
+    let combined: str = if paths.len() > 0 {
+        combine_paths(path, paths)
+    } else {
+        normalize_slashes(path)
+    }
+    normalize_path(combined)
+}
+
+pub fn resolve_path_without_trailing_directory_separator(path: view str, paths: [str]) -> str {
+    let resolved: str = resolve_path(path, paths)
+    if resolved.len() > get_root_length(resolved) {
+        return remove_trailing_directory_separator(resolved).to_owned()
+    }
+    resolved
+}
+
+pub fn get_normalized_path_components(path: view str, current_directory: view str) -> Vec<str> {
+    let combined: str = combine_path_with(current_directory, path)
+    get_normalized_path_components_from_combined(combined)
+}
+
+priv fn get_normalized_path_components_from_combined(path: view str) -> Vec<str> {
+    let root_length: u64 = get_root_length(path)
+    let components: Vec<str> = Vec.with_capacity<str>(8)
+    components.push(own(path[0..root_length]))
+    let n: u64 = path.len()
+    let i: u64 = root_length
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        let component: view str = path[start..i]
+        if component == "" || component == "." { continue }
+        if component == ".." {
+            if components.len() > 1 {
+                let last: view str = components[components.len() - 1]
+                if last != ".." {
+                    components.truncate(components.len() - 1)
+                    continue
+                }
+            } else {
+                let first: view str = components[0]
+                if first != "" { continue }
+            }
+        }
+        components.push(component.to_owned())
+    }
+    components
+}
+
+pub fn get_normalized_absolute_path(file_name: view str, current_directory: view str) -> str {
+    let root_length: u64 = get_root_length(file_name)
+    let file: str = if root_length == 0 && current_directory != "" {
+        combine_path_with(current_directory, file_name)
+    } else {
+        normalize_slashes(file_name)
+    }
+    get_normalized_absolute_path_from_normalized_slashes(file)
+}
+
+pub fn get_normalized_absolute_path_from_directory(file_name: view str, current_directory: view str) -> str {
+    let root_length: u64 = get_root_length(file_name)
+    let file: str = if root_length == 0 && current_directory != "" {
+        if file_name == "" {
+            current_directory.to_owned()
+        } else {
+            append_path_to_directory(current_directory, normalize_slashes(file_name))
+        }
+    } else {
+        normalize_slashes(file_name)
+    }
+    get_normalized_absolute_path_from_normalized_slashes(file)
+}
+
+pub fn get_normalized_absolute_path_from_normalized_slashes(file_name: view str) -> str {
+    let root_length: u64 = get_root_length(file_name)
+    match simple_normalize_path(file_name) {
+        .Some(simple) => {
+            let length: u64 = simple.len()
+            if length > root_length { return remove_trailing_directory_separators(simple).to_owned() }
+            if length == root_length && root_length != 0 { return ensure_trailing_directory_separator(simple) }
+            return simple
+        },
+        .None => {},
+    }
+
+    let length: u64 = file_name.len()
+    let root: view str = file_name[0..root_length]
+    let changed: bool = false
+    let normalized: str = ""
+    let segment_start: u64 = 0
+    let index: u64 = root_length
+    let normalized_up_to: u64 = index
+    let seen_non_dot_dot_segment: bool = root_length != 0
+    while index < length {
+        // At beginning of segment
+        segment_start = index
+        let ch: u8 = file_name.byte(index)
+        while ch == '/' {
+            index += 1
+            if index < length {
+                ch = file_name.byte(index)
+            } else {
+                break
+            }
+        }
+        if index > segment_start {
+            // Seen superfluous separator
+            if !changed {
+                let cut: u64 = if segment_start > 0 && segment_start - 1 > root_length { segment_start - 1 } else { root_length }
+                normalized = own(file_name[0..cut])
+                changed = true
+            }
+            if index == length { break }
+            segment_start = index
+        }
+        // Past any superfluous separators
+        let next_slash: u64 = std.text.find_byte_in(file_name, index + 1, length, '/')
+        let segment_end: u64 = next_slash
+        let segment_length: u64 = segment_end - segment_start
+        if segment_length == 1 && file_name.byte(index) == '.' {
+            // "." segment (skip)
+            if !changed {
+                normalized = own(file_name[0..normalized_up_to])
+                changed = true
+            }
+        } else if segment_length == 2 && file_name.byte(index) == '.' && file_name.byte(index + 1) == '.' {
+            // ".." segment
+            if !seen_non_dot_dot_segment {
+                if changed {
+                    if normalized.len() == root_length {
+                        normalized.push("..")
+                    } else {
+                        normalized.push("/..")
+                    }
+                } else {
+                    normalized_up_to = index + 2
+                }
+            } else if !changed {
+                if normalized_up_to >= 1 {
+                    let before: u64 = normalized_up_to - 1
+                    let last_slash: u64 = last_index_byte_before(file_name, before, '/')
+                    let cut: u64 = if last_slash < before && last_slash > root_length { last_slash } else { root_length }
+                    normalized = own(file_name[0..cut])
+                } else {
+                    normalized = own(file_name[0..normalized_up_to])
+                }
+                changed = true
+                seen_non_dot_dot_segment = (normalized.len() != root_length || root_length != 0)
+                    && normalized != ".." && !normalized.ends_with("/..")
+            } else {
+                let last_slash: u64 = last_index_byte(normalized, '/')
+                if last_slash < normalized.len() {
+                    let cut: u64 = if last_slash > root_length { last_slash } else { root_length }
+                    normalized = own(normalized[0..cut])
+                } else {
+                    normalized = root.to_owned()
+                }
+                seen_non_dot_dot_segment = (normalized.len() != root_length || root_length != 0)
+                    && normalized != ".." && !normalized.ends_with("/..")
+            }
+        } else if changed {
+            if normalized.len() != root_length { normalized.push("/") }
+            seen_non_dot_dot_segment = true
+            normalized.push(file_name[segment_start..segment_end])
+        } else {
+            seen_non_dot_dot_segment = true
+            normalized_up_to = segment_end
+        }
+        index = segment_end + 1
+    }
+    if changed { return normalized }
+    if length > root_length { return remove_trailing_directory_separators(file_name).to_owned() }
+    if length == root_length { return ensure_trailing_directory_separator(file_name) }
+    file_name.to_owned()
+}
+
+priv fn simple_normalize_path(path: view str) -> Option<str> {
+    // Most paths don't require normalization
+    if !has_relative_path_segment(path) { return .Some(path.to_owned()) }
+    // Some paths only require cleanup of `/./` or leading `./`
+    let owned_path: str = path.to_owned()
+    let simplified: str = owned_path.replace("/./", "/")
+    let trimmed: str = if simplified.starts_with("./") {
+        own(simplified[2..])
+    } else {
+        simplified.clone()
+    }
+    if trimmed != path && !has_relative_path_segment(trimmed) && !(trimmed != simplified && trimmed.starts_with("/")) {
+        return .Some(trimmed)
+    }
+    .None
+}
+
+/// hasRelativePathSegment reports whether p contains ".", "..", "./", "../", "/.", "/..", "//", "/./", or "/../".
+pub fn has_relative_path_segment(p: view str) -> bool {
+    let n: u64 = p.len()
+    if n == 0 { return false }
+    if p == "." || p == ".." { return true }
+
+    // Leading "./" OR "../"
+    if p.byte(0) == '.' {
+        if n >= 2 && p.byte(1) == '/' { return true }
+        if n >= 3 && p.byte(1) == '.' && p.byte(2) == '/' { return true }
+    }
+    // Trailing "/." OR "/.."
+    if p.byte(n - 1) == '.' {
+        if n >= 2 && p.byte(n - 2) == '/' { return true }
+        if n >= 3 && p.byte(n - 2) == '.' && p.byte(n - 3) == '/' { return true }
+    }
+
+    // Now look for any `//` or `/./` or `/../`
+    let prev_slash: bool = false
+    let seg_len: u64 = 0
+    let dot_count: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = p.byte(i)
+        if c == '/' {
+            if prev_slash { return true }
+            if (seg_len == 1 && dot_count == 1) || (seg_len == 2 && dot_count == 2) { return true }
+            prev_slash = true
+            seg_len = 0
+            dot_count = 0
+            i += 1
+            continue
+        }
+        if c == '.' {
+            if dot_count >= 0 { dot_count += 1 }
+        } else {
+            dot_count = -1
+        }
+        seg_len += 1
+        prev_slash = false
+        i += 1
+    }
+    return (seg_len == 1 && dot_count == 1) || (seg_len == 2 && dot_count == 2)
+}
+
+pub fn normalize_path(path: view str) -> str {
+    let normalized_slashes: str = normalize_slashes(path)
+    let normalized: str = get_normalized_absolute_path_from_normalized_slashes(normalized_slashes)
+    if normalized != "" && has_trailing_directory_separator(normalized_slashes) {
+        return ensure_trailing_directory_separator(normalized)
+    }
+    normalized
+}
+
+/// trimRuneCount returns the suffix of s after skipping up to runeCount runes,
+/// clamping to the end of s if it has fewer runes than runeCount.
+pub fn trim_rune_count(s: view str, rune_count: u64) -> view str {
+    let i: u64 = 0
+    let left: u64 = rune_count
+    while left > 0 {
+        if i >= s.len() { break }
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, i, s.len())
+        let step: u64 = if d.len == 0 { 1 } else { d.len }
+        i += step
+        left -= 1
+    }
+    return s[i..]
+}
+
+/// Lowercase the ASCII letters of a filename, keeping U+0130 (İ) unchanged, as Go's
+/// ToFileNameLowerCase does for case-insensitive path keys.
+pub fn to_file_name_lower_case(file_name: view str) -> str {
+    let ascii: bool = true
+    let needs_lower: bool = false
+    let bytes: [u8] = file_name
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = bytes[i]
+        if c >= 128 {
+            ascii = false
+            break
+        }
+        if c >= 'A' && c <= 'Z' { needs_lower = true }
+        i += 1
+    }
+    if ascii {
+        if !needs_lower { return file_name.to_owned() }
+        let out: str = std.text.with_capacity(n)
+        for j in 0..n {
+            let c: u8 = bytes[j]
+            if c >= 'A' && c <= 'Z' { out.push_byte((c + 32) & 127) } else { out.push_byte(c & 127) }
+        }
+        return out
+    }
+    let out: str = std.text.with_capacity(file_name.len())
+    for c in file_name.chars() {
+        if c == 0x130 {
+            out.push_char(c)
+        } else {
+            out.push_char(std.text.lower_char(c))
+        }
+    }
+    out
+}
+
+pub fn remove_trailing_directory_separator(path: view str) -> view str {
+    if has_trailing_directory_separator(path) {
+        return path[0..path.len() - 1]
+    }
+    path
+}
+
+pub fn remove_trailing_directory_separators(path: view str) -> view str {
+    let p: view str = path
+    while has_trailing_directory_separator(p) {
+        p = p[0..p.len() - 1]
+    }
+    p
+}
+
+pub fn ensure_trailing_directory_separator(path: view str) -> str {
+    if has_trailing_directory_separator(path) { return path.to_owned() }
+    concat2(path, "/")
+}
+
+// Relative Paths
+
+pub fn get_path_components_relative_to(from: view str, to: view str, case_sensitivity: CaseSensitivity) -> Vec<str> {
+    get_path_components_relative_to_components(
+        reduce_path_components(get_path_components(from)),
+        reduce_path_components(get_path_components(to)),
+        case_sensitivity,
+    )
+}
+
+priv fn resolve_path_components_relative_to(from: view str, to: view str, current_directory: view str, case_sensitivity: CaseSensitivity) -> Vec<str> {
+    get_path_components_relative_to_components(
+        reduce_path_components(resolve_path_components(from, current_directory)),
+        reduce_path_components(resolve_path_components(to, current_directory)),
+        case_sensitivity,
+    )
+}
+
+priv fn get_path_components_relative_to_components(from_components: [str], to_components: [str], case_sensitivity: CaseSensitivity) -> Vec<str> {
+    let start: u64 = 0
+    let max_common: u64 = if from_components.len() < to_components.len() { from_components.len() } else { to_components.len() }
+    while start < max_common {
+        let from_component: str = from_components[start]
+        let to_component: str = to_components[start]
+        if start == 0 {
+            if !std.text.eq_fold(from_component, to_component) { break }
+        } else {
+            if !case_sensitivity.equate(from_component, to_component) { break }
+        }
+        start += 1
+    }
+
+    if start == 0 {
+        let result: Vec<str> = Vec.with_capacity<str>(to_components.len() + 1)
+        for component in to_components {
+            result.push(component.clone())
+        }
+        return result
+    }
+
+    let num_dot_dot_slashes: u64 = from_components.len() - start
+    let result: Vec<str> = Vec.with_capacity<str>(1 + num_dot_dot_slashes + (to_components.len() - start))
+    result.push("")
+    for _ in 0..num_dot_dot_slashes {
+        result.push("..")
+    }
+    for i in start..to_components.len() {
+        result.push(to_components[i].clone())
+    }
+    result
+}
+
+pub fn get_relative_path_from_directory(from_directory: view str, to: view str, case_sensitivity: CaseSensitivity) -> str {
+    if (get_root_length(from_directory) > 0) != (get_root_length(to) > 0) {
+        assert false
+    }
+    let path_components: Vec<str> = get_path_components_relative_to(from_directory, to, case_sensitivity)
+    return get_path_from_path_components(path_components)
+}
+
+pub fn resolve_relative_path_from_directory(from_directory: view str, to: view str, current_directory: view str, case_sensitivity: CaseSensitivity) -> str {
+    if (get_root_length(from_directory) > 0) != (get_root_length(to) > 0) {
+        assert false
+    }
+    let path_components: Vec<str> = resolve_path_components_relative_to(from_directory, to, current_directory, case_sensitivity)
+    return get_path_from_path_components(path_components)
+}
+
+pub fn get_relative_path_from_file(from: view str, to: view str, case_sensitivity: CaseSensitivity) -> str {
+    ensure_path_is_non_module_name(get_relative_path_from_directory(get_directory_path(from), to, case_sensitivity))
+}
+
+pub fn convert_to_relative_path(absolute_or_relative_path: view str, current_directory: view str, case_sensitivity: CaseSensitivity) -> str {
+    if !is_rooted_disk_path(absolute_or_relative_path) {
+        return absolute_or_relative_path.to_owned()
+    }
+    resolve_relative_path_to_directory_or_url(current_directory, absolute_or_relative_path, false, current_directory, case_sensitivity)
+}
+
+pub fn get_relative_path_to_directory_or_url(directory_path_or_url: view str, relative_or_absolute_path: view str, is_absolute_path_an_url: bool, case_sensitivity: CaseSensitivity) -> str {
+    let path_components: Vec<str> = get_path_components_relative_to(directory_path_or_url, relative_or_absolute_path, case_sensitivity)
+    get_relative_path_to_directory_or_url_components(path_components, is_absolute_path_an_url)
+}
+
+pub fn resolve_relative_path_to_directory_or_url(directory_path_or_url: view str, relative_or_absolute_path: view str, is_absolute_path_an_url: bool, current_directory: view str, case_sensitivity: CaseSensitivity) -> str {
+    let path_components: Vec<str> = resolve_path_components_relative_to(directory_path_or_url, relative_or_absolute_path, current_directory, case_sensitivity)
+    get_relative_path_to_directory_or_url_components(path_components, is_absolute_path_an_url)
+}
+
+priv fn get_relative_path_to_directory_or_url_components(path_components: Vec<str>, is_absolute_path_an_url: bool) -> str {
+    if path_components.len() == 0 { return "" }
+    let first_component: str = path_components[0]
+    if is_absolute_path_an_url && is_rooted_disk_path(first_component) {
+        let prefix: str = if first_component.byte(0) == '/' { "file://" } else { "file:///" }
+        let out: str = concat2(prefix, first_component)
+        for i in 1..path_components.len() {
+            out.push("/")
+            out.push(path_components[i])
+        }
+        return out
+    }
+    get_path_from_path_components(path_components)
+}
+
+/// Gets the portion of a path following the last (non-terminal) separator (`/`).
+pub fn get_base_file_name(path: view str) -> str {
+    let normalized: str = normalize_slashes(path)
+    get_base_file_name_from_normalized(normalized).to_owned()
+}
+
+pub fn get_base_file_name_from_normalized(path: view str) -> view str {
+    // if the path provided is itself the root, then it has no file name.
+    let root_length: u64 = get_root_length(path)
+    if root_length == path.len() { return "" }
+
+    // return the trailing portion of the path starting after the last (non-terminal) directory
+    // separator but not including any trailing directory separator.
+    let p: view str = remove_trailing_directory_separator(path)
+    let last: u64 = last_index_byte(p, '/')
+    let start: u64 = if last < p.len() && last + 1 > get_root_length(p) { last + 1 } else { get_root_length(p) }
+    return p[start..]
+}
+
+/// Gets the file extension for a path.
+pub fn get_any_extension_from_path(path: view str, extensions: [str], case_sensitivity: CaseSensitivity) -> str {
+    if extensions.len() > 0 {
+        let trimmed: view str = remove_trailing_directory_separator(path)
+        for extension in extensions {
+            match try_get_extension_from_path_with_comparer(trimmed, extension, case_sensitivity) {
+                .Some(result) => return result.to_owned(),
+                .None => {},
+            }
+        }
+        return ""
+    }
+    let normalized: str = normalize_slashes(path)
+    get_any_extension_from_normalized_path(normalized)
+}
+
+pub fn get_any_extension_from_normalized_path(path: view str) -> str {
+    let base_file_name: view str = get_base_file_name_from_normalized(path)
+    let extension_index: u64 = last_index_byte(base_file_name, '.')
+    if extension_index < base_file_name.len() {
+        return own(base_file_name[extension_index..])
+    }
+    ""
+}
+
+pub fn get_longest_extension_from_path(path: view str, extensions: [str], case_sensitivity: CaseSensitivity) -> str {
+    let trimmed: view str = remove_trailing_directory_separator(path)
+    let longest: str = ""
+    for extension in extensions {
+        if extension.len() > longest.len() {
+            match try_get_extension_from_path_with_comparer(trimmed, extension, case_sensitivity) {
+                .Some(matched) => longest = matched.to_owned(),
+                .None => {},
+            }
+        }
+    }
+    longest
+}
+
+priv fn try_get_extension_from_path_with_comparer(path: view str, extension: view str, case_sensitivity: CaseSensitivity) -> Option<view str> {
+    let ext: str = if extension.starts_with(".") { extension.to_owned() } else { concat2(".", extension) }
+    if path.len() >= ext.len() && path.byte(path.len() - ext.len()) == '.' {
+        let path_extension: view str = path[path.len() - ext.len()..]
+        if case_sensitivity.equate(path_extension, ext) {
+            return .Some(path_extension)
+        }
+    }
+    .None
+}
+
+pub fn path_is_relative(path: view str) -> bool {
+    // True if path is ".", "..", or starts with "./", "../", ".\\", or "..\\".
+    if path == "." || path == ".." { return true }
+    if path.len() >= 2 && path.byte(0) == '.' && (path.byte(1) == '/' || path.byte(1) == '\\') { return true }
+    if path.len() >= 3 && path.byte(0) == '.' && path.byte(1) == '.' && (path.byte(2) == '/' || path.byte(2) == '\\') { return true }
+    false
+}
+
+/// EnsurePathIsNonModuleName ensures a path is either absolute (prefixed with `/` or `c:`) or dot-relative (prefixed
+/// with `./` or `../`) so as not to be confused with an unprefixed module name.
+pub fn ensure_path_is_non_module_name(path: view str) -> str {
+    if !path_is_absolute(path) && !path_is_relative(path) { return concat2("./", path) }
+    path.to_owned()
+}
+
+pub fn is_external_module_name_relative(module_name: view str) -> bool {
+    path_is_relative(module_name) || is_rooted_disk_path(module_name)
+}
+
+// Case sensitivity
+
+/// CaseSensitivity controls canonical path identity and comparison.
+@derive(Copy, Eq, Show)
+pub enum CaseSensitivity {
+    CaseInsensitive
+    CaseSensitive
+}
+
+pub fn CaseSensitivity.is_case_sensitive(c: CaseSensitivity) -> bool {
+    c is .CaseSensitive
+}
+
+pub fn CaseSensitivity.is_case_insensitive(c: CaseSensitivity) -> bool {
+    c is .CaseInsensitive
+}
+
+/// Canonicalize applies c to text used for path comparison or keys.
+pub fn CaseSensitivity.canonicalize(c: CaseSensitivity, text: view str) -> str {
+    if c.is_case_sensitive() { return text.to_owned() }
+    to_file_name_lower_case(text)
+}
+
+/// TrimPrefix removes prefix from text according to c. Returns the suffix, or `.None`
+/// when the prefix does not match.
+///
+/// This must not slice text using len(prefix): canonicalization can change a
+/// string's UTF-8 byte length without changing its rune count.
+pub fn CaseSensitivity.trim_prefix(c: CaseSensitivity, text: view str, prefix: view str) -> Option<view str> {
+    if c.is_case_sensitive() {
+        if text.starts_with(prefix) { return .Some(text[prefix.len()..]) }
+        return .None
+    }
+    let canonical_prefix: str = c.canonicalize(prefix)
+    let canonical_text: str = c.canonicalize(text)
+    if !canonical_text.starts_with(canonical_prefix) { return .None }
+    let runes: u64 = std.text.char_count(canonical_prefix)
+    .Some(trim_rune_count(text, runes))
+}
+
+pub fn CaseSensitivity.as_string(c: CaseSensitivity) -> str {
+    match c {
+        .CaseInsensitive => "false",
+        .CaseSensitive => "true",
+    }
+}
+
+pub fn CaseSensitivity.compare(c: CaseSensitivity, a: view str, b: view str) -> i64 {
+    if c.is_case_sensitive() { compare_strings_case_sensitive(a, b) } else { compare_strings_case_insensitive(a, b) }
+}
+
+pub fn CaseSensitivity.equate(c: CaseSensitivity, a: view str, b: view str) -> bool {
+    if c.is_case_sensitive() { a == b } else { std.text.eq_fold(a, b) }
+}
+
+pub fn compare_strings_case_sensitive(a: view str, b: view str) -> i64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0
+    while i < n {
+        let x: u8 = ab[i]
+        let y: u8 = bb[i]
+        if x != y { return if x < y { -1 } else { 1 } }
+        i += 1
+    }
+    if ab.len == bb.len { return 0 }
+    if ab.len < bb.len { -1 } else { 1 }
+}
+
+pub fn compare_strings_case_insensitive(a: view str, b: view str) -> i64 {
+    if a == b { return 0 }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while true {
+        let a_done: bool = ia >= a.len()
+        let b_done: bool = ib >= b.len()
+        if a_done {
+            if b_done { return 0 }
+            return -1
+        }
+        if b_done { return 1 }
+        let da: std.text.Decoded = std.text.decode_char_bounded(a, ia, a.len())
+        let db: std.text.Decoded = std.text.decode_char_bounded(b, ib, b.len())
+        let la: u32 = std.text.lower_char(da.c)
+        let lb: u32 = std.text.lower_char(db.c)
+        if la != lb { return if la < lb { -1 } else { 1 } }
+        ia += if da.len == 0 { 1 } else { da.len }
+        ib += if db.len == 0 { 1 } else { db.len }
+    }
+    0
+}
+
+pub fn compare_paths_relative_to(a: view str, b: view str, current_directory: view str, case_sensitivity: CaseSensitivity) -> i64 {
+    let ap: str = combine_path_with(current_directory, a)
+    let bp: str = combine_path_with(current_directory, b)
+    compare_paths(ap, bp, case_sensitivity)
+}
+
+pub fn compare_paths(a: view str, b: view str, case_sensitivity: CaseSensitivity) -> i64 {
+    let ap: str = normalize_slashes(a)
+    let bp: str = normalize_slashes(b)
+    if ap == bp { return 0 }
+    if ap == "" { return -1 }
+    if bp == "" { return 1 }
+
+    // NOTE: Performance optimization - shortcut if the root segments differ as there would be no
+    //       need to perform path reduction.
+    let a_root: view str = ap[0..get_root_length(ap)]
+    let b_root: view str = bp[0..get_root_length(bp)]
+    let result: i64 = compare_strings_case_insensitive(a_root, b_root)
+    if result != 0 { return result }
+
+    // NOTE: Performance optimization - shortcut if there are no relative path segments in
+    //       the non-root portion of the path
+    let a_rest: view str = ap[a_root.len()..]
+    let b_rest: view str = bp[b_root.len()..]
+    if !has_relative_path_segment(a_rest) && !has_relative_path_segment(b_rest) {
+        return case_sensitivity.compare(a_rest, b_rest)
+    }
+
+    // The path contains a relative path segment. Normalize the paths and perform a slower component
+    // by component comparison.
+    let a_components: Vec<str> = reduce_path_components(get_path_components(ap))
+    let b_components: Vec<str> = reduce_path_components(get_path_components(bp))
+    let shared_length: u64 = if a_components.len() < b_components.len() { a_components.len() } else { b_components.len() }
+    let i: u64 = 1
+    while i < shared_length {
+        let r: i64 = case_sensitivity.compare(a_components[i], b_components[i])
+        if r != 0 { return r }
+        i += 1
+    }
+    if a_components.len() < b_components.len() { return -1 }
+    if a_components.len() > b_components.len() { return 1 }
+    0
+}
+
+pub fn contains_path(parent: view str, child: view str, case_sensitivity: CaseSensitivity) -> bool {
+    let p: str = normalize_slashes(parent)
+    let c: str = normalize_slashes(child)
+    if p == "" || c == "" { return false }
+    if p == c { return true }
+    let parent_components: Vec<str> = reduce_path_components(get_path_components(p))
+    let child_components: Vec<str> = reduce_path_components(get_path_components(c))
+    if child_components.len() < parent_components.len() { return false }
+    for i in 0..parent_components.len() {
+        let equal: bool = if i == 0 {
+            std.text.eq_fold(parent_components[i], child_components[i])
+        } else {
+            case_sensitivity.equate(parent_components[i], child_components[i])
+        }
+        if !equal { return false }
+    }
+    true
+}
+
+pub fn file_extension_is(path: view str, extension: view str) -> bool {
+    path.len() > extension.len() && path.ends_with(extension)
+}
+
+/// Calls `callback` on `directory` and every ancestor directory it has. The callback returns
+/// `.Some(result)` to stop and answer that result, `.None` to continue. The result is `.None`
+/// when the root is reached without stopping.
+pub fn for_each_ancestor_directory_stopping_at_global_cache<T>(global_cache_location: view str, directory: view str, callback: (str) -> Option<T>) -> Option<T> {
+    let current: str = directory.to_owned()
+    while true {
+        let result: Option<T> = callback(current)
+        if result is .Some { return result }
+        if current == global_cache_location { return .None }
+        let parent_path: str = get_directory_path(current)
+        if parent_path == current { return .None }
+        current = parent_path
+    }
+    .None
+}
+
+pub fn for_each_ancestor_directory<T>(directory: view str, callback: (str) -> Option<T>) -> Option<T> {
+    let current: str = directory.to_owned()
+    while true {
+        let result: Option<T> = callback(current)
+        if result is .Some { return result }
+        let parent_path: str = get_directory_path(current)
+        if parent_path == current { return .None }
+        current = parent_path
+    }
+    .None
+}
+
+pub fn has_extension(file_name: view str) -> bool {
+    get_base_file_name(file_name).contains(".")
+}
+
+pub fn split_volume_path(path: view str) -> Option<(str, str)> {
+    if path.len() >= 2 && is_volume_character(path.byte(0)) && path.byte(1) == ':' {
+        let volume: str = std.text.ascii_lower_str(own(path[0..2]))
+        return .Some((volume, own(path[2..])))
+    }
+    .None
+}
+
+pub fn get_common_parents(paths: [str], min_components: i64, case_sensitivity: CaseSensitivity) -> (Vec<str>, Vec<str>) {
+    assert min_components >= 1
+    let parents: Vec<str> = Vec.new<str>()
+    let ignored: Vec<str> = Vec.new<str>()
+    if paths.len() == 0 {
+        return (parents, ignored)
+    }
+    if paths.len() == 1 {
+        let reduced: Vec<str> = reduce_path_components(get_path_components(paths[0]))
+        if reduced.len().to_i64() < min_components {
+            ignored.push(paths[0].clone())
+            return (parents, ignored)
+        }
+        parents.push(paths[0].clone())
+        return (parents, ignored)
+    }
+
+    let path_components: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for path in paths {
+        let components: Vec<str> = reduce_path_components(get_path_components(path))
+        if components.len().to_i64() < min_components {
+            ignored.push(path.clone())
+        } else {
+            path_components.push(components)
+        }
+    }
+
+    let results: Vec<Vec<str>> = get_common_parents_worker(path_components, min_components, case_sensitivity)
+    for comps in results {
+        parents.push(get_path_from_path_components(comps))
+    }
+    (parents, ignored)
+}
+
+priv fn get_common_parents_worker(component_groups: Vec<Vec<str>>, min_components: i64, case_sensitivity: CaseSensitivity) -> Vec<Vec<str>> {
+    if component_groups.len() == 0 { return Vec.new<Vec<str>>() }
+    // Determine the maximum depth we can consider
+    let max_depth: u64 = component_groups[0].len()
+    for i in 1..component_groups.len() {
+        let l: u64 = component_groups[i].len()
+        if l < max_depth { max_depth = l }
+    }
+
+    for last_common_index in 0..max_depth {
+        let candidate: str = component_groups[0][last_common_index]
+        let j: u64 = 1
+        while j < component_groups.len() {
+            if !case_sensitivity.equate(candidate, component_groups[j][last_common_index]) {
+                if last_common_index.to_i64() < min_components {
+                    // Not enough components, we need to fan out
+                    let ordered_groups: Vec<str> = Vec.new<str>()
+                    let groups: Vec<CommonParentGroup> = Vec.new<CommonParentGroup>()
+                    let index_by_key: Map<str, u64> = Map.new<str, u64>()
+                    for g in component_groups {
+                        let key: str = case_sensitivity.canonicalize(g[last_common_index])
+                        let gi: u64 = index_by_key.ensure_str(key, groups.len())
+                        if gi == groups.len() {
+                            ordered_groups.push(key.clone())
+                            groups.push(CommonParentGroup { head: head_components(g, last_common_index + 1), tails: Vec.new<Vec<str>>() })
+                        }
+                        groups[gi].tails.push(tail_components(g, last_common_index + 1))
+                    }
+                    ordered_groups.sort()
+                    let result: Vec<Vec<str>> = Vec.new<Vec<str>>()
+                    for key in ordered_groups {
+                        let gi: u64 = index_by_key.get_cloned_str(key) ?? 0
+                        let tails: Vec<Vec<str>> = groups[gi].tails
+                        let sub_results: Vec<Vec<str>> = get_common_parents_worker(tails, min_components - last_common_index.to_i64() - 1, case_sensitivity)
+                        for sr in sub_results {
+                            if sr.len() == 0 {
+                                result.push(groups[gi].head.clone())
+                            } else {
+                                let joined: Vec<str> = Vec.with_capacity<str>(groups[gi].head.len() + sr.len())
+                                for h in groups[gi].head { joined.push(h.clone()) }
+                                for t in sr { joined.push(t.clone()) }
+                                result.push(joined)
+                            }
+                        }
+                    }
+                    return result
+                }
+                let result: Vec<Vec<str>> = Vec.new<Vec<str>>()
+                let first: u64 = last_common_index
+                let head: Vec<str> = Vec.with_capacity<str>(first)
+                for i in 0..first { head.push(component_groups[0][i].clone()) }
+                result.push(head)
+                return result
+            }
+            j += 1
+        }
+    }
+
+    let result: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    result.push(head_components(component_groups[0], max_depth))
+    result
+}
+
+priv struct CommonParentGroup {
+    head: Vec<str>
+    tails: Vec<Vec<str>>
+}
+
+priv fn head_components(components: [str], end: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(end)
+    for i in 0..end {
+        out.push(components[i].clone())
+    }
+    out
+}
+
+priv fn tail_components(components: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(components.len() - start)
+    for i in start..components.len() {
+        out.push(components[i].clone())
+    }
+    out
+}
+
+pub fn starts_with_directory(file_name: view str, directory_name: view str, case_sensitivity: CaseSensitivity) -> bool {
+    if directory_name == "" { return false }
+
+    let canonical_file_name: str = case_sensitivity.canonicalize(file_name)
+    let canonical_directory_name0: str = case_sensitivity.canonicalize(directory_name)
+    let canonical_directory_name: str = if canonical_directory_name0.ends_with("/") {
+        own(canonical_directory_name0[0..canonical_directory_name0.len() - 1])
+    } else {
+        canonical_directory_name0
+    }
+    let canonical_directory_name2: str = if canonical_directory_name.ends_with("\\") {
+        own(canonical_directory_name[0..canonical_directory_name.len() - 1])
+    } else {
+        canonical_directory_name
+    }
+
+    canonical_file_name.starts_with(concat2(canonical_directory_name2, "/"))
+        || canonical_file_name.starts_with(concat2(canonical_directory_name2, "\\"))
+}
+
+pub fn compare_number_of_directory_separators(path1: view str, path2: view str) -> i64 {
+    let c1: u64 = std.text.count(path1, "/")
+    let c2: u64 = std.text.count(path2, "/")
+    if c1 < c2 { return -1 }
+    if c1 > c2 { return 1 }
+    0
+}
+
+priv fn combine_path_with(first: view str, second: view str) -> str {
+    let result: str = normalize_slashes(first)
+    if second == "" { return result }
+    let trailing: str = normalize_slashes(second)
+    if result == "" || get_root_length(trailing) != 0 { return trailing }
+    if !has_trailing_directory_separator(result) { result.push("/") }
+    result.push(trailing)
+    result
+}
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+priv fn concat2(a: view str, b: view str) -> str {
+    let out: str = std.text.with_capacity(a.len() + b.len())
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn append_path_to_directory(directory: view str, path: view str) -> str {
+    if has_trailing_directory_separator(directory) {
+        return concat2(directory, path)
+    }
+    concat2(concat2(directory, "/"), path)
+}
+
+pub fn can_append_path_without_normalization(path: view str) -> bool {
+    is_normalized_slashes_relative_path(path)
+        && !has_relative_path_segment(path)
+        && !has_trailing_directory_separator(path)
+}
+
+pub fn is_normalized_slashes_relative_path(path: view str) -> bool {
+    path != "" && get_encoded_root_length(path) == 0 && std.text.find_byte_in(path, 0, path.len(), '\\') == path.len()
+}
+
+pub fn append_path_with_leading_dot_segments(directory: view str, path: view str) -> Option<str> {
+    let dir: str = directory.to_owned()
+    let rest: view str = path
+    while true {
+        if rest.starts_with("./") {
+            rest = rest[2..]
+        } else if rest.starts_with("../") {
+            let parent: view str = get_directory_path_from_normalized(dir)
+            if parent == dir { return .None }
+            dir = parent.to_owned()
+            rest = rest[3..]
+        } else {
+            break
+        }
+    }
+    if rest.len() == path.len() || !can_append_path_without_normalization(rest) {
+        return .None
+    }
+    .Some(append_path_to_directory(dir, rest.to_owned()))
+}

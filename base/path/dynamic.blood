@@ -1,0 +1,380 @@
+/// Dynamic/virtual file-name encoding (untitled files and encoded URIs).
+namespace base.path
+
+pub const DYNAMIC_URI_FILE_NAME_PREFIX: str = "^/~ts-uri~/"
+const DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX: str = "~ts-uri-escape~"
+const DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX: str = "~ts-uri-spec~"
+const DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX: str = "~ts-uri-no-path~"
+
+pub fn is_encoded_dynamic_file_name(path: view str) -> bool {
+    path.starts_with(DYNAMIC_URI_FILE_NAME_PREFIX)
+}
+
+pub fn canonical_dynamic_uri_path(path: view str) -> str {
+    if is_encoded_dynamic_file_name(path)
+        && get_root_length(path) == path.len()
+        && !has_trailing_directory_separator(path)
+    {
+        return concat_path(path, "/")
+    }
+    path.to_owned()
+}
+
+pub fn encode_dynamic_uri_path(path: view str) -> str {
+    encode_dynamic_uri_path_root_aware(path, true)
+}
+
+pub fn encode_dynamic_uri_path_with_suffix(path: view str, suffix: view str) -> str {
+    if suffix == "" { return encode_dynamic_uri_path(path) }
+    let slash: u64 = last_index_byte(path, '/')
+    let before: str = if slash < path.len() {
+        concat_path(encode_dynamic_uri_directory_path(path[0..slash]), "/")
+    } else {
+        ""
+    }
+    let tail_start: u64 = if slash < path.len() { slash + 1 } else { 0 }
+    concat_path(before, force_encode_dynamic_uri_path_segment_with_suffix(path[tail_start..], suffix))
+}
+
+pub fn encode_dynamic_uri_directory_path(path: view str) -> str {
+    encode_dynamic_uri_path_root_aware(path, false)
+}
+
+priv fn encode_dynamic_uri_path_root_aware(path: view str, preserve_final_extension: bool) -> str {
+    let encoded: str = encode_dynamic_uri_path_private(path, preserve_final_extension)
+    if !path_is_absolute(encoded) { return encoded }
+    let slash: u64 = std.text.find_byte_in(encoded, 0, encoded.len(), '/')
+    if slash == encoded.len() {
+        return force_encode_dynamic_uri_path_segment(encoded, preserve_final_extension)
+    }
+    let first: str = own(encoded[0..slash])
+    let rest: str = own(encoded[slash + 1..])
+    concat_path(concat_path(force_encode_dynamic_uri_path_segment(first, false), "/"), rest)
+}
+
+pub fn encode_dynamic_relative_uri_path(path: view str) -> str {
+    encode_dynamic_uri_path_root_aware(path, true)
+}
+
+pub fn encode_dynamic_relative_uri_directory_path(path: view str) -> str {
+    encode_dynamic_uri_path_root_aware(path, false)
+}
+
+priv fn encode_dynamic_uri_path_private(path: view str, preserve_final_extension: bool) -> str {
+    if !dynamic_uri_path_needs_encoding(path) { return path.to_owned() }
+    let result: str = std.text.with_capacity(path.len() + dynamic_uri_path_segment_escape_prefix_len())
+    let remaining: view str = path
+    while true {
+        let slash: u64 = std.text.find_byte_in(remaining, 0, remaining.len(), '/')
+        let found: bool = slash < remaining.len()
+        let segment: view str = remaining[0..slash]
+        result.push(encode_dynamic_uri_path_segment(segment, preserve_final_extension && !found))
+        if !found { return result }
+        result.push_byte('/')
+        remaining = remaining[slash + 1..]
+    }
+    result
+}
+
+priv fn dynamic_uri_path_segment_escape_prefix_len() -> u64 {
+    DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len()
+}
+
+pub fn force_encode_dynamic_uri_path_segment(segment: view str, preserve_extension: bool) -> str {
+    force_encode_dynamic_uri_path_segment_private(segment, preserve_extension)
+}
+
+pub fn encode_dynamic_module_specifier(specifier: view str) -> str {
+    encode_dynamic_module_specifier_private(specifier, true)
+}
+
+pub fn encode_dynamic_directory_specifier(specifier: view str) -> str {
+    encode_dynamic_module_specifier_private(specifier, false)
+}
+
+priv fn encode_dynamic_module_specifier_private(specifier: view str, preserve_final_extension: bool) -> str {
+    if !specifier.contains(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX)
+        && !specifier.contains(DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX)
+    {
+        return specifier.to_owned()
+    }
+    let result: str = std.text.with_capacity(specifier.len() + DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len())
+    let remaining: view str = specifier
+    while true {
+        let slash: u64 = std.text.find_byte_in(remaining, 0, remaining.len(), '/')
+        let backslash: u64 = std.text.find_byte_in(remaining, 0, remaining.len(), '\\')
+        let sep: u64 = if slash < backslash { slash } else { backslash }
+        if sep == remaining.len() {
+            result.push(encode_dynamic_module_specifier_segment(remaining, preserve_final_extension))
+            return result
+        }
+        result.push(encode_dynamic_module_specifier_segment(remaining[0..sep], false))
+        result.push_byte(remaining.byte(sep) & 127u8)
+        remaining = remaining[sep + 1..]
+    }
+    result
+}
+
+priv fn encode_dynamic_module_specifier_segment(segment: view str, preserve_extension: bool) -> str {
+    if segment.starts_with(DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX) {
+        let encoded: view str = segment[DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX.len()..]
+        let physical: str = concat_path(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX, encoded)
+        if decode_dynamic_uri_path_segment(physical) != physical {
+            return physical
+        }
+    }
+    if segment.starts_with(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX) {
+        return force_encode_dynamic_uri_path_segment_private(segment, preserve_extension)
+    }
+    segment.to_owned()
+}
+
+pub fn dynamic_uri_path_to_module_specifier(path: view str) -> str {
+    if !path.contains(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX) { return path.to_owned() }
+    let out: str = std.text.with_capacity(path.len())
+    let n: u64 = path.len()
+    let at: u64 = 0
+    while true {
+        let slash: u64 = std.text.find_byte_in(path, at, n, '/')
+        let segment: view str = path[at..slash]
+        if segment.starts_with(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX)
+            && decode_dynamic_uri_path_segment(segment) != segment
+        {
+            out.push(DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX)
+            out.push(segment[DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len()..])
+        } else {
+            out.push(segment)
+        }
+        if slash == n { return out }
+        out.push_byte('/')
+        at = slash + 1
+    }
+    out
+}
+
+pub fn encode_dynamic_logical_module_specifier(specifier: view str) -> str {
+    if specifier == "" { return "" }
+    let trailing_separator: bool = has_trailing_directory_separator(specifier)
+    let spec: str = if trailing_separator {
+        remove_trailing_directory_separator(specifier).to_owned()
+    } else {
+        specifier.to_owned()
+    }
+    let encoded: str = dynamic_uri_path_to_module_specifier(encode_dynamic_relative_uri_path(spec))
+    if trailing_separator {
+        let out: str = encoded
+        out.push_byte('/')
+        return out
+    }
+    encoded
+}
+
+priv fn dynamic_uri_path_needs_encoding(path: view str) -> bool {
+    let remaining: view str = path
+    while true {
+        let slash: u64 = std.text.find_byte_in(remaining, 0, remaining.len(), '/')
+        let found: bool = slash < remaining.len()
+        let segment: view str = remaining[0..slash]
+        if dynamic_uri_path_segment_needs_encoding(segment) { return true }
+        if !found { return false }
+        remaining = remaining[slash + 1..]
+    }
+    false
+}
+
+priv fn encode_dynamic_uri_path_segment(segment: view str, preserve_extension: bool) -> str {
+    if dynamic_uri_path_segment_needs_encoding(segment) {
+        return force_encode_dynamic_uri_path_segment_private(segment, preserve_extension)
+    }
+    segment.to_owned()
+}
+
+priv fn dynamic_uri_path_segment_needs_encoding(segment: view str) -> bool {
+    segment == "" || segment == "." || segment == ".."
+        || segment.starts_with(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX)
+        || segment.starts_with(DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX)
+        || segment.starts_with(DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX)
+        || segment.contains("\\")
+}
+
+pub fn encode_dynamic_uri_no_path(suffix: view str) -> str {
+    concat_path(concat_path(DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX, hex_encode(suffix)), "~")
+}
+
+pub fn decode_dynamic_uri_no_path(path: view str) -> Option<str> {
+    if !path.starts_with(DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX) { return .None }
+    let start: u64 = DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX.len()
+    let tilde: u64 = std.text.find_byte_in(path, start, path.len(), '~')
+    if tilde == path.len() || tilde + 1 != path.len() { return .None }
+    hex_decode_utf8(path[start..tilde])
+}
+
+priv fn force_encode_dynamic_uri_path_segment_private(segment: view str, preserve_extension: bool) -> str {
+    let extension: str = ""
+    let body: str = segment.to_owned()
+    if preserve_extension && segment != "." && segment != ".." {
+        let (base, ext) = split_dynamic_uri_file_extension(segment)
+        body = base
+        extension = ext
+    }
+    let out: str = std.text.with_capacity(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len() + body.len() * 2 + 1 + extension.len())
+    out.push(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX)
+    out.push(hex_encode(body))
+    out.push("~")
+    out.push(extension)
+    out
+}
+
+priv fn force_encode_dynamic_uri_path_segment_with_suffix(segment: view str, suffix: view str) -> str {
+    let (body, extension) = split_dynamic_uri_file_extension(segment)
+    let payload: str = concat_path(concat_path(body, "\x00"), suffix)
+    let out: str = std.text.with_capacity(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len() + payload.len() * 2 + 1 + extension.len())
+    out.push(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX)
+    out.push(hex_encode(payload))
+    out.push("~")
+    out.push(extension)
+    out
+}
+
+priv fn split_dynamic_uri_file_extension(segment: view str) -> (str, str) {
+    let slash: u64 = last_index_byte(segment, '\\')
+    let base_start: u64 = if slash < segment.len() { slash + 1 } else { 0 }
+    let base_name: view str = segment[base_start..]
+    let mut_extension: str = get_declaration_file_extension(base_name)
+    let extension: str = if mut_extension == "" {
+        get_any_extension_from_path(base_name, EMPTY_EXTENSIONS, .CaseSensitive)
+    } else {
+        mut_extension
+    }
+    let base: str = if extension != "" {
+        own(segment[0..segment.len() - extension.len()])
+    } else {
+        segment.to_owned()
+    }
+    (base, extension)
+}
+
+pub fn decode_dynamic_uri_path(path: view str) -> str {
+    if !path.contains(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX) { return path.to_owned() }
+    let out: str = std.text.with_capacity(path.len())
+    let n: u64 = path.len()
+    let at: u64 = 0
+    while true {
+        let slash: u64 = std.text.find_byte_in(path, at, n, '/')
+        out.push(decode_dynamic_uri_path_segment(path[at..slash]))
+        if slash == n { return out }
+        out.push_byte('/')
+        at = slash + 1
+    }
+    out
+}
+
+pub fn try_decode_dynamic_uri_path(path: view str) -> Option<str> {
+    let out: str = std.text.with_capacity(path.len())
+    let at: u64 = 0
+    let n: u64 = path.len()
+    while true {
+        let slash: u64 = std.text.find_byte_in(path, at, n, '/')
+        let segment: view str = path[at..slash]
+        match try_decode_dynamic_uri_path_segment(segment) {
+            .Some(decoded) => out.push(decoded),
+            .None => return .None,
+        }
+        if slash == n { return .Some(out) }
+        out.push_byte('/')
+        at = slash + 1
+    }
+    .None
+}
+
+pub fn decode_dynamic_uri_path_for_disk(path: view str) -> Option<str> {
+    let decoded: str = decode_dynamic_uri_path(path)
+    if path_is_absolute(decoded) { return .None }
+    let n: u64 = decoded.len()
+    let at: u64 = 0
+    while true {
+        let slash: u64 = std.text.find_byte_in(decoded, at, n, '/')
+        let segment: view str = decoded[at..slash]
+        if segment == "" {
+            if slash == n { return .Some(decoded) }
+            return .None
+        }
+        if segment == "." || segment == ".." || segment.contains("\\") { return .None }
+        if slash == n { return .Some(decoded) }
+        at = slash + 1
+    }
+    .None
+}
+
+pub fn decode_dynamic_uri_path_segment(segment: view str) -> str {
+    match try_decode_dynamic_uri_path_segment(segment) {
+        .Some(decoded) => decoded,
+        .None => segment.to_owned(),
+    }
+}
+
+pub fn try_decode_dynamic_uri_path_segment(segment: view str) -> Option<str> {
+    if !segment.starts_with(DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX) {
+        if dynamic_uri_path_segment_needs_encoding(segment) { return .None }
+        return .Some(segment.to_owned())
+    }
+    let start: u64 = DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX.len()
+    let tilde: u64 = std.text.find_byte_in(segment, start, segment.len(), '~')
+    if tilde == segment.len() { return .None }
+    let extension: view str = segment[tilde + 1..]
+    let decoded: str = match hex_decode_utf8(segment[start..tilde]) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let nul: u64 = std.text.find_byte_in(decoded, 0, decoded.len(), 0u8)
+    if nul < decoded.len() {
+        let base: str = own(decoded[0..nul])
+        let suffix: str = own(decoded[nul + 1..])
+        return .Some(concat_path(concat_path(base, extension), suffix))
+    }
+    .Some(concat_path(decoded, extension))
+}
+
+pub fn hex_encode(s: view str) -> str {
+    let digits: view str = "0123456789abcdef"
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n * 2)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 15).to_u64()
+        out.push_byte(digits.byte(hi) & 127u8)
+        out.push_byte(digits.byte(lo) & 127u8)
+        i += 1
+    }
+    out
+}
+
+priv fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn hex_decode_utf8(s: view str) -> Option<str> {
+    let n: u64 = s.len()
+    if n % 2 != 0 { return .None }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n / 2)
+    let i: u64 = 0
+    while i < n {
+        let hi: i32 = hex_value(s.byte(i))
+        let lo: i32 = hex_value(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return .None }
+        bytes.push_byte((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    let raw: [u8] = bytes.view_of()
+    let result: Option<str> = try {
+        .Some(std.bytes.to_str(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    result
+}
