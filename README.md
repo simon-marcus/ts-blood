@@ -64,6 +64,33 @@ Both print the same errors. On average (geometric mean) ts-blood is 1.49 times a
 
 Measure it yourself with the [bench workflow](.github/workflows/bench.yml), described in [docs/LINUX.md](docs/LINUX.md).
 
+### Against other type checkers
+
+ts-blood is faster than Go's `tsc`, and slower than the others. ts-rust is about three times as fast as ts-blood.
+Same kind of machine, at `e1be3f1`, median of 10 alternating rounds, in seconds:
+
+| Project | Go `tsc` 7.1.2 | ts-blood | `bun check` 1.5.0 | tsrs 7.1.0 | tsrs `--fast` | ts-rust 0.9.0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VS Code | 28.76 | 19.50 | 12.28 | 8.76 | 8.33 | 5.63 |
+| Sentry | 14.22 | 9.67 | 15.32 | 4.75 | 4.17 | 3.33 |
+| Excalidraw | 1.75 | 1.07 | 0.70 | 0.57 | 0.52 | 0.38 |
+| Playwright | 2.12 | 1.40 | 0.94 | 0.65 | 0.62 | 0.46 |
+| TypeORM | 1.08 | 0.70 | 0.48 | 0.39 | 0.38 | 0.26 |
+| tRPC server | 0.34 | 0.22 | 0.19 | 0.13 | 0.13 | 0.10 |
+| tRPC | 2.40 | 1.57 | 1.12 | 0.76 | 0.68 | 0.59 |
+| T3 Code, shared | 2.19 | 1.57 | 0.86 | 0.63 | 0.60 | 0.47 |
+| T3 Code, client runtime | 6.74 | 4.48 | 2.17 | 2.17 | 2.07 | 1.49 |
+| T3 Code, mobile | 9.65 | 6.54 | 3.09 | 3.21 | 3.19 | 2.24 |
+| T3 Code, web | 13.38 | 9.03 | 4.23 | 4.52 | 4.33 | 3.06 |
+| T3 Code, server | 21.32 | 14.03 | 7.79 | 7.14 | 6.59 | 4.82 |
+| **Times as fast as Go** | 1.00 | 1.50 | 2.31 | 3.05 | 3.22 | 4.35 |
+| **Go's CPU time / its own** | 1.00 | 1.63 | 2.27 | 3.20 | 3.20 | 4.49 |
+| **Go's memory / its own** | 1.00 | 1.21 | 3.19 | 2.28 | 2.41 | 1.94 |
+
+ts-rust's `--fast` does the same as its default on four cores. ts-rust follows TypeScript 7.2.0-dev and reports two more errors in the
+T3 Code client runtime; `bun check` leaves out the TS6305 errors in Sentry; else all report the same errors. ts-rattle, a port of ts-rust,
+has no binary to download and wasn't measured. The [others workflow](.github/workflows/others.yml) repeats this.
+
 ## License
 
 [Apache 2.0](LICENSE), as TypeScript. See the [notice](NOTICE.md).
