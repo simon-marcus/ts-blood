@@ -118,13 +118,21 @@ pub fn Checker.get_union_type_from_sorted_list(mut c: Checker, p: ast.Program, t
 pub fn Checker.add_types_to_union(c: Checker, p: ast.Program, source_types: [ast.Ty], mut types: Vec<ast.Ty>) -> u32 {
     let includes: u32 = 0
     let last = ast.Ty {}
+    // Each union is already in compare_types order, as required by contains_type.
+    // Filtering out never and nullable types keeps that order, so only compare
+    // the first survivor of each input with the last of the previous run.
+    let starts = c.type_row_starts(p, types)
     for t in source_types {
         if t == last { continue }
+        let start = types.len()
         if (c.flags(t) & ast.TF_UNION) != 0 {
             let u = c.union(t)
             if c.type_alias(t).id != 0 || u.origin.id != 0 { includes |= ast.TF_UNION }
             for s in u.types.view_of(c) { includes |= c.add_type_to_union(p, s, mut types) }
         } else { includes |= c.add_type_to_union(p, t, mut types) }
+        if start != 0 && start < types.len() && c.compare_types(p, types[start], types[start - 1]) == Ordering.Less {
+            starts.push(start)
+        }
         last = t
     }
     if types.len() >= 2 {
@@ -135,18 +143,26 @@ pub fn Checker.add_types_to_union(c: Checker, p: ast.Program, source_types: [ast
         if types.len() >= 512 && source_types.len() >= 16 && types.len() / 2 >= source_types.len() {
             let seen = KeySet.new()
             types.retain() { t => seen.add_if_absent(id_key(t.id)) }
+            // Compaction moved the boundaries. Find them again in the shorter list.
+            starts = c.type_row_starts(p, types)
         }
-        c.sort_types(p, mut types)
+        c.merge_type_rows(p, mut types, move starts)
         types.dedup()
     }
     includes
 }
 
-/// Go: slices.SortFunc(types, CompareTypes). Most lists are a few sorted ones in a row, the constituents of unions, so
-/// merge the rows that are there. Two types compare as equal only if they are the same, so every sort gives the same list.
-pub fn Checker.sort_types(c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) {
+priv fn Checker.type_row_starts(c: Checker, p: ast.Program, types: [ast.Ty]) -> Vec<u64> {
     let starts: Vec<u64> = [0]
     for i in 1..types.len() { if c.compare_types(p, types[i], types[i - 1]) == Ordering.Less { starts.push(i) } }
+    move starts
+}
+
+/// Go: slices.SortFunc(types, CompareTypes). Merge the sorted rows instead. Two types compare as equal
+/// only if they are the same, so every sort gives the same list.
+priv fn Checker.merge_type_rows(c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, move starts: Vec<u64>) {
+    if starts.len() == 1 { return }
+    if types.len() == 2 { types.reverse(); return }
     while starts.len() > 1 {
         let out: Vec<ast.Ty> = Vec.with_capacity(types.len())
         let merged: Vec<u64> = Vec.with_capacity(starts.len() / 2 + 1)
