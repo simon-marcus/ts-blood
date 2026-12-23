@@ -83,52 +83,160 @@ pub fn Checker.create_empty_object_type_from_string_literal(mut c: Checker, p: a
 
 // inference.go:1268
 pub fn Checker.new_inference_context(mut c: Checker, p: ast.Program, type_parameters: Tys, signature: ast.Sig, flags: u32, compare_types: TypeComparer) -> InferenceContext {
-    base.todo("check: newInferenceContext")
+    let first = c.inference_info_pool.len().to_u32()
+    for i in 0..type_parameters.len() {
+        let info = c.new_inference_info(p, type_parameters.at(c, i))
+        c.inference_info_pool.push(info)
+    }
+    c.new_inference_context_worker(p, InferenceInfos { first, count: type_parameters.len() }, signature, flags, compare_types)
 }
 
 // inference.go:1275
 pub fn Checker.clone_inference_context(mut c: Checker, p: ast.Program, n: InferenceContext, extra_flags: u32) -> InferenceContext {
-    base.todo("check: cloneInferenceContext")
+    if n.id == 0 { return n }
+    let at = n.id.to_u64()
+    let infos = c.inference_contexts[at].inferences
+    let first = c.inference_info_pool.len().to_u32()
+    for i in 0..infos.len() {
+        let info = c.clone_inference_info(p, infos.at(c, i))
+        c.inference_info_pool.push(info)
+    }
+    c.new_inference_context_worker(p, InferenceInfos { first, count: infos.len() }, c.inference_contexts[at].signature, c.inference_contexts[at].flags | extra_flags, c.inference_contexts[at].compare_types)
 }
 
 // inference.go:1282
 pub fn Checker.clone_inferred_part_of_context(mut c: Checker, p: ast.Program, n: InferenceContext) -> InferenceContext {
-    base.todo("check: cloneInferredPartOfContext")
+    let at = n.id.to_u64()
+    let infos = c.inference_contexts[at].inferences
+    let first = c.inference_info_pool.len().to_u32()
+    for i in 0..infos.len() {
+        if c.has_inference_candidates(p, infos.at(c, i)) {
+            let info = c.clone_inference_info(p, infos.at(c, i))
+            c.inference_info_pool.push(info)
+        }
+    }
+    let count = c.inference_info_pool.len().to_u32() - first
+    if count == 0 { return InferenceContext {} }
+    let signature = c.inference_contexts[at].signature
+    let flags = c.inference_contexts[at].flags
+    let compare = c.inference_contexts[at].compare_types
+    c.new_inference_context_worker(p, InferenceInfos { first, count }, signature, flags, compare)
 }
 
 // inference.go:1290
 pub fn Checker.new_inference_context_worker(mut c: Checker, p: ast.Program, inferences: InferenceInfos, signature: ast.Sig, flags: u32, compare_types: TypeComparer) -> InferenceContext {
-    base.todo("check: newInferenceContextWorker")
+    let n = InferenceContext { id: c.inference_contexts.len().to_u32() }
+    let mapper = c.new_mapper(.Inference { context: n, fixing: true })
+    let non_fixing_mapper = c.new_mapper(.Inference { context: n, fixing: false })
+    c.inference_contexts.push(InferenceContextRec { inferences, signature, flags, compare_types, mapper, non_fixing_mapper })
+    n
 }
 
 // inference.go:1302
 pub fn Checker.add_intra_expression_inference_site(mut c: Checker, p: ast.Program, n: InferenceContext, node: ast.Node, t: ast.Ty) {
-    base.todo("check: addIntraExpressionInferenceSite")
+    c.inference_contexts[n.id.to_u64()].intra_expression_inference_sites.push(IntraExpressionInferenceSite { node, t })
 }
 
 // inference.go:1319
 pub fn Checker.infer_from_intra_expression_sites(mut c: Checker, p: ast.Program, n: InferenceContext) {
-    base.todo("check: inferFromIntraExpressionSites")
+    let at = n.id.to_u64()
+    for i in 0..c.inference_contexts[at].intra_expression_inference_sites.len() {
+        let site = c.inference_contexts[at].intra_expression_inference_sites[i]
+        let contextual = if p.kind(site.node) == .MethodDeclaration {
+            c.get_contextual_type_for_object_literal_method(p, site.node, ast.CTX_NO_CONSTRAINTS)
+        } else { c.get_contextual_type(p, site.node, ast.CTX_NO_CONSTRAINTS) }
+        if contextual.id != 0 {
+            c.infer_types(p, c.inference_contexts[at].inferences, site.t, contextual, ast.PRIORITY_NONE, false)
+        }
+    }
+    c.inference_contexts[at].intra_expression_inference_sites.clear()
 }
 
 // inference.go:1334
 pub fn Checker.get_inferred_type(mut c: Checker, p: ast.Program, n: InferenceContext, index: u32) -> ast.Ty {
-    base.todo("check: getInferredType")
+    let at = n.id.to_u64()
+    let infos = c.inference_contexts[at].inferences
+    let info = infos.at(c, index)
+    let k = info.id.to_u64()
+    let cached = c.inference_info_records[k].inferred_type
+    if cached.id != 0 { return cached }
+    let tp = c.inference_info_records[k].type_parameter
+    if tp == c.error_type { return tp }
+    let signature = c.inference_contexts[at].signature
+    let flags = c.inference_contexts[at].flags
+    let mapper = c.inference_contexts[at].non_fixing_mapper
+    let compare = c.inference_contexts[at].compare_types
+    let inferred = ast.Ty {}
+    let fallback = ast.Ty {}
+    if signature.id != 0 {
+        let co = ast.Ty {}
+        let contra = ast.Ty {}
+        if c.inference_info_records[k].candidates.len() != 0 { co = c.get_covariant_inference(p, info, signature) }
+        if c.inference_info_records[k].contra_candidates.len() != 0 { contra = c.get_contravariant_inference(p, info) }
+        if co.id != 0 || contra.id != 0 {
+            let prefer = co.id != 0 && (contra.id == 0 || ((c.flags(co) & (ast.TF_NEVER | ast.TF_ANY)) == 0 && c.prefer_covariant_inference(p, infos, info, co)))
+            inferred = if prefer { co } else { contra }
+            fallback = if prefer { contra } else { co }
+        } else if (flags & ast.INF_NO_DEFAULT) != 0 {
+            inferred = c.silent_never_type
+        } else {
+            let default_type = c.get_default_from_type_parameter(p, tp)
+            if default_type.id != 0 {
+                inferred = c.instantiate_type(p, default_type, c.merge_type_mappers(c.new_backreference_mapper(n, index), mapper))
+            }
+        }
+    } else { inferred = c.get_type_from_inference(p, info) }
+    // Recursive constraint instantiation must see the provisional result.
+    c.inference_info_records[k].inferred_type = if inferred.id != 0 { inferred } else if (flags & ast.INF_ANY_DEFAULT) != 0 { c.any_type } else { c.unknown_type }
+    let constraint = c.get_constraint_of_type_parameter(p, tp)
+    if constraint.id != 0 {
+        let instantiated = c.instantiate_type(p, constraint, mapper)
+        if inferred.id != 0 && ((flags & ast.INF_NO_CONSTRAINT_CHECKS) == 0 || c.inference_info_records[k].priority == ast.PRIORITY_RETURN_TYPE.to_i32()) {
+            let with_this = c.get_type_with_this_argument(p, instantiated, inferred, false)
+            if c.apply_type_comparer(p, compare, inferred, with_this, false).is_false() {
+                let filtered = ast.Ty {}
+                if c.inference_info_records[k].priority == ast.PRIORITY_RETURN_TYPE.to_i32() {
+                    filtered = c.map_type(p, inferred, { c, p, t =>
+                        if c.apply_type_comparer(p, compare, t, with_this, false).is_false() { c.never_type } else { t }
+                    })
+                }
+                inferred = if filtered.id != 0 && (c.flags(filtered) & ast.TF_NEVER) == 0 { filtered } else { ast.Ty {} }
+            }
+        }
+        if inferred.id == 0 {
+            inferred = if fallback.id != 0 && !c.apply_type_comparer(p, compare, fallback, c.get_type_with_this_argument(p, instantiated, fallback, false), false).is_false() { fallback } else { instantiated }
+        }
+        c.inference_info_records[k].inferred_type = inferred
+    }
+    c.clear_active_mapper_caches(p)
+    c.inference_info_records[k].inferred_type
 }
 
 // inference.go:1424
 pub fn Checker.get_inferred_types(mut c: Checker, p: ast.Program, n: InferenceContext) -> Tys {
-    base.todo("check: getInferredTypes")
+    let infos = c.inference_contexts[n.id.to_u64()].inferences
+    let result: Vec<ast.Ty> = []
+    for i in 0..infos.len() { result.push(c.get_inferred_type(p, n, i)) }
+    c.tys(result)
 }
 
 // inference.go:1432
 pub fn Checker.get_mapper_from_context(c: Checker, p: ast.Program, n: InferenceContext) -> ast.Mapper {
-    base.todo("check: getMapperFromContext")
+    if n.id == 0 { return ast.Mapper {} }
+    c.inference_contexts[n.id.to_u64()].mapper
 }
 
 // inference.go:1441
 pub fn Checker.create_outer_return_mapper(mut c: Checker, p: ast.Program, context: InferenceContext) -> ast.Mapper {
-    base.todo("check: createOuterReturnMapper")
+    let at = context.id.to_u64()
+    if c.inference_contexts[at].outer_return_mapper.id == 0 {
+        let cloned = c.clone_inference_context(p, context, ast.INF_NONE)
+        let mapper = c.inference_contexts[cloned.id.to_u64()].mapper
+        let ret = c.inference_contexts[at].return_mapper
+        if ret.id != 0 { mapper = c.new_merged_type_mapper(ret, mapper) }
+        c.inference_contexts[at].outer_return_mapper = mapper
+    }
+    c.inference_contexts[at].outer_return_mapper
 }
 
 // inference.go:1452
@@ -213,35 +321,71 @@ pub fn Checker.is_skip_direct_inference_node(c: Checker, p: ast.Program, node: a
 
 // inference.go:1644
 pub fn Checker.new_inference_info(mut c: Checker, p: ast.Program, type_parameter: ast.Ty) -> InferenceInfo {
-    base.todo("check: newInferenceInfo")
+    let id = c.inference_info_records.len().to_u32()
+    c.inference_info_records.push(InferenceInfoRec { type_parameter, priority: ast.PRIORITY_MAX_VALUE.to_i32(), top_level: true, implied_arity: -1 })
+    InferenceInfo { id }
 }
 
 // inference.go:1648
 pub fn Checker.clone_inference_info(mut c: Checker, p: ast.Program, info: InferenceInfo) -> InferenceInfo {
-    base.todo("check: cloneInferenceInfo")
+    // Candidate runs are immutable. Appending a candidate assigns a new run.
+    let id = c.inference_info_records.len().to_u32()
+    c.inference_info_records.push(c.inference_info_records[info.id.to_u64()])
+    InferenceInfo { id }
 }
 
 // inference.go:1661
 pub fn Checker.clear_cached_inferences(mut c: Checker, p: ast.Program, inferences: InferenceInfos) {
-    base.todo("check: clearCachedInferences")
+    for i in 0..inferences.len() {
+        let at = inferences.at(c, i).id.to_u64()
+        if !c.inference_info_records[at].is_fixed { c.inference_info_records[at].inferred_type = ast.Ty {} }
+    }
 }
 
 // inference.go:1669
 pub fn Checker.has_inference_candidates(c: Checker, p: ast.Program, info: InferenceInfo) -> bool {
-    base.todo("check: hasInferenceCandidates")
+    let record = c.inference_info_records[info.id.to_u64()]
+    record.candidates.len() != 0 || record.contra_candidates.len() != 0
 }
 
 // inference.go:1673
 pub fn Checker.has_inference_candidates_or_default(c: Checker, p: ast.Program, info: InferenceInfo) -> bool {
-    base.todo("check: hasInferenceCandidatesOrDefault")
+    c.has_inference_candidates(p, info) || c.has_type_parameter_default(p, c.inference_info_records[info.id.to_u64()].type_parameter)
 }
 
 // inference.go:1688
 pub fn Checker.has_overlapping_inferences(c: Checker, p: ast.Program, a: InferenceInfos, b: InferenceInfos) -> bool {
-    base.todo("check: hasOverlappingInferences")
+    for i in 0..a.len() {
+        if c.has_inference_candidates(p, a.at(c, i)) && c.has_inference_candidates(p, b.at(c, i)) { return true }
+    }
+    false
 }
 
 // inference.go:1697
 pub fn Checker.merge_inferences(mut c: Checker, p: ast.Program, target: InferenceInfos, source: InferenceInfos) {
-    base.todo("check: mergeInferences")
+    for i in 0..target.len() {
+        if !c.has_inference_candidates(p, target.at(c, i)) && c.has_inference_candidates(p, source.at(c, i)) {
+            let info = source.at(c, i)
+            target.set(mut c, i, info)
+        }
+    }
+}
+
+priv fn Checker.prefer_covariant_inference(mut c: Checker, p: ast.Program, infos: InferenceInfos, info: InferenceInfo, co: ast.Ty) -> bool {
+    let contra = c.inference_info_records[info.id.to_u64()].contra_candidates
+    let matches = for i in 0..contra.len() {
+        if c.is_type_assignable_to(p, co, contra.at(c, i)) { break true }
+    } else { false }
+    if !matches { return false }
+    let tp = c.inference_info_records[info.id.to_u64()].type_parameter
+    for i in 0..infos.len() {
+        let other = infos.at(c, i)
+        let param = c.inference_info_records[other.id.to_u64()].type_parameter
+        if other != info && c.get_constraint_of_type_parameter(p, param) != tp { continue }
+        let candidates = c.inference_info_records[other.id.to_u64()].candidates
+        for j in 0..candidates.len() {
+            if !c.is_type_assignable_to(p, candidates.at(c, j), co) { return false }
+        }
+    }
+    true
 }
