@@ -362,32 +362,151 @@ pub fn Checker.check_binary_like_expression(mut c: Checker, p: ast.Program, left
 
 // checker.go:12830
 pub fn Checker.check_destructuring_assignment(mut c: Checker, p: ast.Program, node: ast.Node, source_type: ast.Ty, check_mode: u32, right_is_this: bool) -> ast.Ty {
-    base.todo("check: checkDestructuringAssignment")
+    let target = node
+    let source = source_type
+    if p.kind(node) == .ShorthandPropertyAssignment {
+        let init = p.shorthand_property_assignment_object_assignment_initializer(node)
+        if init.id != 0 {
+            if c.strict_null_checks && !c.has_type_facts(p, c.check_expression(p, init), ast.FACT_IS_UNDEFINED) {
+                source = c.get_type_with_facts(p, source, ast.FACT_NE_UNDEFINED)
+            }
+            let _ = c.check_binary_like_expression(p, p.tree.name(node), p.shorthand_property_assignment_equals_token(node), init, check_mode, ast.Node {})
+        }
+        target = p.tree.name(node)
+    }
+    if p.kind(target) == .BinaryExpression && p.kind(p.binary_expression_operator_token(target)) == .EqualsToken {
+        let _ = c.check_binary_expression(p, target, check_mode)
+        target = p.binary_expression_left(target)
+        if c.strict_null_checks { source = c.get_type_with_facts(p, source, ast.FACT_NE_UNDEFINED) }
+    }
+    match p.kind(target) {
+        .ObjectLiteralExpression => c.check_object_literal_assignment(p, target, source, right_is_this),
+        .ArrayLiteralExpression => c.check_array_literal_assignment(p, target, source, check_mode),
+        _ => c.check_reference_assignment(p, target, source, check_mode)
+    }
 }
 
 // checker.go:12863
 pub fn Checker.check_object_literal_assignment(mut c: Checker, p: ast.Program, node: ast.Node, source_type: ast.Ty, right_is_this: bool) -> ast.Ty {
-    base.todo("check: checkObjectLiteralAssignment")
+    let properties = p.object_literal_expression_properties(node)
+    if c.strict_null_checks && p.list_len(properties) == 0 { return c.check_non_null_type(p, source_type, node) }
+    for i in 0..p.list_len(properties) {
+        let _ = c.check_object_literal_destructuring_property_assignment(p, node, source_type, i.to_i32(), properties, right_is_this)
+    }
+    source_type
 }
 
 // checker.go:12875
 pub fn Checker.check_object_literal_destructuring_property_assignment(mut c: Checker, p: ast.Program, node: ast.Node, object_literal_type: ast.Ty, property_index: i32, all_properties: ast.List, right_is_this: bool) -> ast.Ty {
-    base.todo("check: checkObjectLiteralDestructuringPropertyAssignment")
+    let properties = p.object_literal_expression_properties(node)
+    let property = p.list_at(properties, property_index.to_u32())
+    if p.kind(property) is .PropertyAssignment | .ShorthandPropertyAssignment {
+        let name = p.tree.name(property)
+        if name.id != 0 && p.kind(name) == .PrivateIdentifier {
+            let _ = c.grammar_error_on_node(p, name, diag.PRIVATE_IDENTIFIERS_CANNOT_BE_USED_IN_DESTRUCTURING_PATTERNS, [])
+        }
+        let index = c.get_literal_type_from_property_name(p, name)
+        if c.is_type_usable_as_property_name(p, index) {
+            let prop = c.get_property_of_type(p, object_literal_type, c.get_property_name_from_type(p, index))
+            if prop.id != 0 {
+                c.mark_property_as_referenced(p, prop, property, right_is_this)
+                let _ = c.check_property_accessibility(p, property, false, true, object_literal_type, prop)
+            }
+        }
+        let flags = ast.ACCESS_EXPRESSION_POSITION | (if c.has_default_value(p, property) { ast.ACCESS_ALLOW_MISSING } else { 0 })
+        let element = c.get_indexed_access_type_ex(p, object_literal_type, index, flags, name, TypeAlias {})
+        let t = c.get_flow_type_of_destructuring(p, property, element)
+        let expr = if p.kind(property) == .PropertyAssignment { p.tree.initializer(property) } else { property }
+        return c.check_destructuring_assignment(p, expr, t, ast.MODE_NORMAL, false)
+    }
+    if p.kind(property) == .SpreadAssignment {
+        if property_index.to_u32() + 1 < p.list_len(properties) {
+            let _ = c.error(p, property, diag.A_REST_ELEMENT_MUST_BE_LAST_IN_A_DESTRUCTURING_PATTERN, [])
+            return ast.Ty {}
+        }
+        if c.language_version < .ES2018 { c.check_external_emit_helpers(p, property, ast.HELPER_REST) }
+        let names: Vec<ast.Node> = []
+        if all_properties.id != 0 {
+            for i in 0..p.list_len(all_properties) {
+                let other = p.list_at(all_properties, i)
+                if p.kind(other) != .SpreadAssignment { names.push(p.tree.name(other)) }
+            }
+        }
+        let excluded = if names.len() == 0 { Nodes {} } else { c.nodes(names) }
+        let t = c.get_rest_type(p, object_literal_type, excluded, c.type_symbol(object_literal_type))
+        let _ = c.check_grammar_for_disallowed_trailing_comma(p, all_properties, diag.A_REST_PARAMETER_OR_BINDING_PATTERN_MAY_NOT_HAVE_A_TRAILING_COMMA)
+        return c.check_destructuring_assignment(p, p.tree.expression(property), t, ast.MODE_NORMAL, false)
+    }
+    let _ = c.error(p, property, diag.PROPERTY_ASSIGNMENT_EXPECTED, [])
+    ast.Ty {}
 }
 
 // checker.go:12926
 pub fn Checker.check_array_literal_assignment(mut c: Checker, p: ast.Program, node: ast.Node, source_type: ast.Ty, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkArrayLiteralAssignment")
+    let elements = p.array_literal_expression_elements(node)
+    let undefined = c.undefined_type
+    let possible = c.check_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING | ast.ITER_POSSIBLY_OUT_OF_BOUNDS, source_type, undefined, node)
+    if possible.id == 0 { possible = c.error_type }
+    let in_bounds = if c.options.no_unchecked_indexed_access { ast.Ty {} } else { possible }
+    for i in 0..p.list_len(elements) {
+        let t = possible
+        if p.kind(p.list_at(elements, i)) == .SpreadElement {
+            if in_bounds.id == 0 {
+                in_bounds = c.check_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING, source_type, undefined, node)
+                if in_bounds.id == 0 { in_bounds = c.error_type }
+            }
+            t = in_bounds
+        }
+        let _ = c.check_array_literal_destructuring_element_assignment(p, node, source_type, i.to_i32(), t, check_mode)
+    }
+    source_type
 }
 
 // checker.go:12946
 pub fn Checker.check_array_literal_destructuring_element_assignment(mut c: Checker, p: ast.Program, node: ast.Node, source_type: ast.Ty, element_index: i32, element_type: ast.Ty, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkArrayLiteralDestructuringElementAssignment")
+    let elements = p.array_literal_expression_elements(node)
+    let i = element_index.to_u32()
+    let element = p.list_at(elements, i)
+    if p.kind(element) == .OmittedExpression { return ast.Ty {} }
+    if p.kind(element) != .SpreadElement {
+        let index = c.get_number_literal_type(i.to_f64())
+        if c.is_array_like_type(p, source_type) {
+            let flags = ast.ACCESS_EXPRESSION_POSITION | (if c.has_default_value(p, element) { ast.ACCESS_ALLOW_MISSING } else { 0 })
+            let access = c.create_synthetic_expression(p, element, index, false, ast.Node {})
+            let assigned = c.get_indexed_access_type_or_undefined(p, source_type, index, flags, access, TypeAlias {})
+            if assigned.id == 0 { assigned = c.error_type }
+            if c.has_default_value(p, element) { assigned = c.get_type_with_facts(p, assigned, ast.FACT_NE_UNDEFINED) }
+            let t = c.get_flow_type_of_destructuring(p, element, assigned)
+            return c.check_destructuring_assignment(p, element, t, check_mode, false)
+        }
+        return c.check_destructuring_assignment(p, element, element_type, check_mode, false)
+    }
+    if i + 1 < p.list_len(elements) {
+        let _ = c.error(p, element, diag.A_REST_ELEMENT_MUST_BE_LAST_IN_A_DESTRUCTURING_PATTERN, [])
+        return ast.Ty {}
+    }
+    let rest = p.tree.expression(element)
+    if p.kind(rest) == .BinaryExpression && p.kind(p.binary_expression_operator_token(rest)) == .EqualsToken {
+        let _ = c.error(p, p.binary_expression_operator_token(rest), diag.A_REST_ELEMENT_CANNOT_HAVE_AN_INITIALIZER, [])
+        return ast.Ty {}
+    }
+    let _ = c.check_grammar_for_disallowed_trailing_comma(p, elements, diag.A_REST_PARAMETER_OR_BINDING_PATTERN_MAY_NOT_HAVE_A_TRAILING_COMMA)
+    let t = if c.every_type(p, source_type, { c, p, u => c.is_tuple_type(p, u) }) {
+        c.map_type(p, source_type, { c, p, u => c.slice_tuple_type(p, u, i, 0) })
+    } else { c.create_array_type(p, element_type) }
+    c.check_destructuring_assignment(p, rest, t, check_mode, false)
 }
 
 // checker.go:12987
 pub fn Checker.check_reference_assignment(mut c: Checker, p: ast.Program, target: ast.Node, source_type: ast.Ty, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkReferenceAssignment")
+    let t = c.check_expression_ex(p, target, check_mode)
+    let rest = p.kind(p.parent(target)) == .SpreadAssignment
+    let message = if rest { diag.THE_TARGET_OF_AN_OBJECT_REST_ASSIGNMENT_MUST_BE_A_VARIABLE_OR_A_PROPERTY_ACCESS } else { diag.THE_LEFT_HAND_SIDE_OF_AN_ASSIGNMENT_EXPRESSION_MUST_BE_A_VARIABLE_OR_A_PROPERTY_ACCESS }
+    let optional = if rest { diag.THE_TARGET_OF_AN_OBJECT_REST_ASSIGNMENT_MAY_NOT_BE_AN_OPTIONAL_PROPERTY_ACCESS } else { diag.THE_LEFT_HAND_SIDE_OF_AN_ASSIGNMENT_EXPRESSION_MAY_NOT_BE_AN_OPTIONAL_PROPERTY_ACCESS }
+    if c.check_reference_expression(p, target, message, optional) {
+        let _ = c.check_type_assignable_to_and_optionally_elaborate(p, source_type, t, target, target, diag.Message.none(), DiagnosticOutput {})
+    }
+    source_type
 }
 
 // checker.go:13001

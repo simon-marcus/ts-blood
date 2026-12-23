@@ -68,7 +68,13 @@ pub fn Checker.is_empty_object_type_or_spreads_into_empty_object(mut c: Checker,
 
 // checker.go:13901
 pub fn Checker.has_default_value(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: hasDefaultValue")
+    match p.kind(node) {
+        .BindingElement => p.tree.initializer(node).id != 0,
+        .PropertyAssignment => c.has_default_value(p, p.tree.initializer(node)),
+        .ShorthandPropertyAssignment => p.shorthand_property_assignment_object_assignment_initializer(node).id != 0,
+        .BinaryExpression => p.kind(p.binary_expression_operator_token(node)) == .EqualsToken,
+        _ => false
+    }
 }
 
 // checker.go:13908
@@ -156,12 +162,28 @@ pub fn Checker.is_const_type_variable(mut c: Checker, p: ast.Program, t: ast.Ty,
 
 // checker.go:13983
 pub fn Checker.check_property_assignment(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkPropertyAssignment")
+    if p.kind(p.tree.name(node)) == .ComputedPropertyName { let _ = c.check_computed_property_name(p, p.tree.name(node)) }
+    let expr = p.tree.initializer(node)
+    let t = c.check_expression_for_mutable_location(p, expr, check_mode)
+    if p.tree.type_node(node).id != 0 {
+        let target = c.get_type_from_type_node(p, p.tree.type_node(node))
+        let _ = c.check_type_assignable_to_and_optionally_elaborate(p, t, target, node, expr, diag.Message.none(), DiagnosticOutput {})
+        return target
+    }
+    t
 }
 
 // checker.go:13999
 pub fn Checker.check_shorthand_property_assignment(mut c: Checker, p: ast.Program, node: ast.Node, in_destructuring_pattern: bool, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkShorthandPropertyAssignment")
+    let expr = if in_destructuring_pattern { ast.Node {} } else { p.shorthand_property_assignment_object_assignment_initializer(node) }
+    if expr.id == 0 { expr = p.tree.name(node) }
+    let t = c.check_expression_for_mutable_location(p, expr, check_mode)
+    if p.tree.type_node(node).id != 0 {
+        let target = c.get_type_from_type_node(p, p.tree.type_node(node))
+        let _ = c.check_type_assignable_to_and_optionally_elaborate(p, t, target, node, expr, diag.Message.none(), DiagnosticOutput {})
+        return target
+    }
+    t
 }
 
 // checker.go:14016
@@ -182,7 +204,52 @@ pub fn Checker.is_in_property_initializer_or_class_static_block(c: Checker, p: a
 
 // checker.go:14033
 pub fn Checker.get_narrowed_type_of_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym, location: ast.Node) -> ast.Ty {
-    base.todo("check: getNarrowedTypeOfSymbol")
+    let t = c.get_type_of_symbol(p, symbol)
+    let decl = c.sym_value_declaration(p, symbol)
+    if decl.id == 0 { return t }
+    if p.kind(decl) == .BindingElement && p.tree.initializer(decl).id == 0 && !has_dot_dot_dot_token(p, decl) &&
+        p.list_len(p.elements(p.parent(decl))) >= 2 {
+        let root = p.tree.get_root_declaration(decl)
+        let init = p.tree.initializer(root)
+        if init.id != 0 && p.tree.is_node_descendant_of(location, init) && c.get_control_flow_container(p, decl) == c.get_control_flow_container(p, location) {
+            return t
+        }
+        let parent = p.parent(p.parent(decl))
+        if (p.kind(root) == .VariableDeclaration && (c.get_combined_node_flags_cached(p, root) & ast.NF_CONSTANT) != 0 ||
+            p.kind(root) == .Parameter) && (c.node_links.get(parent.id).flags & ast.NCF_IN_CHECK_IDENTIFIER) == 0 {
+            c.node_links.rows[c.node_links.place(parent.id)].flags |= ast.NCF_IN_CHECK_IDENTIFIER
+            let parent_type = c.get_type_for_binding_element_parent(p, parent, ast.MODE_NORMAL)
+            let constraint = ast.Ty {}
+            if parent_type.id != 0 {
+                constraint = c.map_type(p, parent_type, { c, p, u => c.get_base_constraint_or_type(p, u) })
+            }
+            c.node_links.rows[c.node_links.place(parent.id)].flags &= ~ast.NCF_IN_CHECK_IDENTIFIER
+            if constraint.id != 0 && (c.flags(constraint) & ast.TF_UNION) != 0 && !(p.kind(root) == .Parameter && c.is_some_symbol_assigned(p, root)) {
+                let narrowed = c.get_flow_type_of_reference_ex(p, p.parent(decl), constraint, constraint, ast.Node {}, c.get_flow_node_of_node(p, location))
+                if (c.flags(narrowed) & ast.TF_NEVER) != 0 { return c.never_type }
+                return c.get_binding_element_type_from_parent_type(p, decl, narrowed, true)
+            }
+        }
+    } else if p.kind(decl) == .Parameter && p.tree.type_node(decl).id == 0 && p.tree.initializer(decl).id == 0 && !has_dot_dot_dot_token(p, decl) {
+        let func = p.parent(decl)
+        let params = nodes_of(p, p.parameters(func))
+        if params.len() >= 2 && c.is_context_sensitive_function_or_object_literal_method(p, func) {
+            let sig = c.get_contextual_signature(p, func)
+            if sig.id != 0 && c.signature(sig).parameters.len() == 1 && c.signature_has_rest_parameter(p, sig) {
+                let context = c.get_inference_context(p, func)
+                let mapper = if context.id != 0 { c.inference_contexts[context.id.to_u64()].non_fixing_mapper } else { ast.Mapper {} }
+                let param = c.signature(sig).parameters.at(c, 0)
+                let rest = c.get_reduced_apparent_type(p, c.instantiate_type(p, c.get_type_of_symbol(p, param), mapper))
+                if (c.flags(rest) & ast.TF_UNION) != 0 && c.every_type(p, rest, { c, p, u => c.is_tuple_type(p, u) }) {
+                    for i in 0..params.len() { if c.is_some_symbol_assigned(p, params.at(c, p, i)) { return t } }
+                    let narrowed = c.get_flow_type_of_reference_ex(p, func, rest, rest, ast.Node {}, c.get_flow_node_of_node(p, location))
+                    let index = params.index_of(c, p, decl) - (if p.tree.get_this_parameter(func).id != 0 { 1 } else { 0 })
+                    return c.get_indexed_access_type(p, narrowed, c.get_number_literal_type(index.to_f64()))
+                }
+            }
+        }
+    }
+    t
 }
 
 // checker.go:14139
