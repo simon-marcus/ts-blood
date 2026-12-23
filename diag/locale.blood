@@ -1,0 +1,565 @@
+/// Locales and Go's BCP 47 / CLDR locale matching for the diagnostic texts.
+namespace diag
+
+const SCRIPT_NONE: u8 = 0
+const SCRIPT_LATN: u8 = 1
+const SCRIPT_CYRL: u8 = 2
+const SCRIPT_HANS: u8 = 3
+const SCRIPT_HANT: u8 = 4
+const SCRIPT_JPAN: u8 = 5
+const SCRIPT_KORE: u8 = 6
+const SCRIPT_ARAB: u8 = 7
+const SCRIPT_ARMN: u8 = 8
+const SCRIPT_OTHER: u8 = 9
+
+/// A parsed locale tag and the index (0 = English/no translation) of the
+/// localized diagnostic text it selects.  Mirrors Go's `locale.Locale` as a
+/// value, computed once at parse time.
+pub struct Locale {
+    tag: str
+    matched: u8
+}
+
+/// The locale corresponding to Go's zero `locale.Default`.
+pub fn Locale.default() -> Locale {
+    Locale { tag: "", matched: 0 }
+}
+
+pub fn Locale.english() -> Locale {
+    Locale { tag: "en", matched: 0 }
+}
+
+/// The canonical BCP 47 tag (empty for the default locale).
+pub fn Locale.string(l: Locale) -> str {
+    l.tag.clone()
+}
+
+/// Selected localized text index: 0 is English, 1..13 match Go's matcher.
+pub fn Locale.index(l: Locale) -> u8 {
+    l.matched
+}
+
+pub fn Locale.has_translation(l: Locale) -> bool {
+    l.matched != 0
+}
+
+/// Parse and match a locale string.  Like Go's `locale.Parse`, the boolean is
+/// false for malformed or unknown subtags; on value errors the returned Locale
+/// keeps the subtags that could be parsed.
+pub fn locale_parse(s: str) -> (Locale, bool) {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 128 {
+        return (Locale.default(), false)
+    }
+    let spans = Vec.new<TextSpan>()
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && b[i] != '-' && b[i] != '_' {
+            let c = b[i]
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                return (Locale.default(), false)
+            }
+            i += 1
+        }
+        let n = i - start
+        if n == 0 || n > 8 {
+            return (Locale.default(), false)
+        }
+        spans.push(TextSpan { start: start.to_u32(), len: n.to_u32() })
+        if i < b.len() {
+            i += 1
+            if i == b.len() {
+                return (Locale.default(), false)
+            }
+        }
+    }
+    if spans.len() == 0 {
+        return (Locale.default(), false)
+    }
+
+    let valid = true
+    let at: u64 = 0
+    let script: u8 = SCRIPT_NONE
+    let reg: str = ""
+
+    let lang_span = spans[0]
+    let lang_len = lang_span.len.to_u64()
+    let lang_start = lang_span.start.to_u64()
+    if lang_len == 2 || lang_len == 3 {
+        let j: u64 = 0
+        while j < lang_len {
+            let c = b[lang_start + j]
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                return (Locale.default(), false)
+            }
+            j += 1
+        }
+    } else {
+        return (Locale.default(), false)
+    }
+
+    let base_buf = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < lang_len {
+        let c = b[lang_start + k]
+        if c >= 'A' && c <= 'Z' {
+            base_buf.push_byte(c + 32)
+        } else {
+            base_buf.push_byte(c)
+        }
+        k += 1
+    }
+    let raw_base = base_buf.to_str() ?? ""
+    let base: str = raw_base
+    if base == "root" {
+        base = "und"
+    }
+    if base == "und" {
+        // valid
+    } else if lang_len == 2 {
+        if !is_iso2(base) {
+            return (Locale.default(), false)
+        }
+    } else if lang_len == 3 {
+        // Any three-letter base passes syntax here.  Unknown deposited codes
+        // finish with no translation, like any language outside our matches.
+        if base_alias(base) is .Some(alias) {
+            base = alias
+        }
+    } else {
+        return (Locale.default(), false)
+    }
+    at = 1
+
+    // BCP 47 extlang: zh-cmn canonicalizes to cmn, zh-yue to yue.
+    if at < spans.len() {
+        let sp = spans[at]
+        let n = sp.len.to_u64()
+        let st = sp.start.to_u64()
+        if n == 3 && is_alpha(b[st]) && is_alpha(b[st + 1]) && is_alpha(b[st + 2]) {
+            if base == "zh" {
+                let ext = lower_span(b, sp)
+                base = ext
+                at += 1
+            }
+        }
+    }
+
+    let tag_buf = std.bytes.Bytes.new()
+    tag_buf.push_str(base)
+
+    if at < spans.len() {
+        let sp = spans[at]
+        if sp.len.to_u64() == 4 && all_alpha(b, sp) {
+            let code = script_code(b, sp)
+            if code == 255 {
+                // Go returns a ValueError and drops the unknown script.
+                valid = false
+            } else {
+                script = code
+                tag_buf.push_byte('-')
+                let st = sp.start.to_u64()
+                tag_buf.push_byte(upper_byte(b[st]))
+                let q: u64 = 1
+                while q < 4 {
+                    tag_buf.push_byte(lower_byte(b[st + q]))
+                    q += 1
+                }
+                at += 1
+            }
+        }
+    }
+
+    if at < spans.len() {
+        let sp = spans[at]
+        let n = sp.len.to_u64()
+        let st = sp.start.to_u64()
+        if (n == 2 && all_alpha(b, sp)) || (n == 3 && all_digit(b, sp)) {
+            let rb = std.bytes.Bytes.new()
+            let q: u64 = 0
+            while q < n {
+                rb.push_byte(upper_byte(b[st + q]))
+                q += 1
+            }
+            reg = rb.to_str() ?? ""
+            tag_buf.push_byte('-')
+            tag_buf.push_str(reg)
+            at += 1
+        }
+    }
+
+    // Variants.
+    while at < spans.len() && is_variant(b, spans[at]) {
+        let sp = spans[at]
+        let st = sp.start.to_u64()
+        let n = sp.len.to_u64()
+        tag_buf.push_byte('-')
+        let q: u64 = 0
+        while q < n {
+            tag_buf.push_byte(lower_byte(b[st + q]))
+            q += 1
+        }
+        at += 1
+    }
+
+    // Extensions and private use.
+    while at < spans.len() {
+        let sp = spans[at]
+        let n = sp.len.to_u64()
+        let st = sp.start.to_u64()
+        if n != 1 || !is_alpha(b[st]) {
+            valid = false
+            break
+        }
+        let singleton = lower_byte(b[st])
+        at += 1
+        if singleton == 'x' {
+            tag_buf.push_byte('-')
+            tag_buf.push_byte('x')
+            if at >= spans.len() {
+                valid = false
+            }
+            while at < spans.len() {
+                let qs = spans[at]
+                let qst = qs.start.to_u64()
+                let qn = qs.len.to_u64()
+                if qn == 0 || qn > 8 {
+                    valid = false
+                    break
+                }
+                tag_buf.push_byte('-')
+                let q: u64 = 0
+                while q < qn {
+                    tag_buf.push_byte(lower_byte(b[qst + q]))
+                    q += 1
+                }
+                at += 1
+            }
+            break
+        }
+        tag_buf.push_byte('-')
+        tag_buf.push_byte(singleton)
+        let before = at
+        while at < spans.len() {
+            let qs = spans[at]
+            let qn = qs.len.to_u64()
+            let qst = qs.start.to_u64()
+            if qn == 1 && is_alpha(b[qst]) {
+                break
+            }
+            if qn < 2 || qn > 8 {
+                valid = false
+                break
+            }
+            tag_buf.push_byte('-')
+            let q: u64 = 0
+            while q < qn {
+                tag_buf.push_byte(lower_byte(b[qst + q]))
+                q += 1
+            }
+            at += 1
+        }
+        if at == before {
+            valid = false
+        }
+    }
+
+    let tag = tag_buf.to_str() ?? ""
+    let matched = match_locale(base, script, reg)
+    (Locale { tag: tag, matched: matched }, valid)
+}
+
+/// Parse a locale string; None for malformed or unknown subtags.
+pub fn parse_locale(s: str) -> Option<Locale> {
+    let (loc, ok) = locale_parse(s)
+    if ok { .Some(loc) } else { .None }
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+fn upper_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+fn all_alpha(b: [u8], sp: TextSpan) -> bool {
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if !is_alpha(b[st + i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn all_digit(b: [u8], sp: TextSpan) -> bool {
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if !is_digit(b[st + i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn lower_span(b: [u8], sp: TextSpan) -> str {
+    let out = std.bytes.Bytes.new()
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(lower_byte(b[st + i]))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn span_eq_ci(b: [u8], sp: TextSpan, lit: str) -> bool {
+    let lb: [u8] = lit
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    if n != lb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if lower_byte(b[st + i]) != lower_byte(lb[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Every ISO 639-1 two-letter language code accepted by Go's language.Parse.
+const ISO2: str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik in io is it iu iw ja ji jv jw ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mo mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg sh si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu"
+
+fn is_iso2(code: str) -> bool {
+    let bytes: [u8] = ISO2
+    let i: u64 = 0
+    let code_bytes: [u8] = code
+    while i + 2 <= bytes.len() {
+        let is_c = bytes[i] == code_bytes[0] && bytes[i + 1] == code_bytes[1]
+        let before_ok = i == 0 || bytes[i - 1] == ' '
+        let after_ok = i + 2 == bytes.len() || bytes[i + 2] == ' '
+        if is_c && before_ok && after_ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn base_alias(base: str) -> Option<str> {
+    if base == "chi" || base == "zho" { return .Some("zh") }
+    if base == "cze" || base == "ces" { return .Some("cs") }
+    if base == "ger" || base == "deu" { return .Some("de") }
+    if base == "fre" || base == "fra" { return .Some("fr") }
+    if base == "arm" || base == "hye" { return .Some("hy") }
+    if base == "baq" || base == "eus" { return .Some("eu") }
+    if base == "iw" { return .Some("he") }
+    if base == "in" { return .Some("id") }
+    if base == "ji" { return .Some("yi") }
+    if base == "jw" { return .Some("jv") }
+    if base == "mo" { return .Some("ro") }
+    .None
+}
+
+fn script_eq(b: [u8], sp: TextSpan, lit: str) -> bool {
+    span_eq_ci(b, sp, lit)
+}
+
+const SCRIPTS: str = "Latn Cyrl Hans Hant Jpan Kore Arab Armn Deva Beng Thai Hebr Grek Hang Hira Kana Ethi Geor Gujr Guru Knda Mlym Orya Sinh Taml Telu Tibt Mymr Khmr Laoo Mong Bopo Yiii Nkoo Tfng Adlm Cher Copt Goth Runr Ogam Syrc Thaa Zzzz Zyyy Zinh Zmth Zsym Qaaa Qaai Qabx"
+
+fn script_known(b: [u8], sp: TextSpan) -> bool {
+    let list: [u8] = SCRIPTS
+    let st = sp.start.to_u64()
+    let b0 = lower_byte(b[st])
+    let b1 = lower_byte(b[st + 1])
+    let b2 = lower_byte(b[st + 2])
+    let b3 = lower_byte(b[st + 3])
+    let i: u64 = 0
+    while i + 4 <= list.len() {
+        if i == 0 || list[i - 1] == ' ' {
+            if lower_byte(list[i]) == b0 && lower_byte(list[i + 1]) == b1 && lower_byte(list[i + 2]) == b2 && lower_byte(list[i + 3]) == b3 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn script_code(b: [u8], sp: TextSpan) -> u8 {
+    if script_eq(b, sp, "Latn") { return SCRIPT_LATN }
+    if script_eq(b, sp, "Cyrl") { return SCRIPT_CYRL }
+    if script_eq(b, sp, "Hans") { return SCRIPT_HANS }
+    if script_eq(b, sp, "Hant") { return SCRIPT_HANT }
+    if script_eq(b, sp, "Jpan") { return SCRIPT_JPAN }
+    if script_eq(b, sp, "Kore") { return SCRIPT_KORE }
+    if script_eq(b, sp, "Arab") { return SCRIPT_ARAB }
+    if script_eq(b, sp, "Armn") { return SCRIPT_ARMN }
+    if script_known(b, sp) { return SCRIPT_OTHER }
+    255
+}
+
+fn is_variant(b: [u8], sp: TextSpan) -> bool {
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    if n >= 5 && n <= 8 {
+        let i: u64 = 0
+        while i < n {
+            let c = b[st + i]
+            if !(is_alpha(c) || is_digit(c)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if n == 4 && is_digit(b[st]) {
+        let i: u64 = 1
+        while i < n {
+            let c = b[st + i]
+            if !(is_alpha(c) || is_digit(c)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+struct BaseMatch {
+    base: str
+    index: u8
+    target_script: u8
+    default_script: u8
+    alt_script: u8
+}
+
+const BASE_MATCHES: [BaseMatch; 43] = [
+    BaseMatch { base: "cs", index: 3, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "de", index: 4, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "es", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "fr", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "it", index: 7, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ja", index: 8, target_script: SCRIPT_JPAN, default_script: SCRIPT_JPAN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ko", index: 9, target_script: SCRIPT_KORE, default_script: SCRIPT_KORE, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "pl", index: 10, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "pt", index: 11, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ru", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_LATN },
+    BaseMatch { base: "tr", index: 13, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ab", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ay", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "az", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_LATN, alt_script: SCRIPT_LATN },
+    BaseMatch { base: "be", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "br", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "co", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "crs", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "eu", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "gl", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "gn", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "gsw", index: 4, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ht", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "hy", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_ARMN, alt_script: SCRIPT_ARMN },
+    BaseMatch { base: "kg", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "kk", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ku", index: 13, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ky", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "la", index: 7, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "lb", index: 4, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "ln", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "lua", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "mg", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "mn", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "oc", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "qu", index: 5, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "rm", index: 4, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "rw", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "tg", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "tk", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_LATN, alt_script: SCRIPT_LATN },
+    BaseMatch { base: "tt", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_CYRL, alt_script: SCRIPT_NONE },
+    BaseMatch { base: "uz", index: 12, target_script: SCRIPT_CYRL, default_script: SCRIPT_LATN, alt_script: SCRIPT_LATN },
+    BaseMatch { base: "wo", index: 6, target_script: SCRIPT_LATN, default_script: SCRIPT_LATN, alt_script: SCRIPT_NONE },
+]
+
+fn match_locale(base: str, script: u8, reg: str) -> u8 {
+    if base == "zh" || base == "cmn" || base == "chi" {
+        if script == SCRIPT_HANS {
+            return 1
+        }
+        if script == SCRIPT_HANT {
+            return 2
+        }
+        if script != SCRIPT_NONE {
+            return 0
+        }
+        if reg == "TW" || reg == "HK" || reg == "MO" {
+            return 2
+        }
+        return 1
+    }
+    if base == "ug" {
+        if script == SCRIPT_HANS { return 1 }
+        if script == SCRIPT_HANT { return 2 }
+        return 0
+    }
+    if base == "und" {
+        if script != SCRIPT_NONE {
+            if script == SCRIPT_HANS { return 1 }
+            if script == SCRIPT_HANT { return 2 }
+            if script == SCRIPT_CYRL { return 12 }
+            if script == SCRIPT_JPAN { return 8 }
+            if script == SCRIPT_KORE { return 9 }
+            return 0
+        }
+        if reg == "DE" || reg == "AT" || reg == "CH" || reg == "LU" || reg == "LI" { return 4 }
+        if reg == "FR" || reg == "BE" || reg == "MC" { return 6 }
+        if reg == "ES" || reg == "AR" || reg == "MX" { return 5 }
+        if reg == "IT" || reg == "SM" { return 7 }
+        if reg == "PT" || reg == "BR" || reg == "AO" { return 11 }
+        if reg == "JP" { return 8 }
+        if reg == "KR" { return 9 }
+        if reg == "TR" || reg == "CY" { return 13 }
+        if reg == "RU" || reg == "BY" || reg == "KZ" || reg == "KG" || reg == "MD" || reg == "UA" { return 12 }
+        if reg == "CN" || reg == "SG" { return 1 }
+        if reg == "TW" || reg == "HK" || reg == "MO" { return 2 }
+        if reg == "CZ" { return 3 }
+        if reg == "PL" { return 10 }
+        return 0
+    }
+    let i: u64 = 0
+    while i < BASE_MATCHES.len() {
+        let m = BASE_MATCHES[i]
+        if m.base == base {
+            let desired = if script != SCRIPT_NONE { script } else { m.default_script }
+            if desired == m.target_script {
+                return m.index
+            }
+            if m.alt_script != SCRIPT_NONE && desired == m.alt_script {
+                return m.index
+            }
+            return 0
+        }
+        i += 1
+    }
+    0
+}
