@@ -1,0 +1,161 @@
+//! Go: moduletransforms/esmodule.go
+namespace transform.module
+
+struct ESModule {
+    file: ast.Node
+    require_name: ast.Node = NONE
+    prologue: Vec<ast.Node> = []
+}
+
+pub fn transform_es_module(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: Options) -> ast.Node {
+    let source = p.file_of(c.most_original(file))
+    let external = source.is_external_module()
+    if source.is_declaration_file || c.declaration_file(file).is_some() || (!external && !options.isolated_modules) { return file }
+    let tx = ESModule { file }
+    let result = tx.each_child(mut c, p, file, options)
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(result, helpers)
+    let import_decl = create_external_helpers_import_declaration_if_needed(mut c, p, result, options.kind, options.format, options.import_helpers)
+    if import_decl.id != 0 || tx.require_name.id != 0 {
+        let old = c.reader(p).list_items(c.reader(p).statements(result))
+        let split = c.standard_prologue_len(p, old)
+        split += c.custom_prologue_len(p, old[split..])
+        let statements = old.slice(0, split)
+        if import_decl.id != 0 { statements.push(tx.node(mut c, p, import_decl, options)) }
+        statements.append_copy(tx.prologue)
+        for i in split..old.len() { statements.push(old[i]) }
+        result = update_file(mut c, p, result, statements)
+    }
+    if external && options.kind != 200 {
+        let r = c.reader(p)
+        let list = r.statements(result)
+        for i in 0..r.list_len(list) { if r.is_external_module_indicator(r.list_at(list, i)) { return result } }
+        let statements = r.list_items(list)
+        let empty = c.overlay.new_named_exports(c.overlay.new_node_list([]))
+        statements.push(c.overlay.new_export_declaration(NO_LIST, false, empty, NONE, NONE))
+        result = update_file(mut c, p, result, statements)
+    }
+    result
+}
+
+priv fn ESModule.node(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, child, options) }
+}
+priv fn ESModule.each_child(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child, options) }
+}
+priv fn ESModule.visit(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .ImportDeclaration => {
+            if !options.rewrite { return n }
+            let (spec, old, attrs) = (r.module_specifier(n), r.import_clause(n), r.attributes(n))
+            let plain = r.modifiers(n).id == 0
+            let updated = rewrite_module_specifier(mut c, p, tx.file, spec, options)
+            let clause = tx.node(mut c, p, old, options)
+            let attributes = tx.node(mut c, p, attrs, options)
+            if plain && updated == spec && clause == old && attrs == attributes { return n }
+            c.update(p, c.overlay.new_import_declaration(NO_LIST, clause, updated, attributes), n)
+        },
+        .ImportEqualsDeclaration => tx.visit_import_equals_declaration(mut c, p, n, options),
+        .ExportAssignment => {
+            if !r.export_assignment_is_export_equals(n) { return tx.each_child(mut c, p, n, options) }
+            if options.kind != 200 { return NONE }
+            let left = c.new_property_access(c.new_identifier(p, "module"), c.new_identifier(p, "exports"))
+            let right = tx.node(mut c, p, c.reader(p).expression(n), options)
+            let statement = c.overlay.new_expression_statement(c.new_assignment_expression(left, right))
+            c.set_original(statement, n)
+            statement
+        },
+        .ExportDeclaration => tx.visit_export_declaration(mut c, p, n, options),
+        .CallExpression => {
+            let arg = r.first_or_none(r.arguments(n))
+            if options.rewrite && arg.id != 0 && (!options.disable_dynamic_rewriting || r.is_string_literal_like(arg)) &&
+                (r.is_import_call(n) || (r.is_in_js_file(n) && r.is_require_call(n, false))) {
+                return tx.visit_import_or_require_call(mut c, p, n, options)
+            }
+            tx.each_child(mut c, p, n, options)
+        },
+        _ => tx.each_child(mut c, p, n, options),
+    }
+}
+
+priv fn ESModule.visit_import_equals_declaration(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    if options.kind < 100 { return NONE }
+    assert c.reader(p).is_external_module_import_equals_declaration(n)
+    let name = c.reader(p).name(n)
+    let local = c.clone_node(p, name)
+    let call = tx.create_require_call(mut c, p, n, options)
+    let statement = variable_statement(mut c, local, call, ast.NF_CONST)
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(p, statement, n)
+    if !c.reader(p).has_syntactic_modifier(n, ast.MF_EXPORT) { return statement }
+    let spec = c.overlay.new_export_specifier(false, NONE, c.clone_node(p, name))
+    let clause = c.overlay.new_named_exports(c.overlay.new_node_list([spec]))
+    let export = c.overlay.new_export_declaration(NO_LIST, false, clause, NONE, NONE)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([statement, export]))
+}
+
+priv fn ESModule.visit_export_declaration(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    let r = c.reader(p)
+    let spec = r.module_specifier(n)
+    if spec.id == 0 { return n }
+    let (clause, attrs) = (r.export_declaration_export_clause(n), r.attributes(n))
+    let plain = !r.is_type_only(n) && r.modifiers(n).id == 0
+    let updated = rewrite_module_specifier(mut c, p, tx.file, spec, options)
+    if options.raw_kind > 5 || clause.id == 0 || !c.reader(p).is_namespace_export(clause) {
+        let attributes = tx.node(mut c, p, attrs, options)
+        if plain && spec == updated && attrs == attributes { return n }
+        return c.update(p, c.overlay.new_export_declaration(NO_LIST, false, clause, updated, attributes), n)
+    }
+    let old = c.reader(p).name(clause)
+    let name = c.new_generated_name_for_node(p, old)
+    let bindings = c.overlay.new_import_clause(.Unknown, NONE, c.overlay.new_namespace_import(name))
+    let attributes = tx.node(mut c, p, attrs, options)
+    let import_decl = c.overlay.new_import_declaration(NO_LIST, bindings, updated, attributes)
+    c.set_original(import_decl, clause)
+    let export = if c.reader(p).is_export_namespace_as_default_declaration(n) {
+        c.overlay.new_export_assignment(NO_LIST, false, NONE, name)
+    } else {
+        let renamed = c.overlay.new_export_specifier(false, name, old)
+        let exports = c.overlay.new_named_exports(c.overlay.new_node_list([renamed]))
+        c.overlay.new_export_declaration(NO_LIST, false, exports, NONE, NONE)
+    }
+    c.set_original(export, n)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([import_decl, export]))
+}
+
+priv fn ESModule.visit_import_or_require_call(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    let r = c.reader(p)
+    let (question, flags, old) = (r.question_dot_token(n), r.flags(n), r.arguments(n))
+    let args = r.list_items(old)
+    let expr = tx.node(mut c, p, r.expression(n), options)
+    let first = rewrite_argument(mut c, p, tx.file, args[0], options)
+    let result: Vec<ast.Node> = [first]
+    let rest = c.visit_slice(p, args[1..]) { mut c, child => tx.visit(mut c, p, child, options) }
+    if rest is .Some(items) { result.append_copy(items) } else { for i in 1..args.len() { result.push(args[i]) } }
+    let list = c.overlay.new_list(result, c.reader(p).list_span(old), false)
+    c.update(p, c.overlay.new_call_expression(expr, question, NO_LIST, list, flags), n)
+}
+
+priv fn ESModule.create_require_call(mut tx: ESModule, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, options: Options) -> ast.Node {
+    let args = require_args(mut c, p, tx.file, n, options)
+    if options.kind == 200 { return c.new_call(c.new_identifier(p, "require"), args) }
+    if tx.require_name.id == 0 {
+        let flags = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL }
+        let create = c.new_unique_name_ex(p, "_createRequire", flags)
+        let spec = c.overlay.new_import_specifier(false, c.new_identifier(p, "createRequire"), create)
+        let bindings = c.overlay.new_named_imports(c.overlay.new_node_list([spec]))
+        let clause = c.overlay.new_import_clause(.Unknown, NONE, bindings)
+        let decl = c.overlay.new_import_declaration(NO_LIST, clause, c.new_string_literal(p, "module"), NONE)
+        c.add_emit_flags(decl, emit.EF_CUSTOM_PROLOGUE)
+        tx.require_name = c.new_unique_name_ex(p, "__require", flags)
+        let callee = c.clone_node(p, create)
+        let meta = c.overlay.new_meta_property(.ImportKeyword, c.new_identifier(p, "meta"))
+        let url = c.new_property_access(meta, c.new_identifier(p, "url"))
+        let require = variable_statement(mut c, tx.require_name, c.new_call(callee, [url]), ast.NF_CONST)
+        c.add_emit_flags(require, emit.EF_CUSTOM_PROLOGUE)
+        tx.prologue = [decl, require]
+    }
+    c.new_call(c.clone_node(p, tx.require_name), args)
+}

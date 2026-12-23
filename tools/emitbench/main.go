@@ -59,6 +59,9 @@ type job struct {
 }
 
 func options(variant string) printer.PrinterOptions {
+	if strings.HasPrefix(variant, "modules-") {
+		return printer.PrinterOptions{NewLine: core.NewLineKindLF}
+	}
 	switch variant {
 	case "plain", "synthetic", "cloned", "erased", "stress":
 		return printer.PrinterOptions{NewLine: core.NewLineKindLF}
@@ -83,6 +86,9 @@ func (j *job) print(variant string) {
 	}()
 	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
 	ec := printer.NewEmitContext()
+	if strings.HasPrefix(variant, "modules-") {
+		file = moduleFile(ec, file, variant)
+	}
 	switch variant {
 	case "cloned":
 		var v *ast.NodeVisitor

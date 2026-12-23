@@ -1,0 +1,87 @@
+namespace transform.module
+
+/// Resolved per-file options. Module kinds use Go's numeric values, including the
+/// un-defaulted option for the ES2015 namespace export test.
+pub struct Options {
+    pub kind: u32 = ast.MODULE_ES_NEXT
+    pub raw_kind: u32 = ast.MODULE_ES_NEXT
+    pub format: u32 = ast.MODULE_ES_NEXT
+    pub target: u32 = 99
+    pub isolated_modules: bool = false
+    pub import_helpers: bool = false
+    pub rewrite: bool = false
+    pub disable_dynamic_rewriting: bool = false
+    pub preserve_jsx: bool = false
+    pub sensitivity: base.path.CaseSensitivity = .CaseSensitive
+    pub rewrites: Vec<base.path.ExtensionRewrite> = []
+    /// When present, the extension selected by the mapper for each resolved path.
+    pub mapper_extensions: Option<Map<str, str>> = .None
+}
+
+fn rewrite_module_specifier(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, n: ast.Node, options: Options) -> ast.Node {
+    let r = c.reader(p)
+    if n.id == 0 || !r.is_string_literal_like(n) || !options.rewrite { return n }
+    let bytes = r.atom_text(r.text(n))
+    let text = std.text.from_utf8_slice(bytes) ?? { return n }
+    let cs = options.sensitivity
+    let rewrites = options.rewrites.view_of()
+    let source: view str = p.file_of(c.most_original(file)).file_name
+    if options.mapper_extensions is .Some(map) && source.len() != 0 && base.path.module_specifier_is_relative(text) {
+        let path = base.path.rooted_directory_path_resolve_file(base.path.rooted_file_path_directory(source), text)
+        let chosen = map.get_view(path)
+        rewrites = rewrites[..0]
+        if chosen is .Some(ext) && ext.len() > 0 {
+            for i in 0..options.rewrites.len() {
+                if cs.equate(options.rewrites[i].source, ext) { rewrites = options.rewrites.view_of()[i..i+1]; break }
+            }
+        }
+    }
+    if !base.path.module_specifier_should_rewrite_extension(text, rewrites, cs) { return n }
+    let jsx: emit.sourcemap.JsxEmit = if options.preserve_jsx { .Preserve } else { .None }
+    let updated = base.path.module_specifier_rewrite_extension(text, rewrites, cs) ?? base.path.change_extension(text, emit.sourcemap.get_output_extension(text, jsx))
+    if text == updated { return n }
+    let string = r.is_string_literal(n)
+    let flags = if string { r.string_literal_token_flags(n) } else { r.no_substitution_template_literal_template_flags(n) }
+    let atom = c.overlay.intern(p, updated)
+    let literal = if string { c.overlay.new_string_literal(atom, flags) } else { c.overlay.new_no_substitution_template_literal(atom, flags) }
+    c.set_original(literal, n)
+    c.assign_comment_and_source_map_ranges(p, literal, n)
+    literal
+}
+
+fn rewrite_argument(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, n: ast.Node, options: Options) -> ast.Node {
+    if c.reader(p).is_string_literal_like(n) { return rewrite_module_specifier(mut c, p, file, n, options) }
+    let runtime: Vec<emit.RuntimeRewrite> = []
+    if base.path.has_runtime_extension_rewrites(options.rewrites) {
+        for rw in options.rewrites {
+            if rw.runtime { runtime.push(emit.RuntimeRewrite { source: c.overlay.intern(p, rw.source), target: c.overlay.intern(p, rw.target) }) }
+        }
+    }
+    c.new_rewrite_relative_import_extensions_helper(p, n, runtime, emit.RewriteOptions { preserve_jsx: options.preserve_jsx, ignore_case: options.sensitivity is .CaseInsensitive })
+}
+
+/// Both of Go's callers have a nil host and resolver, and tryRenameExternalModule returns nil.
+fn get_external_module_name_literal(mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let name = r.get_external_module_name(node)
+    if name.id == 0 || !r.is_string_literal(name) { return NONE }
+    c.overlay.new_string_literal(r.text(name), 0)
+}
+
+fn require_args(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, n: ast.Node, options: Options) -> Vec<ast.Node> {
+    let name = get_external_module_name_literal(mut c, p, n)
+    if name.id == 0 { [] } else { [rewrite_module_specifier(mut c, p, file, name, options)] }
+}
+
+fn update_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, items: [ast.Node]) -> ast.Node {
+    let r = c.reader(p)
+    let eof = r.source_file_end_of_file_token(file)
+    let statements = c.overlay.new_list(items, r.list_span(r.statements(file)), false)
+    c.update(p, c.overlay.new_source_file(statements, eof), file)
+}
+
+fn variable_statement(mut c: emit.EmitContext, name: ast.Node, init: ast.Node, flags: u32) -> ast.Node {
+    let decl = c.overlay.new_variable_declaration(name, NONE, NONE, init)
+    let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([decl]), flags)
+    c.overlay.new_variable_statement(NO_LIST, list)
+}
