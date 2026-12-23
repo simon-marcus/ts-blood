@@ -4,11 +4,81 @@
 namespace base.vfs
 
 const SHARDS: u64 = 256
+// Most directories are probed only once or twice. A series of candidate
+// extensions for a single module can reach a dozen distinct files.
+const PROBE_THRESHOLD: u64 = 20
+
+// A listing can rule out a missing file, never prove that a present one
+// is accessible. Fold even on case-sensitive hosts (volumes can differ).
+// Fall back to stat for Unicode, incomplete listings, and possible hits.
+struct DirectoryProbes {
+    misses: u64 = 0
+    names: Option<Set<str>> = .None
+}
+
+priv fn listed_names(e: Entries) -> Option<Set<str>> {
+    if !e.complete { return .None }
+    let names = Set.with_capacity<str>(e.files.len() + e.directories.len())
+    for name in e.files {
+        if !std.text.is_ascii(name) { return .None }
+        let _ = names.insert(std.text.ascii_lower_str(name))
+    }
+    for name in e.directories {
+        if !std.text.is_ascii(name) { return .None }
+        let _ = names.insert(std.text.ascii_lower_str(name))
+    }
+    .Some(move names)
+}
+
+priv fn absent_from_listing(names: Set<str>, path: view str) -> bool {
+    let name = base.path.get_base_file_name_from_normalized(path)
+    if name == "" || name == "." || name == ".." || !std.text.is_ascii(name) { return false }
+    !names.contains_str(std.text.ascii_lower_str(name.to_owned()))
+}
+
+// Count only misses of the exact path cache. One worker reads a busy
+// directory outside the lock. Others can still ask the host directly.
+priv fn name_absent(shards: [std.sync.CachePadded<std.sync.Mutex<CacheState>>], path: view str, count_file: bool) -> bool needs { Files } {
+    // Windows also accepts short names that do not appear in the listing.
+    if std.os.target() is .Windows { return false }
+    let parent = base.path.get_directory_path_from_normalized(path)
+    let shard = shard_of(parent)
+    let read = false
+    let absent = std.sync.Mutex.with<CacheState, bool>(shards[shard].value, |mut s: CacheState| -> bool {
+        if !s.enabled { return false }
+        if s.probes.index_of_str_opt(parent) is .Some(i) {
+            let missing = false
+            s.probes.with_value_mut(i, |mut d: DirectoryProbes| {
+                if d.names is .Some(names) {
+                    missing = absent_from_listing(names, path)
+                } else if count_file {
+                    d.misses += 1
+                    read = d.misses == PROBE_THRESHOLD
+                }
+            })
+            missing
+        } else {
+            if count_file { s.probes.insert(parent.to_owned(), DirectoryProbes { misses: 1 }) }
+            false
+        }
+    })
+    if !read { return absent }
+    let .Some(names) = Files.probe_names(parent) else { return false }
+    let missing = absent_from_listing(names, path)
+    std.sync.Mutex.with<CacheState, ()>(shards[shard].value, |mut s: CacheState| {
+        if s.enabled {
+            let index = std.mem.replace(mut names, Set.new<str>())
+            s.probes.insert(parent.to_owned(), DirectoryProbes { names: .Some(move index) })
+        }
+    })
+    missing
+}
 
 struct CacheState {
+    probes: Map<str, DirectoryProbes> = Map.new()
     enabled: bool
-    directories: Map<base.path.PathKey, bool>
-    files: Map<base.path.PathKey, bool>
+    directories: Map<str, bool>
+    files: Map<str, bool>
     entries: Map<base.path.PathKey, Entries>
     realpaths: Map<base.path.PathKey, str>
     stats: Map<base.path.PathKey, Option<FileInfo>>
@@ -17,8 +87,8 @@ struct CacheState {
 pub fn cache_state_new() -> CacheState {
     CacheState {
         enabled: true,
-        directories: Map.new<base.path.PathKey, bool>(),
-        files: Map.new<base.path.PathKey, bool>(),
+        directories: Map.new<str, bool>(),
+        files: Map.new<str, bool>(),
         entries: Map.new<base.path.PathKey, Entries>(),
         realpaths: Map.new<base.path.PathKey, str>(),
         stats: Map.new<base.path.PathKey, Option<FileInfo>>(),
@@ -52,7 +122,22 @@ priv fn cached_realpath(m: view std.sync.Mutex<CacheState>, k: base.path.PathKey
     })
 }
 
+// An output may introduce a name that was absent from the listing.
+priv fn forget_listing(shards: [std.sync.CachePadded<std.sync.Mutex<CacheState>>], path: view str) {
+    // The disk layer makes missing parent directories on demand.
+    let dir = base.path.get_directory_path_from_normalized(path).to_owned()
+    while true {
+        std.sync.Mutex.with<CacheState, ()>(shards[shard_of(dir)].value, |mut s: CacheState| {
+            let _ = s.probes.remove(dir)
+        })
+        let parent = base.path.get_directory_path_from_normalized(dir)
+        if parent == dir { break }
+        dir = parent.to_owned()
+    }
+}
+
 priv fn clear_cache_maps(mut state: CacheState) {
+    state.probes.clear()
     state.directories.clear()
     state.files.clear()
     state.entries.clear()
@@ -70,18 +155,17 @@ pub layer Files.Cached: Files needs { Files } {
 
     fn directory_exists(path: view str) -> bool {
         let shard = shard_of(path)
-        let k = cache_key(path)
         let hit: Option<bool> = std.sync.Mutex.with<CacheState, Option<bool>>(shards[shard].value, |mut s: CacheState| -> Option<bool> {
             if !s.enabled { return .None }
-            s.directories.lookup(k)
+            s.directories.lookup_str(path)
         })
         match hit {
             .Some(v) => v,
             .None => {
-                let ret: bool = Files.directory_exists(path)
+                let ret = !name_absent(shards, path, false) && Files.directory_exists(path)
                 std.sync.Mutex.with<CacheState, ()>(shards[shard].value, |mut s: CacheState| {
                     if s.enabled {
-                        s.directories.insert(move k, ret)
+                        s.directories.insert(path.to_owned(), ret)
                     }
                 })
                 ret
@@ -91,18 +175,17 @@ pub layer Files.Cached: Files needs { Files } {
 
     fn file_exists(path: view str) -> bool {
         let shard = shard_of(path)
-        let k = cache_key(path)
         let hit: Option<bool> = std.sync.Mutex.with<CacheState, Option<bool>>(shards[shard].value, |mut s: CacheState| -> Option<bool> {
             if !s.enabled { return .None }
-            s.files.lookup(k)
+            s.files.lookup_str(path)
         })
         match hit {
             .Some(v) => v,
             .None => {
-                let ret: bool = Files.file_exists(path)
+                let ret = !name_absent(shards, path, true) && Files.file_exists(path)
                 std.sync.Mutex.with<CacheState, ()>(shards[shard].value, |mut s: CacheState| {
                     if s.enabled {
-                        s.files.insert(move k, ret)
+                        s.files.insert(path.to_owned(), ret)
                     }
                 })
                 ret
@@ -123,6 +206,7 @@ pub layer Files.Cached: Files needs { Files } {
                 let ret: Entries = Files.get_accessible_entries(path)
                 std.sync.Mutex.with<CacheState, ()>(shards[shard].value, |mut s: CacheState| {
                     if s.enabled {
+                        s.probes.insert(path.to_owned(), DirectoryProbes { names: listed_names(ret) })
                         s.entries.insert(move k, ret.clone())
                     }
                 })
@@ -175,11 +259,15 @@ pub layer Files.Cached: Files needs { Files } {
     }
 
     fn write_file(path: view str, data: [u8]) -> bool {
-        Files.write_file(path, data)
+        let written = Files.write_file(path, data)
+        if written { forget_listing(shards, path) }
+        written
     }
 
     fn append_file(path: view str, data: [u8]) -> bool {
-        Files.append_file(path, data)
+        let written = Files.append_file(path, data)
+        if written { forget_listing(shards, path) }
+        written
     }
 
     fn remove(path: view str) -> bool {

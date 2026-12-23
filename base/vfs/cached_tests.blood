@@ -75,6 +75,7 @@ priv layer CountingFiles(move counts: std.sync.Shared<std.sync.Mutex<Counters>>)
         std.sync.Shared.with_mutex<Counters, ()>(counts, |mut c: Counters| { c.get_accessible_entries += 1 })
         Files.get_accessible_entries(path)
     }
+    fn probe_names(path: view str) -> Option<Set<str>> { Files.probe_names(path) }
     fn stat(path: view str) -> Option<FileInfo> {
         std.sync.Shared.with_mutex<Counters, ()>(counts, |mut c: Counters| { c.stat += 1 })
         Files.stat(path)
@@ -274,6 +275,67 @@ test "cached layer is safe across worker threads" {
                 })
                 assert results.len() == 128u64
                 for ok in results { assert ok }
+            }
+        }
+    }
+}
+
+test "cached listings only rule out absent file names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vfsprobe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text("$root/File.ts", "")?
+        std.sys.Fs.create_dir("$root/sub")?
+        std.sys.Fs.symlink("$root/File.ts", "$root/link.ts")?
+        let counts = std.sync.Shared.new_mutex<Counters>(Counters.new())
+        provide { Files.System } {
+            let same_case = Files.file_exists("$root/file.ts")
+            provide { CountingFiles(move counts) } {
+                provide { Files.Cached } {
+                    let _ = Files.get_accessible_entries(root)
+                    assert !Files.file_exists("$root/missing.ts")
+                    assert CounterAccess.read(1) == 0
+                    assert Files.file_exists("$root/file.ts") == same_case
+                    assert Files.file_exists("$root/link.ts")
+                    assert !Files.file_exists("$root/sub")
+                    assert !Files.file_exists("$root/é.ts")
+                    assert CounterAccess.read(1) == 4
+                    assert Files.write_file("$root/build/out/a.js", b"")
+                    assert Files.directory_exists("$root/build")
+                    assert Files.write_file("$root/new.ts", b"")
+                    assert Files.file_exists("$root/new.ts")
+
+                    Files.clear_cache()
+                    std.sys.write_text("$root/missing.ts", "")?
+                    assert Files.file_exists("$root/missing.ts")
+                    for i in 0..24u64 { assert !Files.file_exists("$root/absent$i.ts") }
+                    assert CounterAccess.read(1) == 4 + PROBE_THRESHOLD
+                    Files.disable_and_clear_cache()
+                    std.sys.write_text("$root/absent23.ts", "")?
+                    assert Files.file_exists("$root/absent23.ts")
+                    Files.enable()
+                    assert Files.file_exists("$root/absent23.ts")
+                }
+            }
+        }
+    }
+}
+
+priv layer Unlistable: Files needs { Files } {
+    fn get_accessible_entries(path: view str) -> Entries { Entries.new() }
+    ..
+}
+
+test "an unreadable directory can still have searchable files" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/root/a.ts", b"")
+    provide { Files.Memory(move st) } {
+        provide { Unlistable } {
+            provide { Files.Cached } {
+                let _ = Files.get_accessible_entries("/root")
+                for i in 0..24u64 { assert !Files.file_exists("/root/absent$i.ts") }
+                assert Files.file_exists("/root/a.ts")
             }
         }
     }
