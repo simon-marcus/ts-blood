@@ -1,0 +1,131 @@
+namespace program
+
+/// One vertex per file. Each in-program entry in the mode-aware cache adds
+/// an undirected edge, even if a different specifier has the same target.
+pub struct Vertex {
+    pub nodes: u64
+    pub bytes: u64
+    pub imports: u64
+    pub declaration: bool
+    pub adjacent: Vec<u32> = []
+}
+
+pub struct Assignment {
+    pub count: u64
+    pub checker: Vec<u32>
+}
+
+pub fn assign_checkers(files: [Vertex], single_threaded: bool, requested: Option<i64>) -> Assignment {
+    let n = if single_threaded { 1i64 } else { requested ?? 4 }
+    let count = std.num.max(1u64, std.num.min(std.num.min(256i64, std.num.max(n, 1i64)).to_u64(), files.len()))
+    if count == 1 { return Assignment { count, checker: Vec.filled(files.len(), 0u32) } }
+    let weights: Vec<u64> = Vec.with_capacity(files.len())
+    let total: u64 = 0
+    let declarations: u64 = 0
+    let imports: u64 = 0
+    for f in files {
+        let base = std.num.max(f.nodes + f.bytes / 100, 1u64)
+        weights.push(base)
+        total += base
+        imports += f.imports
+        if f.declaration { declarations += base }
+    }
+    let prioritize = declarations * count * 2 <= total
+    let strong = !prioritize && count >= 4
+    if strong {
+        for i in 0..files.len() {
+            if !files[i].declaration {
+                total += 3 * weights[i]
+                weights[i] *= 4
+            }
+        }
+    }
+    if imports > 0 {
+        let unit = std.num.max(1u64, total / imports)
+        for i in 0..files.len() { weights[i] += files[i].imports * unit }
+    }
+    let order: Vec<u64> = []
+    if prioritize {
+        order = [i for i in 0..files.len()]
+        order.sort_by { a, b =>
+            if files[a].declaration != files[b].declaration {
+                if files[a].declaration { .Greater } else { .Less }
+            } else if weights[a] != weights[b] {
+                if weights[a] > weights[b] { .Less } else { .Greater }
+            } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+    }
+    let multiplier = if prioritize { 12u64 } else if strong { 16u64 } else { 1u64 }
+    Assignment { count, checker: get_checker_associations_in_order(files, weights, order, count, multiplier) }
+}
+
+priv fn get_checker_associations_in_order(files: [Vertex], weights: [u64], order: [u64], count: u64, multiplier: u64) -> Vec<u32> {
+    if weights.is_empty() { return [] }
+    let total: u64 = 0
+    let largest: u64 = 0
+    let edges: u64 = 0
+    for i in 0..weights.len() {
+        total += weights[i]
+        largest = std.num.max(largest, weights[i])
+        edges += files[i].adjacent.len()
+    }
+    let average = (total + count - 1) / count
+    let limit = std.num.max(largest, average + average / 100)
+    let w = total.to_f64()
+    let alpha = multiplier.to_f64() * (edges / 2).to_f64() * count.to_f64().sqrt() / (w * w.sqrt())
+    let result = Vec.filled(weights.len(), std.u32.MAX)
+    let loads = Vec.filled(count, 0u64)
+    let neighbors = Vec.filled(count, 0u64)
+    for position in 0..weights.len() {
+        let i = if order.is_empty() { position } else { order[position] }
+        for n in mut neighbors { n = 0 }
+        for target in files[i].adjacent {
+            let c = result[target.to_u64()]
+            if c != std.u32.MAX { neighbors[c.to_u64()] += 1 }
+        }
+        let best = count + 0
+        let score = 0f64
+        let lightest: u64 = 0
+        for j in 0..count {
+            if loads[j] < loads[lightest] { lightest = j }
+            if loads[j] + weights[i] > limit { continue }
+            let old = loads[j].to_f64()
+            let next = (loads[j] + weights[i]).to_f64()
+            let penalty = alpha * (next * next.sqrt() - old * old.sqrt())
+            let candidate = neighbors[j].to_f64() - penalty
+            if best == count || candidate > score || (candidate == score && loads[j] < loads[best]) {
+                best = j
+                score = candidate
+            }
+        }
+        if best == count { best = lightest }
+        result[i] = best.to_u32()
+        loads[best] += weights[i]
+    }
+    result
+}
+
+pub trait CheckGroup {
+    fn check_group(h: Self, p: ast.Program, index: u64, group: [u32]) -> Vec<Vec<ast.FileDiagnostic>>
+}
+
+/// The callback owns one checker and visits its group in program order.
+/// The second pass restores file order independent of completion order.
+pub fn Assignment.run<H: CheckGroup + std.Shareable>(a: Assignment, p: ast.Program, h: H) -> Vec<Vec<ast.FileDiagnostic>> needs { std.tasks.Tasks } {
+    let groups: Vec<Vec<u32>> = [[] for _ in 0..a.count]
+    for i in 0..a.checker.len() { groups[a.checker[i].to_u64()].push(i.to_u32()) }
+    let batches: Vec<Vec<Vec<ast.FileDiagnostic>>> = [[] for _ in 0..a.count]
+    std.tasks.par_for_chunks_mut(mut batches, 1) { i, mut chunk =>
+        let results = h.check_group(p, i, groups[i])
+        assert results.len() == groups[i].len()
+        results.reverse()
+        chunk[0] = move results
+    }
+    let out: Vec<Vec<ast.FileDiagnostic>> = Vec.with_capacity(a.checker.len())
+    for c in a.checker {
+        let batch = c.to_u64()
+        let v = batches[batch].pop() ?? { base.todo("program: missing checker result") }
+        out.push(move v)
+    }
+    out
+}
