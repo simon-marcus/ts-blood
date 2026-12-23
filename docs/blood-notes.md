@@ -93,3 +93,60 @@ In a `match v` over a borrowed JSON value, `.Object(o) => { for i in 0..o.len() 
 copied the object before the loop. Bind `let obj: view Object = o` and use `obj` in the loop.
 On 1,000 nested one-key objects this brought marshal allocations down from 2,502,517 to 17.
 Use a `view Value` for array elements as well.
+
+## Passing a `view str` to a `str` parameter taints an owned result
+
+A function taking `s: str` and returning an owned `str` (e.g. `std.text.replace_ascii_byte`) is treated as
+borrowing a view argument: returning or storing its result gives `view_escapes`. Give read-only string
+parameters `view str` in your own helpers, or `.to_owned()` before calling a std function that only declares
+`str`. Passing an owned temporary to a `view str` parameter works.
+
+Inline slices are often typed by their slot rather than as views, so `let x: str = s[a..b].to_owned()` can
+fail with "no method `.to_owned` on `str`". Keep a small `priv fn own(s: view str) -> str { s.to_owned() }`
+and call `own(s[a..b])` when a slice has to become owned.
+
+## Byte-indexed path code must not slice at non-UTF-8 boundaries
+
+`str` slicing traps `utf8_boundary`; Go's byte-indexed algorithms (e.g. `fileName[:normalizedUpTo-1]` to find
+a previous slash) can cut inside a multibyte character. Scan bytes with `s.byte(i)` (write a `last_index_byte_before`
+helper) instead of slicing, and only slice at ASCII separators or `std.text` character boundaries.
+
+## A tuple containing `view str` fails native emission
+
+Returning `(view str, bool)` compiles through check but native codegen refuses with `passes arguments unlike its
+callee's parameters`. Return `Option<view str>` or a small struct with `view str` fields (both work) instead.
+
+## Methods belong to the type's own namespace
+
+Declaring `fn CaseSensitivity.equivalent(...)` in `base.vfs` for a type from `base.path` makes calls fail with
+"no method `.equivalent`". Put methods beside their type. Remember method names also shadow free functions of
+the same name: qualify the free one as `base.path.remove_trailing_directory_separator(...)` inside a `PathKey`
+method that has the same name.
+
+## Layer state rules
+
+- A `shareable service` layer's state parameters must be `Shareable + Portable`: `move state: Shared<Mutex<T>>`
+  is accepted, but `view Shared<Mutex<T>>` is refused (`layer_service_mismatch`). For test counters, pass the
+  `Shared` with `move` and expose a small companion service from the same layer (`CounterAccess.read(which)`);
+  a layer with `..` forwarding can implement only one service, otherwise list every forwarded op explicitly.
+- `provide` releases a `move`-passed `Shared<Mutex<...>>` state automatically. A `Shared` created directly in
+  a test must end with `std.sync.Shared.release_mutex(move s)` or the test fails `linear_not_consumed`.
+- `for x in move xs` consumes `xs` and transfers each item; `for x in xs` borrows, so `move x` inside it is
+  refused (`linear_copy`). Nested Vec draining needs `for ys in move v` and `for x in move ys`.
+
+## `str.push_byte` requires proven ASCII; `Bytes.push_byte` does not
+
+`str.push_byte(b)` has `requires b < 128`; hex digits, UTF-8 scramble bytes and lowered bytes need `& 127`
+or a branch the checker can see. Build arbitrary bytes in `std.bytes.Bytes` (`push_byte` takes any `u8`) and
+`into_vec`/`into_str`. `Bytes.consume(n)` drops a prefix in place (copy_within, no new allocation) for BOMs.
+
+## Case conversion and UTF-16 helpers
+
+`std.text.lower_char`, `upper_char`, `fold_char` implement Unicode simple mappings matching Go's
+`unicode.ToLower`/`ToUpper`/`SimpleFold` closely; `std.text.eq_fold` matches `strings.EqualFold`. Go's
+`ToFileNameLowerCase` deliberately leaves U+0130 unchanged even though `unicode.ToLower(U+0130)` is `i`, so
+special-case it. `std.text.decode_char` returns `Char`; bind `let code: u32 = d.c` to get a `u32`.
+
+## `$` in test literals
+
+`"/dev/file$money.ts"` is an interpolation of `money`; write `$$` for a literal dollar or use a raw string.
