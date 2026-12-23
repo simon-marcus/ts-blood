@@ -248,7 +248,7 @@ the implementation and the call sites.
 - Without `--lto` nothing is inlined from another package or shard unless it has `@inline`. For small functions that run per token or node that
   attribute was the largest single gain. Whole-program build options, measured on the parser: `--lto thin` 5 % fewer cycles,
   `--pgo generate` / `--pgo use` 6 to 8 %, both together 7 to 9 %; `--release` and `--opt 3` change nothing.
-  `xcrun llvm-profdata merge` makes the profile that `--pgo use` wants.
+  `xcrun llvm-profdata merge` makes the profile that `--pgo use` wants. For the whole compiler a profile gives much more, see the end.
 - A guard with `@inline` that calls a worker without it (`check_js_syntax`, `parse_modifiers`) keeps the usual case, nothing to do, free of a call.
 - A `const` table can be filled by a function, `priv const T: [u32; 512] = fill()`: it runs at compile time. The length must be a literal.
 - `Vec.view_of_mut()` before a loop of writes checks once instead of at every write whether the memory is shared.
@@ -315,3 +315,21 @@ instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was e
   resolving a type earlier, later or not at all shows in the order of unions and in the counts.
 - Go's nil slice and empty slice are different answers in places. Look for `!= nil` in the original.
 - In tests of the checker a source starts with `export {}`, or its names are globals, which `checker_of` doesn't have.
+
+## Notes on building with a profile
+
+`tools/pgo/build.py` does all of this for `tsc`. On the 12 measured projects it takes 17 % off the instructions and 13 % off the cycles on
+a Mac, with 1 and with 4 checkers: a profile knows which small functions of other packages to inline.
+
+- tsc leaves by `_exit`, which skips the handler that writes the counters, so the file stays empty. On macOS `%c` in
+  `LLVM_PROFILE_FILE` keeps the counters in the mapped file. On Linux that needs a build option Blood doesn't pass; there a library
+  loaded with `LD_PRELOAD` turns `_exit` into `exit` (`tools/pgo/exit.c`).
+- `clang -print-prog-name=llvm-profdata` finds the tool of the same version.
+- Blood uses a profile that doesn't fit without failing. It only warns: `pgo: 0 stale fn(s) ..., 2506 live fn(s) unprofiled` is a good
+  one. A profile from some commits before had 149 stale functions, among them the hottest. So make it new for each build.
+- What it is trained on matters little if it is real code. With Hono, Primer, Nest and Svelte the measured projects gain as much
+  (-17.7 %) as with a profile of two of themselves (-17.6 %). TypeScript's own test cases are a bad teacher: they are tiny, so the
+  counts are mostly about reading `lib.d.ts`. Alone they give -9.5 %; added to the projects they lower -17.1 to -12.7 %, and
+  with a twentieth of the weight they add nothing.
+- The profile of `tsc` also serves programs made of the same packages (`checkcases`, `replay`), but some functions come out
+  differently there and count as stale: 418 and 990.

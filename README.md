@@ -24,6 +24,10 @@ tools/execute/build.sh                      # builds out/execute/tsc
 out/execute/tsc --noEmit -p path/to/project
 ```
 
+The fastest build is optimised with a profile of the compiler at work. `tools/execute/build.sh --pgo` makes the profile
+from four open source projects, none of which is measured below. It needs `llvm-profdata` beside Clang, git and npm, and takes
+2 minutes on 18 cores, 17 on 4.
+
 ## Status
 
 Compared byte for byte with the reference output of TypeScript 7.1.2, on December 23, 2026:

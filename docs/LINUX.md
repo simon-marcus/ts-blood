@@ -3,7 +3,9 @@
 [Linux x86-64](https://github.com/simon-marcus/ts-blood/actions/workflows/linux.yml) runs daily at 06:31 UTC and on demand.
 It verifies the pinned Blood 0.0.19 release (x86-64-v3 with FMA), uses Go 1.27.3
 and caches the TypeScript checkout, reference binary and Go-generated packs on Linux.
-The three jobs run independently. Any mismatch, trap or timeout fails its job, except the known cases that need
+The jobs run independently. `baselines` and `execute` run twice, with the ordinary build and `guided`: built with a profile
+as below, since other optimisation can bring out a hidden mistake. There [cases.py](../tools/pgo/cases.py) also runs all of
+TypeScript's cases through the finished compiler's command line and compares with Go's. Any mismatch, trap or timeout fails its job, except the known cases that need
 an editor's requests (`--known` in the workflow).
 
 To reproduce on a case-sensitive filesystem with Blood, Clang 16+, Go and Python 3 installed:
@@ -59,6 +61,20 @@ a populated directory into the source tree, then editing a nested file.
 The mapper test requires Node on PATH. Compare process lifecycle, both
 output streams, exit code and build info for compile, build and watch.
 Check that no mapper starts in the denied, false, response or config cases.
+
+## The build with a profile
+
+The `bench` and `others` workflows measure the compiler that `python3 tools/pgo/build.py` makes. It builds with counters, lets
+that compile four pinned open source projects, and builds again with the counts (`--pgo use`). The training projects are not
+among the measured ones; the script refuses a repository that `tools/linux/projects.py` names. They are chosen for variety:
+Hono (generic types), Primer (React), Nest (decorators, `--build`, errors) and Svelte (JavaScript with JSDoc). The runs cover
+checking and emit with declarations and source maps, 1 and 4 checkers. Dependencies are installed without their scripts, and
+nothing of the projects is run.
+
+It needs `llvm-profdata` beside the Clang that Blood uses; on Ubuntu 24.04 that is `/usr/lib/llvm-18/bin` from the package `llvm`.
+The script stops if a run writes no counters, if less than half of the functions ran, or if Blood reports a function whose
+profile doesn't fit. On GitHub's 4 cores it takes 17 minutes (2 with counters, 2.5 training, 12.5 with the profile), against
+2 for an ordinary build. Nearly all of the last step is the linker's thin LTO. The profile isn't kept between commits.
 
 ## Benchmarks
 

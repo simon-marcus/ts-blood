@@ -24,7 +24,9 @@ Use a substring of a baseline path as an optional filter. The exit status is
 nonzero on any difference or if nothing matched.
 
 The default build uses thin LTO for the release compiler and a development
-build for replay. Use `tools/execute/build.sh --dev` for quick rebuilds of both.
+build for replay. Use `tools/execute/build.sh --dev` for quick rebuilds of both,
+and `--pgo` for both with a profile, as they are published and measured
+([build.py](../pgo/build.py)).
 
 The native compiler is `out/execute/tsc`. Keep `loc/` next to it for localized
 diagnostics. The native comparison runs both executables with the same working
