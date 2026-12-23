@@ -123,6 +123,7 @@ priv fn type_descriptors(mut c: check.Checker, p: ast.Program) -> std.bytes.Byte
 struct Trace {
     start: u64 = 0
     tick: u64 = 1
+    clock_ns: u64 = 0
     enabled: bool
     testing: bool
     events: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -141,12 +142,12 @@ priv fn Trace.write_event(mut t: Trace, phase: str, category: str, name: str, co
     w.key("ph"); w.str_bytes(phase)
     w.key("cat"); w.str_bytes(category)
     if phase != "M" { t.tick += 1 }
-    w.key("ts"); w.u64(if t.testing { if phase == "M" { 1 } else { t.tick } } else { (std.perf.now_ns()-t.start)/1000 })
+    w.key("ts"); w.u64(if t.testing { if phase == "M" { 1 } else { t.tick } } else if t.clock_ns >= t.start { (t.clock_ns-t.start)/1000 } else { (std.perf.now_ns()-t.start)/1000 })
     w.key("name"); w.str_bytes(name)
     if config != "" {
         w.key("args"); w.begin_object()
         if source && category == "check" { w.key("checkerId"); w.u64(tid-2) }
-        w.key(if phase == "M" { "name" } else if source { "path" } else { "configFilePath" }); w.str_bytes(config)
+        w.key(if phase == "M" { "name" } else if name == "emitDeclarationFileOrBundle" { "declarationFilePath" } else if source { "path" } else { "configFilePath" }); w.str_bytes(config)
         w.end_object()
     }
     w.end_object()
@@ -154,23 +155,67 @@ priv fn Trace.write_event(mut t: Trace, phase: str, category: str, name: str, co
     t.events.push_bytes(base.json.Writer.finish_bytes(move w))
 }
 
-/// The test clock is a counter. Reproduce single-threaded traversal order
-/// from the graph, including reverse work order when binding.
+priv fn trace_thread(path: str) -> u64 { 1000000 + incremental.hash64("file:$path") % 1000000000 }
+
+/// Files are in dependency order after graph construction. Recover the
+/// loader's work order from the recorded start times for parse events.
 fn Trace.sources(mut t: Trace, p: program.Program, category: str, event: str) {
-    if !t.enabled || !t.testing { return }
-    let seen = Set.new<u64>()
-    for n in 0..p.graph.files.len() {
-        let i = if category == "bind" { p.graph.files.len()-1-n } else { n }
-        let path = p.graph.files[i].name
-        let key = "file:$path"
-        let checker = p.assignment.checker[i].to_u64()
-        let tid = if category == "check" { checker + 2 } else { 1000000 + incremental.hash64(key) % 1000000000 }
-        if category != "bind" && seen.insert(tid) {
-            let label = if category == "check" { "checker:$checker" } else { key.clone() }
-            t.write_event("M","__metadata","thread_name",label,tid,false)
-        }
+    if !t.enabled { return }
+    let indices = [i for i in 0..p.graph.files.len()]
+    if category == "parse" {
+        indices.sort_by { a,b => p.graph.files[a].parse_start_ns.cmp(p.graph.files[b].parse_start_ns) }
+    } else if t.testing { indices.reverse() }
+    for i in indices {
+        let meta = p.graph.files[i]
+        let path = meta.name
+        let tid = trace_thread(path)
+        if category == "parse" { t.write_event("M","__metadata","thread_name","file:$path",tid,false) }
+        t.clock_ns = if category == "parse" { meta.parse_start_ns } else { meta.bind_start_ns }
         t.write_event("B",category,event,path,tid,true)
+        t.clock_ns = if category == "parse" { meta.parse_end_ns } else { meta.bind_end_ns }
         t.write_event("E",category,event,path,tid,true)
+    }
+    t.clock_ns = 0
+}
+
+fn Trace.check_files(mut t: Trace, p: program.Program, mut workers: Vec<check.Checker>) -> Vec<Vec<ast.FileDiagnostic>> {
+    let seen = Set.new<u64>()
+    let files: Vec<Vec<ast.FileDiagnostic>> = []
+    for i in 0..p.graph.files.len() {
+        if p.graph.files[i].skip { files.push([]); continue }
+        let checker = p.assignment.checker[i].to_u64()
+        let tid = checker + 2
+        if seen.insert(tid) { t.write_event("M","__metadata","thread_name","checker:$checker",tid,false) }
+        let path = p.graph.files[i].name
+        t.write_event("B","check","checkSourceFile",path,tid,true)
+        files.push(p.check_one(mut workers,i))
+        t.write_event("E","check","checkSourceFile",path,tid,true)
+    }
+    files
+}
+
+/// Single-threaded tests use counter ticks for emit events. Derive the
+/// nested print and declaration events from the actual emitted paths.
+fn Trace.outputs(mut t: Trace, p: program.Program, cfg: program.Config, result: program.EmitResult) {
+    if !t.enabled || !t.testing || result.emitted_files.is_empty() { return }
+    let paths = cfg.output_options()
+    for i in 0..p.graph.files.len() {
+        if !p.graph.files[i].emit { continue }
+        let f = p.syntax.files[i]
+        let path = f.file_name
+        let target = emit.sourcemap.get_output_paths_for(path,f.is_json_source_file(),f.content_mapper(),paths,p.graph,emit.sourcemap.ForceEmitPaths {})
+        let dts = target.declaration_file_path
+        let tid = trace_thread(path)
+        t.write_event("B","emit","emit",path,tid,true)
+        if dts != "" && result.emitted_files.contains(dts) {
+            let id = trace_thread(dts)
+            t.write_event("M","__metadata","thread_name","file:$dts",id,false)
+            t.write_event("B","emit","emitDeclarationFileOrBundle",dts,id,true)
+            t.write_event("E","emit","emitDeclarationFileOrBundle",dts,id,true)
+        }
+        t.write_event("E","emit","emit",path,tid,true)
+        t.write_event("B","emit","emitPrint",path,tid,true)
+        t.write_event("E","emit","emitPrint",path,tid,true)
     }
 }
 
