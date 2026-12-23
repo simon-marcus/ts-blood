@@ -25,20 +25,20 @@ GO = (ROOT / ".ref/bin/tsc-go").resolve()
 BLOOD = ROOT / "out/projects-run/tsc"
 BASE = (ROOT / "out/projects").resolve()
 NO_COMPOSITE = ["--composite", "false"]
-# folder in out/projects, config, more options. Smallest first.
+# folder in out/projects, config, more options. Smallest first. t3code-pin is the commit that the bench workflow measures.
 PROJECTS = {
     "trpc-server": ("trpc", "packages/server/tsconfig.json", []),
     "typeorm": ("typeorm", "packages/typeorm/tsconfig.bench.json", []),
-    "t3-shared": ("t3code/packages/shared", "tsconfig.json", NO_COMPOSITE),
+    "t3-shared": ("t3code-pin/packages/shared", "tsconfig.json", NO_COMPOSITE),
     "excalidraw": ("excalidraw", "tsconfig.bench.json", []),
     "playwright": ("playwright", "tsconfig.json", []),
-    "t3-desktop": ("t3code/apps/desktop", "tsconfig.json", NO_COMPOSITE),
-    "t3-client-runtime": ("t3code/packages/client-runtime", "tsconfig.json", NO_COMPOSITE),
+    "t3-desktop": ("t3code-pin/apps/desktop", "tsconfig.json", NO_COMPOSITE),
+    "t3-client-runtime": ("t3code-pin/packages/client-runtime", "tsconfig.json", NO_COMPOSITE),
     "trpc": ("trpc", "tsconfig.json", []),
-    "t3-mobile": ("t3code/apps/mobile", "tsconfig.json", NO_COMPOSITE),
-    "t3-web": ("t3code/apps/web", "tsconfig.json", NO_COMPOSITE),
+    "t3-mobile": ("t3code-pin/apps/mobile", "tsconfig.json", NO_COMPOSITE),
+    "t3-web": ("t3code-pin/apps/web", "tsconfig.json", NO_COMPOSITE),
     "sentry": ("sentry", "tsconfig.json", []),
-    "t3-server": ("t3code/apps/server", "tsconfig.json", NO_COMPOSITE),
+    "t3-server": ("t3code-pin/apps/server", "tsconfig.json", NO_COMPOSITE),
     "vscode": ("vscode", "src/tsconfig.json", []),
 }
 COUNT = re.compile(r"^(Files|Lines|Identifiers|Symbols|Types|Instantiations):\s+(\d+)$", re.M)
