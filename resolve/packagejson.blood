@@ -267,6 +267,10 @@ pub fn ExpectedStrMap.get(e: ExpectedStrMap, name: view str) -> Option<str> {
     e.value.get_cloned(name.to_owned())
 }
 
+pub fn ExpectedStrMap.push_names(e: ExpectedStrMap, mut out: Vec<str>) {
+    if e.valid { e.value.for_each { name, _ => out.push(name.clone()) } }
+}
+
 pub fn ExpectedStrMap.keys_sorted(e: ExpectedStrMap) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     if !e.valid { return out }
@@ -343,7 +347,6 @@ pub struct Fields {
     pub imports: ExportsOrImports = ExportsOrImports {}
     pub exports: ExportsOrImports = ExportsOrImports {}
     pub dependencies: ExpectedStrMap = ExpectedStrMap {}
-    pub dev_dependencies: ExpectedStrMap = ExpectedStrMap {}
     pub peer_dependencies: ExpectedStrMap = ExpectedStrMap {}
     pub optional_dependencies: ExpectedStrMap = ExpectedStrMap {}
     pub content_mapper: ExpectedContentMapper = ExpectedContentMapper {}
@@ -373,15 +376,12 @@ fn json_type_name(v: base.json.Value) -> str {
     }
 }
 
-fn parse_expected_str(obj: base.json.Value, key: view str) -> ExpectedStr {
-    let .Some(raw) = json_object_get(obj, key) else { return ExpectedStr {} }
-    let ty: str = json_type_name(raw)
-    if raw is .Null {
-        return ExpectedStr { actual_json_type: ty, null: true, valid: false, value: "" }
-    }
-    match raw {
-        .Str(s) => ExpectedStr { actual_json_type: ty, null: false, valid: true, value: s },
-        _ => ExpectedStr { actual_json_type: ty, null: false, valid: false, value: "" },
+fn expected_str(move v: base.json.Value) -> ExpectedStr {
+    let ty: str = json_type_name(v)
+    match move v {
+        .Str(s) => ExpectedStr { actual_json_type: ty, valid: true, value: move s },
+        .Null => ExpectedStr { actual_json_type: ty, null: true },
+        _ => ExpectedStr { actual_json_type: ty },
     }
 }
 
@@ -425,30 +425,24 @@ fn parse_expected_vec_str(obj: base.json.Value, key: view str) -> ExpectedVecStr
 }
 
 fn parse_expected_str_map(obj: base.json.Value, key: view str) -> ExpectedStrMap {
-    let .Some(raw) = json_object_get(obj, key) else { return ExpectedStrMap {} }
-    let ty: str = json_type_name(raw)
-    if raw is .Null {
-        return ExpectedStrMap { actual_json_type: ty, null: true, valid: false, value: std.OrderedMap.new<str, str>() }
-    }
-    match base.json.Value.as_object_view(raw) {
-        .Some(map) => {
-            let out: std.OrderedMap<str, str> = std.OrderedMap.with_capacity<str, str>(map.len())
-            let ok: bool = true
-            for i in 0..map.len() {
-                let .Some(k) = map.key_view_at(i) else { continue }
-                let .Some(v) = map.value_view_at(i) else { continue }
-                match v {
-                    .Str(s) => out.insert(k.to_owned(), s.clone()),
-                    _ => { ok = false; break }
+    match json_object_get(obj, key) { .Some(v) => expected_str_map(move v), .None => ExpectedStrMap {} }
+}
+
+fn expected_str_map(move v: base.json.Value) -> ExpectedStrMap {
+    let ty: str = json_type_name(v)
+    match move v {
+        .Object(o) => {
+            let out = std.OrderedMap.with_capacity<str, str>(o.len())
+            for (name, value) in move o.into_entries() {
+                match move value {
+                    .Str(s) => out.insert(move name, move s),
+                    _ => return ExpectedStrMap { actual_json_type: ty },
                 }
             }
-            if ok {
-                ExpectedStrMap { actual_json_type: ty, null: false, valid: true, value: out }
-            } else {
-                ExpectedStrMap { actual_json_type: ty, null: false, valid: false, value: std.OrderedMap.new<str, str>() }
-            }
+            ExpectedStrMap { actual_json_type: ty, valid: true, value: move out }
         },
-        .None => ExpectedStrMap { actual_json_type: ty, null: false, valid: false, value: std.OrderedMap.new<str, str>() },
+        .Null => ExpectedStrMap { actual_json_type: ty, null: true },
+        _ => ExpectedStrMap { actual_json_type: ty },
     }
 }
 
@@ -479,57 +473,35 @@ fn parse_expected_content_mapper(obj: base.json.Value, key: view str) -> Expecte
     }
 }
 
-fn parse_optional_json(obj: base.json.Value, key: view str) -> JSONValue {
-    match json_object_get(obj, key) {
-        .Some(v) => JSONValue { present: true, value: v },
-        .None => JSONValue { present: false, value: .Null },
-    }
-}
-
-fn parse_optional_exports(obj: base.json.Value, key: view str) -> ExportsOrImports {
-    match json_object_get(obj, key) {
-        .Some(v) => ExportsOrImports { present: true, value: v },
-        .None => ExportsOrImports { present: false, value: .Null },
-    }
-}
-
 /// Parses package.json bytes. The bool is Go's `err == nil`; on error the fields are empty.
+/// Most of such a file nobody asks for: scripts, keywords and, other than in Go, the devDependencies, which only
+/// auto-imports would need. That is checked but not made.
 pub fn parse_package_json(data: [u8]) -> (Fields, bool) {
-    let root: base.json.Value = try {
-        base.json.parse_with(data, base.json.ParseOptions { allow_duplicate_names: true })?
+    let fields = Fields {}
+    try {
+        let members = base.json.members(data)
+        while members.next()? is .Some(name) {
+            match name {
+                "name" => fields.name = expected_str(members.value()?),
+                "version" => fields.version = expected_str(members.value()?),
+                "type" => fields.type_field = expected_str(members.value()?),
+                "tsconfig" => fields.tsconfig = expected_str(members.value()?),
+                "main" => fields.main = expected_str(members.value()?),
+                "types" => fields.types = expected_str(members.value()?),
+                "typings" => fields.typings = expected_str(members.value()?),
+                "typesVersions" => fields.types_versions = JSONValue.of(members.value()?),
+                "imports" => fields.imports = ExportsOrImports { present: true, value: members.value()? },
+                "exports" => fields.exports = ExportsOrImports { present: true, value: members.value()? },
+                "dependencies" => fields.dependencies = expected_str_map(members.value()?),
+                "peerDependencies" => fields.peer_dependencies = expected_str_map(members.value()?),
+                "optionalDependencies" => fields.optional_dependencies = expected_str_map(members.value()?),
+                // It must be an object; its contentMapper is an Expected<ContentMapperFields>.
+                "typescript" => fields.content_mapper = parse_expected_content_mapper(members.value()?, "contentMapper"),
+                _ => members.skip()?,
+            }
+        }
     } catch {
         base.json.JsonError { .. } => return (Fields {}, false),
-    }
-    if !(root is .Object(_)) {
-        return (Fields {}, false)
-    }
-    let ts_raw: base.json.Value = match json_object_get(root, "typescript") {
-        .Some(v) => v,
-        .None => .Null,
-    }
-    let content_mapper: ExpectedContentMapper = match base.json.Value.as_object_view(ts_raw) {
-        .Some(ts_obj) => {
-            // TypeScript field must be an object; its contentMapper is an Expected<ContentMapperFields>.
-            parse_expected_content_mapper(ts_raw, "contentMapper")
-        },
-        .None => ExpectedContentMapper {},
-    }
-    let fields = Fields {
-        name: parse_expected_str(root, "name"),
-        version: parse_expected_str(root, "version"),
-        type_field: parse_expected_str(root, "type"),
-        tsconfig: parse_expected_str(root, "tsconfig"),
-        main: parse_expected_str(root, "main"),
-        types: parse_expected_str(root, "types"),
-        typings: parse_expected_str(root, "typings"),
-        types_versions: parse_optional_json(root, "typesVersions"),
-        imports: parse_optional_exports(root, "imports"),
-        exports: parse_optional_exports(root, "exports"),
-        dependencies: parse_expected_str_map(root, "dependencies"),
-        dev_dependencies: parse_expected_str_map(root, "devDependencies"),
-        peer_dependencies: parse_expected_str_map(root, "peerDependencies"),
-        optional_dependencies: parse_expected_str_map(root, "optionalDependencies"),
-        content_mapper,
     }
     (fields, true)
 }
@@ -746,6 +718,22 @@ pub fn InfoCacheEntry.with_package_directory(e: InfoCacheEntry, package_director
         directory_exists: e.directory_exists,
         contents: e.contents.clone(),
     }
+}
+
+/// What a lookup gets: a copy for the name that `directory` has there, without the dependencies and optionalDependencies.
+/// They are often most of a package.json and only `Resolver.dependency_names` asks for them.
+fn InfoCacheEntry.copy_for(e: InfoCacheEntry, directory: PackageDirectory) -> InfoCacheEntry {
+    let out = InfoCacheEntry { package_directory: directory.clone(), directory_exists: e.directory_exists }
+    if e.contents is .Some(p) {
+        let f = p.fields
+        out.contents = .Some(PackageJson { parseable: p.parseable, fields: Fields {
+            name: f.name.clone(), version: f.version.clone(), type_field: f.type_field.clone(), tsconfig: f.tsconfig.clone(),
+            main: f.main.clone(), types: f.types.clone(), typings: f.typings.clone(), types_versions: f.types_versions.clone(),
+            imports: f.imports.clone(), exports: f.exports.clone(), peer_dependencies: f.peer_dependencies.clone(),
+            content_mapper: f.content_mapper.clone()
+        } })
+    }
+    out
 }
 
 pub struct InfoCacheState {

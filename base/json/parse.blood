@@ -319,3 +319,114 @@ pub fn parse_with(bytes: [u8], opts: ParseOptions) -> Value fails { JsonError } 
     }
     v
 }
+
+// `parse_string` without making the string. Only names and values of plain ASCII are quicker this way.
+priv fn skip_string(bytes: [u8], mut pos: u64) fails { JsonError } {
+    let i = pos + 1
+    while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] < 0x80 && bytes[i] != '\\' {
+        if bytes[i] == '"' {
+            pos = i + 1
+            return
+        }
+        i += 1
+    }
+    let _ = parse_string(bytes, mut pos)?
+}
+
+// `parse_value` without making the value: it fails for the same texts.
+priv fn skip_value(bytes: [u8], mut pos: u64, max_depth: u64) fails { JsonError } {
+    let in_object: Vec<bool> = [] // of the open containers
+    let n = bytes.len()
+    loop {
+        // Here a value starts, or in an object a name.
+        pos = skip_ws(bytes, pos)
+        if pos == n { fail JsonError { offset: pos, kind: .UnexpectedEof } }
+        let b = bytes[pos]
+        if b == '[' || b == '{' {
+            if in_object.len() >= max_depth { fail JsonError { offset: pos, kind: .MaxDepth } }
+            pos = skip_ws(bytes, pos + 1)
+            if pos == n || bytes[pos] != (if b == '[' { ']' } else { '}' }) {
+                in_object.push(b == '{')
+                if b == '{' { skip_name(bytes, mut pos)? }
+                continue
+            }
+            pos += 1
+        } else if b == '"' {
+            skip_string(bytes, mut pos)?
+        } else {
+            let _ = parse_scalar(bytes, mut pos)?
+        }
+        loop {
+            let .Some(object) = in_object.try_pop() else { return }
+            pos = skip_ws(bytes, pos)
+            if pos == n { fail JsonError { offset: pos, kind: .UnexpectedEof } }
+            let delim = bytes[pos]
+            if delim == ',' {
+                pos += 1
+                in_object.push(object)
+                if object { skip_name(bytes, mut pos)? }
+                break
+            }
+            if delim != (if object { '}' } else { ']' }) { fail JsonError { offset: pos, kind: .UnexpectedByte } }
+            pos += 1
+        }
+    }
+}
+
+priv fn skip_name(bytes: [u8], mut pos: u64) fails { JsonError } {
+    pos = skip_ws(bytes, pos)
+    if pos == bytes.len() || bytes[pos] != '"' { fail JsonError { offset: pos, kind: .UnexpectedByte } }
+    skip_string(bytes, mut pos)?
+    pos = skip_ws(bytes, pos)
+    if pos == bytes.len() || bytes[pos] != ':' { fail JsonError { offset: pos, kind: .UnexpectedByte } }
+    pos += 1
+}
+
+/// Reads the members of an object one by one, for a caller that needs few of them. After each name comes one call of
+/// `value` or `skip`. All of the text is checked as by `parse_with`; names may occur twice.
+pub struct Members {
+    priv bytes: view [u8]
+    priv pos: u64 = 0
+    priv started: bool = false
+}
+
+pub fn members(bytes: view [u8]) -> Members { Members { bytes } }
+
+/// The next name; none behind the last member, if nothing but space follows the object.
+pub fn Members.next(mut m: Members) -> Option<str> fails { JsonError } {
+    let pos = m.pos
+    let name = next_name(m.bytes, mut pos, !m.started)?
+    m.pos = pos
+    m.started = true
+    name
+}
+
+priv fn next_name(bytes: [u8], mut pos: u64, first: bool) -> Option<str> fails { JsonError } {
+    let n = bytes.len()
+    pos = skip_ws(bytes, pos)
+    if first {
+        if pos == n { fail JsonError { offset: pos, kind: .UnexpectedEof } }
+        if bytes[pos] != '{' { fail JsonError { offset: pos, kind: .UnexpectedByte } }
+        pos = skip_ws(bytes, pos + 1)
+    }
+    if pos == n { fail JsonError { offset: pos, kind: .UnexpectedEof } }
+    if bytes[pos] == '}' {
+        pos = skip_ws(bytes, pos + 1)
+        if pos != n { fail JsonError { offset: pos, kind: .TrailingData } }
+        return .None
+    }
+    if !first {
+        if bytes[pos] != ',' { fail JsonError { offset: pos, kind: .UnexpectedByte } }
+        pos = skip_ws(bytes, pos + 1)
+    }
+    .Some(member_name(bytes, mut pos, Object.new(), ParseOptions { allow_duplicate_names: true })?)
+}
+
+pub fn Members.value(mut m: Members) -> Value fails { JsonError } {
+    // The object itself is one level.
+    parse_value(m.bytes, mut m.pos, ParseOptions { allow_duplicate_names: true, max_depth: ParseOptions {}.max_depth - 1 })?
+}
+
+pub fn Members.skip(mut m: Members) fails { JsonError } {
+    skip_value(m.bytes, mut m.pos, ParseOptions {}.max_depth - 1)?
+}
