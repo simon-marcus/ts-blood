@@ -2,6 +2,7 @@
 # Compares the types that every checker has, in three sets of options, with Go's: id, flags, object flags, contents.
 # Left out: the types that initializeChecker finds in the global scope (global*, *ArrayType), see globals.sh.
 # `compare.sh deep /absolute/file.d.ts ...` compares members, signatures and constraints of the type of every type node.
+# `compare.sh corpus COUNT [SEED]` does that for so many cases of TypeScript and tells in which todos they stop.
 # `compare.sh bench` prints what the most frequent reads take in both, in ns, in order and scattered.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -18,6 +19,7 @@ if [ "${1:-}" = bench ]; then
     exit
 fi
 blood build checkbench.main -o "$work/blood_types" --dev > /dev/null
+if [ "${1:-}" = corpus ]; then python3 tools/checkbench/corpus.py "$work/go_types" "$work/blood_types" "${@:2}"; exit; fi
 if [ "$#" -gt 1 ]; then
     unit=globals
     if [ "$1" = nodes ] || [ "$1" = deep ]; then unit="type nodes"; fi
