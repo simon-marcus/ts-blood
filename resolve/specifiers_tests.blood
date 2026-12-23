@@ -398,3 +398,121 @@ test "get package name from directory" {
     assert get_package_name_from_directory("/repo/node_modules/.pnpm/pkg/index.js") == ""
     assert get_package_name_from_directory("/repo/src/index.js") == ""
 }
+
+fn exclude_vec(patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for p in patterns { out.push(p.clone()) }
+    out
+}
+
+test "is excluded by regex matches go regexp syntax" {
+    assert is_excluded_by_regex("node_modules/pkg", exclude_vec(["^node_modules/"]))
+    assert !is_excluded_by_regex("x/node_modules/pkg", exclude_vec(["^node_modules/"]))
+    assert !is_excluded_by_regex("node_modules/pkg", exclude_vec(["^NODE_MODULES"]))
+    assert is_excluded_by_regex("node_modules/pkg", exclude_vec(["(?i:^NODE_MODULES)"]))
+    assert is_excluded_by_regex("a.test.ts", exclude_vec(["\\.test\\.ts$"]))
+    assert !is_excluded_by_regex("a.ts", exclude_vec(["\\.test\\.ts$"]))
+    assert is_excluded_by_regex("xxbarxx", exclude_vec(["foo|bar"]))
+    assert is_excluded_by_regex("foo", exclude_vec(["^foo$"]))
+    assert !is_excluded_by_regex("xfoo", exclude_vec(["^foo$"]))
+    assert is_excluded_by_regex("abcz", exclude_vec(["^a.*z$"]))
+    assert !is_excluded_by_regex("ab", exclude_vec(["^a.*z$"]))
+    assert is_excluded_by_regex("a123", exclude_vec(["\\d+"]))
+    assert is_excluded_by_regex("xb", exclude_vec(["[a-c]+"]))
+    assert !is_excluded_by_regex("[", exclude_vec(["["]))
+    assert is_excluded_by_regex("baaac", exclude_vec(["a{2,3}"]))
+    assert !is_excluded_by_regex("bac", exclude_vec(["a{2,3}"]))
+    assert is_excluded_by_regex("baac", exclude_vec(["a{2}"]))
+    assert is_excluded_by_regex("a{,2}", exclude_vec(["a{,2}"]))
+    assert is_excluded_by_regex("a{", exclude_vec(["a{"]))
+    assert is_excluded_by_regex("xabab", exclude_vec(["(?:ab)+"]))
+    assert is_excluded_by_regex("a\nb\nc", exclude_vec(["(?m)^b$"]))
+    assert is_excluded_by_regex("a foo b", exclude_vec(["\\bfoo\\b"]))
+    assert is_excluded_by_regex("afoo", exclude_vec(["\\Bfoo"]))
+    assert is_excluded_by_regex("A", exclude_vec(["[^a-z]"]))
+    assert is_excluded_by_regex("x42", exclude_vec(["[[:digit:]]+"]))
+    assert is_excluded_by_regex("aa", exclude_vec(["a+?"]))
+    assert is_excluded_by_regex("", exclude_vec(["^$"]))
+    assert !is_excluded_by_regex("\n", exclude_vec(["."]))
+    assert is_excluded_by_regex("\n", exclude_vec(["(?s)."]))
+    assert is_excluded_by_regex("node_modules/pkg", exclude_vec(["/^NODE_MODULES/i"]))
+    assert !is_excluded_by_regex("node_modules/pkg", exclude_vec(["/^NODE_MODULES/"]))
+    assert is_excluded_by_regex("xxabc", exclude_vec(["/abc/x"]))
+    assert is_excluded_by_regex("a/b", exclude_vec(["/a\\/b/"]))
+    assert !is_excluded_by_regex("ba", exclude_vec(["*a"]))
+    assert !is_excluded_by_regex("ab", exclude_vec(["a**"]))
+    assert !is_excluded_by_regex("a", exclude_vec(["a{2,1}"]))
+    assert is_excluded_by_regex("}", exclude_vec(["}"]))
+    assert is_excluded_by_regex("aB", exclude_vec(["a(?i)b"]))
+    assert !is_excluded_by_regex("a(?i)b", exclude_vec(["a(?i)b"]))
+    assert is_excluded_by_regex("ab", exclude_vec(["a(?i)b"]))
+}
+
+fn host_install_package_json(state: std.sync.Shared<std.sync.Mutex<MockHostState>>, cs: base.path.CaseSensitivity, dir: view str, json: view str) {
+    let (fields, parseable) = parse_package_json(std.bytes.of_str(json))
+    let pd = new_package_directory(dir, cs)
+    let pj_path: str = "${dir}/package.json"
+    std.sync.Shared.with_mutex<MockHostState, ()>(state, |mut s: MockHostState| {
+        s.package_json_entries.push((pj_path.clone(), InfoCacheEntry {
+            package_directory: pd.clone(),
+            directory_exists: true,
+            contents: .Some(PackageJson { fields: fields.clone(), parseable }),
+        }))
+    })
+}
+
+test "module specifier from package exports" {
+    let state = new_mock_host_state()
+    set_host_case_sensitivity(state, .CaseSensitive)
+    set_host_base_directory(state, "/project")
+    host_install_package_json(state, .CaseSensitive, "/project/node_modules/pkg", "{\"name\":\"pkg\",\"types\":\"index.d.ts\",\"exports\":{\".\":\"./index.d.ts\"}}")
+    provide { TestSpecifierHost(move state) } {
+        let options = ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext }
+        let source = SpecifierSourceFile { file_name: "/project/src/main.ts" }
+        let spec = get_module_specifier(options, source, "/project/src/main.ts", "", "/project/node_modules/pkg/index.d.ts", ModuleSpecifierOptions {})
+        assert spec == "pkg"
+    }
+}
+
+test "module specifier from paths mapping" {
+    let state = new_mock_host_state()
+    set_host_case_sensitivity(state, .CaseSensitive)
+    set_host_base_directory(state, "/project")
+    provide { TestSpecifierHost(move state) } {
+        let map: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+        let vals: Vec<str> = Vec.new<str>()
+        vals.push("./src/*".clone())
+        map.insert("@app/*", move vals)
+        let options = ResolveOptions {
+            module_resolution: .Bundler,
+            module: .ESNext,
+            target: .ESNext,
+            paths: .Some(map),
+        }
+        let source = SpecifierSourceFile { file_name: "/project/src/sub/main.ts" }
+        let spec = get_module_specifier(options, source, "/project/src/sub/main.ts", "", "/project/src/foo.ts", ModuleSpecifierOptions {})
+        assert spec == "@app/foo"
+    }
+}
+
+test "module specifier from package json imports" {
+    let state = new_mock_host_state()
+    set_host_case_sensitivity(state, .CaseSensitive)
+    set_host_base_directory(state, "/project")
+    host_install_package_json(state, .CaseSensitive, "/project", "{\"name\":\"root\",\"imports\":{\"#foo/*\":\"./src/*\"}}")
+    std.sync.Shared.with_mutex<MockHostState, ()>(state, |mut s: MockHostState| {
+        s.nearest_package_json.push(("/project/src/sub".clone(), "/project".clone()))
+    })
+    provide { TestSpecifierHost(move state) } {
+        let options = ResolveOptions {
+            module_resolution: .Bundler,
+            module: .ESNext,
+            target: .ESNext,
+            resolve_package_json_imports: .True,
+        }
+        let prefs = UserPreferences { import_module_specifier_preference: .NonRelative }
+        let source = SpecifierSourceFile { file_name: "/project/src/sub/main.ts" }
+        let spec = update_module_specifier(options, source, "/project/src/sub/main.ts", "", "/project/src/foo.ts", prefs, ModuleSpecifierOptions {})
+        assert spec == "#foo/foo.js"
+    }
+}
