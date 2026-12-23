@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import re
+import resource
 import subprocess
 from pathlib import Path
 
@@ -28,6 +29,10 @@ parser.add_argument("--no-build", action="store_true")
 parser.add_argument("--release", action="store_true")
 parser.add_argument("names", nargs="*")
 args = parser.parse_args()
+
+# text_bench runs on the main thread, tsc on a big one: without this, deep but finite recursion is a trap here only.
+hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
