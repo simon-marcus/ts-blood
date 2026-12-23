@@ -3,50 +3,139 @@ namespace check
 
 // printer.go:47
 pub fn Checker.type_to_string(mut c: Checker, p: ast.Program, t: ast.Ty, enclosing_declaration: ast.Node) -> Text {
-    base.todo("check: typeToString")
+    c.type_to_string_ex(p, t, enclosing_declaration, ast.TFF_ALLOW_UNIQUE_ES_SYMBOL_TYPE | ast.TFF_USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE)
 }
 
 // printer.go:51
-pub fn to_node_builder_flags(p: ast.Program, flags: u32) -> u32 {
-    base.todo("check: toNodeBuilderFlags")
+pub fn to_node_builder_flags(flags: u32) -> u32 {
+    flags & ast.TFF_NODE_BUILDER_FLAGS_MASK
 }
 
 // printer.go:59
 pub fn Checker.type_to_string_ex(mut c: Checker, p: ast.Program, t: ast.Ty, enclosing_declaration: ast.Node, flags: u32) -> Text {
-    base.todo("check: typeToStringEx")
+    // Serialization of types can lead to (lazy) resolution of members, which can cause diagnostics that again require
+    // serialization of types. This can potentially result in infinite recursion and stack overflows. To prevent that,
+    // after a certain number of recursive invocations the function simply returns "?".
+    if c.serialization_level >= MAX_SERIALIZATION_LEVEL { return c.text("?") }
+    let no_truncation = c.options.no_error_truncation || (flags & ast.TFF_NO_TRUNCATION) != 0
+    let combined_flags = to_node_builder_flags(flags) | NB_IGNORE_ERRORS | (if no_truncation { NB_NO_TRUNCATION } else { 0 })
+    let o = emit.EmitContext.new(p)
+    let (b, _) = c.get_node_builder(p)
+    c.serialization_level += 1
+    let type_node = c.node_builder_type_to_type_node(p, b, mut o, t, enclosing_declaration, combined_flags, NBI_NONE, SymbolTracker {})
+    c.serialization_level -= 1
+    assert type_node.id != 0 // should always get typenode
+    // The unresolved type gets a synthesized comment on `any` to hint to users that it's not a plain `any`.
+    // Otherwise, we always strip comments out.
+    let options = emit.printer.Options { remove_comments: t != c.unresolved_type }
+    let printer = if (flags & ast.TFF_MULTILINE_OBJECT_LITERALS) != 0 { emit.printer.Printer.new(options) }
+        else { emit.printer.Printer.new_without_line_breaks(options) }
+    let result = printer.emit(emit.printer.Source.new(p, o), type_node, c.file_for_printing(p, enclosing_declaration))
+    let max_length = (if no_truncation { NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH } else { DEFAULT_MAXIMUM_TRUNCATION_LENGTH }).to_u64() * 2
+    if result.len() >= max_length {
+        result.truncate(max_length - 3)
+        for _ in 0..3 { result.push('.') }
+    }
+    c.text(result)
+}
+/// Go: the source file given to the printer.
+priv fn Checker.file_for_printing(c: Checker, p: ast.Program, enclosing_declaration: ast.Node) -> u32 {
+    if enclosing_declaration.id == 0 { return emit.printer.NO_FILE }
+    p.file_index(c.program_node(p, enclosing_declaration))
 }
 
 // printer.go:124
 pub fn Checker.symbol_to_string(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> Text {
-    base.todo("check: symbolToString")
+    c.symbol_to_string_ex(p, symbol, ast.Node {}, ast.SF_ALL, ast.SFF_ALLOW_ANY_NODE_KIND)
 }
 
 // printer.go:132
 pub fn Checker.symbol_to_string_ex(mut c: Checker, p: ast.Program, symbol: ast.Sym, enclosing_declaration: ast.Node, meaning: u32, flags: u32) -> Text {
-    base.todo("check: symbolToStringEx")
+    let node_flags = NB_IGNORE_ERRORS
+    let internal_node_flags = NBI_NONE
+    if (flags & ast.SFF_USE_ONLY_EXTERNAL_ALIASING) != 0 { node_flags |= NB_USE_ONLY_EXTERNAL_ALIASING }
+    if (flags & ast.SFF_WRITE_TYPE_PARAMETERS_OR_ARGUMENTS) != 0 { node_flags |= NB_WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME }
+    if (flags & ast.SFF_USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE) != 0 { node_flags |= NB_USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE }
+    if (flags & ast.SFF_DO_NOT_INCLUDE_SYMBOL_CHAIN) != 0 { internal_node_flags |= NBI_DO_NOT_INCLUDE_SYMBOL_CHAIN }
+    if (flags & ast.SFF_WRITE_COMPUTED_PROPS) != 0 { internal_node_flags |= NBI_WRITE_COMPUTED_PROPS }
+
+    let o = emit.EmitContext.new(p)
+    let (b, _) = c.get_node_builder(p)
+    let entity = if (flags & ast.SFF_ALLOW_ANY_NODE_KIND) != 0 {
+        c.node_builder_symbol_to_node(p, b, mut o, symbol, meaning, enclosing_declaration, node_flags, internal_node_flags, SymbolTracker {})
+    } else {
+        c.node_builder_symbol_to_entity_name(p, b, mut o, symbol, meaning, enclosing_declaration, node_flags, internal_node_flags, SymbolTracker {})
+    }
+    // add neverAsciiEscape for GH#39027
+    let never_ascii_escape = enclosing_declaration.id != 0 && c.read(p).kind(enclosing_declaration) is .SourceFile
+    let printer = emit.printer.Printer.new_single_line(emit.printer.Options { remove_comments: true, omit_trailing_semicolon: true, never_ascii_escape })
+    c.text(printer.emit(emit.printer.Source.new(p, o), entity, c.file_for_printing(p, enclosing_declaration)))
 }
 
 // printer.go:179
 pub fn Checker.signature_to_string(mut c: Checker, p: ast.Program, signature: ast.Sig) -> Text {
-    base.todo("check: signatureToString")
+    c.signature_to_string_ex(p, signature, ast.Node {}, ast.TFF_NONE)
 }
 
 // printer.go:187
 pub fn Checker.signature_to_string_ex(mut c: Checker, p: ast.Program, signature: ast.Sig, enclosing_declaration: ast.Node, flags: u32) -> Text {
-    base.todo("check: signatureToStringEx")
+    let is_constructor = (c.signature(signature).flags & ast.SIG_CONSTRUCT) != 0 && (flags & ast.TFF_WRITE_CALL_STYLE_SIGNATURE) == 0
+    let sig_output: ast.Kind = if (flags & ast.TFF_WRITE_ARROW_STYLE_SIGNATURE) != 0 {
+        if is_constructor { .ConstructorType } else { .FunctionType }
+    } else {
+        if is_constructor { .ConstructSignature } else { .CallSignature }
+    }
+    let combined_flags = to_node_builder_flags(flags) | NB_IGNORE_ERRORS | NB_WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME
+    let o = emit.EmitContext.new(p)
+    let (b, _) = c.get_node_builder(p)
+    let sig = c.node_builder_signature_to_signature_declaration(p, b, mut o, signature, sig_output, enclosing_declaration, combined_flags, NBI_NONE, SymbolTracker {})
+    let options = emit.printer.Options { remove_comments: true, omit_trailing_semicolon: true, never_ascii_escape: true }
+    let printer = if (flags & ast.TFF_MULTILINE_OBJECT_LITERALS) != 0 { emit.printer.Printer.new(options) } else { emit.printer.Printer.new_single_line(options) }
+    c.text(printer.emit(emit.printer.Source.new(p, o), sig, c.file_for_printing(p, enclosing_declaration)))
 }
 
 // printer.go:229
 pub fn Checker.type_predicate_to_string(mut c: Checker, p: ast.Program, type_predicate: TypePredicate) -> Text {
-    base.todo("check: typePredicateToString")
+    c.type_predicate_to_string_ex(p, type_predicate, ast.Node {}, ast.TFF_USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE)
 }
 
 // printer.go:237
 pub fn Checker.type_predicate_to_string_ex(mut c: Checker, p: ast.Program, type_predicate: TypePredicate, enclosing_declaration: ast.Node, flags: u32) -> Text {
-    base.todo("check: typePredicateToStringEx")
+    let combined_flags = to_node_builder_flags(flags) | NB_IGNORE_ERRORS | NB_WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME
+    let o = emit.EmitContext.new(p)
+    let (b, _) = c.get_node_builder(p)
+    let predicate = c.node_builder_type_predicate_to_type_predicate_node(p, b, mut o, type_predicate, enclosing_declaration, combined_flags, NBI_NONE, SymbolTracker {})
+    let printer = emit.printer.Printer.new_single_line(emit.printer.Options { remove_comments: true })
+    c.text(printer.emit(emit.printer.Source.new(p, o), predicate, c.file_for_printing(p, enclosing_declaration)))
 }
 
 // printer.go:257
 pub fn Checker.format_union_types(mut c: Checker, p: ast.Program, types: Tys, expanding_enum: bool) -> Tys {
-    base.todo("check: formatUnionTypes")
+    let result: Vec<ast.Ty> = Vec.with_capacity(types.len().to_u64())
+    let flags = 0u32
+    let i = 0u32
+    while i < types.len() {
+        let t = types.at(c, i)
+        let t_flags = c.flags(t)
+        flags |= t_flags
+        if (t_flags & ast.TF_NULLABLE) == 0 {
+            if (t_flags & ast.TF_BOOLEAN_LITERAL) != 0 || (!expanding_enum && (t_flags & ast.TF_ENUM_LIKE) != 0) {
+                let base_type = if (t_flags & ast.TF_BOOLEAN_LITERAL) != 0 { c.boolean_type } else { c.get_base_type_of_enum_like_type(p, t) }
+                if (c.flags(base_type) & ast.TF_UNION) != 0 {
+                    let of_base = c.types_of(base_type)
+                    let count = of_base.len()
+                    if i + count <= types.len() && c.get_regular_type_of_literal_type(p, types.at(c, i + count - 1)) == c.get_regular_type_of_literal_type(p, of_base.at(c, count - 1)) {
+                        result.push(base_type)
+                        i += count
+                        continue
+                    }
+                }
+            }
+            result.push(t)
+        }
+        i += 1
+    }
+    if (flags & ast.TF_NULL) != 0 { result.push(c.null_type) }
+    if (flags & ast.TF_UNDEFINED) != 0 { result.push(c.undefined_type) }
+    c.tys(result)
 }
