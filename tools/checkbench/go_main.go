@@ -20,5 +20,9 @@ func main() {
 		checker.BenchReads(options)
 		return
 	}
+	if len(os.Args) > 2 {
+		checker.DumpGlobals(os.Args[1], os.Args[2:])
+		return
+	}
 	checker.DumpTypes(options)
 }
