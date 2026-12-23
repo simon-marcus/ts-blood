@@ -1,0 +1,386 @@
+/// Core scanner types, lightweight saveable state, and error records.
+/// Ported from Go's `internal/scanner/scanner.go` and `internal/core`.
+namespace syntax.scan
+
+/// Language variant selecting standard TS/JS vs JSX/TSX/JSON scanning rules (Go: `core.LanguageVariant`).
+@derive(Copy, Eq, Show)
+pub enum LanguageVariant {
+    Standard
+    JSX
+}
+
+/// ECMAScript target version (Go: `core.ScriptTarget`).
+@derive(Copy, Eq, Ord, Show)
+pub enum ScriptTarget {
+    None
+    ES5
+    ES2015
+    ES2016
+    ES2017
+    ES2018
+    ES2019
+    ES2020
+    ES2021
+    ES2022
+    ES2023
+    ES2024
+    ES2025
+    ES2026
+    ESNext
+    JSON
+}
+
+pub const SCRIPT_TARGET_LATEST: ScriptTarget = ScriptTarget.ESNext
+pub const SCRIPT_TARGET_LATEST_STANDARD: ScriptTarget = ScriptTarget.ES2026
+
+pub fn ScriptTarget.rank(t: ScriptTarget) -> u32 {
+    match t {
+        .None => 0u32,
+        .ES5 => 1u32,
+        .ES2015 => 2u32,
+        .ES2016 => 3u32,
+        .ES2017 => 4u32,
+        .ES2018 => 5u32,
+        .ES2019 => 6u32,
+        .ES2020 => 7u32,
+        .ES2021 => 8u32,
+        .ES2022 => 9u32,
+        .ES2023 => 10u32,
+        .ES2024 => 11u32,
+        .ES2025 => 12u32,
+        .ES2026 => 13u32,
+        .ESNext => 99u32,
+        .JSON => 100u32,
+    }
+}
+
+pub fn ScriptTarget.to_lower_name(t: ScriptTarget) -> str {
+    match t {
+        .None => "none",
+        .ES5 => "es5",
+        .ES2015 => "es2015",
+        .ES2016 => "es2016",
+        .ES2017 => "es2017",
+        .ES2018 => "es2018",
+        .ES2019 => "es2019",
+        .ES2020 => "es2020",
+        .ES2021 => "es2021",
+        .ES2022 => "es2022",
+        .ES2023 => "es2023",
+        .ES2024 => "es2024",
+        .ES2025 => "es2025",
+        .ES2026 => "es2026",
+        .ESNext => "esnext",
+        .JSON => "json",
+    }
+}
+
+/// Kind of `@ts-expect-error` / `@ts-ignore` comment directive (Go: `ast.CommentDirectiveKind`).
+@derive(Copy, Eq, Show)
+pub enum CommentDirectiveKind {
+    Unknown
+    ExpectError
+    Ignore
+}
+
+/// A comment directive discovered during scanning (Go: `ast.CommentDirective`).
+@derive(Copy, Eq, Show)
+pub struct CommentDirective {
+    pub loc: base.text.TextRange
+    pub kind: CommentDirectiveKind
+}
+
+/// A comment range returned by `get_leading_comment_ranges` / `get_trailing_comment_ranges` (Go: `ast.CommentRange`).
+@derive(Copy, Eq)
+pub struct CommentRange {
+    pub pos: u32
+    pub end: u32
+    pub kind: ast.Kind
+    pub has_trailing_new_line: bool
+}
+
+/// Options for `skip_trivia_ex` (Go: `scanner.SkipTriviaOptions`).
+@derive(Copy, Eq)
+pub struct SkipTriviaOptions {
+    pub stop_after_line_break: bool
+    pub stop_at_comments: bool
+    pub in_jsdoc: bool
+}
+
+pub fn SkipTriviaOptions.default() -> SkipTriviaOptions {
+    SkipTriviaOptions {
+        stop_after_line_break: false,
+        stop_at_comments: false,
+        in_jsdoc: false,
+    }
+}
+
+/// Diagnostic error recorded by the scanner (replaces Go's `ErrorCallback`).
+@derive(Eq)
+pub struct ScanError {
+    pub message: diag.Message
+    pub pos: u32
+    pub len: u32
+    pub has_arg: bool
+    pub arg: str
+}
+
+pub fn ScanError.format(e: ScanError) -> str {
+    if e.has_arg {
+        e.message.format([e.arg.clone()])
+    } else {
+        e.message.text().clone()
+    }
+}
+
+/// Small `Copy` snapshot of scanner cursor and current token for cheap parser lookahead (`mark` / `rewind`).
+@derive(Copy, Eq)
+pub struct ScannerState {
+    pub pos: u32
+    pub full_start_pos: u32
+    pub token_start: u32
+    pub token_flags: u32
+    pub value_start: u32
+    pub value_end: u32
+    pub cooked_len: u32
+    pub comment_directives_len: u32
+    pub errors_len: u32
+    pub skip_jsdoc_leading_asterisks: i32
+    pub token: ast.Kind
+    pub value_is_cooked: bool
+}
+
+pub fn ScannerState.zero() -> ScannerState {
+    ScannerState {
+        pos: 0u32,
+        full_start_pos: 0u32,
+        token_start: 0u32,
+        token_flags: ast.TOK_NONE,
+        value_start: 0u32,
+        value_end: 0u32,
+        cooked_len: 0u32,
+        comment_directives_len: 0u32,
+        errors_len: 0u32,
+        skip_jsdoc_leading_asterisks: 0,
+        token: ast.Kind.Unknown,
+        value_is_cooked: false,
+    }
+}
+
+/// Reusable TypeScript lexer. Source bytes are passed as a separate `[u8]` parameter,
+/// never stored as a view inside the scanner, so `Scanner` can be mutated freely.
+pub struct Scanner {
+    pub state: ScannerState
+    pub language_variant: LanguageVariant
+    pub script_target: ScriptTarget
+    pub skip_trivia: bool
+    pub record_errors: bool
+    pub cooked: std.bytes.Bytes
+    pub comment_directives: Vec<CommentDirective>
+    pub errors: Vec<ScanError>
+}
+
+pub fn Scanner.new() -> Scanner {
+    Scanner {
+        state: ScannerState.zero(),
+        language_variant: LanguageVariant.Standard,
+        script_target: ScriptTarget.None,
+        skip_trivia: true,
+        record_errors: true,
+        cooked: std.bytes.Bytes.new(),
+        comment_directives: [],
+        errors: [],
+    }
+}
+
+/// Resets the scanner for reuse on a new source file, retaining heap buffer capacities.
+pub fn Scanner.reset(mut s: Scanner) {
+    s.state = ScannerState.zero()
+    s.language_variant = LanguageVariant.Standard
+    s.script_target = ScriptTarget.None
+    s.skip_trivia = true
+    s.record_errors = true
+    s.cooked.clear()
+    s.comment_directives.clear()
+    s.errors.clear()
+}
+
+pub fn Scanner.token(s: Scanner) -> ast.Kind {
+    s.state.token
+}
+
+pub fn Scanner.token_flags(s: Scanner) -> u32 {
+    s.state.token_flags
+}
+
+pub fn Scanner.token_full_start(s: Scanner) -> u32 {
+    s.state.full_start_pos
+}
+
+pub fn Scanner.token_start(s: Scanner) -> u32 {
+    s.state.token_start
+}
+
+pub fn Scanner.token_end(s: Scanner) -> u32 {
+    s.state.pos
+}
+
+pub fn Scanner.token_range(s: Scanner) -> base.text.TextRange {
+    base.text.TextRange.new(s.state.token_start, s.state.pos)
+}
+
+pub fn Scanner.token_text(s: Scanner, text: [u8]) -> [u8] from { text } {
+    text[s.state.token_start.to_u64()..s.state.pos.to_u64()]
+}
+
+/// Returns the parsed/cooked bytes of the current token without allocating.
+/// If the token had no escapes or normalization, slices `text` directly;
+/// otherwise slices `s.cooked`.
+pub fn Scanner.token_value_bytes(s: Scanner, text: [u8]) -> [u8] from { s, text } {
+    let a: u64 = s.state.value_start.to_u64()
+    let b: u64 = s.state.value_end.to_u64()
+    if s.state.value_is_cooked {
+        s.cooked.view_of()[a..b]
+    } else {
+        text[a..b]
+    }
+}
+
+/// Single conversion point where the current token's value bytes become an interned Atom.
+/// Swaps to `ast.Atom` / `ast.Interner` in one place once `ast`'s interner lands.
+pub fn Scanner.token_value_atom_bytes(s: Scanner, text: [u8]) -> [u8] from { s, text } {
+    s.token_value_bytes(text)
+}
+
+pub fn Scanner.comment_directives_view(s: Scanner) -> [CommentDirective] from { s } {
+    s.comment_directives.view_of()
+}
+
+pub fn Scanner.errors_view(s: Scanner) -> [ScanError] from { s } {
+    s.errors.view_of()
+}
+
+pub fn Scanner.mark(s: Scanner) -> ScannerState {
+    s.state
+}
+
+pub fn Scanner.rewind(mut s: Scanner, saved: ScannerState) {
+    s.state = saved
+    s.cooked.truncate(saved.cooked_len.to_u64())
+    let cd_len: u64 = saved.comment_directives_len.to_u64()
+    if cd_len < s.comment_directives.len() {
+        s.comment_directives.truncate(cd_len)
+    }
+    let err_len: u64 = saved.errors_len.to_u64()
+    if err_len < s.errors.len() {
+        s.errors.truncate(err_len)
+    }
+}
+
+pub fn Scanner.reset_pos(mut s: Scanner, pos: u32) {
+    s.state.pos = pos
+    s.state.full_start_pos = pos
+    s.state.token_start = pos
+}
+
+pub fn Scanner.reset_token_state(mut s: Scanner, pos: u32) {
+    s.reset_pos(pos)
+    s.state.token = ast.Kind.Unknown
+    s.state.value_start = 0u32
+    s.state.value_end = 0u32
+    s.state.value_is_cooked = false
+    s.state.token_flags = ast.TOK_NONE
+}
+
+pub fn Scanner.set_skip_jsdoc_leading_asterisks(mut s: Scanner, skip: bool) {
+    if skip {
+        s.state.skip_jsdoc_leading_asterisks += 1
+    } else {
+        s.state.skip_jsdoc_leading_asterisks -= 1
+    }
+}
+
+pub fn Scanner.set_skip_trivia(mut s: Scanner, skip: bool) {
+    s.skip_trivia = skip
+}
+
+pub fn Scanner.set_record_errors(mut s: Scanner, record: bool) {
+    s.record_errors = record
+}
+
+pub fn Scanner.set_language_variant(mut s: Scanner, variant: LanguageVariant) {
+    s.language_variant = variant
+}
+
+pub fn Scanner.set_script_target(mut s: Scanner, target: ScriptTarget) {
+    s.script_target = target
+}
+
+pub fn Scanner.language_version(s: Scanner) -> ScriptTarget {
+    if s.script_target == ScriptTarget.None {
+        SCRIPT_TARGET_LATEST
+    } else {
+        s.script_target
+    }
+}
+
+pub fn Scanner.has_unicode_escape(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_UNICODE_ESCAPE) != 0
+}
+
+pub fn Scanner.has_extended_unicode_escape(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_EXTENDED_UNICODE_ESCAPE) != 0
+}
+
+pub fn Scanner.has_preceding_line_break(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_PRECEDING_LINE_BREAK) != 0
+}
+
+pub fn Scanner.has_preceding_jsdoc_comment(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_COMMENT) != 0
+}
+
+pub fn Scanner.has_preceding_jsdoc_leading_asterisks(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_LEADING_ASTERISKS) != 0
+}
+
+pub fn Scanner.has_preceding_jsdoc_with_deprecated_tag(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_WITH_DEPRECATED) != 0
+}
+
+pub fn Scanner.has_preceding_jsdoc_with_see_or_link(s: Scanner) -> bool {
+    (s.state.token_flags & ast.TOK_PRECEDING_JSDOC_WITH_SEE_OR_LINK) != 0
+}
+
+priv fn scan_error(mut s: Scanner, message: diag.Message) {
+    scan_error_at(mut s, message, s.state.pos, 0u32)
+}
+
+priv fn scan_error_at(mut s: Scanner, message: diag.Message, pos: u32, len: u32) {
+    if !s.record_errors {
+        return
+    }
+    s.errors.push(ScanError { message, pos, len, has_arg: false, arg: "" })
+    s.state.errors_len = s.errors.len().to_u32()
+}
+
+priv fn scan_error_at_arg(mut s: Scanner, message: diag.Message, pos: u32, len: u32, move arg: str) {
+    if !s.record_errors {
+        return
+    }
+    s.errors.push(ScanError { message, pos, len, has_arg: true, arg: move arg })
+    s.state.errors_len = s.errors.len().to_u32()
+}
+
+priv fn set_value_raw(mut s: Scanner, start: u32, end: u32) {
+    s.state.value_start = start
+    s.state.value_end = end
+    s.state.value_is_cooked = false
+}
+
+priv fn set_value_cooked(mut s: Scanner, start: u32, end: u32) {
+    s.state.value_start = start
+    s.state.value_end = end
+    s.state.value_is_cooked = true
+    s.state.cooked_len = s.cooked.len().to_u32()
+}
