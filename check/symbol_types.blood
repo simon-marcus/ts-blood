@@ -3,17 +3,48 @@ namespace check
 
 // checker.go:16914
 pub fn Checker.get_type_of_symbol_with_deferred_type(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfSymbolWithDeferredType")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        let d = c.deferred_symbol_links.get(symbol.id)
+        let types = d.constituents.to_vec(c)
+        c.value_symbol_links.rows[at].resolved_type = if (c.flags(d.parent) & ast.TF_UNION) != 0 {
+            c.get_union_type(p, types)
+        } else { c.get_intersection_type(p, types) }
+    }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:16927
 pub fn Checker.get_write_type_of_symbol_with_deferred_type(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getWriteTypeOfSymbolWithDeferredType")
+    let at = c.value_symbol_extra.place(symbol.id)
+    if c.value_symbol_extra.rows[at].write_type.id == 0 {
+        let d = c.deferred_symbol_links.get(symbol.id)
+        if d.write_constituents.len() != 0 {
+            let types = d.write_constituents.to_vec(c)
+            c.value_symbol_extra.rows[at].write_type = if (c.flags(d.parent) & ast.TF_UNION) != 0 {
+                c.get_union_type(p, types)
+            } else { c.get_intersection_type(p, types) }
+        } else {
+            c.value_symbol_extra.rows[at].write_type = c.get_type_of_symbol_with_deferred_type(p, symbol)
+        }
+    }
+    c.value_symbol_extra.rows[at].write_type
 }
 
 // checker.go:16947
 pub fn Checker.get_write_type_of_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getWriteTypeOfSymbol")
+    let flags = c.sym_check_flags(symbol)
+    if (flags & ast.CF_SYNTHETIC_PROPERTY) != 0 {
+        if (flags & ast.CF_DEFERRED_TYPE) != 0 { return c.get_write_type_of_symbol_with_deferred_type(p, symbol) }
+        let write = c.value_symbol_extra.get(symbol.id).write_type
+        return if write.id != 0 { write } else { c.value_symbol_links.get(symbol.id).resolved_type }
+    }
+    if (c.sym_flags(p, symbol) & ast.SF_PROPERTY) != 0 { return c.get_non_missing_type_of_symbol(p, symbol) }
+    if (c.sym_flags(p, symbol) & ast.SF_ACCESSOR) != 0 {
+        if (flags & ast.CF_INSTANTIATED) != 0 { return c.get_write_type_of_instantiated_symbol(p, symbol) }
+        return c.get_write_type_of_accessors(p, symbol)
+    }
+    c.get_type_of_symbol(p, symbol)
 }
 
 // checker.go:17006
@@ -51,37 +82,171 @@ pub fn Checker.get_type_of_instantiated_symbol(mut c: Checker, p: ast.Program, s
 
 // checker.go:17049
 pub fn Checker.get_write_type_of_instantiated_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getWriteTypeOfInstantiatedSymbol")
+    let at = c.value_symbol_extra.place(symbol.id)
+    if c.value_symbol_extra.rows[at].write_type.id == 0 {
+        let t = c.get_write_type_of_symbol(p, c.value_symbol_links.get(symbol.id).target)
+        c.value_symbol_extra.rows[at].write_type = c.instantiate_type(p, t, c.value_symbol_links.get(symbol.id).mapper)
+    }
+    c.value_symbol_extra.rows[at].write_type
 }
 
 // checker.go:17057
 pub fn Checker.get_type_of_variable_or_parameter_or_property(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfVariableOrParameterOrProperty")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        let t = c.get_type_of_variable_or_parameter_or_property_worker(p, symbol)
+        assert t.id != 0
+        // Contextual typing can have assigned a more specific parameter type during the call.
+        if c.value_symbol_links.rows[at].resolved_type.id == 0 && !c.is_parameter_of_context_sensitive_signature(p, symbol) {
+            c.value_symbol_links.rows[at].resolved_type = t
+        }
+        return t
+    }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:17077
 pub fn Checker.is_parameter_of_context_sensitive_signature(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isParameterOfContextSensitiveSignature")
+    let d = c.sym_value_declaration(p, symbol)
+    if d.id == 0 { return false }
+    if p.kind(d) == .BindingElement { d = p.tree.walk_up_binding_elements_and_patterns(d) }
+    p.kind(d) == .Parameter && c.is_context_sensitive_function_or_object_literal_method(p, p.parent(d))
 }
 
 // checker.go:17091
 pub fn Checker.get_type_of_variable_or_parameter_or_property_worker(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfVariableOrParameterOrPropertyWorker")
+    if (c.sym_flags(p, symbol) & ast.SF_PROTOTYPE) != 0 { return c.get_type_of_prototype_property(p, symbol) }
+    if symbol == c.require_symbol { return c.any_type }
+    let d = c.sym_value_declaration(p, symbol)
+    assert d.id != 0
+    if p.kind(d) == .SourceFile && p.file_of(d).is_json_source_file() {
+        let statements = p.tree.statements(d)
+        if p.list_len(statements) == 0 { return c.empty_object_type }
+        return c.get_widened_type(p, c.get_widened_literal_type(p, c.check_expression(p, p.tree.expression(p.list_at(statements, 0)))))
+    }
+    if !c.push_type_resolution(.Symbol(symbol), .Type) { return c.report_circularity_error(p, symbol) }
+    if (c.sym_flags(p, symbol) & ast.SF_MODULE_EXPORTS) != 0 {
+        if c.sym_name(p, symbol) == ast.ATOM_EXPORTS { return c.get_type_of_symbol(p, c.resolve_external_module_symbol(p, p.symbol(d), false)) }
+        return c.new_anonymous_type(p, symbol, c.sym_members(p, symbol), Sigs {}, Sigs {}, IndexInfos {})
+    }
+    let result = match p.kind(d) {
+        .Parameter | .PropertyDeclaration | .PropertySignature | .VariableDeclaration | .BindingElement =>
+            c.get_widened_type_for_variable_like_declaration(p, d, !c.is_parameter_of_context_sensitive_signature(p, symbol)),
+        .PropertyAssignment => c.check_property_assignment(p, d, ast.MODE_NORMAL),
+        .ShorthandPropertyAssignment => c.check_shorthand_property_assignment(p, d, true, ast.MODE_NORMAL),
+        .MethodDeclaration => c.check_object_literal_method(p, d, ast.MODE_NORMAL),
+        .ExportAssignment => if p.tree.type_node(d).id != 0 {
+            c.get_type_from_type_node(p, p.tree.type_node(d))
+        } else { c.widen_type_for_variable_like_declaration(p, c.check_expression_cached(p, p.tree.expression(d)), d, false) },
+        .BinaryExpression | .CallExpression => c.get_widened_type_for_assignment_declaration(p, symbol),
+        .JsxAttribute => c.check_jsx_attribute(p, d, ast.MODE_NORMAL),
+        .EnumMember => c.get_type_of_enum_member(p, symbol),
+        _ => { assert false; ast.Ty {} }
+    }
+    if !c.pop_type_resolution() { return c.report_circularity_error(p, symbol) }
+    result
 }
 
 // checker.go:17160
 pub fn Checker.get_widened_type_for_variable_like_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node, report_errors: bool) -> ast.Ty {
-    base.todo("check: getWidenedTypeForVariableLikeDeclaration")
+    c.widen_type_for_variable_like_declaration(p, c.get_type_for_variable_like_declaration(p, declaration, true, ast.MODE_NORMAL), declaration, report_errors)
 }
 
 // checker.go:17165
 pub fn Checker.get_type_for_variable_like_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node, include_optionality: bool, check_mode: u32) -> ast.Ty {
-    base.todo("check: getTypeForVariableLikeDeclaration")
+    let d = declaration
+    let kind = p.kind(d)
+    if kind == .VariableDeclaration {
+        let gp = p.parent(p.parent(d))
+        if p.kind(gp) == .ForInStatement {
+            let index = c.get_index_type(p, c.get_non_nullable_type_if_needed(p, c.check_expression_ex(p, p.tree.expression(gp), check_mode)))
+            if (c.flags(index) & (ast.TF_TYPE_PARAMETER | ast.TF_INDEX)) != 0 { return c.get_extract_string_type(p, index) }
+            return c.string_type
+        }
+        if p.kind(gp) == .ForOfStatement { return c.check_right_hand_side_of_for_of(p, gp) }
+    } else if kind == .BindingElement { return c.get_type_for_binding_element(p, d) }
+    let property = (kind == .PropertyDeclaration && !p.tree.has_accessor_modifier(d)) || kind == .PropertySignature
+    let optional = include_optionality && is_optional_declaration(p, d)
+    let declared_type = c.try_get_type_from_type_node(p, d)
+    if p.tree.is_catch_clause_variable_declaration_or_binding_element(d) {
+        if declared_type.id != 0 {
+            if (c.flags(declared_type) & ast.TF_ANY_OR_UNKNOWN) != 0 { return declared_type }
+            return c.error_type
+        }
+        return if c.use_unknown_in_catch_variables { c.unknown_type } else { c.any_type }
+    }
+    if declared_type.id != 0 { return c.add_optionality_ex(p, declared_type, property, optional) }
+    if c.no_implicit_any && kind == .VariableDeclaration && !p.tree.is_binding_pattern(p.tree.name(d)) &&
+        (c.get_combined_modifier_flags_cached(p, d) & ast.MF_EXPORT) == 0 && (p.flags(d) & ast.NF_AMBIENT) == 0 {
+        let init = p.tree.initializer(d)
+        if (c.get_combined_node_flags_cached(p, d) & ast.NF_CONSTANT) == 0 && (init.id == 0 || c.is_null_or_undefined(p, init)) { return c.auto_type }
+        if init.id != 0 && is_empty_array_literal(p, init) { return c.auto_array_type }
+    }
+    if kind == .Parameter {
+        if p.symbol(d).id == 0 { return ast.Ty {} }
+        let func = p.parent(d)
+        if p.kind(func) == .SetAccessor && c.has_bindable_name(p, func) {
+            let getter = c.get_declaration_of_kind(p, c.get_symbol_of_declaration(p, func), .GetAccessor)
+            if getter.id != 0 {
+                let sig = c.get_signature_from_declaration(p, getter)
+                let param = c.get_accessor_this_parameter(p, func)
+                if param.id != 0 && d == param {
+                    assert p.tree.type_node(param).id == 0
+                    return c.get_type_of_symbol(p, c.sig_this_parameter(sig))
+                }
+                return c.get_return_type_of_signature(p, sig)
+            }
+        }
+        let full = c.get_parameter_type_of_full_signature(p, func, d)
+        if full.id != 0 { return full }
+        let t = if c.sym_name(p, p.symbol(d)) == ast.ATOM_INTERNAL_THIS {
+            c.get_contextual_this_parameter_type(p, func)
+        } else { c.get_contextually_typed_parameter_type(p, d) }
+        if t.id != 0 { return c.add_optionality_ex(p, t, false, optional) }
+    }
+    if p.tree.initializer(d).id != 0 {
+        let t = c.widen_type_inferred_from_initializer(p, d, c.check_declaration_initializer(p, d, check_mode, ast.Ty {}))
+        return c.add_optionality_ex(p, t, property, optional)
+    }
+    if c.no_implicit_any && kind == .PropertyDeclaration {
+        let t = ast.Ty {}
+        if !p.tree.has_static_modifier(d) {
+            let ctor = p.tree.find_constructor_declaration(p.parent(d))
+            if ctor.id != 0 { t = c.get_flow_type_in_constructor(p, p.symbol(d), ctor) }
+            else if (p.tree.modifier_flags(d) & ast.MF_AMBIENT) != 0 { t = c.get_type_of_property_in_base_class(p, p.symbol(d)) }
+        } else {
+            let members = p.tree.members(p.parent(d))
+            let blocks: Vec<ast.Node> = []
+            for i in 0..p.list_len(members) {
+                let m = p.list_at(members, i)
+                if p.kind(m) == .ClassStaticBlockDeclaration { blocks.push(m) }
+            }
+            if !blocks.is_empty() { t = c.get_flow_type_in_static_blocks(p, p.symbol(d), c.nodes(blocks)) }
+            else if (p.tree.modifier_flags(d) & ast.MF_AMBIENT) != 0 { t = c.get_type_of_property_in_base_class(p, p.symbol(d)) }
+        }
+        if t.id == 0 { return ast.Ty {} }
+        return c.add_optionality_ex(p, t, true, optional)
+    }
+    if kind == .JsxAttribute { return c.true_type }
+    if p.tree.is_binding_pattern(p.tree.name(d)) { return c.get_type_from_binding_pattern(p, p.tree.name(d), false, true) }
+    ast.Ty {}
 }
 
 // checker.go:17310
 pub fn Checker.check_declaration_initializer(mut c: Checker, p: ast.Program, declaration: ast.Node, check_mode: u32, contextual_type: ast.Ty) -> ast.Ty {
-    base.todo("check: checkDeclarationInitializer")
+    let init = p.tree.initializer(declaration)
+    let t = c.get_quick_type_of_expression(p, init)
+    if t.id == 0 {
+        t = if contextual_type.id != 0 {
+            c.check_expression_with_contextual_type(p, init, contextual_type, InferenceContext {}, check_mode)
+        } else { c.check_expression_cached_ex(p, init, check_mode) }
+    }
+    if p.kind(p.tree.get_root_declaration(declaration)) == .Parameter {
+        let name = p.tree.name(declaration)
+        if p.kind(name) == .ObjectBindingPattern && c.is_object_literal_type(p, t) { return c.pad_object_literal_type(p, t, name) }
+        if p.kind(name) == .ArrayBindingPattern && c.is_tuple_type(p, t) { return c.pad_tuple_type(p, t, name) }
+    }
+    t
 }
 
 // checker.go:17336
@@ -101,32 +266,71 @@ pub fn Checker.pad_tuple_type(mut c: Checker, p: ast.Program, t: ast.Ty, pattern
 
 // checker.go:17395
 pub fn Checker.widen_type_inferred_from_initializer(mut c: Checker, p: ast.Program, declaration: ast.Node, t: ast.Ty) -> ast.Ty {
-    base.todo("check: widenTypeInferredFromInitializer")
+    let widened = c.get_widened_literal_type_for_initializer(p, declaration, t)
+    if p.tree.is_in_js_file(declaration) {
+        if c.is_empty_literal_type(p, widened) {
+            c.report_implicit_any(p, declaration, c.any_type, .Normal)
+            return c.any_type
+        }
+        if c.is_empty_array_literal_type(p, widened) {
+            c.report_implicit_any(p, declaration, c.any_array_type, .Normal)
+            return c.any_array_type
+        }
+    }
+    widened
 }
 
 // checker.go:17410
 pub fn Checker.get_widened_literal_type_for_initializer(mut c: Checker, p: ast.Program, declaration: ast.Node, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getWidenedLiteralTypeForInitializer")
+    if (c.get_combined_node_flags_cached(p, declaration) & ast.NF_CONSTANT) != 0 || is_declaration_readonly(p, declaration) { return t }
+    c.get_widened_literal_type(p, t)
 }
 
 // checker.go:17417
 pub fn Checker.get_type_of_func_class_enum_module(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfFuncClassEnumModule")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        c.value_symbol_links.rows[at].resolved_type = c.get_type_of_func_class_enum_module_worker(p, symbol)
+    }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:17425
 pub fn Checker.get_type_of_func_class_enum_module_worker(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfFuncClassEnumModuleWorker")
+    let flags = c.sym_flags(p, symbol)
+    if (flags & ast.SF_MODULE) != 0 && c.is_shorthand_ambient_module_symbol(p, symbol) { return c.any_type }
+    if (flags & ast.SF_VALUE_MODULE) != 0 {
+        let d = c.sym_value_declaration(p, symbol)
+        if d.id != 0 && p.kind(d) == .SourceFile && p.file_of(d).common_js_module_indicator.id != 0 {
+            let resolved = c.resolve_external_module_symbol(p, symbol, false)
+            if resolved != symbol { return c.get_type_of_symbol(p, resolved) }
+        }
+    }
+    let t = c.new_object_type(ast.OF_ANONYMOUS, symbol)
+    if (flags & ast.SF_CLASS) != 0 {
+        let variable = c.get_base_type_variable_of_class(p, symbol)
+        if variable.id != 0 { return c.get_intersection_type(p, [t, variable]) }
+        return t
+    }
+    if c.strict_null_checks && (flags & ast.SF_OPTIONAL) != 0 { return c.get_optional_type(p, t, true) }
+    t
 }
 
 // checker.go:18582
 pub fn Checker.declaration_belongs_to_private_ambient_member(c: Checker, p: ast.Program, declaration: ast.Node) -> bool {
-    base.todo("check: declarationBelongsToPrivateAmbientMember")
+    let d = p.tree.get_root_declaration(declaration)
+    if p.kind(d) == .Parameter { d = p.parent(d) }
+    is_private_within_ambient(p, d)
 }
 
 // checker.go:18590
 pub fn Checker.get_type_of_prototype_property(mut c: Checker, p: ast.Program, prototype: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfPrototypeProperty")
+    let class_type = c.get_declared_type_of_symbol(p, c.get_parent_of_symbol(p, prototype))
+    let parameters = c.interface_type_parameters(class_type)
+    if parameters.len() == 0 { return class_type }
+    let args = Tys {}
+    for i in 0..parameters.len() { args = c.append_tys(args, c.any_type) }
+    c.create_type_reference(class_type, args)
 }
 
 // checker.go:18612
@@ -161,12 +365,26 @@ pub fn Checker.is_constructor_declared_this_property(mut c: Checker, p: ast.Prog
 
 // checker.go:18785
 pub fn Checker.is_global_symbol_constructor(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isGlobalSymbolConstructor")
+    let symbol = c.get_symbol_of_node(p, node)
+    let global = c.global_symbol(p, .ESSymbolConstructorTypeOrNil)
+    global.id != 0 && symbol == global
 }
 
 // checker.go:18791
 pub fn Checker.widen_type_for_variable_like_declaration(mut c: Checker, p: ast.Program, t: ast.Ty, declaration: ast.Node, report_errors: bool) -> ast.Ty {
-    base.todo("check: widenTypeForVariableLikeDeclaration")
+    let result = t
+    if result.id != 0 {
+        if (c.flags(result) & ast.TF_ES_SYMBOL) != 0 && c.is_global_symbol_constructor(p, p.parent(declaration)) {
+            result = c.get_es_symbol_like_type_for_node(p, declaration)
+        }
+        if report_errors { c.report_errors_from_widening(p, declaration, result, .Normal) }
+        if (c.flags(result) & ast.TF_UNIQUE_ES_SYMBOL) != 0 && (p.kind(declaration) == .BindingElement || p.tree.type_node(declaration).id == 0) &&
+            c.type_symbol(result) != c.get_symbol_of_declaration(p, declaration) { result = c.es_symbol_type }
+        return c.get_widened_type(p, result)
+    }
+    result = if p.kind(declaration) == .Parameter && p.parameter_dot_dot_dot_token(declaration).id != 0 { c.any_array_type } else { c.any_type }
+    if report_errors && !c.declaration_belongs_to_private_ambient_member(p, declaration) { c.report_implicit_any(p, declaration, result, .Normal) }
+    result
 }
 
 // checker.go:18824
@@ -176,7 +394,7 @@ pub fn Checker.report_implicit_any(mut c: Checker, p: ast.Program, declaration: 
 
 // checker.go:18908
 pub fn Checker.get_widened_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getWidenedType")
+    c.get_widened_type_with_context(p, t, WideningContext {})
 }
 
 // checker.go:18912
@@ -216,7 +434,11 @@ pub fn Checker.get_undefined_property(mut c: Checker, p: ast.Program, prop: ast.
 
 // checker.go:19056
 pub fn Checker.get_type_of_enum_member(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfEnumMember")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        c.value_symbol_links.rows[at].resolved_type = c.get_declared_type_of_enum_member(p, symbol)
+    }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:19064
