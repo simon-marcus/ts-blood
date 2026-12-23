@@ -755,7 +755,8 @@ pub fn Checker.get_type_of_dotted_name(mut c: Checker, p: ast.Program, node: ast
                     if c.type_symbol(t).id != 0 {
                         let buf = std.bytes.Bytes.new()
                         let key = bind.get_symbol_name_for_private_identifier(p, c.type_symbol(t), p.tree.text(name), mut buf)
-                        if key.id != 0 { prop = c.get_property_of_type(p, t, key) }
+                        if key.id == 0 { key = c.atom(p, buf.view_of()) }
+                        prop = c.get_property_of_type(p, t, key)
                     }
                 } else { prop = c.get_property_of_type(p, t, p.tree.text(name)) }
                 if prop.id != 0 { return c.get_explicit_type_of_symbol(p, prop, diagnostic) }
@@ -843,97 +844,184 @@ pub fn Checker.get_explicit_this_type(mut c: Checker, p: ast.Program, node: ast.
 
 // flow.go:2246
 pub fn Checker.get_initial_type(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getInitialType")
+    match p.kind(node) {
+        .VariableDeclaration => c.get_initial_type_of_variable_declaration(p, node),
+        .BindingElement => c.get_initial_type_of_binding_element(p, node),
+        _ => { assert false; ast.Ty {} }
+    }
 }
 
 // flow.go:2256
 pub fn Checker.get_initial_type_of_variable_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getInitialTypeOfVariableDeclaration")
+    let init = p.tree.initializer(node)
+    if init.id != 0 { return c.get_type_of_initializer(p, init) }
+    let statement = p.parent(p.parent(node))
+    if p.kind(statement) == .ForInStatement { return c.string_type }
+    if p.kind(statement) == .ForOfStatement {
+        let t = c.check_right_hand_side_of_for_of(p, statement)
+        if t.id != 0 { return t }
+    }
+    c.error_type
 }
 
 // flow.go:2272
 pub fn Checker.get_type_of_initializer(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getTypeOfInitializer")
+    // Read without creating a row. A fresh computation must reflect transient types.
+    let cached = c.type_node_links.get(node.id).resolved_type
+    if cached.id != 0 { return cached }
+    c.get_type_of_expression(p, node)
 }
 
 // flow.go:2285
 pub fn Checker.get_initial_type_of_binding_element(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getInitialTypeOfBindingElement")
+    let pattern = p.parent(node)
+    let parent = c.get_initial_type(p, p.parent(pattern))
+    let t = if p.kind(pattern) == .ObjectBindingPattern {
+        c.get_type_of_destructured_property(p, parent, get_binding_element_property_name(p, node))
+    } else if !has_dot_dot_dot_token(p, node) {
+        c.get_type_of_destructured_array_element(p, parent, p.tree.index_of_node(p.tree.elements(pattern), node))
+    } else { c.get_type_of_destructured_spread_expression(p, parent) }
+    c.get_type_with_default(p, t, p.tree.initializer(node))
 }
 
 // flow.go:2300
 pub fn Checker.get_assigned_type(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedType")
+    let parent = p.parent(node)
+    match p.kind(parent) {
+        .ForInStatement => c.string_type,
+        .ForOfStatement => {
+            let t = c.check_right_hand_side_of_for_of(p, parent)
+            if t.id != 0 { t } else { c.error_type }
+        },
+        .BinaryExpression => c.get_assigned_type_of_binary_expression(p, parent),
+        .DeleteExpression => c.undefined_type,
+        .ArrayLiteralExpression => c.get_assigned_type_of_array_literal_element(p, parent, node),
+        .SpreadElement => c.get_assigned_type_of_spread_expression(p, parent),
+        .PropertyAssignment => c.get_assigned_type_of_property_assignment(p, parent),
+        .ShorthandPropertyAssignment => c.get_assigned_type_of_shorthand_property_assignment(p, parent),
+        _ => c.error_type
+    }
 }
 
 // flow.go:2326
 pub fn Checker.get_assigned_type_of_binary_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedTypeOfBinaryExpression")
+    let parent = p.parent(node)
+    if (p.kind(parent) == .ArrayLiteralExpression && c.is_destructuring_assignment_target(p, parent)) ||
+        (p.kind(parent) == .PropertyAssignment && c.is_destructuring_assignment_target(p, p.parent(parent))) {
+        return c.get_type_with_default(p, c.get_assigned_type(p, node), p.binary_expression_right(node))
+    }
+    c.get_type_of_expression(p, p.binary_expression_right(node))
 }
 
 // flow.go:2335
 pub fn Checker.get_assigned_type_of_array_literal_element(mut c: Checker, p: ast.Program, node: ast.Node, element: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedTypeOfArrayLiteralElement")
+    c.get_type_of_destructured_array_element(p, c.get_assigned_type(p, node), p.tree.index_of_node(p.tree.elements(node), element))
 }
 
 // flow.go:2339
 pub fn Checker.get_type_of_destructured_array_element(mut c: Checker, p: ast.Program, t: ast.Ty, index: i32) -> ast.Ty {
-    base.todo("check: getTypeOfDestructuredArrayElement")
+    if c.every_type(p, t, { c, p, u => c.is_tuple_like_type(p, u) }) {
+        let element = c.get_tuple_element_type(p, t, index)
+        if element.id != 0 { return element }
+    }
+    let sent = c.undefined_type
+    let element = c.check_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING, t, sent, ast.Node {})
+    if element.id != 0 { return c.include_undefined_in_index_signature(p, element) }
+    c.error_type
 }
 
 // flow.go:2351
 pub fn Checker.include_undefined_in_index_signature(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: includeUndefinedInIndexSignature")
+    if t.id == 0 { return ast.Ty {} }
+    if c.options.no_unchecked_indexed_access { return c.get_union_type(p, [t, c.missing_type]) }
+    t
 }
 
 // flow.go:2361
 pub fn Checker.get_assigned_type_of_spread_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedTypeOfSpreadExpression")
+    c.get_type_of_destructured_spread_expression(p, c.get_assigned_type(p, p.parent(node)))
 }
 
 // flow.go:2365
 pub fn Checker.get_type_of_destructured_spread_expression(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getTypeOfDestructuredSpreadExpression")
+    let sent = c.undefined_type
+    let element = c.check_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING, t, sent, ast.Node {})
+    if element.id == 0 { element = c.error_type }
+    c.create_array_type(p, element)
 }
 
 // flow.go:2373
 pub fn Checker.get_assigned_type_of_property_assignment(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedTypeOfPropertyAssignment")
+    c.get_type_of_destructured_property(p, c.get_assigned_type(p, p.parent(node)), p.tree.name(node))
 }
 
 // flow.go:2377
 pub fn Checker.get_type_of_destructured_property(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Node) -> ast.Ty {
-    base.todo("check: getTypeOfDestructuredProperty")
+    let name_type = c.get_literal_type_from_property_name(p, name)
+    if !c.is_type_usable_as_property_name(p, name_type) { return c.error_type }
+    let text = c.get_property_name_from_type(p, name_type)
+    let prop = c.get_type_of_property_of_type(p, t, text)
+    if prop.id != 0 { return prop }
+    let info = c.get_applicable_index_info_for_name(p, t, text)
+    if info.id != 0 { return c.include_undefined_in_index_signature(p, c.index_info(info).value_type) }
+    c.error_type
 }
 
 // flow.go:2392
 pub fn Checker.get_assigned_type_of_shorthand_property_assignment(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getAssignedTypeOfShorthandPropertyAssignment")
+    c.get_type_with_default(p, c.get_assigned_type_of_property_assignment(p, node),
+        p.shorthand_property_assignment_object_assignment_initializer(node))
 }
 
 // flow.go:2396
 pub fn Checker.is_destructuring_assignment_target(c: Checker, p: ast.Program, parent: ast.Node) -> bool {
-    base.todo("check: isDestructuringAssignmentTarget")
+    let outer = p.parent(parent)
+    (p.kind(outer) == .BinaryExpression && p.binary_expression_left(outer) == parent) ||
+        (p.kind(outer) == .ForOfStatement && p.tree.initializer(outer) == parent)
 }
 
 // flow.go:2401
 pub fn Checker.get_type_with_default(mut c: Checker, p: ast.Program, t: ast.Ty, default_expression: ast.Node) -> ast.Ty {
-    base.todo("check: getTypeWithDefault")
+    if default_expression.id == 0 { return t }
+    let present = c.get_non_undefined_type(p, t)
+    let fallback = c.get_type_of_expression(p, default_expression)
+    c.get_union_type(p, [present, fallback])
 }
 
 // flow.go:2411
 pub fn Checker.get_assignment_reduced_type(mut c: Checker, p: ast.Program, declared_type: ast.Ty, assigned_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getAssignmentReducedType")
+    if declared_type == assigned_type { return declared_type }
+    if (c.flags(assigned_type) & ast.TF_NEVER) != 0 { return assigned_type }
+    let key = pair_key(declared_type.id, assigned_type.id, 0)
+    let result = c.assignment_reduced_types.get(key)
+    if result.id == 0 {
+        result = c.get_assignment_reduced_type_worker(p, declared_type, assigned_type)
+        c.assignment_reduced_types.set(key, result)
+    }
+    result
 }
 
 // flow.go:2427
 pub fn Checker.get_assignment_reduced_type_worker(mut c: Checker, p: ast.Program, declared_type: ast.Ty, assigned_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getAssignmentReducedTypeWorker")
+    let filtered = c.filter_type(p, declared_type) { c, p, u => c.type_maybe_assignable_to(p, assigned_type, u) }
+    let reduced = filtered
+    if (c.flags(assigned_type) & ast.TF_BOOLEAN_LITERAL) != 0 && c.is_fresh_literal_type(p, assigned_type) {
+        reduced = c.map_type(p, filtered) { c, p, u => c.get_fresh_type_of_literal_type(p, u) }
+    }
+    // Do not narrow an erroneous assignment or one for which filtering lost compatible constituents.
+    if c.is_type_assignable_to(p, assigned_type, reduced) { return reduced }
+    declared_type
 }
 
 // flow.go:2446
 pub fn Checker.type_maybe_assignable_to(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: typeMaybeAssignableTo")
+    if (c.flags(source) & ast.TF_UNION) == 0 { return c.is_type_assignable_to(p, source, target) }
+    let types = c.types_of(source)
+    if c.contains_type(p, types.view_of(c), target) { return true }
+    for i in 0..types.len() {
+        if c.is_type_assignable_to(p, types.at(c, i), target) { return true }
+    }
+    false
 }
 
 // flow.go:2463
@@ -953,12 +1041,18 @@ pub fn Checker.get_type_predicate_argument(c: Checker, p: ast.Program, predicate
 
 // flow.go:2478
 pub fn Checker.get_flow_type_in_constructor(mut c: Checker, p: ast.Program, symbol: ast.Sym, constructor: ast.Node) -> ast.Ty {
-    base.todo("check: getFlowTypeInConstructor")
+    let name = c.flow_property_name(p, symbol)
+    c.flow_type_in_block(p, symbol, name, constructor)
 }
 
 // flow.go:2500
 pub fn Checker.get_flow_type_in_static_blocks(mut c: Checker, p: ast.Program, symbol: ast.Sym, static_blocks: Nodes) -> ast.Ty {
-    base.todo("check: getFlowTypeInStaticBlocks")
+    let name = c.flow_property_name(p, symbol)
+    for i in 0..static_blocks.len() {
+        let result = c.flow_type_in_block(p, symbol, name, static_blocks.at(c, p, i))
+        if result.id != 0 { return result }
+    }
+    ast.Ty {}
 }
 
 // flow.go:2525
@@ -1195,4 +1289,32 @@ priv fn non_dotted_name_cache_key() -> Key {
     let b = KeyBuilder {}
     b.write_byte('?')
     b.hash()
+}
+
+priv fn Checker.flow_property_name(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Node {
+    let name = c.sym_name(p, symbol)
+    if c.is_private_identifier_symbol(p, symbol) {
+        let text = c.atom_text(p, name)
+        let start = (index_of_bytes(text, 0, "@") + 1).to_u64()
+        let description = p.atoms.lookup(text[start..text.len()])
+        if description.id == 0 {
+            let bytes = text[start..text.len()].to_vec()
+            description = c.atom(p, bytes)
+        }
+        return c.made_nodes.new_private_identifier(description)
+    }
+    c.made_nodes.new_identifier(name)
+}
+
+priv fn Checker.flow_type_in_block(mut c: Checker, p: ast.Program, symbol: ast.Sym, name: ast.Node, block: ast.Node) -> ast.Ty {
+    let reference = c.new_this_reference(name, false, block, p.return_flow_node(block))
+    let t = c.get_flow_type_of_property(p, reference, symbol)
+    if c.no_implicit_any && (t == c.auto_type || t == c.auto_array_type) {
+        let symbol_text = c.symbol_to_string(p, symbol)
+        let type_text = c.type_to_string(p, t, ast.Node {})
+        let _ = c.error(p, c.sym_value_declaration(p, symbol), diag.MEMBER_0_IMPLICITLY_HAS_AN_1_TYPE,
+            [.Text(symbol_text), .Text(type_text)])
+    }
+    if c.every_type(p, t, { c, p, u => c.is_nullable_type(p, u) }) { return ast.Ty {} }
+    c.convert_auto_to_any(p, t)
 }
