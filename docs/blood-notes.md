@@ -150,3 +150,36 @@ special-case it. `std.text.decode_char` returns `Char`; bind `let code: u32 = d.
 ## `$` in test literals
 
 `"/dev/file$money.ts"` is an interpolation of `money`; write `$$` for a literal dollar or use a raw string.
+## Diagnostic port notes (diag)
+
+- The baked message table is read-only with no startup code: a `const` array with `str`
+  fields becomes a constant global in the IR const shard. `blood check` over the 2247
+  messages took 0.44–0.68 s. `@budget(max_heap_allocs: 0)` around repeated message
+  lookups passes: returning `Message.text`, `key`, `code` does not allocate.
+- Structs holding `str` cannot `@derive(Copy)`; a `const` array of such structs can
+  still be indexed and its `str` fields returned (the storage is static).
+- `region` and `priv` are keywords: name variables `reg` or `private_*`, not `region`/`priv`.
+- `let mut` is rejected (even when mutating a struct field): write `let`, fields and locals
+  are mutable until borrowed.
+- `_ = x` is not a statement. Use the value in an assertion or name an ignored binding
+  `_x`.
+- `??` on a call that has a `fails` row and returns `Option<T>` keeps the `Option` type:
+  the fallback must be `Option<T>` (it only replaces the failure). A function with no
+  `fails` row returning `Option<T>` unwraps with `?? T`.
+- `v.pop()` has `fails { NotFound }` even after checking `v.len() > 0`; write
+  `let _ = v.pop() ?? fallback` or use `v.truncate`.
+- `std.bytes.Bytes` has `push_byte`, not `push`; `str` auto-borrows to `[u8]` parameters,
+  and `std.bytes.cmp` returns `std.Ordering` directly so it plugs into `sort_by`.
+- `Vec.sort_by` closures can capture a read-borrowed sink/files object while sorting an
+  owned vector; sort a copied `Vec<Diag>` to avoid borrowing the sink mutably at the same
+  time.
+- `Map.lookup_str(key)` avoids constructing map keys; `message_by_key` linear scan is
+  fine for rare lookups, but parity tests build a `Map<str, Message>` once.
+- Tests in `*_tests.blood` run with cwd at the workspace root; `provide { std.sys.Host }`
+  inside a `test` block gives `std.sys.Fs` access to `diag/loc/*.json.gz`. Test helpers in
+  sibling `*_tests.blood` files share the package namespace (put shared `TestFiles` in
+  its own test file).
+- An uncalled-to-satisfy test helper can be `priv fn`; `test` bodies infer failures and
+  allow `?`, so `provide` + `Fs.read` + `?` is concise.
+- Name overloading is not allowed: `Diagnostics.new()` constructor and a diagnostic
+  constructor cannot both be `Diagnostics.new`; the latter became `new_diagnostic`.

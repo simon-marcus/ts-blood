@@ -1,0 +1,731 @@
+/// Plain, pretty, code-frame, error-summary and status writers for
+/// diagnostics, matching Go's internal/diagnosticwriter byte for byte.
+namespace diag
+
+const FG_GREY: str = "\x1B[90m"
+const FG_RED: str = "\x1B[91m"
+const FG_YELLOW: str = "\x1B[93m"
+const FG_BLUE: str = "\x1B[94m"
+const FG_CYAN: str = "\x1B[96m"
+
+const GUTTER_STYLE: str = "\x1B[7m"
+const GUTTER_SEPARATOR: str = " "
+const RESET: str = "\x1B[0m"
+const ELLIPSIS: str = "..."
+
+/// Formatting options of Go's `diagnosticwriter.FormattingOptions`, plus the
+/// localized texts to use (empty for English/default).
+pub struct FormattingOptions {
+    pub locale: Locale
+    pub localized: LocalizedTexts
+    pub current_directory: str
+    pub case_sensitive: bool
+    pub new_line: str
+}
+
+pub fn FormattingOptions.new() -> FormattingOptions {
+    FormattingOptions {
+        locale: Locale.default()
+        localized: LocalizedTexts.none()
+        current_directory: ""
+        case_sensitive: false
+        new_line: "\n"
+    }
+}
+
+pub fn FormattingOptions.with_locale(move locale: Locale, move localized: LocalizedTexts) -> FormattingOptions {
+    FormattingOptions {
+        locale: locale
+        localized: localized
+        current_directory: ""
+        case_sensitive: false
+        new_line: "\n"
+    }
+}
+
+fn category_format(c: Category) -> str {
+    match c {
+        .Warning => FG_YELLOW
+        .Error => FG_RED
+        .Suggestion => FG_GREY
+        .Message => FG_BLUE
+    }
+}
+
+fn write_with_style_and_reset(mut out: std.bytes.Bytes, text: str, style: str) {
+    out.push_str(style)
+    out.push_str(text)
+    out.push_str(RESET)
+}
+
+fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+fn push_tildes(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte('~')
+        i += 1
+    }
+}
+
+fn digits_u64(n: u64) -> u64 {
+    if n < 10 { return 1 }
+    if n < 100 { return 2 }
+    if n < 1000 { return 3 }
+    if n < 10_000 { return 4 }
+    if n < 100_000 { return 5 }
+    if n < 1_000_000 { return 6 }
+    if n < 10_000_000 { return 7 }
+    if n < 100_000_000 { return 8 }
+    if n < 1_000_000_000 { return 9 }
+    if n < 10_000_000_000 { return 10 }
+    let d: u64 = 10
+    let p: u64 = 10_000_000_000
+    while n >= p * 10 {
+        p *= 10
+        d += 1
+    }
+    d + 1
+}
+
+fn push_right_aligned_u64(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let d = digits_u64(value)
+    if d < width {
+        push_spaces(mut out, width - d)
+    }
+    out.push_u64(value)
+}
+
+fn push_right_aligned_str(mut out: std.bytes.Bytes, text: str, width: u64) {
+    let n = text.len()
+    if n < width {
+        push_spaces(mut out, width - n)
+    }
+    out.push_str(text)
+}
+
+fn dec_u64(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n)
+    b.to_str() ?? ""
+}
+
+fn unicode_is_space(cp: u32) -> bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0x85 || cp == 0xA0 || cp == 0x1680 {
+        return true
+    }
+    if cp >= 0x2000 && cp <= 0x200A {
+        return true
+    }
+    cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+/// `strings.TrimRightFunc(text, unicode.IsSpace)`.
+fn trim_right_space(text: [u8]) -> [u8] {
+    let keep: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (cp, width) = utf8_decode(text, at)
+        if !unicode_is_space(cp) {
+            keep = at + width
+        }
+        at += width
+    }
+    text[0..keep]
+}
+
+fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+fn ascii_lower_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push(ascii_lower_byte(bytes[i]))
+        i += 1
+    }
+    out
+}
+
+struct PathParts {
+    root: str
+    parts: Vec<str>
+}
+
+fn path_parts(path: str) -> PathParts {
+    let bytes: [u8] = path
+    let root = if bytes.len() > 0 && bytes[0] == '/' {
+        "/"
+    } else if bytes.len() >= 2 && is_alpha_byte(bytes[0]) && bytes[1] == ':' {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ascii_lower_byte(bytes[0]))
+        b.push_byte(':')
+        b.to_str() ?? ""
+    } else {
+        ""
+    }
+    let start: u64 = if root == "/" {
+        1
+    } else if root.len() == 2 {
+        2
+    } else {
+        0
+    }
+    let parts = Vec.new<str>()
+    let i = start
+    while i <= bytes.len() {
+        let seg_start = i
+        while i < bytes.len() && bytes[i] != '/' && bytes[i] != '\\' {
+            i += 1
+        }
+        let seg_len = i - seg_start
+        if seg_len > 0 {
+            let seg_bytes = bytes[seg_start..i]
+            let seg = std.text.from_utf8_slice(seg_bytes) ?? ""
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                    let _ = parts.pop() ?? ""
+                } else if root == "" {
+                    parts.push(seg)
+                }
+            } else {
+                parts.push(seg)
+            }
+        }
+        if i >= bytes.len() {
+            break
+        }
+        i += 1
+    }
+    PathParts { root: root, parts: parts }
+}
+
+fn is_alpha_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn bytes_eq_path(a: str, b: str, case_sensitive: bool) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < ab.len() {
+        let x = if case_sensitive { ab[i] } else { ascii_lower_byte(ab[i]) }
+        let y = if case_sensitive { bb[i] } else { ascii_lower_byte(bb[i]) }
+        if x != y {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Go's `tspath.CaseSensitivity.RelativePathFromDirectory` fallback: None when
+/// roots differ or the path cannot be made relative.
+fn relative_path_from_directory(directory: str, file_name: [u8], case_sensitive: bool) -> Option<str> {
+    if directory.is_empty() || file_name.len() == 0 {
+        return .None
+    }
+    let file = std.text.from_utf8_slice(file_name) ?? ""
+    if file.is_empty() && file_name.len() > 0 {
+        return .None
+    }
+    if directory.contains("://") || file.contains("://") {
+        return .None
+    }
+    let dir_parts = path_parts(directory)
+    let file_parts = path_parts(file)
+    if !bytes_eq_path(dir_parts.root, file_parts.root, false) {
+        return .None
+    }
+    let n1 = dir_parts.parts.len()
+    let n2 = file_parts.parts.len()
+    let max_common = if n1 < n2 { n1 } else { n2 }
+    let common: u64 = 0
+    while common < max_common {
+        if !bytes_eq_path(dir_parts.parts[common], file_parts.parts[common], case_sensitive) {
+            break
+        }
+        common += 1
+    }
+    let b = std.bytes.Bytes.new()
+    let i = common
+    while i < n1 {
+        b.push_str("../")
+        i += 1
+    }
+    let j = common
+    while j < n2 {
+        if j > common {
+            b.push_byte('/')
+        }
+        b.push_str(file_parts.parts[j])
+        j += 1
+    }
+    let rel = b.to_str() ?? ""
+    if rel.is_empty() {
+        return .None
+    }
+    .Some(rel)
+}
+
+fn append_relative_file_name(mut out: std.bytes.Bytes, file_name: [u8], opts: FormattingOptions) {
+    if opts.current_directory.is_empty() {
+        out.push_bytes(file_name)
+        return
+    }
+    if relative_path_from_directory(opts.current_directory, file_name, opts.case_sensitive) is .Some(rel) {
+        out.push_str(rel)
+    } else {
+        out.push_bytes(file_name)
+    }
+}
+
+/// Go's `diagnosticwriter.WriteLocation`.
+pub fn write_location<F: Files>(mut out: std.bytes.Bytes, files: F, file: u32, pos: u32, opts: FormattingOptions) {
+    let starts = files.file_line_starts(file)
+    let text = files.file_text(file)
+    let (line, character) = line_and_utf16_character(starts, text, pos)
+    out.push_str(FG_CYAN)
+    append_relative_file_name(mut out, files.file_name(file), opts)
+    out.push_str(RESET)
+    out.push_byte(':')
+    out.push_str(FG_YELLOW)
+    out.push_u64(line.to_u64() + 1)
+    out.push_str(RESET)
+    out.push_byte(':')
+    out.push_str(FG_YELLOW)
+    out.push_u64(character.to_u64() + 1)
+    out.push_str(RESET)
+}
+
+fn append_diagnostic_prefix(s: Diagnostics, d: Diag, mut out: std.bytes.Bytes) {
+    let src = s.source_bytes(d)
+    if src.len() > 0 {
+        out.push_bytes(src)
+    } else {
+        out.push_str("TS")
+    }
+}
+
+/// Go's `diagnosticwriter.writeCodeSnippet`.
+fn write_code_snippet<F: Files>(
+    mut out: std.bytes.Bytes,
+    files: F,
+    file: u32,
+    start: u32,
+    length: u32,
+    squiggle_color: str,
+    indent: str,
+    opts: FormattingOptions,
+) {
+    let text = files.file_text(file)
+    let line_starts = files.file_line_starts(file)
+    let (first_line, first_char) = line_and_utf16_character(line_starts, text, start)
+    let end_pos = (start.to_u64() + length.to_u64()).to_u32()
+    let (last_line, last_char) = line_and_utf16_character(line_starts, text, end_pos)
+    let last_line_char: u32 = if length == 0 { last_char + 1 } else { last_char }
+    let last_line_of_file = line_of_position(line_starts, text.len().to_u32())
+    let has_more_than_five_lines = last_line.to_u64() >= first_line.to_u64() + 4
+    let gutter_width = digits_u64(last_line.to_u64() + 1)
+    let gw = if has_more_than_five_lines && gutter_width < 3 { 3 } else { gutter_width }
+    let i = first_line
+    while i <= last_line {
+        out.push_str(opts.new_line)
+        if has_more_than_five_lines && first_line + 1 < i && i < last_line - 1 {
+            out.push_str(indent)
+            out.push_str(GUTTER_STYLE)
+            push_right_aligned_str(mut out, ELLIPSIS, gw)
+            out.push_str(RESET)
+            out.push_str(GUTTER_SEPARATOR)
+            out.push_str(opts.new_line)
+            i = last_line - 1
+        }
+        let line_start = position_of_line_and_byte_offset(line_starts, i, 0)
+        let line_end = if i < last_line_of_file {
+            position_of_line_and_byte_offset(line_starts, i + 1, 0)
+        } else {
+            text.len().to_u32()
+        }
+        let line_slice = text[line_start.to_u64()..line_end.to_u64()]
+        let content = trim_right_space(line_slice)
+        let content_utf16 = utf16_len(content)
+
+        out.push_str(indent)
+        out.push_str(GUTTER_STYLE)
+        push_right_aligned_u64(mut out, i.to_u64() + 1, gw)
+        out.push_str(RESET)
+        out.push_str(GUTTER_SEPARATOR)
+        let k: u64 = 0
+        while k < content.len() {
+            let b = content[k]
+            if b == '\t' {
+                out.push_byte(' ')
+            } else {
+                out.push_byte(b)
+            }
+            k += 1
+        }
+        out.push_str(opts.new_line)
+
+        out.push_str(indent)
+        out.push_str(GUTTER_STYLE)
+        push_spaces(mut out, gw)
+        out.push_str(RESET)
+        out.push_str(GUTTER_SEPARATOR)
+        out.push_str(squiggle_color)
+        if i == first_line {
+            let last_char_for_line: u64 = if i == last_line {
+                last_line_char.to_u64()
+            } else {
+                content_utf16
+            }
+            push_spaces(mut out, first_char.to_u64())
+            if last_char_for_line > first_char.to_u64() {
+                push_tildes(mut out, last_char_for_line - first_char.to_u64())
+            }
+        } else if i == last_line {
+            push_tildes(mut out, last_line_char.to_u64())
+        } else {
+            push_tildes(mut out, content_utf16)
+        }
+        out.push_str(RESET)
+        i += 1
+    }
+}
+
+/// Go's `FlattenDiagnosticMessage`: the localized message plus flattened
+/// message chain, as a string.
+pub fn flatten_diagnostic_message(s: Diagnostics, d: Diag, new_line: str, locale: Locale, localized: LocalizedTexts) -> str {
+    let out = std.bytes.Bytes.new()
+    s.write_flattened_message_into(d, mut out, new_line, locale, localized)
+    out.to_str() ?? ""
+}
+
+/// Go's `diagnosticwriter.WriteFormatDiagnostic` (plain one-line output).
+pub fn write_format_diagnostic<F: Files>(
+    s: Diagnostics,
+    d: Diag,
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let file = s.file(d)
+    if file != 0 {
+        let starts = files.file_line_starts(file)
+        let text = files.file_text(file)
+        let (line, character) = line_and_utf16_character(starts, text, s.pos(d))
+        append_relative_file_name(mut out, files.file_name(file), opts)
+        out.push_byte('(')
+        out.push_u64(line.to_u64() + 1)
+        out.push_byte(',')
+        out.push_u64(character.to_u64() + 1)
+        out.push_str("): ")
+    }
+    out.push_str(Category.name(s.category(d)))
+    out.push_byte(' ')
+    append_diagnostic_prefix(s, d, mut out)
+    out.push_i64(s.code(d).to_i64())
+    out.push_str(": ")
+    s.write_flattened_message_into(d, mut out, opts.new_line, opts.locale, opts.localized)
+    out.push_str(opts.new_line)
+}
+
+/// Go's `diagnosticwriter.WriteFormatDiagnostics`.
+pub fn write_format_diagnostics<F: Files>(
+    s: Diagnostics,
+    diags: [Diag],
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let i: u64 = 0
+    while i < diags.len() {
+        write_format_diagnostic(s, diags[i], files, mut out, opts)
+        i += 1
+    }
+}
+
+/// Go's `diagnosticwriter.FormatDiagnosticWithColorAndContext` (pretty).
+pub fn format_diagnostic_with_color_and_context<F: Files>(
+    s: Diagnostics,
+    d: Diag,
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let file = s.file(d)
+    let pos = s.pos(d)
+    let length = s.len(d)
+    if file != 0 {
+        write_location(mut out, files, file, pos, opts)
+        out.push_str(" - ")
+    }
+    let cat = s.category(d)
+    let style = category_format(cat)
+    write_with_style_and_reset(mut out, Category.name(cat), style)
+    out.push_str(FG_GREY)
+    out.push_byte(' ')
+    append_diagnostic_prefix(s, d, mut out)
+    out.push_i64(s.code(d).to_i64())
+    out.push_str(": ")
+    out.push_str(RESET)
+    s.write_flattened_message_into(d, mut out, opts.new_line, opts.locale, opts.localized)
+
+    if file != 0 && s.code(d) != 1490 {
+        out.push_str(opts.new_line)
+        write_code_snippet(mut out, files, file, pos, length, style, "", opts)
+        out.push_str(opts.new_line)
+    }
+
+    let related_count = s.related_count(d)
+    let i: u64 = 0
+    while i < related_count {
+        let related = s.related_at(d, i)
+        let rfile = s.file(related)
+        if rfile != 0 {
+            out.push_str(opts.new_line)
+            out.push_str("  ")
+            write_location(mut out, files, rfile, s.pos(related), opts)
+            out.push_str(" - ")
+            s.write_flattened_message_into(related, mut out, opts.new_line, opts.locale, opts.localized)
+            write_code_snippet(mut out, files, rfile, s.pos(related), s.len(related), FG_CYAN, "    ", opts)
+        }
+        out.push_str(opts.new_line)
+        i += 1
+    }
+}
+
+/// Go's `diagnosticwriter.FormatDiagnosticsWithColorAndContext`.
+pub fn format_diagnostics_with_color_and_context<F: Files>(
+    s: Diagnostics,
+    diags: [Diag],
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let i: u64 = 0
+    while i < diags.len() {
+        if i > 0 {
+            out.push_str(opts.new_line)
+        }
+        format_diagnostic_with_color_and_context(s, diags[i], files, mut out, opts)
+        i += 1
+    }
+}
+
+/// Go's `FormatDiagnosticsStatusWithColorAndTime`.
+pub fn format_diagnostics_status_with_color_and_time(
+    s: Diagnostics,
+    d: Diag,
+    mut out: std.bytes.Bytes,
+    time: str,
+    opts: FormattingOptions,
+) {
+    out.push_byte('[')
+    write_with_style_and_reset(mut out, time, FG_GREY)
+    out.push_str("] ")
+    s.write_flattened_message_into(d, mut out, opts.new_line, opts.locale, opts.localized)
+}
+
+/// Go's `FormatDiagnosticsStatusAndTime`.
+pub fn format_diagnostics_status_and_time(
+    s: Diagnostics,
+    d: Diag,
+    mut out: std.bytes.Bytes,
+    time: str,
+    opts: FormattingOptions,
+) {
+    out.push_str(time)
+    out.push_str(" - ")
+    s.write_flattened_message_into(d, mut out, opts.new_line, opts.locale, opts.localized)
+}
+
+struct ErrorFileGroup {
+    file: u32
+    ids: Vec<Diag>
+}
+
+fn pretty_path_for_file_error<F: Files>(
+    s: Diagnostics,
+    files: F,
+    file: u32,
+    first: Diag,
+    opts: FormattingOptions,
+) -> str {
+    if file == 0 || first.is_none() {
+        return ""
+    }
+    let starts = files.file_line_starts(file)
+    let line = line_of_position(starts, s.pos(first))
+    let b = std.bytes.Bytes.new()
+    append_relative_file_name(mut b, files.file_name(file), opts)
+    b.push_str(FG_GREY)
+    b.push_byte(':')
+    b.push_u64(line.to_u64() + 1)
+    b.push_str(RESET)
+    b.to_str() ?? ""
+}
+
+fn find_error_group(groups: Vec<ErrorFileGroup>, file: u32) -> i64 {
+    let i: u64 = 0
+    while i < groups.len() {
+        if groups[i].file == file {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Go's `diagnosticwriter.WriteErrorSummaryText`.
+pub fn write_error_summary_text<F: Files>(
+    s: Diagnostics,
+    diags: [Diag],
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let total: u64 = 0
+    let global_errors = Vec.new<Diag>()
+    let groups = Vec.new<ErrorFileGroup>()
+    let i: u64 = 0
+    while i < diags.len() {
+        let d = diags[i]
+        if s.category(d) == .Error {
+            total += 1
+            let f = s.file(d)
+            if f == 0 {
+                global_errors.push(d)
+            } else {
+                let gi = find_error_group(groups, f)
+                if gi >= 0 {
+                    groups[gi.to_u64()].ids.push(d)
+                } else {
+                    let ids = Vec.new<Diag>()
+                    ids.push(d)
+                    groups.push(ErrorFileGroup { file: f, ids: ids })
+                }
+            }
+        }
+        i += 1
+    }
+    if total == 0 {
+        return
+    }
+    let order = Vec.new<u32>()
+    let g: u64 = 0
+    while g < groups.len() {
+        order.push(g.to_u32())
+        g += 1
+    }
+    order.sort_by { a, b => std.bytes.cmp(files.file_name(groups[a.to_u64()].file), files.file_name(groups[b.to_u64()].file)) }
+
+    let first_file_name: str = ""
+    if order.len() > 0 {
+        let grp = groups[order[0].to_u64()]
+        first_file_name = pretty_path_for_file_error(s, files, grp.file, grp.ids[0], opts)
+    }
+    let num_erroring_files = groups.len()
+    let message: str = if total == 1 {
+        if global_errors.len() > 0 || first_file_name == "" {
+            FOUND_1_ERROR.localize(opts.locale, opts.localized, [])
+        } else {
+            FOUND_1_ERROR_IN_0.localize1(opts.locale, opts.localized, first_file_name)
+        }
+    } else if num_erroring_files == 0 {
+        FOUND_0_ERRORS.localize1(opts.locale, opts.localized, dec_u64(total))
+    } else if num_erroring_files == 1 {
+        FOUND_0_ERRORS_IN_THE_SAME_FILE_STARTING_AT_COLON_1.localize2(
+            opts.locale,
+            opts.localized,
+            dec_u64(total),
+            first_file_name,
+        )
+    } else {
+        FOUND_0_ERRORS_IN_1_FILES.localize2(
+            opts.locale,
+            opts.localized,
+            dec_u64(total),
+            dec_u64(num_erroring_files),
+        )
+    }
+
+    out.push_str(opts.new_line)
+    out.push_str(message)
+    out.push_str(opts.new_line)
+    out.push_str(opts.new_line)
+    if num_erroring_files > 1 {
+        write_tabular_errors_display(s, groups, order, files, mut out, opts)
+        out.push_str(opts.new_line)
+    }
+}
+
+fn write_tabular_errors_display<F: Files>(
+    s: Diagnostics,
+    groups: Vec<ErrorFileGroup>,
+    order: Vec<u32>,
+    files: F,
+    mut out: std.bytes.Bytes,
+    opts: FormattingOptions,
+) {
+    let max_errors: u64 = 0
+    let g: u64 = 0
+    while g < groups.len() {
+        let n = groups[g].ids.len()
+        if n > max_errors {
+            max_errors = n
+        }
+        g += 1
+    }
+    let header_row = ERRORS_FILES.localize(opts.locale, opts.localized, [])
+    let header_bytes: [u8] = header_row
+    let first_space: u64 = header_bytes.len()
+    let k: u64 = 0
+    while k < header_bytes.len() {
+        if header_bytes[k] == ' ' {
+            first_space = k
+            break
+        }
+        k += 1
+    }
+    let left_column_heading_length = first_space
+    let length_biggest = digits_u64(max_errors)
+    let left_padding_goal = if left_column_heading_length > length_biggest {
+        left_column_heading_length
+    } else {
+        length_biggest
+    }
+    let header_padding = if length_biggest > left_column_heading_length {
+        length_biggest - left_column_heading_length
+    } else {
+        0
+    }
+    push_spaces(mut out, header_padding)
+    out.push_str(header_row)
+    out.push_str(opts.new_line)
+    let oi: u64 = 0
+    while oi < order.len() {
+        let grp = groups[order[oi].to_u64()]
+        let count = grp.ids.len()
+        push_right_aligned_u64(mut out, count, left_padding_goal)
+        out.push_str("  ")
+        out.push_str(pretty_path_for_file_error(s, files, grp.file, grp.ids[0], opts))
+        out.push_str(opts.new_line)
+        oi += 1
+    }
+}
