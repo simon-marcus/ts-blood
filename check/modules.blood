@@ -128,12 +128,73 @@ pub fn Checker.clone_type_as_module_type(mut c: Checker, p: ast.Program, symbol:
 
 // checker.go:16248
 pub fn Checker.get_target_of_alias_declaration(mut c: Checker, p: ast.Program, node: ast.Node, dont_recursively_resolve: bool) -> ast.Sym {
-    base.todo("check: getTargetOfAliasDeclaration")
+    if node.id == 0 { return ast.Sym {} }
+    let meanings = ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE
+    match p.kind(node) {
+        .ImportEqualsDeclaration | .VariableDeclaration => c.get_target_of_import_equals_declaration(p, node),
+        .ImportClause => c.get_target_of_import_clause(p, node),
+        .NamespaceImport => c.get_target_of_namespace_import(p, node, dont_recursively_resolve),
+        .NamespaceExport => c.get_target_of_namespace_export(p, node, dont_recursively_resolve),
+        .ImportSpecifier | .BindingElement => c.get_target_of_import_specifier(p, node),
+        .ExportSpecifier => c.get_target_of_export_specifier(p, node, meanings, true),
+        .ExportAssignment => c.get_target_of_export_assignment(p, node),
+        .BinaryExpression => c.get_target_of_binary_expression(p, node),
+        .NamespaceExportDeclaration => c.get_target_of_namespace_export_declaration(p, node),
+        .ShorthandPropertyAssignment => c.resolve_entity_name(p, p.tree.name(node), meanings, true, true, ast.Node {}),
+        .PropertyAssignment => c.get_target_of_alias_like_expression(p, p.tree.initializer(node)),
+        .ElementAccessExpression | .PropertyAccessExpression => c.get_target_of_access_expression(p, node),
+        _ => { assert false
+            ast.Sym {} }
+    }
 }
 
 // checker.go:16284
 pub fn Checker.resolve_entity_name(mut c: Checker, p: ast.Program, name: ast.Node, meaning: u32, ignore_errors: bool, dont_resolve_alias: bool, location: ast.Node) -> ast.Sym {
-    base.todo("check: resolveEntityName")
+    if c.read(p).node_is_missing(name) { return ast.Sym {} }
+    let symbol = ast.Sym {}
+    match c.read(p).kind(name) {
+        .Identifier => {
+            let message = diag.Message.none()
+            if !ignore_errors {
+                message = if meaning == ast.SF_NAMESPACE || c.read(p).node_is_synthesized(name) {
+                    diag.CANNOT_FIND_NAMESPACE_0
+                } else { c.get_cannot_find_name_diagnostic_for_name(p, name) }
+            }
+            let at = if location.id == 0 { name } else { location }
+            let text = c.read(p).identifier_text(name)
+            if meaning == ast.SF_NAMESPACE {
+                symbol = c.get_merged_symbol(p, c.resolve_name(p, at, text, meaning, diag.Message.none(), true, false))
+                if symbol.id == 0 {
+                    let alias = c.get_merged_symbol(p, c.resolve_name(p, at, text, ast.SF_ALIAS, diag.Message.none(), true, false))
+                    if alias.id != 0 && c.sym_name(p, alias) == ast.ATOM_INTERNAL_EXPORT_EQUALS {
+                        symbol = c.sym_parent(p, alias)
+                    }
+                }
+                if symbol.id == 0 && !message.is_none() {
+                    let _ = c.resolve_name(p, at, text, meaning, message, true, false)
+                }
+            } else {
+                symbol = c.get_merged_symbol(p, c.resolve_name(p, at, text, meaning, message, true, false))
+            }
+        }
+        .QualifiedName => {
+            symbol = c.resolve_qualified_name(p, name, c.read(p).qualified_name_left(name), c.read(p).qualified_name_right(name), meaning, ignore_errors, location)
+        }
+        .PropertyAccessExpression => {
+            symbol = c.resolve_qualified_name(p, name, c.read(p).expression(name), c.read(p).name(name), meaning, ignore_errors, location)
+        }
+        _ => { assert false }
+    }
+    if symbol.id != 0 && symbol != c.unknown_symbol {
+        if !c.read(p).node_is_synthesized(name) && c.read(p).is_entity_name(name) &&
+            ((c.sym_flags(p, symbol) & ast.SF_ALIAS) != 0 || p.parent(name).id != 0 && p.kind(p.parent(name)) == .ExportAssignment) {
+            let _ = c.mark_symbol_of_alias_declaration_if_type_only(p, get_alias_declaration_from_name(p, name), ast.Node {})
+        }
+        while (c.sym_flags(p, symbol) & meaning) == 0 && !dont_resolve_alias && (c.sym_flags(p, symbol) & ast.SF_ALIAS) != 0 {
+            symbol = c.resolve_alias(p, symbol)
+        }
+    }
+    symbol
 }
 
 // checker.go:16340
@@ -158,12 +219,62 @@ pub fn Checker.get_fully_qualified_name(mut c: Checker, p: ast.Program, symbol: 
 
 // checker.go:16432
 pub fn Checker.get_exports_of_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Table {
-    base.todo("check: getExportsOfSymbol")
+    let flags = c.sym_flags(p, symbol)
+    if (flags & ast.SF_LATE_BINDING_CONTAINER) != 0 {
+        return c.get_resolved_members_or_exports_of_symbol(p, symbol, .ResolvedExports)
+    }
+    if (flags & ast.SF_MODULE) != 0 { return c.get_exports_of_module(p, symbol) }
+    c.sym_exports(p, symbol)
 }
 
 // checker.go:16442
 pub fn Checker.get_resolved_members_or_exports_of_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym, resolution_kind: MembersOrExportsResolutionKind) -> ast.Table {
-    base.todo("check: getResolvedMembersOrExportsOfSymbol")
+    let links = c.members_and_exports_links.get(symbol.id)
+    let is_static = resolution_kind == .ResolvedExports
+    let cached = if is_static { links.resolved_exports } else { links.resolved_members }
+    if cached.id != 0 { return cached }
+    let early = c.sym_exports(p, symbol)
+    if !is_static {
+        early = c.sym_members(p, symbol)
+    } else if (c.sym_flags(p, symbol) & ast.SF_MODULE) != 0 {
+        early = c.get_exports_of_module_worker(p, symbol).0
+    }
+    let row = c.members_and_exports_links.place(symbol.id)
+    if is_static { c.members_and_exports_links.rows[row].resolved_exports = early }
+    else { c.members_and_exports_links.rows[row].resolved_members = early }
+    let late = ast.Table {}
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let members = c.get_members_of_declaration(p, declarations.at(c, p, i))
+        for j in 0..members.len() {
+            let member = members.at(c, p, j)
+            if is_static != p.tree.has_static_modifier(member) { continue }
+            if c.has_late_bindable_name(p, member) {
+                if late.id == 0 { late = c.new_table() }
+                let _ = c.late_bind_member(p, symbol, early, late, member)
+            } else if c.has_late_bindable_index_signature(p, member) {
+                if late.id == 0 { late = c.new_table() }
+                c.late_bind_index_signature(p, symbol, early, late, member)
+            }
+        }
+    }
+    if is_static {
+        let assignment = c.table_get(p, c.sym_exports(p, symbol), ast.ATOM_INTERNAL_ASSIGNMENT_DECLARATION)
+        if assignment.id != 0 {
+            let members = c.sym_declarations(p, assignment)
+            for i in 0..members.len() {
+                let member = members.at(c, p, i)
+                if c.has_late_bindable_name(p, member) {
+                    if late.id == 0 { late = c.new_table() }
+                    let _ = c.late_bind_member(p, symbol, early, late, member)
+                }
+            }
+        }
+    }
+    let combined = c.combine_symbol_tables(p, early, late)
+    if is_static { c.members_and_exports_links.rows[row].resolved_exports = combined }
+    else { c.members_and_exports_links.rows[row].resolved_members = combined }
+    combined
 }
 
 // checker.go:16517
@@ -188,7 +299,10 @@ pub fn Checker.add_declaration_to_late_bound_symbol(mut c: Checker, p: ast.Progr
 
 // checker.go:16636
 pub fn Checker.get_members_of_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Table {
-    base.todo("check: getMembersOfSymbol")
+    if (c.sym_flags(p, symbol) & ast.SF_LATE_BINDING_CONTAINER) != 0 {
+        return c.get_resolved_members_or_exports_of_symbol(p, symbol, .ResolvedMembers)
+    }
+    c.sym_members(p, symbol)
 }
 
 // checker.go:16643
