@@ -1,0 +1,81 @@
+namespace check
+
+fn named_type(mut c: Checker, p: ast.Program, name: str) -> ast.Ty { c.get_declared_type_of_symbol(p, declared(p, 0, name)) }
+
+fn assignable(mut c: Checker, p: ast.Program, source: str, target: str) -> bool {
+    let s = named_type(mut c, p, source)
+    let t = named_type(mut c, p, target)
+    let related = c.is_type_related_to(p, s, t, .Assignable)
+    // The answer is in the cache now, and is the same.
+    assert c.is_type_related_to(p, s, t, .Assignable) == related
+    related
+}
+
+/// The codes and arguments of a chain: `2322 A,B > 2200 a.b > 2322 string,number`.
+fn chain_text(c: Checker, p: ast.Program, d: Diagnostic) -> str {
+    let out: Vec<u8> = []
+    let at = d
+    loop {
+        let r = c.diagnostic(at)
+        for b in std.bytes.of_str("${r.message.code()}") { out.push(b) }
+        for i in 0..r.args.len() {
+            out.push(if i == 0 { ' ' } else { ',' })
+            c.push_arg(p, r.args.at(c, i), mut out)
+        }
+        if r.message_chain.len() == 0 { break }
+        for b in std.bytes.of_str(" > ") { out.push(b) }
+        at = r.message_chain.at(c, 0)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn why_not(mut c: Checker, p: ast.Program, source: str, target: str) -> str {
+    let s = named_type(mut c, p, source)
+    let t = named_type(mut c, p, target)
+    let output = c.open_output()
+    assert !c.check_type_related_to_ex(p, s, t, .Assignable, p.files[0].root, diag.Message.none(), output)
+    let found = c.close_output(output)
+    assert found.len() == 1
+    chain_text(c, p, found[0])
+}
+
+test "dotted names of properties, elements and calls" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    assert add_to_dotted_name(p, std.bytes.of_str("a"), std.bytes.of_str("b")) == std.bytes.of_str("a.b")
+    assert add_to_dotted_name(p, std.bytes.of_str("a"), std.bytes.of_str("[0]")) == std.bytes.of_str("a[0]")
+    assert add_to_dotted_name(p, std.bytes.of_str("a"), std.bytes.of_str("b()")) == std.bytes.of_str("a.b()")
+}
+
+test "objects are related by their members" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["interface A { a: number; b: string } interface B { a: number } interface C { a: number; c?: string }\ninterface D { a: number; c?: number } interface E { a?: number } interface R { a: number; c: undefined }"]) }
+    let c = checker_of(p)
+    assert assignable(mut c, p, "A", "B") && !assignable(mut c, p, "B", "A")
+    assert assignable(mut c, p, "B", "C") && !assignable(mut c, p, "C", "D")
+    assert assignable(mut c, p, "B", "E") && !assignable(mut c, p, "E", "B")
+    assert assignable(mut c, p, "R", "C")
+}
+
+test "recursive types are related by assuming it, and the maybe stack ends empty" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["export {}; interface A { next: A; v: 1 } interface B { next: B; v: number } interface C { next: C; v: string }\ninterface L<T> { value: T; tail: L<L<T>> } interface M<T> { value: T; tail: M<M<T>> }\ntype X = L<string>; type Y = M<string>; type Z = M<number>"]) }
+    let c = checker_of(p)
+    assert assignable(mut c, p, "A", "B") && !assignable(mut c, p, "B", "A") && !assignable(mut c, p, "A", "C")
+    assert assignable(mut c, p, "X", "Y") && !assignable(mut c, p, "X", "Z")
+}
+
+test "unions, intersections and signatures" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["type U = 'a' | 'b'; type V = 'a' | 'b' | 'c'; type I = { x: 1 } & { y: 2 }; type J = { x: number; y: number }\ntype F = (a: string) => void; type G = (a: string | number) => string; type H = (a: string, b: number) => void\ntype S = `a$${string}`; type T = 'ab'; type W = 'b'"]) }
+    let c = checker_of(p)
+    assert assignable(mut c, p, "U", "V") && !assignable(mut c, p, "V", "U")
+    assert assignable(mut c, p, "I", "J") && !assignable(mut c, p, "J", "I")
+    assert assignable(mut c, p, "G", "F") && !assignable(mut c, p, "F", "G")
+    assert assignable(mut c, p, "F", "H") && !assignable(mut c, p, "H", "F")
+    assert assignable(mut c, p, "T", "S") && !assignable(mut c, p, "W", "S")
+}
+
+test "the chain of an error names the path to the property" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["interface A { a: { b: string } } interface B { a: { b: number } } interface C { a: { b: string }; d: number }\ninterface F { m(): { x: 1 } } interface G { m(): { x: 2 } }"]) }
+    let c = checker_of(p)
+    assert why_not(mut c, p, "A", "B") == "2322 A,B > 2200 a.b > 2322 string,number"
+    assert why_not(mut c, p, "A", "C") == "2741 d,A,C"
+    assert why_not(mut c, p, "F", "G") == "2322 F,G > 2201 m().x > 2322 1,2"
+}
