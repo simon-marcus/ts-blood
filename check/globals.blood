@@ -184,7 +184,47 @@ pub fn Checker.merge_pattern_ambient_modules(mut c: Checker, p: ast.Program) {
 
 // checker.go:1477
 pub fn Checker.merge_module_augmentation(mut c: Checker, p: ast.Program, module_name: ast.Node) {
-    base.todo("check: mergeModuleAugmentation")
+    let node = p.parent(module_name)
+    let symbol = p.symbol(node)
+    if c.sym_declarations(p, symbol).at(c, p, 0) != node { return }
+    let exports = c.sym_exports(p, symbol)
+    if p.tree.is_global_scope_augmentation(node) {
+        let globals = c.globals
+        c.merge_symbol_table(p, globals, exports, false, ast.Sym {})
+        return
+    }
+    let message = if (p.tree.flags(p.parent(node)) & ast.NF_AMBIENT) == 0 {
+        diag.INVALID_MODULE_NAME_IN_AUGMENTATION_MODULE_0_CANNOT_BE_FOUND
+    } else { diag.Message.none() }
+    let main = c.resolve_external_module_name_worker(p, module_name, module_name, message, false, true, ast.Ty {})
+    if main.id == 0 { return }
+    main = c.resolve_external_module_symbol(p, main, false)
+    if (c.sym_flags(p, main) & ast.SF_NAMESPACE) == 0 {
+        let _ = c.error(p, module_name, diag.CANNOT_AUGMENT_MODULE_0_BECAUSE_IT_RESOLVES_TO_A_NON_MODULE_ENTITY, [.Atom(p.tree.text(module_name))])
+        return
+    }
+    for i in 0..c.pattern_ambient_modules.len() {
+        if main == c.get_merged_symbol(p, c.pattern_ambient_modules[i].symbol) {
+            let merged = c.merge_symbol(p, symbol, main, true)
+            if c.pattern_ambient_module_augmentations.id == 0 { c.pattern_ambient_module_augmentations = c.new_table() }
+            c.table_set(c.pattern_ambient_module_augmentations, p.tree.text(module_name), merged)
+            if c.pattern_ambient_module_augmentation_targets.id == 0 { c.pattern_ambient_module_augmentation_targets = c.new_table() }
+            c.table_set(c.pattern_ambient_module_augmentation_targets, p.tree.text(module_name), main)
+            return
+        }
+    }
+    let original = c.sym_exports(p, main)
+    if c.table_get(p, original, ast.ATOM_INTERNAL_EXPORT_STAR).id != 0 && c.table_len(p, exports) != 0 {
+        let resolved = c.get_resolved_members_or_exports_of_symbol(p, main, .ResolvedExports)
+        for i in 0..c.table_len(p, exports) {
+            let e = c.table_entry(p, exports, i)
+            let target = c.table_get(p, resolved, e.key)
+            if target.id != 0 && c.table_get(p, original, e.key).id == 0 {
+                let _ = c.merge_symbol(p, target, e.symbol, false)
+            }
+        }
+    }
+    let _ = c.merge_symbol(p, main, symbol, false)
 }
 
 // checker.go:1534
@@ -229,30 +269,120 @@ pub fn Checker.combine_symbol_tables(mut c: Checker, p: ast.Program, first: ast.
 
 // checker.go:14428
 pub fn Checker.merge_symbol_table(mut c: Checker, p: ast.Program, target: ast.Table, source: ast.Table, unidirectional: bool, merged_parent: ast.Sym) {
-    base.todo("check: mergeSymbolTable")
+    for i in 0..c.table_len(p, source) {
+        let e = c.table_entry(p, source, i)
+        let old = c.table_get(p, target, e.key)
+        let merged = if old.id != 0 { c.merge_symbol(p, old, e.symbol, unidirectional) } else { c.get_merged_symbol(p, e.symbol) }
+        if merged_parent.id != 0 && old.id != 0 && (c.sym_flags(p, merged) & ast.SF_TRANSIENT) != 0 {
+            c.set_sym_parent(merged, merged_parent)
+        }
+        c.table_set(target, e.key, merged)
+    }
 }
 
 // checker.go:14465
 pub fn Checker.merge_symbol(mut c: Checker, p: ast.Program, target: ast.Sym, source: ast.Sym, unidirectional: bool) -> ast.Sym {
-    base.todo("check: mergeSymbol")
+    let dest = target
+    let flags = c.sym_flags(p, source)
+    let excludes = get_excluded_symbol_flags(p, flags)
+    let old = c.sym_flags(p, dest)
+    if (old & excludes) == 0 || ((flags | old) & ast.SF_ASSIGNMENT) != 0 {
+        if source == dest { return dest }
+        if (old & ast.SF_TRANSIENT) == 0 {
+            let resolved = c.resolve_symbol(p, dest)
+            if resolved == c.unknown_symbol { return source }
+            let resolved_flags = c.sym_flags(p, resolved)
+            if (resolved_flags & excludes) == 0 || ((flags | resolved_flags) & ast.SF_ASSIGNMENT) != 0 {
+                dest = c.clone_symbol(p, resolved)
+            } else {
+                c.report_merge_symbol_error(p, dest, source)
+                return source
+            }
+        }
+        let dest_flags = c.sym_flags(p, dest)
+        if (flags & dest_flags & ast.SF_VALUE_MODULE) != 0 && (dest_flags & ast.SF_CONST_ENUM_ONLY_MODULE) != 0 &&
+            (flags & ast.SF_CONST_ENUM_ONLY_MODULE) == 0 {
+            dest_flags &= ~ast.SF_CONST_ENUM_ONLY_MODULE
+        }
+        if (dest_flags & ast.SF_CONST_ENUM_ONLY_MODULE) == 0 { flags &= ~ast.SF_CONST_ENUM_ONLY_MODULE }
+        c.set_sym_flags(dest, dest_flags | flags)
+        let value = c.sym_value_declaration(p, source)
+        if value.id != 0 && bind.prefer_value_declaration(p.tree, c.sym_value_declaration(p, dest), value) {
+            c.set_sym_value_declaration(dest, value)
+        }
+        c.set_sym_declarations(dest, c.concat_declarations(p, c.sym_declarations(p, dest), c.sym_declarations(p, source)))
+        let members = c.sym_members(p, source)
+        if members.id != 0 { c.merge_symbol_table(p, c.get_members(dest), members, unidirectional, ast.Sym {}) }
+        let exports = c.sym_exports(p, source)
+        if exports.id != 0 { c.merge_symbol_table(p, c.get_exports(dest), exports, unidirectional, dest) }
+        if !unidirectional { c.record_merged_symbol(p, dest, source) }
+    } else if (old & ast.SF_NAMESPACE_MODULE) != 0 {
+        if dest != c.global_this_symbol {
+            let _ = c.error(p, p.tree.get_name_of_declaration(c.get_first_declaration(p, source)),
+                diag.CANNOT_AUGMENT_MODULE_0_WITH_VALUE_EXPORTS_BECAUSE_IT_RESOLVES_TO_A_NON_MODULE_ENTITY, [.Text(c.symbol_to_string(p, dest))])
+        }
+    } else { c.report_merge_symbol_error(p, dest, source) }
+    dest
 }
 
 // checker.go:14520
 pub fn Checker.report_merge_symbol_error(mut c: Checker, p: ast.Program, target: ast.Sym, source: ast.Sym) {
-    base.todo("check: reportMergeSymbolError")
+    let flags = c.sym_flags(p, target) | c.sym_flags(p, source)
+    let message = if (flags & ast.SF_ENUM) != 0 { diag.ENUM_DECLARATIONS_CAN_ONLY_MERGE_WITH_NAMESPACE_OR_OTHER_ENUM_DECLARATIONS }
+        else if (flags & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 { diag.CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE_0 }
+        else { diag.DUPLICATE_IDENTIFIER_0 }
+    let check_js: u32 = if c.options.check_js == .Unknown { 0 } else { 1 }
+    let plain_source = p.file_of(c.get_first_declaration(p, source)).is_plain_js_file(check_js)
+    let plain_target = p.file_of(c.get_first_declaration(p, target)).is_plain_js_file(check_js)
+    let text = c.symbol_to_string(p, source)
+    let name = c.atom_of_text(p, text)
+    if !plain_source { c.add_duplicate_declaration_errors_for_symbols(p, source, message, name, target) }
+    if !plain_target { c.add_duplicate_declaration_errors_for_symbols(p, target, message, name, source) }
 }
 
 // checker.go:14545
 pub fn Checker.add_duplicate_declaration_errors_for_symbols(mut c: Checker, p: ast.Program, target: ast.Sym, message: diag.Message, symbol_name: ast.Atom, source: ast.Sym) {
-    base.todo("check: addDuplicateDeclarationErrorsForSymbols")
+    let ds = c.sym_declarations(p, target)
+    for i in 0..ds.len() {
+        c.add_duplicate_declaration_error(p, ds.at(c, p, i), message, symbol_name, c.sym_declarations(p, source))
+    }
 }
 
 // checker.go:14551
 pub fn Checker.add_duplicate_declaration_error(mut c: Checker, p: ast.Program, node: ast.Node, message: diag.Message, symbol_name: ast.Atom, related_nodes: Nodes) {
-    base.todo("check: addDuplicateDeclarationError")
+    let adjusted = get_adjusted_node_for_error(p, node)
+    let location = if adjusted.id == 0 { node } else { adjusted }
+    let err = c.lookup_or_issue_error(p, location, message, [.Atom(symbol_name)])
+    for i in 0..related_nodes.len() {
+        let other = get_adjusted_node_for_error(p, related_nodes.at(c, p, i))
+        if other == location { continue }
+        let first = c.new_diagnostic_for_node(p, other, diag.X_0_WAS_ALSO_DECLARED_HERE, [.Atom(symbol_name)])
+        let next = c.new_diagnostic_for_node(p, other, diag.X_AND_HERE, [])
+        let related = c.diagnostic(err).related_information
+        if related.len() >= 5 { continue }
+        let duplicate = for j in 0..related.len() {
+            let d = related.at(c, j)
+            if c.compare_diagnostics(p, d, next) == .Equal || c.compare_diagnostics(p, d, first) == .Equal { break true }
+        } else { false }
+        if !duplicate { c.add_related_info(err, if related.len() == 0 { first } else { next }) }
+    }
 }
 
 // checker.go:14581
 pub fn get_adjusted_node_for_error(p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getAdjustedNodeForError")
+    let name = p.tree.get_name_of_declaration(node)
+    if name.id != 0 { name } else { node }
+}
+
+fn Checker.concat_declarations(mut c: Checker, p: ast.Program, a: Nodes, b: Nodes) -> Nodes {
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    let first = c.node_pool.len().to_u32()
+    for i in 0..a.len() { c.node_pool.push(a.at(c, p, i)) }
+    for i in 0..b.len() { c.node_pool.push(b.at(c, p, i)) }
+    Nodes { first, count: a.len() + b.len() }
+}
+
+fn Checker.atom_of_text(mut c: Checker, p: ast.Program, text: Text) -> ast.Atom {
+    c.made_nodes.intern(p, c.text_pool[text.at.to_u64()..(text.at + text.len).to_u64()])
 }
