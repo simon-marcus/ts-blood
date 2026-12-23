@@ -14,14 +14,15 @@ class RunnerTests(unittest.TestCase):
     def test_program_supplies_all_checker_fields(self):
         root = Path(__file__).resolve().parents[2]
         for name, receiver in (("Host", "host"), ("HostFile", "file"),
-                               ("ResolvedModule", None), ("Options", None)):
+                               ("ResolvedModule", None), ("SpecifierHost", "host"), ("Options", None)):
             with self.subTest(struct=name):
                 options = name == "Options"
                 core = (root / "check/core" / ("options.blood" if options else "host.blood")).read_text()
                 body = core.split("pub struct " + name + " {", 1)[1].split("\n}", 1)[0]
                 fields = set(re.findall(r"\bpub\s+(\w+)\s*:", re.sub(r"//.*", "", body)))
                 self.assertTrue(fields)
-                source = (root / "program" / ("check_options.blood" if options else "check.blood")).read_text()
+                adapter = {"Options": "check_options", "SpecifierHost": "specifiers"}.get(name, "check")
+                source = (root / "program" / (adapter + ".blood")).read_text()
                 source = re.sub(r'//.*|"(?:\\.|[^"\\])*"', "", source).split("pub fn Program.create_checkers")[0]
                 # Collapse nested literals and match blocks before reading each initializer.
                 writes = set()

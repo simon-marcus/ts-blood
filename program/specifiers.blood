@@ -1,0 +1,73 @@
+namespace program
+
+/// Save the file-system answers needed when a checker later prints a module
+/// name. The resolver and its cache go away before the checkers start.
+fn Graph.collect_specifiers(mut g: Graph, cfg: Config, r: resolve.Resolver) needs { base.vfs.Files } {
+    let host = check.SpecifierHost { options: cfg.resolution.clone(), base_directory: cfg.base_directory.clone(),
+        global_typings_cache_location: r.typings_location.clone() }
+    let visited = Set.new<str>()
+    let tracer = resolve.new_tracer(false)
+    let links = resolve.new_known_symlinks(g.cs)
+    for m in g.files {
+        if m.library { continue }
+        let dir = base.path.get_directory_path(m.name)
+        // A sibling file can prevent dropping "/index" from a specifier.
+        if base.path.remove_file_extension(m.name).ends_with("/index") {
+            for extensions in base.path.all_supported_extensions() {
+                for ext in extensions {
+                    let path = "$dir$ext"
+                    if base.vfs.Files.file_exists(path) { g.index_siblings.push(g.cs.canonicalize(path)) }
+                }
+            }
+            for ext in [".node", ".json"] {
+                let path = "$dir$ext"
+                if base.vfs.Files.file_exists(path) { g.index_siblings.push(g.cs.canonicalize(path)) }
+            }
+        }
+        while !visited.contains(dir) {
+            visited.insert(dir.clone())
+            let _ = resolve.get_package_json_info(r, resolve.new_package_directory(dir, g.cs), mut tracer)
+            let parent = base.path.get_directory_path(dir)
+            if parent == dir || dir == r.typings_location { break }
+            dir = move parent
+        }
+        collect_links(mut host, links, m, g.cs)
+    }
+    collect_links(mut host, links, g.automatic, g.cs)
+    links.close()
+    for (key, entry) in r.package_json_cache_entries() {
+        if entry.exists() { host.package_jsons.insert(key.as_string().to_owned(), entry.clone()) }
+    }
+    for (key, ref) in cfg.references.sources.entries() {
+        host.outputs_of_references.insert(key.clone(), ref.declaration.clone())
+        if !cfg.references.source_redirect && ref.declaration != "" {
+            let output = g.cs.canonicalize(ref.declaration)
+            if g.by_path.contains(output) { host.sources_of_references.insert(move output, ref.source.clone()) }
+        }
+    }
+    for alias in g.aliases {
+        let key = g.files[alias.target.to_u64()].key
+        let targets = host.redirect_targets.lookup_str(key) ?? []
+        targets.push(alias.meta.name.clone())
+        host.redirect_targets.insert(key.clone(), move targets)
+    }
+    g.specifiers = move host
+}
+
+priv fn collect_links(mut host: check.SpecifierHost, links: resolve.KnownSymlinks, m: Metadata, cs: base.path.CaseSensitivity) {
+    for entry in m.modules {
+        if entry.result.original_path != "" { add_link(mut host, links, entry.result.original_path, entry.result.resolved_file_name, cs) }
+    }
+    for entry in m.types {
+        if entry.result.original_path != "" { add_link(mut host, links, entry.result.original_path, entry.result.resolved_file_name, cs) }
+    }
+}
+
+priv fn add_link(mut host: check.SpecifierHost, links: resolve.KnownSymlinks, original: str, resolved: str, cs: base.path.CaseSensitivity) {
+    if resolved == "" { return }
+    host.symlinked_files.push((original.clone(), resolved.clone()))
+    let (real, link) = links.guess_directory_symlink_from_file_paths(resolved, original)
+    if real != "" && link != "" && !base.path.contains_ignored_path_key(cs.path_key(link)) {
+        host.symlinked_directories.push((move link, move real))
+    }
+}
