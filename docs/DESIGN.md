@@ -47,7 +47,7 @@ the length of the frozen array upwards: one compare tells the two apart, and `p`
 @derive(Copy)
 pub struct NodeRec {            // 16 bytes
     pub kind: Kind              // enum, u16
-    pub meta: u16               // token flags, or what the schema says for that kind
+    pub meta: u16               // reserved. Literal flags need bit 16 and live in u32 slots
     pub flags: u32              // all of Go's NodeFlags
     pub parent: Node
     pub data: u32               // where the slots start, or the Atom of an Identifier

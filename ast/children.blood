@@ -1,0 +1,180 @@
+namespace ast
+
+priv const TRAILING: u32 = 0x80000000
+
+pub fn Tree.new_list(mut t: Tree, items: [Node], span: Span, trailing: bool) -> List {
+    assert items.len() < 0x80000000
+    let id = t.slots.len().to_u32()
+    t.slots.push(span.pos)
+    t.slots.push(span.end)
+    let count = items.len().to_u32()
+    t.slots.push(if trailing && count > 0 { count | TRAILING } else { count })
+    for item in items { t.slots.push(item.id) }
+    List { id }
+}
+
+pub fn Tree.new_node_list(mut t: Tree, items: [Node]) -> List { t.new_list(items, SYNTHETIC, false) }
+
+pub fn Tree.new_atom_list(mut t: Tree, items: [Atom]) -> AtomList {
+    let id = t.slots.len().to_u32()
+    t.slots.push(items.len().to_u32())
+    for item in items { t.slots.push(item.id) }
+    AtomList { id }
+}
+
+pub fn Tree.atom_list_len(t: Tree, l: AtomList) -> u32 { t.slots[l.id.to_u64()] }
+pub fn Tree.atom_list_at(t: Tree, l: AtomList, i: u32) -> Atom {
+    assert i < t.atom_list_len(l)
+    Atom { id: t.slots[l.id.to_u64() + 1 + i.to_u64()] }
+}
+
+@inline
+pub fn Tree.list_len(t: Tree, l: List) -> u32 {
+    if l.id == 0 { 0 } else { t.slots[l.id.to_u64() + 2] & ~TRAILING }
+}
+@inline
+pub fn Tree.list_at(t: Tree, l: List, i: u32) -> Node {
+    assert i < t.list_len(l)
+    Node { id: t.slots[l.id.to_u64() + 3 + i.to_u64()] }
+}
+pub fn Tree.list_span(t: Tree, l: List) -> Span {
+    if l.id == 0 { return SYNTHETIC }
+    Span { pos: t.slots[l.id.to_u64()], end: t.slots[l.id.to_u64() + 1] }
+}
+pub fn Tree.has_trailing_comma(t: Tree, l: List) -> bool {
+    l.id != 0 && (t.slots[l.id.to_u64() + 2] & TRAILING) != 0
+}
+pub fn Program.list_len(p: Program, l: List) -> u32 { p.tree.list_len(l) }
+pub fn Program.list_at(p: Program, l: List, i: u32) -> Node { p.tree.list_at(l, i) }
+pub fn Program.list_span(p: Program, l: List) -> Span { p.tree.list_span(l) }
+pub fn Program.has_trailing_comma(p: Program, l: List) -> bool { p.tree.has_trailing_comma(l) }
+
+/// The cursor owns no view. Callers may mutate the tree between steps.
+@derive(Copy)
+pub struct Children {
+    pub layout: Layout
+    pub data: u32
+    pub index: u32 = 0
+    pub at: u32 = 0
+    pub end: u32 = 0
+    pub swap: bool = false
+}
+
+@inline
+pub fn Tree.children(t: Tree, n: Node) -> Children {
+    let r = t.record(n)
+    Children { layout: r.kind.layout(), data: r.data,
+        swap: (r.kind is .JSDocParameterTag | .JSDocPropertyTag) && !t.jsdoc_parameter_tag_is_name_first(n) }
+}
+
+pub fn Tree.next_child(t: Tree, mut c: Children) -> Node {
+    loop {
+        if c.at < c.end {
+            let id = t.slots[c.at.to_u64()]
+            c.at += 1
+            if id != 0 { return Node { id } }
+        } else {
+            if c.index >= c.layout.syntax { return Node {} }
+            let i = if c.swap && (c.index == 1 || c.index == 3) { 4 - c.index } else { c.index }
+            c.index += 1
+            let slot = c.layout.slot(i)
+            if slot.child {
+                let id = t.slots[c.data.to_u64() + i.to_u64()]
+                if id != 0 {
+                    if slot.tag is .Node { return Node { id } }
+                    c.at = id + 3
+                    c.end = c.at + t.list_len(List { id })
+                }
+            }
+        }
+    }
+}
+
+pub fn Tree.for_each_child(t: Tree, n: Node, visit: Node -> bool) -> bool {
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { return false }
+        if visit(child) { return true }
+    }
+}
+
+pub fn Program.children(p: Program, n: Node) -> Children { p.tree.children(n) }
+pub fn Program.next_child(p: Program, mut c: Children) -> Node { p.tree.next_child(mut c) }
+pub fn Program.for_each_child(p: Program, n: Node, visit: Node -> bool) -> bool {
+    p.tree.for_each_child(n, visit)
+}
+
+pub fn Tree.set_parent_in_children(mut t: Tree, n: Node) {
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { break }
+        t.set_parent(child, n)
+    }
+}
+
+pub fn Tree.set_parent_recursive(mut t: Tree, n: Node) {
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { break }
+        t.set_parent(child, n)
+        t.set_parent_recursive(child)
+    }
+}
+
+priv fn clone_list(mut t: Tree, l: List, synthetic: bool) -> List {
+    if l.id == 0 { return List {} }
+    let id = t.slots.len().to_u32()
+    let span = if synthetic { SYNTHETIC } else { t.list_span(l) }
+    let len = t.list_len(l)
+    let trailing = t.has_trailing_comma(l)
+    t.slots.push(span.pos)
+    t.slots.push(span.end)
+    t.slots.push(if trailing { len | TRAILING } else { len })
+    for _ in 0..len { t.slots.push(0) }
+    for i in 0..len {
+        let old = t.list_at(l, i)
+        let item = clone_child(mut t, old, synthetic)
+        if synthetic && trailing && i + 1 == len {
+            t.set_span(item, Span { pos: 0xfffffffe, end: 0xfffffffe })
+        }
+        t.slots[id.to_u64() + 3 + i.to_u64()] = item.id
+    }
+    List { id }
+}
+
+priv fn clone_child(mut t: Tree, n: Node, synthetic: bool) -> Node {
+    if n.id == 0 { return n }
+    let r = t.record(n)
+    let layout = r.kind.layout()
+    let data = if layout.count > 0 { t.slots.len().to_u32() } else { r.data }
+    for _ in 0..layout.count { t.slots.push(0) }
+    for index in 0..layout.syntax {
+        let swap = (r.kind is .JSDocParameterTag | .JSDocPropertyTag) && !t.jsdoc_parameter_tag_is_name_first(n)
+        let i = if swap && (index == 1 || index == 3) { 4 - index } else { index }
+        let field = layout.slot(i)
+        let v = t.slot(n, i)
+        if field.child {
+            if field.tag is .List { v = clone_list(mut t, List { id: v }, synthetic).id }
+            else { v = clone_child(mut t, Node { id: v }, synthetic).id }
+        }
+        t.slots[(data + i).to_u64()] = v
+    }
+    let result = t.add_node(r.kind, r.flags, data)
+    if !synthetic {
+        let span = t.span(n)
+        t.set_span(result, span)
+        t.set_parent_in_children(result)
+    }
+    result
+}
+
+pub fn Tree.deep_clone_node(mut t: Tree, n: Node) -> Node { clone_child(mut t, n, true) }
+pub fn Tree.deep_clone_reparse(mut t: Tree, n: Node) -> Node {
+    let result = clone_child(mut t, n, false)
+    if result.id != 0 { t.nodes[result.id.to_u64()].flags |= NF_REPARSED }
+    result
+}
+pub fn Tree.deep_clone_reparse_modifiers(mut t: Tree, l: List) -> List { clone_list(mut t, l, false) }

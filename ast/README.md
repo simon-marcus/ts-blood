@@ -1,0 +1,29 @@
+# ast
+
+Run `python3 tools/gen/gen_ast.py` from a checkout with `.ref/typescript`.
+`Kind` uses Go's spelling without `Kind`. Use `k.value()`, `k.name()` (Go stringer),
+`k.is_keyword()`, `FIRST_KEYWORD`. Flags are `u32`, e.g. `NF_OPTIONAL_CHAIN`.
+
+Use snake_case of **kind + field** on Tree and Program. Constructor fields start
+with `constructor_declaration_` to disambiguate ConstructorType. Builders are
+`new_<kind>` in schema member order, omitting binder fields and kind. Use
+`set_<kind>_<field>` while building. For shared fields use `name`, `expression`,
+`type_node`, `modifiers`, `symbol`, `flow_node`, etc. A zero handle is absent.
+
+```blood
+let t = ast.Tree.new()
+let f = t.new_identifier(name)
+let args = t.new_list([f], ast.Span { pos: 2, end: 4 }, true)
+let call = t.new_call_expression(callee, ast.Node {}, ast.List {}, args, 0)
+t.set_parent_in_children(call)
+let first = t.list_at(t.call_expression_arguments(call), 0)
+let cursor = t.children(call)
+loop {
+    let child = t.next_child(mut cursor)
+    if child.is_none() { break }
+    visit(child)
+}
+```
+
+`for_each_child(n) { child => ... }` stops on true. The cursor survives mutations.
+Kind-specific getters assume the right kind. Use `kind(n)` to discriminate first.

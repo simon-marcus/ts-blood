@@ -30,7 +30,7 @@ def kinds():
     oracle = (GO / "ast/kind_stringer_generated.go").read_text()
     names = {int(i): n for n, i in re.findall(r"x\[(\w+)-(\d+)\]", oracle)}
     assert [names[i][4:] for i in range(len(names))] == KINDS
-    out = ["@derive(Copy, Eq, Ord, Hash)", "pub enum Kind {"]
+    out = ["@repr(u16)", "@derive(Copy, Eq, Ord, Hash)", "pub enum Kind {"]
     out += [f"    {k}," for k in KINDS]
     out += ["}", "", "@inline", "pub fn Kind.value(k: Kind) -> u32 {", "    match k {"]
     out += [f"        .{k} => {i}," for i, k in enumerate(KINDS)]
@@ -120,6 +120,168 @@ def flags():
     write("flags", out)
 
 
+SOURCE = "\n".join((GO / "ast" / f).read_text() for f in ("ast_generated.go", "ast.go"))
+DEFS = SCHEMA["nodes"]["definitions"]
+
+
+def inherited(d):
+    for b in d["extends"]:
+        yield b
+        yield from inherited(SCHEMA["bases"][b])
+
+
+def typ(m):
+    t = m["type"]
+    if t == "string":
+        return "AtomList" if m.get("list") else "Atom"
+    if m.get("list"):
+        return "List"
+    if isinstance(t, list):
+        return "Kind" if t[0].startswith("SyntaxKind.") else "Node"
+    return {"*FlowNode": "Flow", "*Symbol": "Sym", "SymbolTable": "Table",
+            "ImportPhaseModifierSyntaxKind": "Kind", "bool": "bool", "TokenFlags": "u32",
+            "NodeFlags": "u32", "any": "u32"}.get(t, "Node")
+
+
+def layout():
+    layouts = {}
+    visitors = {}
+    for method in ("ForEachChild", "VisitEachChild"):
+        visitors[method] = dict(re.findall(
+            rf"(?ms)^func \(node \*(\w+)\) {method}\([^\n]+\n(.*?)^}}", SOURCE))
+    for name, d in DEFS.items():
+        if name in ("Token", "KeywordTypeNode"):
+            continue
+        kinds = d.get("kind", name)
+        if name == "KeywordExpression":
+            kinds = list(d["instantiationAliases"].values())
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        fields = {}
+        for b in inherited(d):
+            for field, m in SCHEMA["bases"][b].get("fields", {}).items():
+                if not m.get("noGo"):
+                    fields[field] = m
+        args, masks = {}, {}
+        for m in d.get("members", []):
+            f = m["name"]
+            if f == "Kind":
+                if isinstance(m["type"], list):
+                    kinds = [s.split(".")[1] for s in m["type"]]
+                continue
+            fields[f] = {**fields.get(f, {}), **m}
+            if not fields[f].get("goOnly"):
+                args[f] = typ(fields[f])
+            if "bitmask" in m:
+                masks[f] = m["bitmask"].replace("NodeFlags", "NF_").replace("TokenFlags", "TOK_")
+        binder = {f: typ(m) for f, m in fields.items() if m.get("goOnly") and f != "facts"}
+        slots = {f: t for f, t in args.items() if f != "Flags"}
+        slots.update(binder)
+        if name == "Identifier":
+            slots = {}
+        children = [f for f, t in args.items() if t in ("List", "Node")]
+        if not d.get("handWrittenVisitor"):
+            each = re.findall(r"visit\w*\(v, node\.(\w+)", visitors["ForEachChild"].get(name, ""))
+            visit = re.findall(r"v\.visit\w*\(node\.(\w+)", visitors["VisitEachChild"].get(name, ""))
+            visit += re.findall(r"core.SameMap\(node\.(\w+)", visitors["VisitEachChild"].get(name, ""))
+            assert children == each == visit, (name, children, each, visit)
+        for k in kinds:
+            assert k in KINDS and k not in layouts, k
+            layouts[k] = (name, args, slots, children, masks)
+    for k, slots in [("FlowSwitchClauseData", dict(SwitchStatement="Node", ClauseStart="u32", ClauseEnd="u32")),
+                     ("FlowReduceLabelData", dict(Target="Flow", Antecedents="FlowList"))]:
+        layouts[k] = (k, slots, slots, [], {})
+    return layouts
+
+
+
+def pack(t, exp):
+    return {"Kind": exp + ".value()", "bool": f"if {exp} {{ 1 }} else {{ 0 }}",
+            "u32": exp}.get(t, exp + ".id")
+
+
+def unpack(t, exp):
+    return {"Kind": f"Kind.from_value({exp})", "bool": exp + " != 0", "u32": exp}.get(
+        t, f"{t} {{ id: {exp} }}")
+
+
+def syntax(layouts):
+    desc, slots, ids, builders, setters = [], [], [], [], []
+    for t in ("Node", "List", "Atom", "AtomList", "Sym", "Table", "Flow", "FlowList", "Ty", "Sig", "Mapper"):
+        ids += ["@derive(Copy, Eq, Ord, Hash)", f"pub struct {t} {{ pub id: u32 = 0 }}",
+                f"pub fn {t}.is_none(x: {t}) -> bool {{ x.id == 0 }}", ""]
+    write("ids", ids)
+    readers = {"Tree": "t", "Program": "p.tree"}
+    for k in KINDS:
+        name, args, members, children, masks = layouts.get(k, ("", {}, {}, [], {}))
+        desc.append(f"    Layout {{ start: {len(slots)}, count: {len(members)}, syntax: "
+                    f"{len(set(args) & set(members))} }}, // {k}")
+        for i, (f, t) in enumerate(members.items()):
+            tag = "Number" if t in ("Kind", "bool", "u32") else t
+            slots.append(f"    Slot {{ tag: .{tag}, child: {str(f in children).lower()} }}, // {k}.{f}")
+            field = ("constructor_declaration" if k == "Constructor" else snake(k)) + "_" + snake(f)
+            setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{ t.set_slot(n, {i}, {pack(t, 'v')}) }}"]
+        if not name:
+            continue
+        params = "".join(f", a_{snake(f)}: {t}" for f, t in args.items())
+        if "IsNameFirst" in args:
+            params = params.replace(", a_is_bracketed: bool", "").replace("a_is_name_first: bool", "form: TagForm")
+        builders += [f"pub fn Tree.new_{snake(k)}(mut t: Tree{params}) -> Node {{"]
+        if k == "ArrowFunction":
+            builders.append("    let arrow = if a_equals_greater_than_token.id == 0 { t.new_token(.EqualsGreaterThanToken) } else { a_equals_greater_than_token }")
+        flags = "a_flags" if "Flags" in args else "0"
+        if "Flags" in masks:
+            flags += " & NF_OPTIONAL_CHAIN"
+        data = "a_text.id" if k == "Identifier" else "t.slots.len().to_u32()" if members else "0"
+        builders.append(f"    let data = {data}" if members else f"    let data: u32 = {data}")
+        for f, t in members.items():
+            val = pack(t, "a_" + snake(f)) if f in args else "0"
+            if f in ("IsBracketed", "IsNameFirst"):
+                val = pack("bool", "form." + snake(f))
+            if f == "EqualsGreaterThanToken" and k == "ArrowFunction":
+                val = "arrow.id"
+            if f in masks:
+                val += " & TOK_" + snake(masks[f][4:]).upper()
+            builders.append(f"    t.slots.push({val})")
+        builders += [f"    t.add_node(.{k}, {flags}, data)", "}", ""]
+    write("builders", builders)
+    write("setters", setters)
+    write("layout", [f"priv const LAYOUTS: [Layout; {len(desc)}] = [", *desc, "]",
+                     f"priv const SLOTS: [Slot; {len(slots)}] = [", *slots, "]",
+                     "@inline", "pub fn Kind.layout(k: Kind) -> Layout { LAYOUTS[k.value().to_u64()] }",
+                     "@inline", "pub fn Layout.slot(l: Layout, i: u32) -> Slot { SLOTS[l.start.to_u64() + i.to_u64()] }"])
+    for owner, tree in readers.items():
+        getters = []
+        common = {}
+        for k, (_, args, members, children, masks) in layouts.items():
+            fields = members if k != "Identifier" else dict(Text="Atom", FlowNode="Flow")
+            for i, (f, t) in enumerate(fields.items()):
+                field = ("constructor_declaration" if k == "Constructor" else snake(k)) + "_" + snake(f)
+                expr = f"{tree}.slot(n, {i})"
+                if k == "Identifier":
+                    expr = f"{tree}.record(n).data" if f == "Text" else f"{tree}.aux[n.id.to_u64()]"
+                getters += ["@inline", f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{ {unpack(t, expr)} }}"]
+                if f in ("name", "Expression", "modifiers", "Symbol", "LocalSymbol", "FlowNode", "Locals",
+                         "NextContainer", "EndFlowNode", "ReturnFlowNode", "Body", "Initializer", "Type",
+                         "TypeParameters", "Parameters", "TypeArguments", "Arguments", "Text", "TokenFlags", "TemplateFlags",
+                         "PropertyName", "QuestionToken", "AsteriskToken", "DotDotDotToken", "FullSignature",
+                         "QuestionDotToken", "Members", "Statements", "Elements", "HeritageClauses", "PostfixToken") and not (f == "Type" and t == "u32"):
+                    common.setdefault((snake(f), t), []).append((k, field))
+        for (field, t), cases in common.items():
+            if field == "type":
+                field = "type_node"
+            getters += [f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{", f"    match {tree}.kind(n) {{"]
+            getters += [f"        .{k} => {tree[0]}.{fn}(n)," for k, fn in cases]
+            getters += [f"        _ => {unpack(t, '0')}", "    }", "}"]
+            if owner == "Tree" and t in ("Sym", "Flow", "Table") or owner == "Tree" and field == "next_container":
+                setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{", "    match t.kind(n) {"]
+                setters += [f"        .{k} => t.set_{fn}(n, v)," for k, fn in cases]
+                setters += ['        _ => { assert false }', "    }", "}"]
+        write(owner.lower() + "_accessors", getters)
+    write("setters", setters)
+
+
 if __name__ == "__main__":
     kinds()
     flags()
+    syntax(layout())
