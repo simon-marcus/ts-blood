@@ -16,5 +16,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "exact" {
 		options.ExactOptionalPropertyTypes = core.TSTrue
 	}
+	if len(os.Args) > 1 && os.Args[1] == "bench" {
+		checker.BenchReads(options)
+		return
+	}
 	checker.DumpTypes(options)
 }

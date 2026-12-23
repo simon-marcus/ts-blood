@@ -1,0 +1,70 @@
+/// `checkbench bench`: nanoseconds for one of the reads that the checker does most, over tables of the size that a
+/// program of about 1,000 files has. `reads.go` does the same with Go's structures. In order, then in a scattered order.
+namespace checkbench
+
+priv const N: u64 = 1 << 18
+
+/// The best of five runs: one line `name in-order scattered`.
+priv fn measure(mut out: std.bytes.Bytes, name: str, f: u64 -> u64) {
+    let total: u64 = 0
+    out.push_bytes(name)
+    for step in [1u64, 100_003] {
+        let best: u64 = 1 << 60
+        for _ in 0..5 {
+            let start = std.perf.now_ns()
+            let at: u64 = 0
+            for _ in 0..N {
+                total ^= f(at)
+                at = (at + step) & (N - 1)
+            }
+            best = std.num.min(best, (std.perf.now_ns() - start))
+        }
+        out.push_byte(' ')
+        let tenths = best * 10 / N
+        out.push_i64((tenths / 10).to_i64())
+        out.push_byte('.')
+        out.push_i64((tenths % 10).to_i64())
+    }
+    if total == 1 { out.push_byte('!') }
+    out.push_byte(10)
+}
+
+priv fn bench(mut c: check.Checker, p: ast.Program) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let name = c.atom(p, "name")
+    let types: Vec<ast.Ty> = []
+    let symbols: Vec<ast.Sym> = []
+    let table = c.new_table()
+    let start = std.perf.now_ns()
+    for i in 0..N {
+        let s = c.new_symbol(ast.SF_PROPERTY, name)
+        let t = c.new_object_type(ast.OF_ANONYMOUS, s)
+        c.value_symbol_links.rows[c.value_symbol_links.place(s.id)].resolved_type = t
+        symbols.push(s)
+        types.push(t)
+    }
+    out.push_bytes("make a symbol, its links and a type: ")
+    out.push_i64(((std.perf.now_ns() - start) / N).to_i64())
+    out.push_byte(10)
+    let names: Vec<ast.Atom> = []
+    for i in 0..32u64 {
+        names.push(c.atom(p, "member$i"))
+        c.table_set(table, names[i], symbols[i])
+    }
+    for i in 0..N { c.set_relation(.Assignable, check.simple_relation_key(types[i], types[(i + 1) & (N - 1)], 0), 1) }
+    let lists: Vec<check.Tys> = []
+    for i in 0..N { lists.push(c.tys([types[i], types[(i * 7) & (N - 1)], types[(i * 31) & (N - 1)], types[(i * 131) & (N - 1)]])) }
+    for i in 0..N { c.set_instantiation_of(.Type(types[0]), check.get_type_list_key(c, lists[i]), types[i]) }
+    measure(mut out, "loop", { i => types[i].id.to_u64() })
+    measure(mut out, "type.flags", { i => c.flags(types[i]).to_u64() })
+    measure(mut out, "type.AsObjectType().target", { i => c.object(types[i]).target.id.to_u64() })
+    measure(mut out, "type.symbol.flags", { i => c.sym_flags(p, c.type_symbol(types[i])).to_u64() })
+    measure(mut out, "symbol.Name", { i => c.sym_name(p, symbols[i]).id.to_u64() })
+    measure(mut out, "valueSymbolLinks.resolvedType", { i => c.value_symbol_links.get(symbols[i].id).resolved_type.id.to_u64() })
+    measure(mut out, "members[name], 32 members", { i => c.table_get(p, table, names[i & 31]).id.to_u64() })
+    measure(mut out, "relation, a hit", { i => c.relation(.Assignable).get(check.simple_relation_key(types[i], types[(i + 1) & (N - 1)], 0)).to_u64() })
+    measure(mut out, "relation, a miss", { i => c.relation(.Assignable).get(check.simple_relation_key(types[i], types[(i + 2) & (N - 1)], 0)).to_u64() })
+    measure(mut out, "getTypeListKey, 4 types", { i => check.get_type_list_key(c, lists[i]).lo })
+    measure(mut out, "instantiations[key of 4 types]", { i => c.instantiation_of(.Type(types[0]), check.get_type_list_key(c, lists[i])).id.to_u64() })
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+}
