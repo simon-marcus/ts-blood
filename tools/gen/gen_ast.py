@@ -61,7 +61,7 @@ PREFIX = dict(NodeFlags="NF", SymbolFlags="SF", CheckFlags="CF", ModifierFlags="
               ElementFlags="EF", IndexFlags="INDEX", InferenceFlags="INF", IntersectionFlags="INTER",
               JsxFlags="JSX", ExpandingFlags="EXP", RecursionFlags="REC",
               MinArgumentCountFlags="MAC", OperatorPrecedenceFlags="OPF", PragmaKind="PRAGMA",
-              OuterExpressionKinds="OUTER", ExternalEmitHelpers="HELPER", CheckMode="MODE",
+              OEK="OEK", ExternalEmitHelpers="HELPER", CheckMode="MODE",
               SignatureCheckMode="SIG_MODE", MappedTypeModifiers="MAPPED", InferencePriority="PRIORITY",
               IntersectionState="ISTATE", IterationUse="ITER", SemanticMeaning="MEANING",
               DeclarationSpaces="SPACE", DeclarationMeaning="DECL", RelationComparisonResult="REL",
@@ -254,7 +254,6 @@ def syntax(layouts):
         builders += [f"    t.add_node(.{k}, {flags}, data)", "}", ""]
     write("builders", builders)
     write("overlay_builders", overlay)
-    write("setters", setters)
     write("layout", [f"priv const LAYOUTS: [Layout; {len(desc)}] = [", *desc, "]",
                      f"priv const SLOTS: [Slot; {len(slots)}] = [", *slots, "]",
                      "@inline", "pub fn Kind.layout(k: Kind) -> Layout { LAYOUTS[k.value().to_u64()] }",
@@ -270,19 +269,30 @@ def syntax(layouts):
                 if k == "Identifier":
                     expr = f"{tree}.record(n).data" if f == "Text" else f"{tree}.aux_value(n)"
                 getters += ["@inline", f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{ {unpack(t, expr)} }}"]
-                if f in ("name", "Expression", "modifiers", "Symbol", "LocalSymbol", "FlowNode", "Locals",
+                if (f in ("name", "Expression", "modifiers", "Symbol", "LocalSymbol", "FlowNode", "Locals",
                          "NextContainer", "EndFlowNode", "ReturnFlowNode", "Body", "Initializer", "Type",
                          "TypeParameters", "Parameters", "TypeArguments", "Arguments", "Text", "TokenFlags", "TemplateFlags",
                          "PropertyName", "QuestionToken", "AsteriskToken", "DotDotDotToken", "FullSignature",
-                         "QuestionDotToken", "Members", "Statements", "Elements", "HeritageClauses", "PostfixToken") and not (f == "Type" and t == "u32"):
+                         "QuestionDotToken", "Members", "Statements", "Elements", "HeritageClauses", "PostfixToken",
+                         "TagName", "Label", "ModuleSpecifier", "ImportClause", "Statement", "Properties",
+                         "TypeExpression", "ClassName", "Comment", "RawText", "Attributes", "IsTypeOnly") and
+                        not (f == "Attributes" and t == "List") and not (f == "Type" and t == "u32")):
                     common.setdefault((snake(f), t), []).append((k, field))
         for (field, t), cases in common.items():
             if field == "type":
                 field = "type_node"
             getters += [f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{", f"    match {tree}.kind(n) {{"]
             getters += [f"        .{k} => {tree[0]}.{fn}(n)," for k, fn in cases]
-            getters += [f"        _ => {unpack(t, '0')}", "    }", "}"]
-            if owner == "Tree" and t in ("Sym", "Flow", "Table") or owner == "Tree" and field == "next_container":
+            fallback = unpack(t, "0")
+            if field == "question_token":
+                fallback = f"{{ let q = {tree[0]}.postfix_token(n); if {tree}.kind(q) is .QuestionToken {{ q }} else {{ Node {{}} }} }}"
+            if field == "is_type_only":
+                getters.append(f"        .ImportClause => {tree[0]}.import_clause_phase_modifier(n) is .TypeKeyword,")
+                fallback = "false"
+            if field == "text":
+                getters.append(f"        .MetaProperty => {tree[0]}.text({tree[0]}.name(n)),")
+            getters += [f"        _ => {fallback}", "    }", "}"]
+            if owner == "Tree" and (t in ("Sym", "Flow", "Table") or field in ("next_container", "expression", "type_node", "initializer", "modifiers")):
                 setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{", "    match t.kind(n) {"]
                 setters += [f"        .{k} => t.set_{fn}(n, v)," for k, fn in cases]
                 setters += ['        _ => { assert false }', "    }", "}"]
@@ -405,6 +415,31 @@ def atoms():
     write("well_known", out + ["}"])
 
 
+
+def predicates(layouts):
+    out = []
+    generated = (GO / "ast/ast_generated.go").read_text()
+    for name, body in re.findall(r"(?ms)^func (Is\w+)\(kind Kind\) bool \{\n(.*?)^}", generated):
+        if "switch" in body:
+            variants = re.findall(r"\bKind(\w+)", body)
+            expr = "k is " + " | ".join("." + k for k in variants)
+        else:
+            a, b = re.findall(r"Kind((?:First|Last)\w+)", body)
+            expr = f"k >= {snake(a).upper()} && k <= {snake(b).upper()}"
+        out.append(f"pub fn {snake(name)}(k: Kind) -> bool {{ {expr} }}")
+    for name, body in re.findall(r"(?ms)^func (Is\w+)\(node \*Node\) bool \{\n(.*?)^}", generated):
+        keys = re.findall(r"\bKind(\w+)", body)
+        assert all(k in KINDS for k in keys) and keys
+        expr = "t.kind(n) is " + " | ".join("." + k for k in keys)
+        if name == "IsToken":
+            expr = "t.kind(n).is_token()"
+        out.append(f"pub fn Tree.{snake(name)}(t: Tree, n: Node) -> bool {{ {expr} }}")
+    for field, method in [("Symbol", "is_declaration_node"), ("Locals", "is_locals_container")]:
+        keys = ["." + k for k, (_, _, slots, _, _) in layouts.items() if field in slots]
+        out.append(f"pub fn Tree.{method}(t: Tree, n: Node) -> bool {{ t.kind(n) is " + " | ".join(keys) + " }")
+    write("predicates", out)
+
+
 if __name__ == "__main__":
     kinds()
     flags()
@@ -412,3 +447,4 @@ if __name__ == "__main__":
     syntax(layouts)
     facts(layouts)
     atoms()
+    predicates(layouts)
