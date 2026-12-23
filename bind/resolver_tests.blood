@@ -1,0 +1,126 @@
+namespace bind
+
+priv fn program(text: [u8]) -> ast.Program needs { std.tasks.Tasks } {
+    let f = parsed(text, false)
+    assert f.info.diagnostics.len() == 0
+    bind_file(mut f, Options {})
+    ast.Program.freeze([move f])
+}
+
+priv fn identifier(p: ast.Program, name: str, occurrence: u32) -> ast.Node {
+    let key = p.atoms.lookup(name)
+    let index: u32 = 0
+    for i in 1..p.tree.nodes.len() {
+        let n = ast.Node { id: i.to_u32() }
+        if p.kind(n) is .Identifier && p.text(n) == key {
+            if index == occurrence { return n }
+            index += 1
+        }
+    }
+    assert false
+    ast.Node {}
+}
+
+test "references follow local export pairs and reject type-only aliases" {
+    let p = provide { std.tasks.PoolTasks } {
+        program("import type { T } from 'm'; import { Y } from 'n'; export let x = 0; export function g() {} x; g; T; Y;")
+    }
+    let h = Frozen {}
+    let r = ReferenceResolver {}
+    let x = identifier(p, "x", 1)
+    let g = identifier(p, "g", 1)
+    assert r.get_referenced_export_container(mut h, p, x, false) == p.files[0].root
+    assert r.get_referenced_export_container(mut h, p, g, false).id == 0
+    assert r.get_referenced_export_container(mut h, p, g, true) == p.files[0].root
+    assert r.get_referenced_value_declaration(mut h, p, x) == p.parent(identifier(p, "x", 0))
+    assert r.get_referenced_value_declarations(mut h, p, g).len() == 1
+    assert r.get_referenced_import_declaration(mut h, p, identifier(p, "T", 1)).id == 0
+    assert r.get_referenced_import_declaration(mut h, p, identifier(p, "Y", 1)) == p.parent(identifier(p, "Y", 0))
+}
+
+test "parameter initializer resolves outside function body, arguments uses a transient symbol" {
+    let p = provide { std.tasks.PoolTasks } { program("export {}; let x; function f(y = x) { var x; return arguments; }") }
+    let h = Frozen {}
+    let r = NameResolver {}
+    let ref = identifier(p, "x", 1)
+    let found = r.resolve(mut h, p, NameQuery { location: ref, name: p.text(ref), meaning: ast.SF_VALUE })
+    assert p.symbols.record(found).value_declaration == p.parent(identifier(p, "x", 0))
+    let args = identifier(p, "arguments", 0)
+    let sym = r.resolve(mut h, p, NameQuery { location: args, name: ast.ATOM_ARGUMENTS, meaning: ast.SF_VALUE })
+    assert h.record(p, sym).flags == (ast.SF_TRANSIENT | ast.SF_PROPERTY)
+}
+
+test "infer is visible only in the true branch and class parameters exclude static members" {
+    let p = provide { std.tasks.PoolTasks } { program("export {}; type A<T> = T extends infer U ? U : U; class C<V> { x: V; static y: V; }") }
+    let h = Frozen {}
+    let r = NameResolver {}
+    for key in ["U", "V"] {
+        let first = identifier(p, key, 1)
+        let second = identifier(p, key, 2)
+        let name = p.text(first)
+        let sym = r.resolve(mut h, p, NameQuery { location: first, name, meaning: ast.SF_TYPE })
+        assert sym.id != 0 && sym == p.symbol(p.parent(identifier(p, key, 0)))
+        assert r.resolve(mut h, p, NameQuery { location: second, name, meaning: ast.SF_TYPE }).id == 0
+    }
+}
+
+
+priv struct Probe {
+    events: Vec<ResolutionEvent>
+    cache: Option<bool> = .None
+    reads: u32 = 0
+    writes: u32 = 0
+}
+
+impl Hooks for Probe {
+    fn record(_h: Probe, p: ast.Program, s: ast.Sym) -> ast.SymRec { p.symbols.record(s) }
+    fn declaration_at(_h: Probe, p: ast.Program, s: ast.Sym, i: u32) -> ast.Node { p.symbols.declaration_at(s, i) }
+    fn lookup(mut _h: Probe, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym {
+        let frozen = Frozen {}
+        frozen.lookup(p, table, name, meaning)
+    }
+    fn symbol(mut _h: Probe, _p: ast.Program, _request: SymbolRequest) -> Option<ast.Sym> { .None }
+    fn scope_change(mut h: Probe, _p: ast.Program, _n: ast.Node, write: Option<bool>) -> Option<bool> {
+        if write.is_some() {
+            h.writes += 1
+            h.cache = write
+        } else { h.reads += 1 }
+        h.cache
+    }
+    fn notify(mut h: Probe, _p: ast.Program, _q: NameQuery, event: ResolutionEvent) -> bool {
+        h.events.push(event)
+        event is .InvalidInitializer
+    }
+    fn type_only_alias(mut _h: Probe, _p: ast.Program, _sym: ast.Sym, _include: u32) -> Option<bool> { .None }
+    fn element_name(mut _h: Probe, _p: ast.Program, _n: ast.Node) -> ast.Atom { ast.ATOM_PROTOTYPE }
+}
+
+test "checker hooks cache parameter scope, distinguish failed and invalid names, and suppress self-references" {
+    let p = provide { std.tasks.PoolTasks } {
+        program("export {}; let x; function f(a=x){ var x; f(); missing; } class C { constructor(z) {} prop = z; }")
+    }
+    let h = Probe { events: [] }
+    let r = NameResolver {}
+    let location = identifier(p, "x", 1)
+    let q = NameQuery { location, name: p.text(location), meaning: ast.SF_VALUE, not_found: diag.CANNOT_FIND_NAME_0, is_use: true }
+    for _ in 0..2 {
+        let sym = r.resolve(mut h, p, q)
+        assert sym.id != 0
+        assert h.events[0] is .Referenced { .. }
+        assert h.events[1] is .Resolved { associated, .. } && p.kind(associated) is .Parameter
+        h.events.clear()
+    }
+    assert h.reads == 2 && h.writes == 1
+    q.location = identifier(p, "f", 1)
+    q.name = p.text(q.location)
+    assert r.resolve(mut h, p, q).id != 0
+    assert h.events.len() == 1 && h.events[0] is .Resolved { .. }
+    q.location = identifier(p, "missing", 0)
+    q.name = p.text(q.location)
+    assert r.resolve(mut h, p, q).id == 0 && h.events[1] is .Failed
+    q.location = identifier(p, "z", 1)
+    q.name = p.text(q.location)
+    assert r.resolve(mut h, p, q).id == 0 && h.events[2] is .InvalidInitializer { .. }
+    assert h.events.len() == 3
+}
+

@@ -1,0 +1,106 @@
+namespace bind
+
+/// Pass the effective compiler settings. Targets use core.ScriptTarget numbering.
+@derive(Copy)
+pub struct NameResolver {
+    pub globals: ast.Table = ast.Table {}
+    pub arguments_symbol: ast.Sym = ast.Sym {}
+    pub require_symbol: ast.Sym = ast.Sym {}
+    pub isolated_modules: bool = false
+    pub verbatim_module_syntax: bool = false
+    pub target: u32 = 13
+    pub use_define_for_class_fields: bool = true
+}
+
+@derive(Copy)
+pub struct NameQuery {
+    pub location: ast.Node
+    pub name: ast.Atom
+    pub meaning: u32
+    pub not_found: diag.Message = diag.Message.none()
+    pub is_use: bool = false
+    pub exclude_globals: bool = false
+}
+
+@derive(Copy)
+pub enum SymbolRequest {
+    Declaration(ast.Node)
+    Resolved(ast.Node)
+    Merged(ast.Sym)
+    Parent(ast.Sym)
+    ExportedValue(ast.Sym)
+    Resolve(NameQuery)
+    Arguments
+}
+
+@derive(Copy)
+pub enum ResolutionEvent {
+    Referenced { symbol: ast.Sym, meaning: u32 }
+    InvalidInitializer { declaration: ast.Node, result: ast.Sym }
+    Failed
+    Resolved { result: ast.Sym, last: ast.Node, associated: ast.Node, deferred: bool }
+    Error { message: diag.Message, enum_name: ast.Atom, verbatim: bool }
+}
+
+/// Storage and side effects belong to the caller. A checker can read its own
+/// transient symbols and tables here. Zero has an empty record. For transient
+/// declarations only the run length is used, the hook interprets the index.
+pub trait Hooks {
+    fn record(h: Self, p: ast.Program, symbol: ast.Sym) -> ast.SymRec
+    fn declaration_at(h: Self, p: ast.Program, symbol: ast.Sym, index: u32) -> ast.Node
+    /// None asks for the raw table entry, bypassing the meaning filter.
+    fn lookup(mut h: Self, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym
+    /// None selects the binder's default. Some(zero) is an authoritative miss.
+    fn symbol(mut h: Self, p: ast.Program, request: SymbolRequest) -> Option<ast.Sym>
+    fn scope_change(mut h: Self, p: ast.Program, function: ast.Node, write: Option<bool>) -> Option<bool>
+    /// Only InvalidInitializer uses the return value, to suppress the result.
+    fn notify(mut h: Self, p: ast.Program, query: NameQuery, event: ResolutionEvent) -> bool
+    fn type_only_alias(mut h: Self, p: ast.Program, symbol: ast.Sym, include: u32) -> Option<bool>
+    fn element_name(mut h: Self, p: ast.Program, expression: ast.Node) -> ast.Atom
+}
+
+/// Resolver for a frozen program without checker state. The synthetic arguments
+/// symbol uses the first id beyond the frozen arena and is read through record.
+@derive(Copy)
+pub struct Frozen {}
+
+impl Hooks for Frozen {
+    fn record(_h: Frozen, p: ast.Program, symbol: ast.Sym) -> ast.SymRec {
+        if symbol.id.to_u64() == p.symbols.records.len() {
+            return ast.SymRec { name: ast.ATOM_ARGUMENTS, flags: ast.SF_PROPERTY | ast.SF_TRANSIENT }
+        }
+        p.symbols.record(symbol)
+    }
+    fn declaration_at(_h: Frozen, p: ast.Program, symbol: ast.Sym, index: u32) -> ast.Node {
+        p.symbols.declaration_at(symbol, index)
+    }
+    fn lookup(mut _h: Frozen, p: ast.Program, table: ast.Table, name: ast.Atom, meaning: Option<u32>) -> ast.Sym {
+        let s = p.symbols.get(table, name)
+        if meaning is .Some(flags) && (p.symbols.record(s).flags & flags) == 0 { return ast.Sym {} }
+        s
+    }
+    fn symbol(mut _h: Frozen, p: ast.Program, request: SymbolRequest) -> Option<ast.Sym> {
+        if request is .Arguments { return .Some(ast.Sym { id: p.symbols.records.len().to_u32() }) }
+        .None
+    }
+    fn scope_change(mut _h: Frozen, _p: ast.Program, _function: ast.Node, _write: Option<bool>) -> Option<bool> { .None }
+    fn notify(mut _h: Frozen, _p: ast.Program, _query: NameQuery, _event: ResolutionEvent) -> bool { false }
+    fn type_only_alias(mut _h: Frozen, _p: ast.Program, _symbol: ast.Sym, _include: u32) -> Option<bool> { .None }
+    fn element_name(mut _h: Frozen, _p: ast.Program, _expression: ast.Node) -> ast.Atom { ast.Atom {} }
+}
+
+priv fn symbol_of_declaration<H: Hooks>(mut h: H, p: ast.Program, n: ast.Node) -> ast.Sym {
+    if n.id == 0 { return ast.Sym {} }
+    h.symbol(p, .Declaration(n)) ?? p.symbol(n)
+}
+
+pub fn get_local_symbol_for_export_default<H: Hooks>(h: H, p: ast.Program, sym: ast.Sym) -> ast.Sym {
+    let count = h.record(p, sym).declarations.len
+    if count == 0 || !p.tree.has_syntactic_modifier(h.declaration_at(p, sym, 0), ast.MF_DEFAULT) { return ast.Sym {} }
+    for i in 0..count {
+        let local = p.local_symbol(h.declaration_at(p, sym, i))
+        if local.id != 0 { return local }
+    }
+    ast.Sym {}
+}
+

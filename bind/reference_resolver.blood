@@ -1,0 +1,126 @@
+namespace bind
+
+@derive(Copy)
+pub struct ReferenceResolver {
+    pub names: NameResolver = NameResolver {}
+}
+
+priv fn merged_symbol<H: Hooks>(mut h: H, p: ast.Program, sym: ast.Sym) -> ast.Sym {
+    if sym.id == 0 { return ast.Sym {} }
+    h.symbol(p, .Merged(sym)) ?? sym
+}
+
+priv fn exported_value<H: Hooks>(mut h: H, p: ast.Program, sym: ast.Sym) -> ast.Sym {
+    if sym.id == 0 { return ast.Sym {} }
+    if h.symbol(p, .ExportedValue(sym)) is .Some(exported) { return exported }
+    let rec = h.record(p, sym)
+    let use_export = (rec.flags & ast.SF_EXPORT_VALUE) != 0 && rec.export_symbol.id != 0
+    merged_symbol(mut h, p, if use_export { rec.export_symbol } else { sym })
+}
+
+priv fn referenced_value_symbol<H: Hooks>(r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node, start_in_container: bool) -> ast.Sym {
+    let resolved = h.symbol(p, .Resolved(n)) ?? ast.Sym {}
+    if resolved.id != 0 { return resolved }
+    let parent = p.parent(n)
+    let location = if start_in_container && parent.id != 0 && p.tree.is_declaration(parent) && p.name(parent) == n {
+        p.tree.get_declaration_container(parent)
+    } else { n }
+    let q = NameQuery { location, name: p.text(n), meaning: ast.SF_EXPORT_VALUE | ast.SF_VALUE | ast.SF_ALIAS }
+    if h.symbol(p, .Resolve(q)) is .Some(sym) { return sym }
+    r.names.resolve(mut h, p, q)
+}
+
+priv fn get_declaration_of_alias_symbol<H: Hooks>(h: H, p: ast.Program, sym: ast.Sym) -> ast.Node {
+    let i = h.record(p, sym).declarations.len
+    while i > 0 {
+        i -= 1
+        let n = h.declaration_at(p, sym, i)
+        if p.tree.is_alias_symbol_declaration(n) { return n }
+    }
+    ast.Node {}
+}
+
+priv fn is_type_only_alias_declaration<H: Hooks>(mut h: H, p: ast.Program, sym: ast.Sym) -> bool {
+    if h.type_only_alias(p, sym, ast.SF_VALUE) is .Some(only) { return only }
+    let n = get_declaration_of_alias_symbol(h, p, sym)
+    while n.id != 0 {
+        match p.kind(n) {
+            .ImportEqualsDeclaration | .ExportDeclaration => { return p.is_type_only(n) },
+            .ImportClause | .ImportSpecifier | .ExportSpecifier => { if p.is_type_only(n) { return true } },
+            .NamedImports | .NamedExports => {},
+            _ => { break }
+        }
+        n = p.parent(n)
+    }
+    false
+}
+
+pub fn ReferenceResolver.get_referenced_export_container<H: Hooks>(r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node, prefix_locals: bool) -> ast.Node {
+    let parent = p.parent(n)
+    let start = p.tree.is_module_or_enum_declaration(parent) && p.name(parent) == n
+    let sym = referenced_value_symbol(r, mut h, p, n, start)
+    if sym.id == 0 { return ast.Node {} }
+    let rec = h.record(p, sym)
+    if (rec.flags & ast.SF_EXPORT_VALUE) != 0 {
+        sym = merged_symbol(mut h, p, rec.export_symbol)
+        let flags = h.record(p, sym).flags
+        if !prefix_locals && (flags & ast.SF_EXPORT_HAS_LOCAL) != 0 && (flags & ast.SF_VARIABLE) == 0 { return ast.Node {} }
+    }
+    let owner = h.symbol(p, .Parent(sym)) ?? h.record(p, sym).parent
+    if owner.id == 0 { return ast.Node {} }
+    let container = h.record(p, owner)
+    let value = container.value_declaration
+    if (container.flags & ast.SF_VALUE_MODULE) != 0 && p.tree.is_source_file(value) {
+        return if value == p.get_source_file_of_node(n) { value } else { ast.Node {} }
+    }
+    let ancestor = parent
+    while ancestor.id != 0 {
+        if p.tree.is_module_or_enum_declaration(ancestor) && symbol_of_declaration(mut h, p, ancestor) == owner { return ancestor }
+        ancestor = p.parent(ancestor)
+    }
+    ast.Node {}
+}
+
+pub fn ReferenceResolver.get_referenced_import_declaration<H: Hooks>(r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node) -> ast.Node {
+    let sym = referenced_value_symbol(r, mut h, p, n, false)
+    if sym.id == 0 { return ast.Node {} }
+    let flags = h.record(p, sym).flags
+    if (flags & ast.SF_ALIAS) != 0 && ((flags & ast.SF_VALUE) == 0 || (flags & ast.SF_ASSIGNMENT) != 0) &&
+        !is_type_only_alias_declaration(mut h, p, sym) { return get_declaration_of_alias_symbol(h, p, sym) }
+    ast.Node {}
+}
+
+pub fn ReferenceResolver.get_referenced_value_declaration<H: Hooks>(r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node) -> ast.Node {
+    let sym = referenced_value_symbol(r, mut h, p, n, false)
+    let exported = exported_value(mut h, p, sym)
+    h.record(p, exported).value_declaration
+}
+
+pub fn ReferenceResolver.get_referenced_value_declarations<H: Hooks>(r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node) -> Vec<ast.Node> {
+    let sym = referenced_value_symbol(r, mut h, p, n, false)
+    let exported = exported_value(mut h, p, sym)
+    let result: Vec<ast.Node> = []
+    for i in 0..h.record(p, exported).declarations.len {
+        let d = h.declaration_at(p, exported, i)
+        match p.kind(d) {
+            .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration | .PropertyAssignment |
+            .ShorthandPropertyAssignment | .EnumMember | .ObjectLiteralExpression | .FunctionDeclaration |
+            .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression | .EnumDeclaration |
+            .MethodDeclaration | .GetAccessor | .SetAccessor | .ModuleDeclaration => result.push(d),
+            _ => {}
+        }
+    }
+    result
+}
+
+pub fn ReferenceResolver.get_element_access_expression_name<H: Hooks>(_r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node) -> ast.Atom {
+    if n.id == 0 { ast.Atom {} } else { h.element_name(p, n) }
+}
+
+pub fn ReferenceResolver.get_referenced_member_value_declaration<H: Hooks>(_r: ReferenceResolver, mut h: H, p: ast.Program, n: ast.Node) -> ast.Node {
+    let sym = h.symbol(p, .Resolved(n)) ?? ast.Sym {}
+    if sym.id == 0 { sym = merged_symbol(mut h, p, p.symbol(n)) }
+    let exported = exported_value(mut h, p, sym)
+    h.record(p, exported).value_declaration
+}
+

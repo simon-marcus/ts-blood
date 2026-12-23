@@ -1,0 +1,262 @@
+namespace bind
+
+priv fn requires_scope_change_worker(r: NameResolver, t: ast.Tree, n: ast.Node) -> bool {
+    match t.kind(n) {
+        .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .Constructor => false,
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyAssignment => requires_scope_change_worker(r, t, t.name(n)),
+        .PropertyDeclaration => {
+            if t.has_static_modifier(n) { return !(r.use_define_for_class_fields && r.target >= 9) }
+            requires_scope_change_worker(r, t, t.name(n))
+        },
+        _ => {
+            if t.is_nullish_coalesce(n) || t.is_optional_chain(n) { return r.target < 7 }
+            if t.is_binding_element(n) && t.dot_dot_dot_token(n).id != 0 && t.is_object_binding_pattern(t.parent(n)) {
+                return r.target < 4
+            }
+            if t.is_type_node(n) { return false }
+            let children = t.children(n)
+            loop {
+                let child = t.next_child(mut children)
+                if child.id == 0 { break false }
+                if requires_scope_change_worker(r, t, child) { break true }
+            }
+        }
+    }
+}
+
+pub fn NameResolver.requires_scope_change(r: NameResolver, t: ast.Tree, param: ast.Node) -> bool {
+    let init = t.initializer(param)
+    requires_scope_change_worker(r, t, t.name(param)) || (init.id != 0 && requires_scope_change_worker(r, t, init))
+}
+
+priv fn use_outer_variable_scope_in_parameter<H: Hooks>(r: NameResolver, mut h: H, p: ast.Program, value: ast.Node, n: ast.Node, last: ast.Node) -> bool {
+    let body = p.body(n)
+    if !p.tree.is_parameter_declaration(last) || body.id == 0 || value.id == 0 ||
+        p.span(value).pos < p.span(body).pos || p.span(value).end > p.span(body).end { return false }
+    if h.scope_change(p, n, .None) is .Some(cached) { return !cached }
+    let params = p.parameters(n)
+    let change = for i in 0..p.list_len(params) {
+        if r.requires_scope_change(p.tree, p.list_at(params, i)) { break true }
+    } else { false }
+    let _ = h.scope_change(p, n, .Some(change))
+    !change
+}
+
+priv fn use_local<H: Hooks>(r: NameResolver, mut h: H, p: ast.Program, q: NameQuery, sym: ast.Sym, n: ast.Node, last: ast.Node) -> bool {
+    if p.kind(n) is .ConditionalType { return last == p.conditional_type_true_type(n) }
+    if !p.tree.is_function_like(n) || last.id == 0 || last == p.body(n) { return true }
+    let s = h.record(p, sym)
+    let meaning = q.meaning & s.flags
+    let synthesized = (p.flags(last) & ast.NF_SYNTHESIZED) != 0
+    let use_result = true
+    if (meaning & ast.SF_TYPE) != 0 && !p.tree.is_jsdoc(last) {
+        use_result = (s.flags & ast.SF_TYPE_PARAMETER) != 0 && (synthesized || last == p.type_node(n) ||
+            p.kind(last) is .Parameter | .JSDocParameterTag | .JSDocReturnTag | .TypeParameter)
+    }
+    if (meaning & (ast.SF_VARIABLE | ast.SF_FUNCTION)) != 0 {
+        if use_outer_variable_scope_in_parameter(r, mut h, p, s.value_declaration, n, last) { return false }
+        if (s.flags & ast.SF_FUNCTION_SCOPED_VARIABLE) != 0 {
+            if p.kind(last) is .Parameter || synthesized { return true }
+            if last != p.type_node(n) { return false }
+            let param = p.tree.find_ancestor(s.value_declaration) { d => p.tree.is_parameter_declaration(d) }
+            return param.id != 0
+        }
+    }
+    use_result
+}
+
+pub fn get_is_deferred_context(t: ast.Tree, n: ast.Node, last: ast.Node) -> bool {
+    let at_name = last.id != 0 && last == t.name(n)
+    if !(t.kind(n) is .FunctionExpression | .ArrowFunction) {
+        return t.is_type_query_node(n) || (!at_name && (t.is_function_like_declaration(n) ||
+            (t.is_property_declaration(n) && !t.is_static(n))))
+    }
+    !at_name && (t.asterisk_token(n).id != 0 || t.has_syntactic_modifier(n, ast.MF_ASYNC) ||
+        t.get_immediately_invoked_function_expression(n).id == 0)
+}
+
+pub fn is_self_reference_location(t: ast.Tree, n: ast.Node, last: ast.Node) -> bool {
+    match t.kind(n) {
+        .Parameter => last.id != 0 && last == t.name(n),
+        .FunctionDeclaration | .ClassDeclaration | .InterfaceDeclaration | .EnumDeclaration |
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration | .ModuleDeclaration => true,
+        _ => false
+    }
+}
+
+priv fn lookup_module<H: Hooks>(mut h: H, p: ast.Program, q: NameQuery, n: ast.Node) -> ast.Sym {
+    let source = p.tree.is_source_file(n)
+    if source && !p.file_of(n).is_external_or_common_js_module() { return ast.Sym {} }
+    let module_sym = symbol_of_declaration(mut h, p, n)
+    if module_sym.id == 0 { return ast.Sym {} }
+    let exports = h.record(p, module_sym).exports
+    if source || ((p.flags(n) & ast.NF_AMBIENT) != 0 && !p.tree.is_global_scope_augmentation(n)) {
+        let def = h.lookup(p, exports, ast.ATOM_INTERNAL_DEFAULT, .None)
+        if def.id != 0 {
+            let local = get_local_symbol_for_export_default(h, p, def)
+            if local.id != 0 && (h.record(p, def).flags & q.meaning) != 0 && h.record(p, local).name == q.name {
+                return def
+            }
+        }
+        let exported = h.lookup(p, exports, q.name, .None)
+        if exported.id != 0 {
+            let rec = h.record(p, exported)
+            if rec.flags == ast.SF_ALIAS {
+                for i in 0..rec.declarations.len {
+                    if p.kind(h.declaration_at(p, exported, i)) is .ExportSpecifier | .NamespaceExport { return ast.Sym {} }
+                }
+            }
+        }
+    }
+    if q.name == ast.ATOM_INTERNAL_DEFAULT { return ast.Sym {} }
+    let found = h.lookup(p, exports, q.name, .Some(q.meaning & ast.SF_MODULE_MEMBER))
+    if found.id != 0 && source && p.file_of(n).common_js_module_indicator.id != 0 && (h.record(p, found).flags & ast.SF_TYPE) == 0 {
+        return ast.Sym {}
+    }
+    found
+}
+
+priv fn lookup_type_member<H: Hooks>(mut h: H, p: ast.Program, q: NameQuery, n: ast.Node) -> ast.Sym {
+    let owner = symbol_of_declaration(mut h, p, n)
+    let table = h.record(p, owner).members
+    h.lookup(p, table, q.name, .Some(q.meaning & ast.SF_TYPE))
+}
+
+priv fn type_parameter_in<H: Hooks>(h: H, p: ast.Program, sym: ast.Sym, n: ast.Node) -> bool {
+    for i in 0..h.record(p, sym).declarations.len {
+        let d = h.declaration_at(p, sym, i)
+        if p.kind(d) is .TypeParameter && p.parent(d) == n { return true }
+    }
+    false
+}
+
+priv fn resolution_error<H: Hooks>(mut h: H, p: ast.Program, q: NameQuery, message: diag.Message) -> ast.Sym {
+    if !q.not_found.is_none() {
+        let _ = h.notify(p, q, .Error { message, enum_name: ast.Atom {}, verbatim: false })
+    }
+    ast.Sym {}
+}
+
+pub fn NameResolver.resolve<H: Hooks>(r: NameResolver, mut h: H, p: ast.Program, q: NameQuery) -> ast.Sym {
+    let n = q.location
+    let last = ast.Node {}
+    let self_ref = ast.Node {}
+    let invalid = ast.Node {}
+    let associated = ast.Node {}
+    let deferred = false
+    let result = ast.Sym {}
+    while n.id != 0 {
+        if q.name == ast.ATOM_CONST && p.tree.is_const_assertion(n) { return ast.Sym {} }
+        if p.tree.is_module_or_enum_declaration(n) && last.id != 0 && p.name(n) == last {
+            last = n
+            n = p.parent(n)
+        }
+        let attrs = p.tree.is_module_declaration(n) && last.id != 0 && p.module_declaration_attributes(n) == last
+        let locals = p.locals(n)
+        if locals.id != 0 && !p.is_global_source_file(n) {
+            let local = h.lookup(p, locals, q.name, .Some(q.meaning))
+            if local.id != 0 && !attrs && use_local(r, mut h, p, q, local, n, last) {
+                result = local
+                break
+            }
+        }
+        deferred = deferred || get_is_deferred_context(p.tree, n, last)
+        match p.kind(n) {
+            .SourceFile | .ModuleDeclaration if !attrs => { result = lookup_module(mut h, p, q, n) },
+            .EnumDeclaration => {
+                let owner = symbol_of_declaration(mut h, p, n)
+                if owner.id != 0 {
+                    let rec = h.record(p, owner)
+                    result = h.lookup(p, rec.exports, q.name, .Some(q.meaning & ast.SF_ENUM_MEMBER))
+                    if result.id != 0 && !q.not_found.is_none() && (r.isolated_modules || r.verbatim_module_syntax) &&
+                        (p.flags(n) & ast.NF_AMBIENT) == 0 &&
+                        p.get_source_file_of_node(n) != p.get_source_file_of_node(h.record(p, result).value_declaration) {
+                        let _ = h.notify(p, q, .Error {
+                            message: diag.CANNOT_ACCESS_0_FROM_ANOTHER_FILE_WITHOUT_QUALIFICATION_WHEN_1_IS_ENABLED_USE_2_INSTEAD,
+                            enum_name: rec.name, verbatim: r.verbatim_module_syntax })
+                    }
+                }
+            },
+            .PropertyDeclaration if !p.tree.is_static(n) => {
+                let ctor = p.tree.find_constructor_declaration(p.parent(n))
+                let table = p.locals(ctor)
+                if table.id != 0 && h.lookup(p, table, q.name, .Some(q.meaning & ast.SF_VALUE)).id != 0 { invalid = n }
+            },
+            .ClassDeclaration | .ClassExpression | .InterfaceDeclaration => {
+                let member = lookup_type_member(mut h, p, q, n)
+                if member.id != 0 {
+                    if type_parameter_in(h, p, member, n) {
+                        if last.id != 0 && p.tree.is_static(last) {
+                            return resolution_error(mut h, p, q, diag.STATIC_MEMBERS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS)
+                        }
+                        result = member
+                    }
+                } else if p.tree.is_class_expression(n) && (q.meaning & ast.SF_CLASS) != 0 &&
+                    p.name(n).id != 0 && p.text(p.name(n)) == q.name {
+                    result = p.symbol(n)
+                }
+            },
+            .ExpressionWithTypeArguments => {
+                let parent = p.parent(n)
+                if last == p.expression(n) && p.tree.is_heritage_clause(parent) && p.heritage_clause_token(parent) is .ExtendsKeyword {
+                    let cls = p.parent(parent)
+                    if p.tree.is_class_like(cls) && lookup_type_member(mut h, p, q, cls).id != 0 {
+                        return resolution_error(mut h, p, q, diag.BASE_CLASS_EXPRESSIONS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS)
+                    }
+                }
+            },
+            .ComputedPropertyName => {
+                let gp = p.parent(p.parent(n))
+                if (p.tree.is_class_like(gp) || p.tree.is_interface_declaration(gp)) && lookup_type_member(mut h, p, q, gp).id != 0 {
+                    return resolution_error(mut h, p, q, diag.A_COMPUTED_PROPERTY_NAME_CANNOT_REFERENCE_A_TYPE_PARAMETER_FROM_ITS_CONTAINING_TYPE)
+                }
+            },
+            .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression => {
+                if (q.meaning & ast.SF_VARIABLE) != 0 && q.name == ast.ATOM_ARGUMENTS {
+                    result = r.arguments_symbol
+                    if result.id == 0 { result = h.symbol(p, .Arguments) ?? ast.Sym {} }
+                    break
+                }
+                if p.tree.is_function_expression(n) && (q.meaning & ast.SF_FUNCTION) != 0 && p.name(n).id != 0 && p.text(p.name(n)) == q.name {
+                    result = p.symbol(n)
+                }
+            },
+            .Decorator => {
+                if p.kind(p.parent(n)) is .Parameter { n = p.parent(n) }
+                if p.tree.is_class_element(p.parent(n)) || p.tree.is_class_declaration(p.parent(n)) { n = p.parent(n) }
+            },
+            .Parameter | .BindingElement => {
+                if last.id != 0 && (last == p.initializer(n) || (last == p.name(n) && p.tree.is_binding_pattern(last))) &&
+                    associated.id == 0 && (p.kind(n) is .Parameter || p.tree.is_part_of_parameter_declaration(n)) { associated = n }
+            },
+            .InferType if (q.meaning & ast.SF_TYPE_PARAMETER) != 0 => {
+                let param = p.infer_type_type_parameter(n)
+                if p.name(param).id != 0 && p.text(p.name(param)) == q.name { result = p.symbol(param) }
+            },
+            .ExportSpecifier => {
+                let gp = p.parent(p.parent(n))
+                if last.id != 0 && last == p.export_specifier_property_name(n) && p.module_specifier(gp).id != 0 { n = p.parent(gp) }
+            },
+            _ => {}
+        }
+        if result.id != 0 { break }
+        if is_self_reference_location(p.tree, n, last) { self_ref = n }
+        last = n
+        n = p.parent(n)
+    }
+    if q.is_use && result.id != 0 && (self_ref.id == 0 || result != p.symbol(self_ref)) {
+        let _ = h.notify(p, q, .Referenced { symbol: result, meaning: q.meaning })
+    }
+    if result.id == 0 && !q.exclude_globals {
+        result = h.lookup(p, r.globals, q.name, .Some(q.meaning | ast.SF_GLOBAL_LOOKUP))
+    }
+    if result.id == 0 && q.location.id != 0 && p.tree.is_in_js_file(q.location) && p.parent(q.location).id != 0 &&
+        p.tree.is_require_call(p.parent(q.location), false) { return r.require_symbol }
+    if !q.not_found.is_none() {
+        if invalid.id != 0 && h.notify(p, q, .InvalidInitializer { declaration: invalid, result }) { return ast.Sym {} }
+        if result.id == 0 { let _ = h.notify(p, q, .Failed) }
+        else { let _ = h.notify(p, q, .Resolved { result, last, associated, deferred }) }
+    }
+    result
+}
+
