@@ -13,7 +13,8 @@ if [[ ${1:-} == --matrix ]]; then
     done
 elif (( $# == 0 )); then
     set -- es2015 esnext node preserve rewrite commonjs runtime runtime-node runtime-preserve \
-        legacy legacy-2015 metadata metadata-2015 elision inline values
+        legacy legacy-2015 metadata metadata-2015 elision inline values \
+        chain-99-1-helpers chain-99-99-helpers chain-2-199-helpers chain-2-200-helpers
     for i in "${!targets[@]}"; do
         set -- "$@" "chain-${targets[i]}-${kinds[i % ${#kinds[@]}]}"
     done

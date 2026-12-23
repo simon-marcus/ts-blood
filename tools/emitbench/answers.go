@@ -132,6 +132,11 @@ func (j *job) checked(ec *printer.EmitContext, file *ast.SourceFile, variant str
 		opts.Module = core.ModuleKind(number(parts[3]))
 		opts.ExperimentalDecorators = core.TSTrue
 		opts.EmitDecoratorMetadata = core.TSTrue
+		if len(parts) > 4 && parts[4] == "helpers" {
+			opts.ImportHelpers = core.TSTrue
+			opts.RewriteRelativeImportExtensions = core.TSTrue
+			opts.Jsx = core.JsxEmitPreserve
+		}
 	}
 	fs := moduleFS{vfstest.FromMap(map[string]string{}, tspath.CaseSensitive), file}
 	h := moduleHost{compiler.NewCompilerHost(fs, "/", nil, nil, nil), file}

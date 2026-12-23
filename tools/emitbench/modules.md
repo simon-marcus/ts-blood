@@ -18,7 +18,9 @@ reference panic and counts it as a skip.
 The chain runs the TypeScript, module and inlining passes in emitter order.
 The numeric suffix is the Go script target followed by the module kind.
 The Go program supplies the per-file module format. Legacy decorators and
-metadata are enabled. JSX, other ES downleveling, use-strict insertion and
+metadata are enabled. The optional `-helpers` suffix enables helper imports,
+relative extension rewriting and JSX preservation. JSX lowering, other ES
+downleveling, use-strict insertion and
 declarations have their own tests outside this chain.
 
 Both sides bind the input. Name lookups use the binder reference resolver.
