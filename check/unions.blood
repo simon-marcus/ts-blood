@@ -213,18 +213,53 @@ pub fn Checker.remove_redundant_literal_types(c: Checker, p: ast.Program, mut ty
     }
 }
 
+// What a string must have to match a template: the two outer bytes at each end and a length. Go's full test starts by
+// comparing the ends, so a string that fails here fails there too, and before anything else happens. In a large union
+// each string meets each template, and nearly all fail. The idea is from ts-rust. A string mapping has no mask.
+@derive(Copy)
+priv struct PatternTest {
+    ty: ast.Ty
+    mask: u32 = 0
+    bits: u32 = 0
+    minimum: u64 = 0
+}
+
+@inline
+priv fn outer_bytes(first: [u8], last: [u8]) -> u32 {
+    let bits: u32 = 0
+    if first.len() > 0 { bits = first[0].to_u32() }
+    if first.len() > 1 { bits |= first[1].to_u32() << 8 }
+    if last.len() > 0 { bits |= last[last.len() - 1].to_u32() << 16 }
+    if last.len() > 1 { bits |= last[last.len() - 2].to_u32() << 24 }
+    bits
+}
+
+priv fn Checker.pattern_test(c: Checker, p: ast.Program, t: ast.Ty) -> PatternTest {
+    if (c.flags(t) & ast.TF_TEMPLATE_LITERAL) == 0 { return PatternTest { ty: t } }
+    let texts = c.template_literal(t).texts
+    let first = c.atom_text(p, texts.at(c, 0))
+    let last = c.atom_text(p, texts.at(c, texts.len() - 1))
+    let mask: u32 = if first.len() == 0 { 0 } else if first.len() == 1 { 255 } else { 65535 }
+    if last.len() != 0 { mask |= if last.len() == 1 { 0x00FF0000 } else { 0xFFFF0000 } }
+    PatternTest { ty: t, mask, bits: outer_bytes(first, last), minimum: first.len() + last.len() }
+}
+
 // checker.go:26912
 pub fn Checker.remove_string_literals_matched_by_template_literals(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) {
-    let templates: Vec<ast.Ty> = []
-    for t in types { if c.is_pattern_literal_type(p, t) { templates.push(t) } }
+    let templates: Vec<PatternTest> = []
+    for t in types { if c.is_pattern_literal_type(p, t) { templates.push(c.pattern_test(p, t)) } }
     if templates.len() == 0 { return }
     let i = types.len()
     while i > 0 {
         i -= 1
         let t = types[i]
         if (c.flags(t) & ast.TF_STRING_LITERAL) == 0 { continue }
-        for template in templates {
-            if c.is_type_matched_by_template_literal_or_string_mapping(p, t, template) { remove_at(mut types, i); break }
+        let text = c.atom_text(p, c.string_literal_value(t))
+        let length = text.len()
+        let bits = outer_bytes(text, text)
+        for pattern in templates {
+            if length < pattern.minimum || (bits & pattern.mask) != pattern.bits { continue }
+            if c.is_type_matched_by_template_literal_or_string_mapping(p, t, pattern.ty) { remove_at(mut types, i); break }
         }
     }
 }
