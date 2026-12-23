@@ -307,67 +307,234 @@ pub fn Checker.resolve_type_reference_name(mut c: Checker, p: ast.Program, type_
 
 // checker.go:24087
 pub fn Checker.get_unresolved_symbol_for_entity_name(mut c: Checker, p: ast.Program, name: ast.Node) -> ast.Sym {
-    base.todo("check: getUnresolvedSymbolForEntityName")
+    let identifier = match p.kind(name) {
+        .QualifiedName => p.qualified_name_right(name),
+        .PropertyAccessExpression => p.tree.name(name),
+        _ => name
+    }
+    let text = p.tree.text(identifier)
+    if p.atoms.text(text).len() == 0 { return c.unknown_symbol }
+    let parent = match p.kind(name) {
+        .QualifiedName => c.get_unresolved_symbol_for_entity_name(p, p.qualified_name_left(name)),
+        .PropertyAccessExpression => c.get_unresolved_symbol_for_entity_name(p, p.tree.expression(name)),
+        _ => ast.Sym {}
+    }
+    let path = text
+    if parent.id != 0 {
+        let prefix = c.get_symbol_path(p, parent)
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(prefix.view_of(c))
+        b.push_byte('.')
+        b.push_bytes(p.atoms.text(text))
+        path = c.atom(p, b.view_of())
+    }
+    let result = c.unresolved_symbols.get(id_key(path.id))
+    if result.id == 0 {
+        result = c.new_symbol_ex(ast.SF_TYPE_ALIAS, text, ast.CF_UNRESOLVED)
+        c.unresolved_symbols.set(id_key(path.id), result)
+        c.set_sym_parent(result, parent)
+        c.type_alias_links.rows[c.type_alias_links.place(result.id)].declared_type = c.unresolved_type
+    }
+    result
 }
 
 // checker.go:24124
 pub fn Checker.get_symbol_path(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> Text {
-    base.todo("check: getSymbolPath")
+    let b = std.bytes.Bytes.new()
+    let parent = c.sym_parent(p, symbol)
+    if parent.id != 0 {
+        let prefix = c.get_symbol_path(p, parent)
+        b.push_bytes(prefix.view_of(c))
+        b.push_byte('.')
+    }
+    b.push_bytes(c.atom_text(p, c.sym_name(p, symbol)))
+    c.text(b.view_of())
 }
 
 // checker.go:24131
 pub fn Checker.get_type_reference_type(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeReferenceType")
+    if symbol == c.unknown_symbol { return c.error_type }
+    let flags = c.sym_flags(p, symbol)
+    if (flags & (ast.SF_CLASS | ast.SF_INTERFACE)) != 0 { return c.get_type_from_class_or_interface_reference(p, node, symbol) }
+    if (flags & ast.SF_TYPE_ALIAS) != 0 { return c.get_type_from_type_alias_reference(p, node, symbol) }
+    let t = c.try_get_declared_type_of_symbol(p, symbol)
+    if t.id != 0 && c.check_no_type_arguments(p, node, symbol) { return c.get_regular_type_of_literal_type(p, t) }
+    c.error_type
 }
 
 // checker.go:24154
 pub fn Checker.get_type_from_class_or_interface_reference(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeFromClassOrInterfaceReference")
+    let t = c.get_declared_type_of_class_or_interface(p, c.get_merged_symbol(p, symbol))
+    let parameters = c.local_type_parameters(t)
+    if parameters.len() != 0 {
+        let count = p.list_len(p.type_arguments(node))
+        let minimum = c.get_min_type_argument_count(p, parameters)
+        let js = p.tree.is_in_js_file(node)
+        if !(!c.no_implicit_any && js) && (count < minimum || count > parameters.len()) {
+            let message = if js && p.kind(node) == .ExpressionWithTypeArguments {
+                if minimum < parameters.len() { diag.EXPECTED_0_1_TYPE_ARGUMENTS_PROVIDE_THESE_WITH_AN_EXTENDS_TAG }
+                else { diag.EXPECTED_0_TYPE_ARGUMENTS_PROVIDE_THESE_WITH_AN_EXTENDS_TAG }
+            } else if minimum < parameters.len() { diag.GENERIC_TYPE_0_REQUIRES_BETWEEN_1_AND_2_TYPE_ARGUMENTS }
+            else { diag.GENERIC_TYPE_0_REQUIRES_1_TYPE_ARGUMENT_S }
+            let name = c.type_to_string_ex(p, t, ast.Node {}, ast.TFF_WRITE_ARRAY_AS_GENERIC_TYPE)
+            let _ = c.error(p, node, message, [.Text(name), .Int(minimum.to_i64()), .Int(parameters.len().to_i64())])
+            if !js { return c.error_type }
+        }
+        if p.kind(node) == .TypeReference && c.is_deferred_type_reference_node(p, node, count != parameters.len()) {
+            return c.create_deferred_type_reference(p, t, node, ast.Mapper {}, TypeAlias {})
+        }
+        let locals = c.fill_missing_type_arguments(p, c.get_type_arguments_from_node(p, node), parameters, minimum, js)
+        let args = c.concat_outer_parameters(c.outer_type_parameters(t), locals)
+        return c.create_type_reference_ex(t, args, ast.OF_FROM_TYPE_NODE)
+    }
+    if c.check_no_type_arguments(p, node, symbol) { t } else { c.error_type }
 }
 
 // checker.go:24201
 pub fn Checker.get_type_arguments_from_node(mut c: Checker, p: ast.Program, node: ast.Node) -> Tys {
-    base.todo("check: getTypeArgumentsFromNode")
+    c.types_from_nodes(p, p.type_arguments(node))
 }
 
 // checker.go:24205
 pub fn Checker.check_no_type_arguments(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym) -> bool {
-    base.todo("check: checkNoTypeArguments")
+    if p.list_len(p.type_arguments(node)) == 0 { return true }
+    let name = if symbol.id != 0 { c.symbol_to_string(p, symbol) }
+        else { c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(node).text, p.type_reference_type_name(node))) }
+    let _ = c.error(p, node, diag.TYPE_0_IS_NOT_GENERIC, [.Text(name)])
+    false
 }
 
 // checker.go:24221
 pub fn Checker.is_deferred_type_reference_node(mut c: Checker, p: ast.Program, node: ast.Node, has_default_type_arguments: bool) -> bool {
-    base.todo("check: isDeferredTypeReferenceNode")
+    if c.get_alias_symbol_for_type_node(p, node).id != 0 { return true }
+    if !c.is_resolved_by_type_alias(p, node) { return false }
+    match p.kind(node) {
+        .ArrayType => c.may_resolve_type_alias(p, p.array_type_element_type(node)),
+        .TupleType => c.some_may_resolve_alias(p, p.tree.elements(node)),
+        .TypeReference => has_default_type_arguments || c.some_may_resolve_alias(p, p.type_arguments(node)),
+        _ => { assert false; false }
+    }
 }
 
 // checker.go:24242
 pub fn Checker.is_resolved_by_type_alias(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isResolvedByTypeAlias")
+    let parent = p.parent(node)
+    match p.kind(parent) {
+        .ParenthesizedType | .NamedTupleMember | .TypeReference | .UnionType | .IntersectionType |
+        .IndexedAccessType | .ConditionalType | .TypeOperator | .ArrayType | .TupleType => c.is_resolved_by_type_alias(p, parent),
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => true,
+        _ => false
+    }
 }
 
 // checker.go:24256
 pub fn Checker.may_resolve_type_alias(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: mayResolveTypeAlias")
+    match p.kind(node) {
+        .TypeReference => (c.sym_flags(p, c.resolve_type_reference_name(p, node, ast.SF_TYPE, false)) & ast.SF_TYPE_ALIAS) != 0,
+        .TypeQuery => true,
+        .TypeOperator => p.type_operator_operator(node) != .UniqueKeyword && c.may_resolve_type_alias(p, p.tree.type_node(node)),
+        .ParenthesizedType | .OptionalType | .NamedTupleMember => c.may_resolve_type_alias(p, p.tree.type_node(node)),
+        .RestType => {
+            let t = p.tree.type_node(node)
+            p.kind(t) != .ArrayType || c.may_resolve_type_alias(p, p.array_type_element_type(t))
+        },
+        .UnionType => c.some_may_resolve_alias(p, p.union_type_types(node)),
+        .IntersectionType => c.some_may_resolve_alias(p, p.intersection_type_types(node)),
+        .IndexedAccessType => c.may_resolve_type_alias(p, p.indexed_access_type_object_type(node)) || c.may_resolve_type_alias(p, p.indexed_access_type_index_type(node)),
+        .ConditionalType => c.may_resolve_type_alias(p, p.conditional_type_check_type(node)) || c.may_resolve_type_alias(p, p.conditional_type_extends_type(node)) ||
+            c.may_resolve_type_alias(p, p.conditional_type_true_type(node)) || c.may_resolve_type_alias(p, p.conditional_type_false_type(node)),
+        _ => false
+    }
 }
 
 // checker.go:24556
 pub fn Checker.get_tuple_element_type(mut c: Checker, p: ast.Program, t: ast.Ty, index: i32) -> ast.Ty {
-    base.todo("check: getTupleElementType")
+    let prop = c.get_type_of_property_of_type(p, t, c.atom(p, "$index"))
+    if prop.id != 0 { return prop }
+    if c.every_type(p, t, { c, p, u => c.is_tuple_type(p, u) }) {
+        return c.get_tuple_element_type_out_of_start_count(p, t, index.to_f64(), if c.options.no_unchecked_indexed_access { c.undefined_type } else { ast.Ty {} })
+    }
+    ast.Ty {}
 }
 
 // checker.go:24572
 pub fn Checker.get_type_from_type_alias_reference(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeFromTypeAliasReference")
+    let arguments = p.type_arguments(node)
+    if (c.sym_check_flags(symbol) & ast.CF_UNRESOLVED) != 0 {
+        let alias = c.new_type_alias(symbol, c.types_from_nodes(p, arguments))
+        let key = get_alias_key(c, alias)
+        let err = c.error_types.get(key)
+        if err.id == 0 {
+            err = c.new_intrinsic_type(ast.TF_ANY, c.atom(p, "error"))
+            c.set_type_alias(err, alias)
+            c.error_types.set(key, err)
+        }
+        return err
+    }
+    let t = c.get_declared_type_of_symbol(p, symbol)
+    let parameters = c.type_alias_links.get(symbol.id).type_parameters
+    if parameters.len() != 0 {
+        let count = p.list_len(arguments)
+        let minimum = c.get_min_type_argument_count(p, parameters)
+        if count < minimum || count > parameters.len() {
+            let msg = if minimum == parameters.len() { diag.GENERIC_TYPE_0_REQUIRES_1_TYPE_ARGUMENT_S }
+                else { diag.GENERIC_TYPE_0_REQUIRES_BETWEEN_1_AND_2_TYPE_ARGUMENTS }
+            let _ = c.error(p, node, msg, [.Text(c.symbol_to_string(p, symbol)), .Int(minimum.to_i64()), .Int(parameters.len().to_i64())])
+            return c.error_type
+        }
+        // Don't capture a local name for a top-level alias that might escape its scope.
+        let host = c.get_alias_symbol_for_type_node(p, node)
+        let alias_symbol = ast.Sym {}
+        if host.id != 0 && (c.is_local_type_alias(p, symbol) || !c.is_local_type_alias(p, host)) { alias_symbol = host }
+        let args = Tys {}
+        if alias_symbol.id != 0 {
+            args = c.get_type_arguments_for_alias_symbol(p, alias_symbol)
+        } else if p.tree.is_type_reference_type(node) {
+            let s = c.resolve_type_reference_name(p, node, ast.SF_ALIAS, true)
+            if s.id != 0 && s != c.unknown_symbol {
+                let resolved = c.resolve_alias(p, s)
+                if resolved.id != 0 && (c.sym_flags(p, resolved) & ast.SF_TYPE_ALIAS) != 0 {
+                    alias_symbol = resolved
+                    args = c.get_type_arguments_from_node(p, node)
+                }
+            }
+        }
+        let alias = if alias_symbol.id != 0 { c.new_type_alias(alias_symbol, args) } else { TypeAlias {} }
+        return c.get_type_alias_instantiation(p, symbol, c.get_type_arguments_from_node(p, node), alias)
+    }
+    if c.check_no_type_arguments(p, node, symbol) { t } else { c.error_type }
 }
 
 // checker.go:24633
 pub fn Checker.get_type_alias_instantiation(mut c: Checker, p: ast.Program, symbol: ast.Sym, type_arguments: Tys, alias: TypeAlias) -> ast.Ty {
-    base.todo("check: getTypeAliasInstantiation")
+    let t = c.get_declared_type_of_symbol(p, symbol)
+    if t == c.intrinsic_marker_type && type_arguments.len() == 1 {
+        let name = c.atom_text(p, c.sym_name(p, symbol))
+        if name.eq("NoInfer") { return c.get_no_infer_type(p, type_arguments.at(c, 0)) }
+        if name.eq("Uppercase") || name.eq("Lowercase") || name.eq("Capitalize") || name.eq("Uncapitalize") {
+            return c.get_string_mapping_type(p, symbol, type_arguments.at(c, 0))
+        }
+    }
+    let parameters = c.type_alias_links.get(symbol.id).type_parameters
+    let key = get_type_alias_instantiation_key(c, type_arguments, alias)
+    let instance = c.instantiation_of(.Alias(symbol), key)
+    if instance.id == 0 {
+        let args = c.fill_missing_type_arguments(p, type_arguments, parameters, c.get_min_type_argument_count(p, parameters), p.tree.is_in_js_file(c.sym_value_declaration(p, symbol)))
+        let mapper = c.new_type_mapper(parameters, args)
+        instance = c.instantiate_type_with_alias(p, t, mapper, alias)
+        c.set_instantiation_of(.Alias(symbol), key, instance)
+    }
+    instance
 }
 
 // checker.go:24657
 pub fn Checker.is_local_type_alias(c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isLocalTypeAlias")
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let d = declarations.at(c, p, i)
+        if is_type_alias(p, d) { return p.tree.get_containing_function(d).id != 0 }
+    }
+    false
 }
 
 // checker.go:24662
@@ -513,4 +680,18 @@ pub fn Checker.resolve_import_symbol_type(mut c: Checker, p: ast.Program, node: 
 // checker.go:25675
 pub fn Checker.create_type_from_generic_global_type(mut c: Checker, p: ast.Program, generic_global_type: ast.Ty, type_arguments: Tys) -> ast.Ty {
     if generic_global_type != c.empty_generic_type { c.create_type_reference(generic_global_type, type_arguments) } else { c.empty_object_type }
+}
+
+priv fn Checker.some_may_resolve_alias(mut c: Checker, p: ast.Program, nodes: ast.List) -> bool {
+    for i in 0..p.list_len(nodes) {
+        if c.may_resolve_type_alias(p, p.list_at(nodes, i)) { return true }
+    }
+    false
+}
+
+priv fn Checker.types_from_nodes(mut c: Checker, p: ast.Program, nodes: ast.List) -> Tys {
+    if nodes.id == 0 { return Tys {} }
+    let types = Vec.with_capacity<ast.Ty>(p.list_len(nodes).to_u64())
+    for i in 0..p.list_len(nodes) { types.push(c.get_type_from_type_node(p, p.list_at(nodes, i))) }
+    c.tys(types)
 }
