@@ -1,0 +1,79 @@
+namespace emit
+
+/// `debugger` becomes `to`.
+priv struct Change { to: ast.Node }
+fn Change.visit(tx: Change, mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_debugger_statement(n) { tx.to } else { c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) } }
+}
+fn kinds_below(p: ast.Program, c: EmitContext, n: ast.Node) -> Vec<ast.Kind> {
+    let r = c.reader(p)
+    [r.kind(s) for s in r.list_items(r.statements(n))]
+}
+
+test "a node stays if nothing below it changed" {
+    let p = provide { std.tasks.PoolTasks } { program("function f(a = 1, { b } = a) { for (const x of a) { if (b) x; } } class C { @d m() { return a ? `x` : [...b]; } }") }
+    let c = EmitContext.new(p)
+    let tx = Change { to: ast.Node {} }
+    assert tx.visit(mut c, p, p.files[0].root) == p.files[0].root
+}
+
+test "removed, replaced and many" {
+    let p = provide { std.tasks.PoolTasks } { program("{ a; debugger; b; }") }
+    let c = EmitContext.new(p)
+    let block = first(p)
+    let tx = Change { to: ast.Node {} }
+    let removed = tx.visit(mut c, p, block)
+    assert removed != block && c.original(removed) == block && kinds_below(p, c, removed).len() == 2
+    let span = c.reader(p).list_span(c.reader(p).statements(removed))
+    assert span.pos == p.list_span(p.statements(block)).pos && span.end == p.list_span(p.statements(block)).end
+    let empty = c.overlay.new_empty_statement()
+    tx.to = empty
+    let replaced = tx.visit(mut c, p, block)
+    assert kinds_below(p, c, replaced)[1] is .EmptyStatement
+    tx.to = c.overlay.new_syntax_list(c.overlay.new_node_list([empty, empty]))
+    let many = tx.visit(mut c, p, block)
+    assert kinds_below(p, c, many).len() == 4
+}
+
+test "embedded statements: none becomes an empty statement, many a block" {
+    let p = provide { std.tasks.PoolTasks } { program("if (a) debugger;") }
+    let c = EmitContext.new(p)
+    let n = first(p)
+    let tx = Change { to: ast.Node {} }
+    let removed = tx.visit(mut c, p, n)
+    let then = c.reader(p).if_statement_then_statement(removed)
+    assert c.reader(p).is_empty_statement(then) && c.parse_node(p, then) == p.if_statement_then_statement(n)
+    let empty = c.overlay.new_empty_statement()
+    tx.to = c.overlay.new_syntax_list(c.overlay.new_node_list([empty, empty]))
+    let many = tx.visit(mut c, p, n)
+    let block = c.reader(p).if_statement_then_statement(many)
+    assert c.reader(p).is_block(block) && c.reader(p).block_multi_line(block) && kinds_below(p, c, block).len() == 2
+}
+
+/// `g()` becomes a hoisted variable, `g(1)` a lexical one.
+priv struct Hoister { count: u32 = 0 }
+fn Hoister.visit(mut tx: Hoister, mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_call_expression(n) {
+        tx.count += 1
+        let t = c.new_temp_variable(p)
+        if p.list_len(p.arguments(n)) == 0 { c.add_variable_declaration(t) } else { c.add_lexical_declaration(t) }
+        return t
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+test "a variable hoisted in the parameters moves the defaults to the body, a lexical one stays in the loop" {
+    let p = provide { std.tasks.PoolTasks } { program("function f(a = g(), { b } = a, ...c) { while (a) g(1); }") }
+    let c = EmitContext.new(p)
+    let tx = Hoister {}
+    let result = tx.visit(mut c, p, first(p))
+    let r = c.reader(p)
+    let parameters = r.list_items(r.parameters(result))
+    assert tx.count == 2 && r.initializer(parameters[0]).id == 0 && c.has_auto_generate_info(r.name(parameters[1]))
+    assert parameters[2] == p.list_at(p.parameters(first(p)), 2)
+    let statements = r.list_items(r.statements(r.body(result)))
+    let kinds: Vec<ast.Kind> = [r.kind(s) for s in statements]
+    assert kinds.len() == 4 && kinds[0] is .VariableStatement && kinds[1] is .IfStatement && kinds[2] is .VariableStatement && kinds[3] is .WhileStatement
+    let body = r.statement(statements[3])
+    assert r.is_block(body) && kinds_below(p, c, body).len() == 2
+    assert c.var_scopes.len() == 0 && c.let_scopes.len() == 0
+}

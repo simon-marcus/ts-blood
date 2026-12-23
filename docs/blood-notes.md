@@ -221,3 +221,13 @@ See `base/vfs/cached.blood`.
 - In a struct literal a field that is moved must come after the fields that still read it.
 - `std.os.args()` doesn't have the name of the program: `args[0]` is the first argument.
 - Checking 17,000 lines of signatures and core takes 1.2 s, after one edit as long as from nothing.
+
+## Notes from the printer
+
+- A free function that hands itself on in a closure, `visit_children(mut c, n) { mut c, child => walk(mut c, child) }` inside `walk`, builds with
+  `[solve] unsupported link: bad_callback`. A method of a `mut` struct that does the same works: `{ mut c, child => tx.visit(mut c, child) }`.
+- A struct with a `view` field can't be lent `mut` in a call that also uses its view. Give the viewed value as a parameter of its own.
+- `priv fn T.method` is private to the file, plain `fn` to the package.
+- `$` in a string needs `$$`, in a byte literal it doesn't: `'$'`.
+- Tests print with `dbg(x)`. Packages that only tests need go to `test_deps` in package.blood.
+- `Map.get` of a value that isn't `Copy`: `get_view` or `get_cloned`.

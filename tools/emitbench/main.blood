@@ -32,22 +32,40 @@ fn put(mut out: std.bytes.Bytes, name: str, value: [u8]) {
 }
 fn parse(data: [u8], item: harness.Input) -> ast.File { syntax.parse.parse_source_file(item.text.bytes(data), item.options, item.file_name, item.path_key) }
 
+/// Makes a new node for each one, by the visitor.
+struct Cloner { count: u32 = 0 }
+fn Cloner.visit(mut tx: Cloner, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.count += 1
+    let updated = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    if updated == n { c.clone_node(p, n) } else { updated }
+}
+
 /// Several files in each program, so that they don't all start at node 1.
 fn print_batch(data: [u8], wanted: [u8], variant: str, mut jobs: [Job]) needs { std.tasks.Tasks } {
     let files: Vec<ast.File> = Vec.with_capacity(jobs.len())
     for job in jobs {
         let f = parse(data, job.input)
+        if variant == "erased" { let _ = f.tree.aggregate_subtree_facts(f.info.root) }
         if variant == "synthetic" { f.tree.mark_synthetic(f.info.root) }
         files.push(move f)
     }
     let program = ast.Program.freeze(move files)
     let context = emit.EmitContext.new(program)
+    let roots: Vec<ast.Node> = [f.root for f in program.files]
+    let cloner = Cloner {}
+    let stress = Stress {}
+    for i in 0..jobs.len() {
+        if jobs[i].panics { continue }
+        if variant == "cloned" { roots[i] = cloner.visit(mut context, program, roots[i]) }
+        if variant == "stress" { roots[i] = stress.file(mut context, program, roots[i]) }
+        if variant == "erased" { roots[i] = transform.ts.erase_types(mut context, program, roots[i], transform.Options {}) }
+    }
     let s = emit.printer.Source.new(program, context)
     let p = if variant == "single-line" { emit.printer.Printer.new_single_line(options(variant)) } else { emit.printer.Printer.new(options(variant)) }
     for i in 0..jobs.len() {
         if jobs[i].panics { continue }
         let out = std.bytes.Bytes.new()
-        let root = program.files[i].root
+        let root = roots[i]
         if variant == "single-line" {
             let lines = std.bytes.Bytes.new()
             let list = s.r.statements(root)

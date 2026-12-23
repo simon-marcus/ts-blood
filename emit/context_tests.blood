@@ -1,0 +1,73 @@
+namespace emit
+
+fn program(text: str) -> ast.Program needs { std.tasks.Tasks } {
+    let f = syntax.parse.parse_source_file(text, ast.ParseOptions { script_kind: syntax.parse.TS }, "/main.ts", "/main.ts")
+    assert f.info.diagnostics.len() == 0
+    let files: Vec<ast.File> = [move f]
+    ast.Program.freeze(move files)
+}
+fn first(p: ast.Program) -> ast.Node { p.list_at(p.statements(p.files[0].root), 0) }
+fn name(mut c: EmitContext, p: ast.Program, text: str) -> ast.Node { c.new_identifier(p, text) }
+
+test "originals: the first one stays, flags and helpers are copied once" {
+    let p = provide { std.tasks.PoolTasks } { program("f(1);") }
+    let c = EmitContext.new(p)
+    let old = p.expression(first(p))
+    c.add_emit_flags(old, EF_SINGLE_LINE)
+    c.add_emit_helper(old, [EmitHelper.Rest])
+    c.set_source_map_range(old, ast.Span { pos: 2, end: 3 })
+    let a = c.new_this_expression()
+    let b = c.new_this_expression()
+    c.set_original(a, old)
+    c.set_original(b, a)
+    assert c.original(b) == a && c.most_original(b) == old && c.parse_node(p, b) == old
+    assert c.emit_flags(b) == EF_SINGLE_LINE && c.get_emit_helpers(b).len() == 1
+    assert c.source_map_range(c.reader(p), b).pos == 2
+    // The flags of the original at the time of the link count.
+    c.set_emit_flags(old, EF_NONE)
+    assert c.emit_flags(a) == EF_SINGLE_LINE
+    c.unset_original(b)
+    assert c.original(b).id == 0 && c.parse_node(p, b).id == 0
+}
+
+test "helpers come once, after what they depend on" {
+    let p = provide { std.tasks.PoolTasks } { program("f(1);") }
+    let c = EmitContext.new(p)
+    c.request_emit_helper(.ImportStar)
+    c.request_emit_helper(.AsyncGenerator)
+    c.request_emit_helper(.Await)
+    let helpers = c.read_emit_helpers()
+    assert helpers.len() == 5 && helpers[0] is .CreateBinding && helpers[1] is .SetModuleDefault && helpers[2] is .ImportStar && helpers[3] is .Await && helpers[4] is .AsyncGenerator
+    assert c.read_emit_helpers().len() == 0
+    let (from_node, to) = (c.new_this_expression(), c.new_this_expression())
+    c.add_emit_helper(from_node, helpers)
+    c.move_emit_helpers(from_node, to) { h => h is .Await }
+    assert c.get_emit_helpers(from_node).len() == 4 && c.get_emit_helpers(to).len() == 1
+}
+
+test "merged environments: prologues, functions, variables, the rest" {
+    let p = provide { std.tasks.PoolTasks } { program("\"use strict\"; a;") }
+    let c = EmitContext.new(p)
+    let old = c.reader(p).list_items(p.statements(p.files[0].root))
+    c.start_variable_environment()
+    c.add_initialization_statement(c.overlay.new_expression_statement(c.new_this_expression()))
+    c.add_lexical_declaration(name(mut c, p, "l"))
+    c.add_variable_declaration(name(mut c, p, "v"))
+    let body = c.overlay.new_block(c.overlay.new_node_list([]), false)
+    let function = c.overlay.new_function_declaration(ast.List {}, ast.Node {}, name(mut c, p, "g"), ast.List {}, c.overlay.new_node_list([]), ast.Node {}, ast.Node {}, body)
+    c.add_hoisted_function_declaration(function)
+    let merged = c.end_and_merge_variable_environment(p, old) ?? []
+    let kinds: Vec<ast.Kind> = [c.reader(p).kind(n) for n in merged]
+    assert merged.len() == 6 && merged[0] == old[0] && merged[1] == function && merged[5] == old[1]
+    assert kinds[2] is .VariableStatement && kinds[3] is .ExpressionStatement && kinds[4] is .VariableStatement
+    // Again: a new function goes before the hoisted ones, a new variable before the variables. A known prologue isn't repeated.
+    c.start_variable_environment()
+    c.add_variable_declaration(name(mut c, p, "w"))
+    let more = c.end_variable_environment()
+    more.insert(0, c.overlay.new_expression_statement(c.new_string_literal(p, "use strict")))?
+    let again = c.merge_environment(p, merged, more) ?? []
+    assert again.len() == 7 && again[0] == old[0] && again[1] == function && again[2] == more[1] && again[3] == merged[2]
+    assert c.merge_environment(p, merged, [more[0]]) is .None
+    c.start_lexical_environment()
+    assert c.end_and_merge_lexical_environment(p, merged) is .None
+}

@@ -1,0 +1,277 @@
+namespace transform.ts
+
+const NONE: ast.Node = ast.Node {}
+const NO_LIST: ast.List = ast.List {}
+
+/// Go: tstransforms/typeeraser.go
+struct TypeEraser {
+    options: transform.Options
+    parent: ast.Node = ast.Node {}
+    current: ast.Node = ast.Node {}
+}
+/// The file without types, or `file` itself if it has none.
+pub fn erase_types(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
+    let tx = TypeEraser { options }
+    tx.node(mut c, p, file)
+}
+
+priv fn TypeEraser.node(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, child) } }
+/// Go: VisitNodes and VisitModifiers
+priv fn TypeEraser.nodes(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, l: ast.List) -> ast.List { c.visit_nodes(p, l) { mut c, child => tx.visit(mut c, p, child) } }
+priv fn TypeEraser.each_child(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) } }
+
+priv fn TypeEraser.visit(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.subtree_facts(n) & ast.SUB_CONTAINS_TYPE_SCRIPT == 0 { return n }
+    if r.is_statement(n) && r.has_syntactic_modifier(n, ast.MF_AMBIENT) { return c.new_not_emitted_statement(p, n) }
+    let grandparent = tx.parent
+    tx.parent = tx.current
+    tx.current = n
+    let result = tx.visit_type_script(mut c, p, n)
+    tx.current = tx.parent
+    tx.parent = grandparent
+    result
+}
+
+/// A wrapper in place of an assertion keeps its comments and positions.
+priv fn TypeEraser.partially_emitted(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let expression = tx.node(mut c, p, c.reader(p).expression(n))
+    let partial = c.overlay.new_partially_emitted_expression(expression)
+    c.set_original(partial, n)
+    c.overlay.set_span(partial, c.reader(p).span(n))
+    partial
+}
+priv fn TypeEraser.has_innermost_body(tx: TypeEraser, r: ast.Reader, n: ast.Node) -> bool {
+    let body = r.body(n)
+    while body.id != 0 && r.kind(body) is .ModuleDeclaration { body = r.body(body) }
+    body.id != 0
+}
+
+priv fn TypeEraser.visit_type_script(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        // Modifiers, types and index signatures
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .AbstractKeyword | .OverrideKeyword | .ConstKeyword | .DeclareKeyword | .ReadonlyKeyword |
+            .ArrayType | .TupleType | .OptionalType | .RestType | .TypeLiteral | .TypePredicate | .TypeParameter | .AnyKeyword | .UnknownKeyword |
+            .BooleanKeyword | .StringKeyword | .NumberKeyword | .NeverKeyword | .VoidKeyword | .SymbolKeyword | .ConstructorType | .FunctionType |
+            .TypeQuery | .TypeReference | .UnionType | .IntersectionType | .ConditionalType | .ParenthesizedType | .ThisType | .TypeOperator |
+            .IndexedAccessType | .MappedType | .LiteralType | .ImportType | .JSDocNullableType | .JSDocNonNullableType | .JSDocOptionalType |
+            .JSDocVariadicType | .IndexSignature => NONE,
+        // As a modifier where it isn't allowed. The operator has the same kind.
+        .InKeyword | .OutKeyword => if tx.parent.id == 0 || !r.is_binary_expression(tx.parent) { NONE } else { n },
+        .JSImportDeclaration | .NamespaceExportDeclaration => NONE,
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration | .InterfaceDeclaration => c.new_not_emitted_statement(p, n),
+        .ModuleDeclaration => {
+            if !r.is_identifier(r.name(n)) || !r.is_instantiated_module(n, tx.options.preserve_const_enums) || !tx.has_innermost_body(r, n) { c.new_not_emitted_statement(p, n) }
+            else { tx.each_child(mut c, p, n) }
+        },
+        .ExpressionWithTypeArguments => {
+            let expression = tx.node(mut c, p, r.expression(n))
+            c.update(p, c.overlay.new_expression_with_type_arguments(expression, NO_LIST), n)
+        },
+        .PropertyDeclaration => tx.visit_property_declaration(mut c, p, n),
+        .Constructor => {
+            let (parameters, old_body) = (r.parameters(n), r.body(n))
+            if r.node_is_missing(old_body) { return NONE }
+            let parameters = tx.nodes(mut c, p, parameters)
+            let body = tx.node(mut c, p, old_body)
+            c.update(p, c.overlay.new_constructor(NO_LIST, NO_LIST, parameters, NONE, NONE, body), n)
+        },
+        .MethodDeclaration => {
+            let (old_body, asterisk) = (r.body(n), r.asterisk_token(n))
+            if r.node_is_missing(old_body) { return NONE }
+            let modifiers = tx.nodes(mut c, p, c.reader(p).modifiers(n))
+            let name = tx.node(mut c, p, c.reader(p).name(n))
+            let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+            let body = tx.node(mut c, p, old_body)
+            c.update(p, c.overlay.new_method_declaration(modifiers, asterisk, name, NONE, NO_LIST, parameters, NONE, NONE, body), n)
+        },
+        .GetAccessor | .SetAccessor => tx.visit_accessor(mut c, p, n),
+        .VariableDeclaration => {
+            let type_node = r.type_node(n)
+            let name = tx.node(mut c, p, r.name(n))
+            let initializer = tx.node(mut c, p, c.reader(p).initializer(n))
+            let updated = c.update(p, c.overlay.new_variable_declaration(name, NONE, NONE, initializer), n)
+            if type_node.id != 0 { c.set_type_node(c.reader(p).name(updated), type_node) }
+            updated
+        },
+        .HeritageClause => {
+            let token = r.heritage_clause_token(n)
+            if token is .ImplementsKeyword { return NONE }
+            let types = tx.nodes(mut c, p, r.heritage_clause_types(n))
+            c.update(p, c.overlay.new_heritage_clause(token, types), n)
+        },
+        .ClassDeclaration | .ClassExpression => {
+            let is_declaration = r.kind(n) is .ClassDeclaration
+            let modifiers = tx.nodes(mut c, p, r.modifiers(n))
+            let name = tx.node(mut c, p, c.reader(p).name(n))
+            let heritage = tx.nodes(mut c, p, c.reader(p).heritage_clauses(n))
+            let members = tx.nodes(mut c, p, c.reader(p).members(n))
+            let class = if is_declaration { c.overlay.new_class_declaration(modifiers, name, NO_LIST, heritage, members) }
+                else { c.overlay.new_class_expression(modifiers, name, NO_LIST, heritage, members) }
+            c.update(p, class, n)
+        },
+        .FunctionDeclaration | .FunctionExpression => {
+            let is_declaration = r.kind(n) is .FunctionDeclaration
+            let asterisk = r.asterisk_token(n)
+            if is_declaration && r.node_is_missing(r.body(n)) { return c.new_not_emitted_statement(p, n) }
+            let modifiers = tx.nodes(mut c, p, r.modifiers(n))
+            let name = tx.node(mut c, p, c.reader(p).name(n))
+            let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+            let body = tx.node(mut c, p, c.reader(p).body(n))
+            let function = if is_declaration { c.overlay.new_function_declaration(modifiers, asterisk, name, NO_LIST, parameters, NONE, NONE, body) }
+                else { c.overlay.new_function_expression(modifiers, asterisk, name, NO_LIST, parameters, NONE, NONE, body) }
+            c.update(p, function, n)
+        },
+        .ArrowFunction => {
+            let arrow = r.arrow_function_equals_greater_than_token(n)
+            let modifiers = tx.nodes(mut c, p, r.modifiers(n))
+            let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+            let body = tx.node(mut c, p, c.reader(p).body(n))
+            c.update(p, c.overlay.new_arrow_function(modifiers, NO_LIST, parameters, NONE, NONE, arrow, body), n)
+        },
+        .Parameter => tx.visit_parameter(mut c, p, n),
+        .CallExpression => {
+            let (question_dot, flags) = (r.question_dot_token(n), r.flags(n))
+            let expression = tx.node(mut c, p, r.expression(n))
+            let arguments = tx.nodes(mut c, p, c.reader(p).arguments(n))
+            c.update(p, c.overlay.new_call_expression(expression, question_dot, NO_LIST, arguments, flags), n)
+        },
+        .NewExpression => {
+            let expression = tx.node(mut c, p, r.expression(n))
+            let arguments = tx.nodes(mut c, p, c.reader(p).arguments(n))
+            c.update(p, c.overlay.new_new_expression(expression, NO_LIST, arguments), n)
+        },
+        .TaggedTemplateExpression => {
+            let (question_dot, flags) = (r.question_dot_token(n), r.flags(n))
+            let tag = tx.node(mut c, p, r.tagged_template_expression_tag(n))
+            let template = tx.node(mut c, p, c.reader(p).tagged_template_expression_template(n))
+            c.update(p, c.overlay.new_tagged_template_expression(tag, question_dot, NO_LIST, template, flags), n)
+        },
+        .NonNullExpression | .TypeAssertionExpression | .AsExpression | .SatisfiesExpression => tx.partially_emitted(mut c, p, n),
+        .ParenthesizedExpression => {
+            // Assertions go, and arguments of types too, but not the parentheses of `(a<b>)`.
+            let is_assertion = !r.is_jsdoc_type_assertion(n) && {
+                let expression = r.skip_outer_expressions(r.expression(n), ast.OEK_ALL & ~(ast.OEK_ASSERTIONS | ast.OEK_EXPRESSIONS_WITH_TYPE_ARGUMENTS))
+                r.is_assertion_expression(expression) || r.is_satisfies_expression(expression)
+            }
+            if is_assertion { tx.partially_emitted(mut c, p, n) } else { tx.each_child(mut c, p, n) }
+        },
+        .JsxSelfClosingElement | .JsxOpeningElement => {
+            let closes = r.kind(n) is .JsxSelfClosingElement
+            let tag_name = tx.node(mut c, p, r.tag_name(n))
+            let attributes = tx.node(mut c, p, c.reader(p).attributes(n))
+            let element = if closes { c.overlay.new_jsx_self_closing_element(tag_name, NO_LIST, attributes) } else { c.overlay.new_jsx_opening_element(tag_name, NO_LIST, attributes) }
+            c.update(p, element, n)
+        },
+        .ImportEqualsDeclaration => if r.is_type_only(n) { NONE } else { tx.each_child(mut c, p, n) },
+        .ImportDeclaration => {
+            let (modifiers, specifier, attributes) = (r.modifiers(n), r.module_specifier(n), r.attributes(n))
+            // An import for its side effects stays.
+            if r.import_clause(n).id == 0 { return n }
+            let clause = tx.node(mut c, p, r.import_clause(n))
+            if clause.id == 0 { return NONE }
+            c.update(p, c.overlay.new_import_declaration(modifiers, clause, specifier, attributes), n)
+        },
+        .ImportClause => tx.visit_import_clause(mut c, p, n),
+        .NamedImports | .NamedExports => {
+            let is_imports = r.kind(n) is .NamedImports
+            if r.list_len(r.elements(n)) == 0 { return n }
+            let elements = tx.nodes(mut c, p, r.elements(n))
+            if !tx.options.verbatim_module_syntax && c.reader(p).list_len(elements) == 0 { return NONE }
+            c.update(p, if is_imports { c.overlay.new_named_imports(elements) } else { c.overlay.new_named_exports(elements) }, n)
+        },
+        .ImportSpecifier | .ExportSpecifier => if r.is_type_only(n) { NONE } else { n },
+        .ExportDeclaration => {
+            if r.is_type_only(n) { return NONE }
+            let old_clause = r.export_declaration_export_clause(n)
+            let clause = tx.node(mut c, p, old_clause)
+            if old_clause.id != 0 && clause.id == 0 { return NONE }
+            let specifier = tx.node(mut c, p, c.reader(p).module_specifier(n))
+            let attributes = tx.node(mut c, p, c.reader(p).attributes(n))
+            c.update(p, c.overlay.new_export_declaration(NO_LIST, false, clause, specifier, attributes), n)
+        },
+        .ExportAssignment => {
+            let is_export_equals = r.export_assignment_is_export_equals(n)
+            let modifiers = tx.nodes(mut c, p, r.modifiers(n))
+            let expression = tx.node(mut c, p, c.reader(p).expression(n))
+            c.update(p, c.overlay.new_export_assignment(modifiers, is_export_equals, NONE, expression), n)
+        },
+        .EnumDeclaration => {
+            if !r.is_enum_const(n) { return tx.each_child(mut c, p, n) }
+            if !tx.options.preserve_const_enums { return n }
+            // `const` stays for the transformer of enums.
+            let (modifiers, name) = (r.modifiers(n), r.name(n))
+            let members = tx.nodes(mut c, p, r.members(n))
+            c.update(p, c.overlay.new_enum_declaration(modifiers, name, members), n)
+        },
+        _ => tx.each_child(mut c, p, n),
+    }
+}
+
+priv fn TypeEraser.visit_property_declaration(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let is_ambient = r.has_syntactic_modifier(n, ast.MF_AMBIENT)
+    let is_kept_for_decorators = false
+    if is_ambient || r.has_syntactic_modifier(n, ast.MF_ABSTRACT) {
+        // The transformer of decorators removes them after it has read the decorators.
+        if !tx.options.experimental_decorators || !r.has_decorators(n) { return NONE }
+        is_kept_for_decorators = true
+    }
+    let modifiers = tx.nodes(mut c, p, r.modifiers(n))
+    let name = tx.node(mut c, p, c.reader(p).name(n))
+    let initializer = tx.node(mut c, p, c.reader(p).initializer(n))
+    let updated = c.update(p, c.overlay.new_property_declaration(modifiers, name, NONE, NONE, initializer), n)
+    // Now without `abstract`, so it is marked as if it had `declare`.
+    if is_kept_for_decorators && updated != n && !is_ambient {
+        let flags = c.reader(p).flags(updated)
+        c.overlay.set_flags(updated, flags | ast.NF_AMBIENT)
+    }
+    updated
+}
+priv fn TypeEraser.visit_accessor(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let is_getter = r.kind(n) is .GetAccessor
+    if r.node_is_missing(r.body(n)) && r.has_syntactic_modifier(n, ast.MF_ABSTRACT) { return NONE }
+    let body = tx.node(mut c, p, r.body(n))
+    if body.id == 0 { body = c.overlay.new_block(c.overlay.new_node_list([]), false) }
+    let modifiers = tx.nodes(mut c, p, c.reader(p).modifiers(n))
+    let name = tx.node(mut c, p, c.reader(p).name(n))
+    let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+    let accessor = if is_getter { c.overlay.new_get_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body) }
+        else { c.overlay.new_set_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body) }
+    c.update(p, accessor, n)
+}
+priv fn TypeEraser.visit_parameter(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_this_parameter(n) { return NONE }
+    let dots = r.dot_dot_dot_token(n)
+    let decorators = r.decorators(n)
+    let old = r.modifiers(n)
+    // `constructor(public a)` is for the transformer of the run time syntax.
+    let modifiers = if r.is_parameter_property_declaration(n, tx.parent) { transform.extract_modifiers(mut c, p, old, ast.MF_PARAMETER_PROPERTY_MODIFIER) } else { NO_LIST }
+    if decorators.len() != 0 {
+        let kept = c.reader(p).list_items(modifiers)
+        for d in decorators {
+            let visited = tx.node(mut c, p, d)
+            if visited.id != 0 { kept.push(visited) }
+        }
+        modifiers = c.overlay.new_node_list(kept)
+    }
+    let name = tx.node(mut c, p, c.reader(p).name(n))
+    let initializer = tx.node(mut c, p, c.reader(p).initializer(n))
+    c.update(p, c.overlay.new_parameter(modifiers, dots, name, NONE, NONE, initializer), n)
+}
+priv fn TypeEraser.visit_import_clause(mut tx: TypeEraser, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let phase = r.import_clause_phase_modifier(n)
+    if phase is .TypeKeyword { return NONE }
+    let name = r.name(n)
+    let old = r.import_clause_named_bindings(n)
+    let bindings = tx.node(mut c, p, old)
+    // The default import is enough if `{}` is only empty now.
+    let r = c.reader(p)
+    if name.id != 0 && bindings.id != 0 && r.is_named_imports(bindings) && r.list_len(r.elements(bindings)) == 0 && r.list_len(r.elements(old)) != 0 { bindings = NONE }
+    if name.id == 0 && bindings.id == 0 { return NONE }
+    c.update(p, c.overlay.new_import_clause(phase, name, bindings), n)
+}

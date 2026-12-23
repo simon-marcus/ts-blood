@@ -22,6 +22,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/printer"
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/testutil/parsetestutil"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 )
 
@@ -58,7 +60,7 @@ type job struct {
 
 func options(variant string) printer.PrinterOptions {
 	switch variant {
-	case "plain", "synthetic":
+	case "plain", "synthetic", "cloned", "erased", "stress":
 		return printer.PrinterOptions{NewLine: core.NewLineKindLF}
 	case "no-comments":
 		return printer.PrinterOptions{NewLine: core.NewLineKindCRLF, RemoveComments: true, InlineSources: true, OmitBraceSourceMapPositions: true}
@@ -80,7 +82,24 @@ func (j *job) print(variant string) {
 		}
 	}()
 	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
-	p := printer.NewPrinter(options(variant), printer.PrintHandlers{}, nil)
+	ec := printer.NewEmitContext()
+	switch variant {
+	case "cloned":
+		var v *ast.NodeVisitor
+		v = ec.NewNodeVisitor(func(n *ast.Node) *ast.Node {
+			updated := v.VisitEachChild(n)
+			if updated == n {
+				updated = n.Clone(ec.Factory)
+			}
+			return updated
+		})
+		file = v.VisitSourceFile(file)
+	case "erased":
+		file = tstransforms.NewTypeEraserTransformer(&transformers.TransformOptions{CompilerOptions: &core.CompilerOptions{}, Context: ec}).TransformSourceFile(file)
+	case "stress":
+		file = stressFile(ec, file)
+	}
+	p := printer.NewPrinter(options(variant), printer.PrintHandlers{}, ec)
 	switch variant {
 	case "synthetic":
 		parsetestutil.MarkSyntheticRecursive(file.AsNode())

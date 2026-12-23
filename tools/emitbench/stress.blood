@@ -1,0 +1,271 @@
+namespace emitbench
+
+const NONE: ast.Node = ast.Node {}
+const NO_LIST: ast.List = ast.List {}
+const FLAGS: [u32; 18] = [
+    emit.EF_NO_LEADING_SOURCE_MAP, emit.EF_NO_TRAILING_SOURCE_MAP, emit.EF_NO_NESTED_SOURCE_MAPS, emit.EF_NO_TOKEN_LEADING_SOURCE_MAPS,
+    emit.EF_NO_TOKEN_TRAILING_SOURCE_MAPS, emit.EF_NO_LEADING_COMMENTS, emit.EF_NO_TRAILING_COMMENTS, emit.EF_NO_NESTED_COMMENTS,
+    emit.EF_SINGLE_LINE, emit.EF_MULTI_LINE, emit.EF_INDENTED, emit.EF_NO_INDENTATION, emit.EF_REUSE_TEMP_VARIABLE_SCOPE,
+    emit.EF_NO_ASCII_ESCAPING, emit.EF_START_ON_NEW_LINE, emit.EF_INDIRECT_CALL, emit.EF_NO_COMMENTS, emit.EF_NO_SOURCE_MAP,
+]
+
+/// A transformer without a meaning, that uses the emit context, the factory, the helpers and the visitor's hooks wherever it can.
+/// stress.go does the same step by step.
+struct Stress { count: u64 = 0 }
+
+fn Stress.file(mut tx: Stress, mut c: emit.EmitContext, p: ast.Program, file: ast.Node) -> ast.Node {
+    tx.count = 0
+    let result = tx.visit(mut c, p, file)
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(result, helpers)
+    result
+}
+fn hoisted(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let t = c.new_temp_variable(p)
+    c.add_variable_declaration(t)
+    t
+}
+fn many(mut c: emit.EmitContext, nodes: [ast.Node]) -> ast.Node { c.overlay.new_syntax_list(c.overlay.new_node_list(nodes)) }
+fn statement(mut c: emit.EmitContext, expression: ast.Node) -> ast.Node { c.overlay.new_expression_statement(expression) }
+
+fn Stress.visit(mut tx: Stress, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.count += 1
+    let turn = tx.count
+    let u = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    if turn % 7 == 0 { c.add_emit_flags(u, FLAGS[turn / 7 % 18]) }
+    match p.kind(n) {
+        .CallExpression => {
+            if p.kind(p.expression(n)) is .SuperKeyword | .ImportKeyword { return u }
+            let t = hoisted(mut c, p)
+            c.new_comma_expression(c.new_assignment_expression(t, u), t)
+        },
+        .ElementAccessExpression => {
+            let l = c.new_unique_name(p, "lex")
+            c.add_lexical_declaration(l)
+            let result = c.new_assignment_expression(l, u)
+            c.add_synthetic_trailing_comment(p, result, .MultiLineCommentTrivia, "lex", false)
+        },
+        .PropertyAccessExpression => {
+            let (receiver, name) = (c.reader(p).expression(u), c.reader(p).name(u))
+            if !c.reader(p).is_private_identifier(name) { return u }
+            let state = c.new_generated_name_for_node(p, name)
+            c.new_class_private_field_get_helper(p, receiver, state, .Accessor, c.new_loop_variable(p))
+        },
+        .AwaitExpression => {
+            let expression = c.reader(p).expression(u)
+            c.new_await_helper(p, expression)
+        },
+        .YieldExpression => {
+            let (star, expression) = (c.reader(p).yield_expression_asterisk_token(u), c.reader(p).expression(u))
+            if star.id == 0 || expression.id == 0 { return u }
+            let values = c.new_async_values_helper(p, expression)
+            c.overlay.new_yield_expression(star, c.new_async_delegator_helper(p, values))
+        },
+        .TaggedTemplateExpression => {
+            let tag = c.reader(p).tagged_template_expression_tag(u)
+            let raw = c.overlay.new_array_literal_expression(c.overlay.new_node_list([c.new_void_zero_expression(p)]), false)
+            c.new_template_object_helper(p, tag, raw)
+        },
+        .StringLiteral => c.new_string_literal_from_node(p, u),
+        .FunctionDeclaration => {
+            if c.reader(p).modifiers(u).id != 0 || c.reader(p).name(u).id == 0 { return u }
+            c.add_hoisted_function_declaration(u)
+            NONE
+        },
+        .ClassDeclaration => {
+            let local = c.new_external_module_export(c.get_local_name(p, n))
+            let name = c.get_export_name_ex(p, u, emit.AssignedNameOptions { allow_comments: true, allow_source_maps: true })
+            many(mut c, [u, local, c.new_export_default(name)])
+        },
+        .EnumDeclaration => {
+            let ns = c.new_unique_name_ex(p, "ns", emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC, suffix: c.intern(p, "$") })
+            let name = c.get_declaration_name(p, u)
+            let member = c.get_namespace_member_name(p, ns, name, emit.NameOptions { allow_source_maps: true })
+            let first = statement(mut c, member)
+            let exported = c.get_external_module_or_namespace_export_name(p, ns, u, emit.NameOptions { allow_comments: true })
+            many(mut c, [u, first, statement(mut c, exported)])
+        },
+        .ExpressionStatement => {
+            if c.reader(p).is_string_literal(c.reader(p).expression(u)) { return u }
+            if turn % 4 == 0 { return many(mut c, [u, c.overlay.new_empty_statement()]) }
+            if turn % 4 != 1 { return u }
+            c.start_lexical_environment()
+            c.add_lexical_declaration(c.new_unique_name(p, "inner"))
+            let merged = c.end_and_merge_lexical_environment(p, [u]) ?? [u]
+            many(mut c, merged)
+        },
+        .DebuggerStatement | .EmptyStatement => c.new_not_emitted_statement(p, n),
+        .ForOfStatement => {
+            let r = c.reader(p)
+            let init = r.initializer(u)
+            if r.is_variable_declaration_list(init) && r.list_len(r.variable_declaration_list_declarations(init)) == 0 { return u }
+            let first = c.create_for_of_binding_statement(p, init, c.new_loop_variable(p))
+            many(mut c, [first, u])
+        },
+        .LabeledStatement => {
+            let inner = c.reader(p).statement(u)
+            let block = c.overlay.new_block(c.overlay.new_node_list([inner]), true)
+            c.restore_enclosing_label(p, block, u)
+        },
+        .ParenthesizedExpression => {
+            let expression = c.reader(p).expression(u)
+            let check = c.new_type_check(p, expression, "undefined")
+            c.restore_outer_expressions(p, u, check, ast.OEK_ALL)
+        },
+        .AsExpression | .SatisfiesExpression | .NonNullExpression | .TypeAssertionExpression => {
+            let expression = c.reader(p).expression(u)
+            if turn % 2 == 0 {
+                let inner = c.inline_expressions(p, [c.new_this_expression(), expression])
+                return c.restore_outer_expressions(p, u, inner, ast.OEK_TYPE_ASSERTIONS)
+            }
+            let partial = c.overlay.new_partially_emitted_expression(expression)
+            c.set_original(partial, n)
+            c.overlay.set_span(partial, p.span(n))
+            partial
+        },
+        .ObjectLiteralExpression => {
+            if c.reader(p).list_len(c.reader(p).properties(u)) <= 2 { return u }
+            let empty = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), true)
+            c.new_assign_helper(p, [empty, u])
+        },
+        .NewExpression => {
+            c.set_source_map_range(u, p.span(p.expression(n)))
+            c.add_synthetic_leading_comment(p, u, .SingleLineCommentTrivia, "new", true)
+        },
+        .ArrowFunction => {
+            let body = c.reader(p).body(u)
+            let is_block = c.reader(p).is_block(body)
+            if c.reader(p).has_syntactic_modifier(n, ast.MF_ASYNC) && is_block { return c.new_awaiter_helper(p, turn % 2 == 0, NONE, NO_LIST, body) }
+            if !is_block || turn % 3 != 0 { return u }
+            let statements = c.reader(p).list_items(c.reader(p).block_statements(body))
+            let strict = c.ensure_use_strict(p, statements)
+            c.new_immediately_invoked_arrow_function(strict)
+        },
+        .FunctionExpression => {
+            if c.reader(p).function_expression_asterisk_token(u).id == 0 { return u }
+            c.new_async_generator_helper(p, u, turn % 2 == 0)
+        },
+        .MethodDeclaration => {
+            let body = c.reader(p).body(u)
+            if body.id != 0 { c.add_emit_helper(body, [if turn % 2 == 0 { emit.EmitHelper.AsyncSuper } else { .AdvancedAsyncSuper }]) }
+            u
+        },
+        .ClassExpression => {
+            let key = c.new_prop_key_helper(p, c.new_string_literal(p, "n"))
+            c.new_set_function_name_helper(p, u, key, "get")
+        },
+        .Decorator => {
+            let expression = c.reader(p).expression(u)
+            let param = c.new_param_helper(p, expression, 1, p.span(p.expression(n)))
+            let metadata = c.new_metadata_helper(p, "k", c.new_false_expression())
+            let name = c.new_void_zero_expression(p)
+            let descriptor = c.new_void_zero_expression(p)
+            c.overlay.new_decorator(c.new_decorate_helper(p, [param], metadata, name, descriptor))
+        },
+        .PropertyAssignment => {
+            let (name, initializer) = (c.reader(p).name(u), c.reader(p).initializer(u))
+            if turn % 8 != 0 || initializer.id == 0 { return u }
+            let computed = c.reader(p).is_computed_property_name(name)
+            let key = if computed { c.reader(p).expression(name) } else { name }
+            let metadata = c.new_unique_name(p, "metadata")
+            let context = c.new_es_decorate_class_element_context_object(p, "field", emit.ElementContext {
+                name_computed: computed || !c.reader(p).is_identifier(name), name: key, is_static: turn % 3 == 0, is_private: turn % 3 == 1, has_get: turn % 16 == 0,
+                has_set: turn % 5 == 0, metadata
+            })
+            let class_name = c.new_string_literal(p, "c")
+            let class_context = c.new_es_decorate_class_context_object(p, class_name, c.new_unique_name(p, "metadata"))
+            let void_zero = c.new_void_zero_expression(p)
+            let decorated = c.new_es_decorate_helper(p, [c.new_this_expression(), void_zero, void_zero, context, class_context, void_zero])
+            let define = c.new_object_define_property_call(p, c.new_this_expression(), void_zero, void_zero)
+            c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, c.new_run_initializers_helper(p, decorated, initializer, define))
+        },
+        .VariableDeclaration => {
+            let r = c.reader(p)
+            let (name, initializer) = (r.name(u), r.initializer(u))
+            if !r.is_object_binding_pattern(name) || initializer.id == 0 { return u }
+            let elements = r.list_items(r.elements(name))
+            let temps: Vec<ast.Node> = []
+            for e in elements {
+                let property = c.reader(p).try_get_property_name_of_binding_or_assignment_element(e)
+                if property.id != 0 && c.reader(p).is_computed_property_name(property) { temps.push(hoisted(mut c, p)) }
+            }
+            let rest = c.new_rest_helper(p, initializer, elements, temps, p.span(p.name(n)))
+            c.overlay.new_variable_declaration(name, NONE, NONE, rest)
+        },
+        .BinaryExpression => tx.binary(mut c, p, u),
+        .ExportAssignment => {
+            if c.reader(p).export_assignment_is_export_equals(u) { return u }
+            let expression = c.reader(p).expression(u)
+            let inner = c.new_import_default_helper(p, expression)
+            c.new_export_default(c.new_import_star_helper(p, inner))
+        },
+        .ExportDeclaration => {
+            if turn % 2 != 0 { return u }
+            let star = c.new_export_star_helper(p, c.new_this_expression(), c.new_identifier(p, "exports"))
+            many(mut c, [u, statement(mut c, star)])
+        },
+        .RegularExpressionLiteral => {
+            let key = c.new_string_literal(p, "gé\"")
+            c.new_reflect_get_call(p, u, key, c.new_this_expression())
+        },
+        .TemplateExpression => {
+            let name = c.new_identifier(p, "concat")
+            c.new_method_call(p, u, name, [c.new_true_expression()])
+        },
+        .ConditionalExpression => c.new_function_call_call(p, u, c.new_this_expression(), []),
+        .DeleteExpression => {
+            let expression = c.reader(p).expression(u)
+            let slice = c.new_array_slice_call(p, expression, (turn % 3).to_i64())
+            let bind = c.new_function_bind_call(p, expression, c.new_this_expression(), [])
+            let this_expression = c.new_this_expression()
+            let receiver = c.new_identifier(p, "receiver")
+            let set = c.new_reflect_set_call(p, this_expression, expression, c.new_true_expression(), receiver)
+            c.new_global_method_call(p, "Reflect", "deleteProperty", [slice, bind, set])
+        },
+        .IfStatement => {
+            c.set_token_source_map_range(u, .ElseKeyword, p.span(p.expression(n)))
+            u
+        },
+        .VariableStatement => {
+            if turn % 3 != 0 { return u }
+            c.set_comment_range(u, p.span(p.variable_statement_declaration_list(n)))
+            c.add_synthetic_trailing_comment(p, u, .SingleLineCommentTrivia, " var", true)
+        },
+        .ImportEqualsDeclaration => {
+            let module_reference = c.reader(p).import_equals_declaration_module_reference(u)
+            if !c.reader(p).is_entity_name(module_reference) { return u }
+            let expression = c.create_expression_from_entity_name(p, module_reference)
+            many(mut c, [u, statement(mut c, expression)])
+        },
+        .TryStatement => {
+            let env = c.new_unique_name_ex(p, "env", emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES, prefix: c.intern(p, "$") })
+            let add = c.new_add_disposable_resource_helper(p, env, c.new_void_zero_expression(p), turn % 2 == 0)
+            let first = statement(mut c, add)
+            let dispose = c.new_dispose_resources_helper(p, env)
+            many(mut c, [first, u, statement(mut c, dispose)])
+        },
+        _ => u,
+    }
+}
+fn Stress.binary(tx: Stress, mut c: emit.EmitContext, p: ast.Program, u: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (left, right) = (r.binary_expression_left(u), r.binary_expression_right(u))
+    match r.kind(r.binary_expression_operator_token(u)) {
+        .CommaToken => c.inline_expressions(p, [left, right, c.new_this_expression()]),
+        .PlusEqualsToken => {
+            let temp = c.new_temp_variable(p)
+            c.new_assignment_expression(c.new_assignment_target_wrapper(p, temp, left), right)
+        },
+        .InKeyword => {
+            let state = c.new_unique_name(p, "set")
+            let inner = c.new_unique_name(p, "set")
+            let set = c.new_class_private_field_set_helper(p, right, inner, left, .Method, NONE)
+            c.new_class_private_field_in_helper(p, state, set)
+        },
+        .AmpersandAmpersandToken => {
+            let test_true = c.new_strict_inequality_expression(left, c.new_true_expression())
+            c.new_logical_or_expression(c.new_logical_and_expression(right, test_true), c.new_this_expression())
+        },
+        _ => u,
+    }
+}
