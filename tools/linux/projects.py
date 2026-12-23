@@ -47,8 +47,11 @@ def install(name):
         prefix = OUT / "manager"
         subprocess.run(["npm", "install", "--prefix", prefix, "--ignore-scripts",
                         "--no-audit", "--no-fund", manager], cwd=ROOT, check=True)
-        run(prefix / "node_modules/.bin/pnpm", "install", "--ignore-scripts",
-            "--ignore-pnpmfile", "--frozen-lockfile")
+        # pnpm 12's postinstall normally replaces an empty shim with the
+        # platform executable. Call the packaged binary directly instead.
+        modules = prefix / "node_modules"
+        pnpm = modules / ("@pnpm/exe.linux-x64/pnpm" if manager.startswith("pnpm@12.") else ".bin/pnpm")
+        run(pnpm, "install", "--ignore-scripts", "--ignore-pnpmfile", "--frozen-lockfile")
     else:
         run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     if name == "excalidraw":
