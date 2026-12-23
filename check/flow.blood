@@ -745,32 +745,164 @@ pub fn Checker.narrow_type_by_optional_chain_containment(mut c: Checker, p: ast.
 
 // flow.go:1059
 pub fn Checker.get_type_at_switch_clause(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtSwitchClause")
+    let r = c.flow(p, flow)
+    let data = r.node
+    let expr = p.tree.skip_parentheses(p.tree.expression(p.flow_switch_clause_data_switch_statement(data)))
+    let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+    let t = prior.t
+    let reference = c.flow_states[f.id.to_u64()].reference
+    if c.is_matching_reference(p, reference, expr) {
+        t = c.narrow_type_by_switch_on_discriminant(p, t, data)
+    } else if p.kind(expr) == .TypeOfExpression && c.is_matching_reference(p, reference, p.tree.expression(expr)) {
+        t = c.narrow_type_by_switch_on_type_of(p, t, data)
+    } else if p.kind(expr) == .TrueKeyword {
+        t = c.narrow_type_by_switch_on_true(p, f, t, data)
+    } else {
+        if c.strict_null_checks {
+            if c.optional_chain_contains_reference(p, expr, reference) {
+                t = c.narrow_type_by_switch_optional_chain_containment(p, t, data) { c, _, u =>
+                    (c.flags(u) & (ast.TF_UNDEFINED | ast.TF_NEVER)) == 0
+                }
+            } else if p.kind(expr) == .TypeOfExpression && c.optional_chain_contains_reference(p, p.tree.expression(expr), reference) {
+                t = c.narrow_type_by_switch_optional_chain_containment(p, t, data) { c, _, u =>
+                    !((c.flags(u) & ast.TF_NEVER) != 0 || ((c.flags(u) & ast.TF_STRING_LITERAL) != 0 &&
+                        c.string_literal_value(u) == ast.ATOM_UNDEFINED))
+                }
+            }
+        }
+        let access = c.get_discriminant_property_access(p, f, expr, t)
+        if access.id != 0 { t = c.narrow_type_by_switch_on_discriminant_property(p, t, access, data) }
+    }
+    c.new_flow_type(t, prior.incomplete)
 }
 
 // flow.go:1091
 pub fn Checker.narrow_type_by_switch_on_discriminant(mut c: Checker, p: ast.Program, t: ast.Ty, data: ast.Node) -> ast.Ty {
-    base.todo("check: narrowTypeBySwitchOnDiscriminant")
+    let types = c.get_switch_clause_types(p, p.flow_switch_clause_data_switch_statement(data))
+    if types.len() == 0 { return t }
+    let start = p.flow_switch_clause_data_clause_start(data)
+    let end = p.flow_switch_clause_data_clause_end(data)
+    let clauses = types.slice(start, end)
+    let has_default = start == end || clauses.contains(c, c.never_type)
+    if (c.flags(t) & ast.TF_UNKNOWN) != 0 && !has_default {
+        let ground: Vec<ast.Ty> = []
+        for i in 0..clauses.len() {
+            let s = clauses.at(c, i)
+            if (c.flags(s) & (ast.TF_PRIMITIVE | ast.TF_NON_PRIMITIVE)) != 0 { ground.push(s) }
+            else if (c.flags(s) & ast.TF_OBJECT) != 0 { ground.push(c.non_primitive_type) }
+            else { return t }
+        }
+        return c.get_union_type(p, ground)
+    }
+    let values = clauses.to_vec(c)
+    let discriminant = c.get_union_type(p, values)
+    let case_type = ast.Ty {}
+    if (c.flags(discriminant) & ast.TF_NEVER) != 0 { case_type = c.never_type }
+    else {
+        if (c.flags(discriminant) & ast.TF_PRIMITIVE) != 0 && c.is_uniform_union_type(p, t) {
+            let regular = c.get_regular_type_of_literal_type(p, discriminant)
+            if c.union_contains_type(p, t, regular, false) { case_type = regular }
+        }
+        if case_type.id == 0 {
+            let filtered = c.filter_type(p, t) { c, p, u => c.are_types_comparable(p, discriminant, u) }
+            case_type = c.replace_primitives_with_literals(p, filtered, discriminant)
+        }
+    }
+    if !has_default { return case_type }
+    let default_type = c.filter_type(p, t) { c, p, part =>
+        let keep = true
+        if c.is_unit_like_type(p, part) {
+            let unit = if (c.flags(part) & ast.TF_UNDEFINED) != 0 { c.undefined_type }
+                else { c.get_regular_type_of_literal_type(p, c.extract_unit_type(p, part)) }
+            for i in 0..types.len() {
+                let s = types.at(c, i)
+                if c.is_unit_type(p, s) && c.are_types_comparable(p, s, unit) { keep = false; break }
+            }
+        }
+        keep
+    }
+    if (c.flags(case_type) & ast.TF_NEVER) != 0 { return default_type }
+    c.get_union_type(p, [case_type, default_type])
 }
 
 // flow.go:1157
 pub fn Checker.narrow_type_by_switch_on_type_of(mut c: Checker, p: ast.Program, t: ast.Ty, data: ast.Node) -> ast.Ty {
-    base.todo("check: narrowTypeBySwitchOnTypeOf")
+    let node = p.flow_switch_clause_data_switch_statement(data)
+    let witnesses = c.get_switch_clause_type_of_witnesses(p, node)
+    if witnesses.is_nil() { return t }
+    let clauses = p.case_block_clauses(p.switch_statement_case_block(node))
+    let start = p.flow_switch_clause_data_clause_start(data)
+    let end = p.flow_switch_clause_data_clause_end(data)
+    if flow_has_default(p, clauses, start, end) {
+        let facts = c.get_not_equal_facts_from_typeof_switch(p, start, end, witnesses)
+        return c.filter_type(p, t, { c, p, u => c.get_type_facts(p, u, facts) == facts })
+    }
+    let types: Vec<ast.Ty> = []
+    for i in start..end {
+        let name = witnesses.at(c, i)
+        types.push(if name.id != 0 { c.narrow_type_by_type_name(p, t, name) } else { c.never_type })
+    }
+    c.get_union_type(p, types)
 }
 
 // flow.go:1187
 pub fn Checker.narrow_type_by_switch_on_true(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, data: ast.Node) -> ast.Ty {
-    base.todo("check: narrowTypeBySwitchOnTrue")
+    let node = p.flow_switch_clause_data_switch_statement(data)
+    let clauses = p.case_block_clauses(p.switch_statement_case_block(node))
+    let start = p.flow_switch_clause_data_clause_start(data)
+    let end = p.flow_switch_clause_data_clause_end(data)
+    let has_default = flow_has_default(p, clauses, start, end)
+    let result = t
+    for i in 0..start {
+        let clause = p.tree.list_at(clauses, i)
+        if p.kind(clause) == .CaseClause { result = c.narrow_type(p, f, result, p.tree.expression(clause), false) }
+    }
+    if has_default {
+        for i in end..p.tree.list_len(clauses) {
+            let clause = p.tree.list_at(clauses, i)
+            if p.kind(clause) == .CaseClause { result = c.narrow_type(p, f, result, p.tree.expression(clause), false) }
+        }
+        return result
+    }
+    let types: Vec<ast.Ty> = []
+    for i in start..end {
+        let clause = p.tree.list_at(clauses, i)
+        types.push(if p.kind(clause) == .CaseClause { c.narrow_type(p, f, result, p.tree.expression(clause), true) } else { c.never_type })
+    }
+    c.get_union_type(p, types)
 }
 
 // flow.go:1223
 pub fn Checker.narrow_type_by_switch_optional_chain_containment(mut c: Checker, p: ast.Program, t: ast.Ty, data: ast.Node, clause_check: (mut Checker, ast.Program, ast.Ty) -> bool) -> ast.Ty {
-    base.todo("check: narrowTypeBySwitchOptionalChainContainment")
+    let start = p.flow_switch_clause_data_clause_start(data)
+    let end = p.flow_switch_clause_data_clause_end(data)
+    if start == end { return t }
+    let types = c.get_switch_clause_types(p, p.flow_switch_clause_data_switch_statement(data))
+    for i in start..end {
+        let u = types.at(c, i)
+        if !clause_check(mut c, p, u) { return t }
+    }
+    c.get_type_with_facts(p, t, ast.FACT_NE_UNDEFINED_OR_NULL)
 }
 
 // flow.go:1231
 pub fn Checker.narrow_type_by_switch_on_discriminant_property(mut c: Checker, p: ast.Program, t: ast.Ty, access: ast.Node, data: ast.Node) -> ast.Ty {
-    base.todo("check: narrowTypeBySwitchOnDiscriminantProperty")
+    let start = p.flow_switch_clause_data_clause_start(data)
+    let end = p.flow_switch_clause_data_clause_end(data)
+    if start < end && (c.flags(t) & ast.TF_UNION) != 0 {
+        let (name, _) = c.get_accessed_property_name(p, access)
+        if name.id != 0 && c.atom_text(p, name).len() != 0 && c.get_key_property_name(p, t) == name {
+            let types = c.get_switch_clause_types(p, p.flow_switch_clause_data_switch_statement(data))
+            let candidates: Vec<ast.Ty> = []
+            for i in start..end {
+                let part = c.get_constituent_type_for_key_type(p, t, types.at(c, i))
+                candidates.push(if part.id != 0 { part } else { c.unknown_type })
+            }
+            let candidate = c.get_union_type(p, candidates)
+            if candidate != c.unknown_type { return candidate }
+        }
+    }
+    c.narrow_type_by_discriminant(p, t, access) { c, p, u => c.narrow_type_by_switch_on_discriminant(p, u, data) }
 }
 
 // flow.go:1253
@@ -880,4 +1012,12 @@ fn typeof_ne_facts(name: ast.Atom) -> u32 {
     if name == ast.ATOM_OBJECT { return ast.FACT_TYPEOF_NE_OBJECT }
     if name == ast.ATOM_FUNCTION { return ast.FACT_TYPEOF_NE_FUNCTION }
     0
+}
+
+priv fn flow_has_default(p: ast.Program, clauses: ast.List, start: u32, end: u32) -> bool {
+    if start == end { return true }
+    for i in 0..p.tree.list_len(clauses) {
+        if p.kind(p.tree.list_at(clauses, i)) == .DefaultClause { return i >= start && i < end }
+    }
+    false
 }

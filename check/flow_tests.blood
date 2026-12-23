@@ -97,3 +97,42 @@ test "type guards preserve both sides of a nullable reference" {
     assert c.narrowed_types.len() == 2
     c.put_flow_state(f)
 }
+
+test "typeof switch witnesses cache duplicates, explicit default and invalid expressions" {
+    let p = provide { std.tasks.PoolTasks } {
+        program_of(["switch (typeof x) { case 'string': case 'number': case 'number': default: break; } switch (typeof y) { case 1: break; }"])
+    }
+    let c = checker_of(p)
+    let statements = p.source_file_statements(p.files[0].root)
+    let node = p.tree.list_at(statements, 0)
+    let witnesses = c.get_switch_clause_type_of_witnesses(p, node)
+    assert witnesses.len() == 4
+    assert witnesses.at(c, 0) == ast.ATOM_STRING && witnesses.at(c, 1) == ast.ATOM_NUMBER
+    assert witnesses.at(c, 2).id == 0 && witnesses.at(c, 3).id == 0
+    assert c.get_not_equal_facts_from_typeof_switch(p, 0, 1, witnesses) == ast.FACT_TYPEOF_NE_NUMBER
+    let invalid = p.tree.list_at(statements, 1)
+    assert c.get_switch_clause_type_of_witnesses(p, invalid).is_nil()
+    assert c.switch_statement_links.get(invalid.id).witnesses_computed
+    let row = c.switch_statement_links.place(node.id)
+    c.switch_statement_links.rows[row].exhaustive_state = .Computing
+    assert !c.is_exhaustive_switch_statement(p, node) && c.switch_statement_links.rows[row].exhaustive_state == .False
+}
+
+test "loop back edge restores the expression cache and caches only the finished type" {
+    let p = provide { std.tasks.PoolTasks } {
+        program_of(["while (this.x) { this.x; } this.x;"])
+    }
+    let c = checker_of(p)
+    let node = p.parent(identifier(p, 0, "x"))
+    let loop_flow = c.get_flow_node_of_node(p, node)
+    assert (c.flow(p, loop_flow).flags & ast.FF_LOOP_LABEL) != 0
+    let declared = c.get_union_type(p, [c.number_type, c.null_type])
+    let initial = c.number_type
+    let key = id_key(node.id)
+    c.flow_type_cache.set(key, c.string_type)
+    let t = c.get_flow_type_of_reference_ex(p, node, declared, initial, ast.Node {}, loop_flow)
+    assert t == initial
+    assert c.flow_type_cache.get(key) == c.string_type && c.flow_loop_cache.len() == 1
+    assert c.antecedent_types.len() == 0 && c.flow_loop_stack.len() == 0 && c.shared_flows.len() == 0
+    assert c.get_flow_type_of_reference_ex(p, node, declared, initial, ast.Node {}, loop_flow) == initial
+}
