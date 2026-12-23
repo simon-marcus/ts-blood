@@ -71,5 +71,7 @@ Each project gets identical flags and a warmup per compiler. Exit, stdout and st
 through all ten rotating rounds. The summary shows median wall and user seconds, maximum RSS and
 a separate user-mode instruction count where perf permits it. Download the `bench` artifact for
 raw JSON. Compare compilers within a project, since different jobs run on different machines.
+The `others` workflow ([others.py](../tools/linux/others.py)) compares with ts-rust, tsrs and `bun check` in
+fixed versions. They follow other versions of TypeScript, so it compares places and codes of the errors, not the text.
 To add a compiler, pass an extra `name=/absolute/path/to/compiler` to
 `python3 tools/linux/bench.py trpc` after running `python3 tools/linux/projects.py trpc`.
