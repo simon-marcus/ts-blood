@@ -33,11 +33,11 @@ Compared byte for byte with the reference output of TypeScript 7.1.2, on Decembe
 | Errors | 14,115 | 14,133 |
 | Types | 13,361 | 13,379 |
 | Symbols | 13,361 | 13,379 |
-| JavaScript and declaration files | 12,529 | 12,541 |
+| JavaScript and declaration files | 12,536 | 12,541 |
 | Source maps | 153 | 153 |
-| Command line, `--build`, `--watch` | 749 | 775 |
+| Command line, `--build`, `--watch` | 775 | 775 |
 
-The 18 cases missing from the first three rows need an editor's requests. [Details](docs/STATUS.md).
+The missing cases (18 in the first three rows, 5 of them again in the fourth) need an editor's requests. [Details](docs/STATUS.md).
 
 - There is no language server and no JavaScript API.
 - Speed is about level with Go's `tsc` on real projects, on macOS. Proper benchmarks will follow.
