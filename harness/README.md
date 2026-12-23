@@ -67,15 +67,21 @@ harness check out/cases.pack
 harness errors out/cases.pack compiler/2dArrays.ts
 harness types out/cases.pack
 harness symbols out/cases.pack
-harness check out/cases.pack --status >docs/STATUS.md
+harness all out/cases.pack --status >docs/STATUS.md
 python3 -B tools/checkcases/test_runner.py
 ```
 
 `check` runs errors, types and symbols in order. `emit` selects js, map
 and sourcemap, and `all` selects both groups. The program runs script and declaration
-transforms with the assigned checkers. Unfinished passes trap. Editor-first cases
-require the language service. A trap applies to all pending stages of a
-case. Earlier completed stages keep their own results.
+transforms with the assigned checkers. Unfinished passes trap. A trap applies to all pending
+stages of a case. Earlier completed stages keep their own results.
+
+Editor-first cases require the language service. Go's `makeEditorRequests`
+visits files in reverse order. In each file it requests signature help at
+each call or constructor argument in reverse node order, inlay hints for
+the whole file, then hover at each identifier in reverse node order.
+These requests use UTF-16 positions and the language service's own traversal
+and caches. Direct checker queries cannot reproduce their check order.
 
 The parent reads the pack once, strips expected data, and sends the case
 and referenced input records to a persistent worker. Each request is
