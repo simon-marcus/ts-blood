@@ -1,0 +1,108 @@
+namespace cli
+
+struct BadResponse {}
+
+fn string_field(value: base.json.Value, key: str) -> str fails { BadResponse } {
+    let .Some(v) = value.get_view(key) else { return "" }
+    if v.is_null() { return "" }
+    let .Some(s) = v.as_str_view() else { fail BadResponse {} }
+    s.to_owned()
+}
+
+fn list_field(value: base.json.Value, key: str) -> Vec<base.json.Value> fails { BadResponse } {
+    let .Some(v) = value.get_view(key) else { return [] }
+    if v.is_null() { return [] }
+    let .Some(a) = v.as_array_view() else { fail BadResponse {} }
+    a.to_owned()
+}
+
+fn wire_number(v: base.json.Value) -> i64 fails { BadResponse } {
+    let .Some(n) = v.as_f64() else { fail BadResponse {} }
+    if n < -2147483648.0 || n > 2147483647.0 { fail BadResponse {} }
+    v.as_i64() ?? { fail BadResponse {} }
+}
+
+fn number_field(value: base.json.Value, key: str) -> i64 fails { BadResponse } {
+    let .Some(v) = value.get_view(key) else { return 0 }
+    if v.is_null() { return 0 }
+    wire_number(v)?
+}
+
+priv struct Positions {
+    text: [u8]
+    map: Option<ast.PositionMap>
+}
+
+priv fn positions(text: [u8], utf16: bool) -> Positions {
+    Positions { text, map: if utf16 { .Some(ast.compute_position_map(text)) } else { .None } }
+}
+
+priv fn Positions.offset(p: Positions, n: i64) -> u32 fails { BadResponse } {
+    if n < 0 || n.to_u64() > p.text.len() { fail BadResponse {} }
+    let pos = n.to_u32()
+    if p.map is .Some(m) {
+        if pos > m.utf8_to_utf16(p.text.len().to_u32()) { fail BadResponse {} }
+        pos = m.utf16_to_utf8(pos)
+    }
+    let i = pos.to_u64()
+    if i > p.text.len() || (i < p.text.len() && p.text[i] & 192 == 128) { fail BadResponse {} }
+    pos
+}
+
+priv fn Positions.span(p: Positions, start: i64, end: i64) -> ast.Span fails { BadResponse } {
+    if end < start { fail BadResponse {} }
+    ast.Span { pos: p.offset(start)?, end: p.offset(end)? }
+}
+
+priv fn wire_tuple(v: base.json.Value) -> Vec<i64> fails { BadResponse } {
+    let .Some(values) = v.as_array_view() else { fail BadResponse {} }
+    if values.len() != 5 && values.len() != 6 { fail BadResponse {} }
+    let numbers: Vec<i64> = []
+    for item in values.view_of() { numbers.push(wire_number(item)?) }
+    numbers
+}
+
+priv fn decode_output(v: base.json.Value, original: Positions, source: str) -> program.MappedOutput fails { BadResponse } {
+    if !v.is_object() && !v.is_null() { fail BadResponse {} }
+    let text = string_field(v,"text")?
+    let output = program.MappedOutput { extension: string_field(v,"extension")?, text: std.bytes.of_str(text), source: source.clone() }
+    let virtual = positions(output.text,original.map.is_some())
+    for item in list_field(v,"mappings")? {
+        let t = wire_tuple(item)?
+        let a = virtual.span(t[0],t[0]+t[1])?
+        let b = original.span(t[2],t[2]+t[3])?
+        output.segments.push(ast.SpanMapSegment { virtual_span: a, original_span: b,
+            kind: t[4].to_u32(), features: if t.len() == 5 { 1048575 } else { t[5].to_u32() } })
+    }
+    if v.get_view("diagnosticDirectives") is .Some(d) && !d.is_null() {
+        if !d.is_object() { fail BadResponse {} }
+        for unused in list_field(d,"unusedExpectDirectiveDiagnostics")? {
+            if !unused.is_object() { fail BadResponse {} }
+            output.unused.push(program.UnusedDiagnostic { code: number_field(unused,"code")?.to_i32(), message: string_field(unused,"messageText")? })
+        }
+        for item in list_field(d,"directives")? {
+            let t = wire_tuple(item)?
+            if t[4] < 0 || t[4] > 255 { fail BadResponse {} }
+            output.directives.push(program.Directive {
+                original_range: original.span(t[0],t[0]+t[1]) ?? ast.SYNTHETIC,
+                virtual_range: virtual.span(t[2],t[3]) ?? ast.SYNTHETIC,
+                policy: t[4].to_i32(), unused_index: if t.len() == 6 { .Some(t[5]) } else { .None }
+            })
+        }
+    }
+    output
+}
+
+fn decode_transform(v: base.json.Value, text: [u8], utf16: bool, source: str, identity: str) -> program.Transform fails { BadResponse } {
+    let original = positions(text,utf16)
+    let result = program.Transform { output: decode_output(v,original,source)?, identity: identity.clone() }
+    for item in list_field(v,"supplemental")? { result.supplemental.push(decode_output(item,original,source)?) }
+    for item in list_field(v,"diagnostics")? {
+        if !item.is_object() { fail BadResponse {} }
+        let start = number_field(item,"start")?
+        let len = number_field(item,"length")?
+        result.diagnostics.push(program.ExternalDiagnostic { span: original.span(start,start+len)?, source: source.clone(),
+            code: number_field(item,"code")?.to_i32(), message: string_field(item,"messageText")? })
+    }
+    result
+}

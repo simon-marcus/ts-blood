@@ -29,6 +29,18 @@ pub struct Transform {
     pub failure: Option<ast.FileDiagnostic> = .None
 }
 
+pub shareable service ExternalMapper {
+    fn active() -> bool
+    fn transform(index: u64, path: str, text: [u8]) -> Transform
+}
+
+layer ExternalMapper.Disabled: ExternalMapper {
+    fn active() -> bool { false }
+    fn transform(index: u64, path: str, text: [u8]) -> Transform {
+        NoMapper {}.transform(index,path,text)
+    }
+}
+
 pub trait MapperHost {
     fn transform(h: Self, index: u64, path: str, text: [u8]) -> Transform
 }
@@ -42,14 +54,27 @@ impl MapperHost for NoMapper {
     }
 }
 
-priv fn output_problem(mut o: MappedOutput, original: [u8]) -> Option<ast.FileDiagnostic> {
-    if diag.validate_segments(o.segments, o.text, original).is_some() {
-        return .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST })
-    }
+priv fn output_problem(mut o: MappedOutput, original: [u8], label: str, supplemental: Option<u64>) -> Option<ast.FileDiagnostic> {
     match o.extension {
-        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".json" => normalize_directives(mut o,original),
-        _ => .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_RETURNED_AN_OUTPUT_WITH_UNSUPPORTED_VIRTUAL_EXTENSION_0, args: [o.extension.clone()] })
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".json" => {},
+        _ => return .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_RETURNED_AN_OUTPUT_WITH_UNSUPPORTED_VIRTUAL_EXTENSION_0, args: [o.extension.clone()] })
     }
+    if normalize_directives(mut o,original) is .Some(problem) {
+        if supplemental is .Some(i) {
+            return .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_INVALID_DIAGNOSTIC_DIRECTIVE_IS_IN_SUPPLEMENTAL_OUTPUT_0_RETURNED_BY_THE_CONTENT_MAPPER, args: ["$i"], chain: [problem.clone()] })
+        }
+        return .Some(problem.clone())
+    }
+    let .Some(issue) = diag.segment_problem(o.segments,o.text,original) else { return .None }
+    let args: Vec<str> = [label.clone()]
+    let message = match issue {
+        .Overlap(pos) => { args.push("$pos"); diag.THE_CONTENT_MAPPER_0_PRODUCED_OVERLAPPING_OR_OUT_OF_ORDER_POSITION_MAPPINGS_NEAR_VIRTUAL_OFFSET_1 },
+        .OutOfBounds(pos) => { args.push("$pos"); diag.THE_CONTENT_MAPPER_0_PRODUCED_A_POSITION_MAPPING_THAT_POINTS_OUTSIDE_THE_ORIGINAL_CONTENT_ORIGINAL_OFFSET_1 },
+        .Kind(pos) => { args.push("$pos"); diag.THE_CONTENT_MAPPER_0_PRODUCED_A_POSITION_MAPPING_WITH_AN_INVALID_KIND_NEAR_VIRTUAL_OFFSET_1 },
+        .Mismatch { start, original: pos } => { args.push("$start"); args.push("$pos"); diag.THE_CONTENT_MAPPER_0_PRODUCED_A_VERBATIM_MAPPING_THAT_DOES_NOT_MATCH_THE_ORIGINAL_CONTENT_VIRTUAL_OFFSET_1_ORIGINAL_OFFSET_2 },
+        .Feature(pos) => { args.push("$pos"); diag.THE_CONTENT_MAPPER_0_PRODUCED_INVALID_MAPPING_FEATURES_NEAR_ORIGINAL_OFFSET_1 },
+    }
+    .Some(ast.FileDiagnostic { span: ast.Span {}, message, args: move args })
 }
 
 priv fn parse_output(move o: MappedOutput, opts: ast.ParseOptions, meta: Metadata, move original: Vec<u8>, identity: str, supplemental: bool) -> ast.File {
@@ -65,8 +90,8 @@ priv fn parse_output(move o: MappedOutput, opts: ast.ParseOptions, meta: Metadat
     f
 }
 
-fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec<u8>, opts: ast.ParseOptions, mut task: Loaded,
-    mut extras: Vec<Loaded>, cfg: Config, r: resolve.Resolver) -> ast.File needs { base.vfs.Files } {
+fn parse_mapped<H: MapperHost + std.Shareable>(d: Discovery, host: H, index: u64, move text: Vec<u8>, opts: ast.ParseOptions, mut task: Loaded,
+    mut extras: Vec<Loaded>, cfg: Config, r: resolve.Resolver) -> ast.File needs { ExternalMapper, base.vfs.Files } {
     let label = cfg.mapper_names[index]
     task.meta.mapper = label.clone()
     task.meta.mapper_identity = if index < cfg.mapper_labels.len() { cfg.mapper_labels[index].clone() }
@@ -74,18 +99,22 @@ fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec
     if cfg.mappers is .Some(m) && m.file_matcher is .Some(matcher) {
         task.meta.extension = base.path.get_longest_extension_from_path(task.meta.name, matcher.mappers[index].extensions, r.case_sensitivity)
     }
+    // Failed transforms still produce an empty virtual .ts file.
+    task.meta.implied = ast.get_implied_node_format_for_file("${task.meta.name}.ts",task.meta.package_type)
+    let fallback = if index < cfg.mapper_ids.len() { cfg.mapper_ids[index].clone() } else { "" }
     if d.failures[index].load(.Acquire) >= MAX_FAILURES {
         task.meta.disabled = true
-        return parse_output(MappedOutput {},opts,task.meta,move text,"",false)
+        return parse_output(MappedOutput {},opts,task.meta,move text,fallback,false)
     }
-    let result = if cfg.run_external_code { host.transform(index, task.meta.name, text) } else {
+    let result = if cfg.run_external_code && ExternalMapper.active() { ExternalMapper.transform(index,task.meta.name,text) }
+        else if cfg.run_external_code { host.transform(index, task.meta.name, text) } else {
         task.meta.unavailable = true
-        Transform {}
+        Transform { identity: if fallback.len() > 32 { fallback[fallback.len()-32..].clone() } else { "" } }
     }
-    if result.failure.is_none() { result.failure = output_problem(mut result.output, text) }
+    if result.failure.is_none() { result.failure = output_problem(mut result.output,text,label,.None) }
     if result.failure.is_none() {
         for i in 0..result.supplemental.len() {
-            result.failure = output_problem(mut result.supplemental[i], text)
+            result.failure = output_problem(mut result.supplemental[i],text,label,.Some(i))
             let out = result.supplemental[i]
             if result.failure.is_some() { break }
             let path = "${task.meta.name}.$i${out.extension}"
@@ -103,12 +132,14 @@ fn parse_mapped<H: MapperHost>(d: Discovery, host: H, index: u64, move text: Vec
             task.meta.initialize_failed = result.initialize_failed
             task.meta.last_failure = prior+1 == MAX_FAILURES
         }
-        return parse_output(MappedOutput {}, opts, task.meta, move text, "", false)
+        return parse_output(MappedOutput {}, opts, task.meta, move text, fallback, false)
     }
     let i = 0u64
     for out in move result.supplemental {
         let path = "${task.meta.name}.$i${out.extension}"
         let child = Loaded { meta: Metadata { name: path.clone(), key: r.case_sensitivity.canonicalize(path), mapper: label.clone(), mapper_identity: task.meta.mapper_identity.clone() } }
+        child.meta.package_type = task.meta.package_type.clone()
+        child.meta.implied = ast.get_implied_node_format_for_file(path,child.meta.package_type)
         let f = parse_output(move out, opts, child.meta, text.clone(), result.identity, true)
         finish_loading(d,mut child, move f, r, cfg)
         extras.push(move child)
@@ -143,8 +174,12 @@ fn mapper_diagnostics(mut ds: Diagnostics, file: u32, f: ast.FileRec, g: Graph, 
             let d = ds.error(diag.THE_CONTENT_MAPPER_0_FAILED_1_TIMES_AND_WILL_NOT_BE_USED,[meta.mapper.clone(),"$MAX_FAILURES"])
             ds.mapper_globals.push(d)
         }
+        if failure.span.pos != ast.SYNTHETIC.pos {
+            ds.syntactic.push(add_file_diagnostic(mut ds.sink,file,failure))
+            return
+        }
         let d = ds.sink.new_diagnostic1(file, 0, 0, diag.THE_CONTENT_MAPPER_0_FAILED_TO_TRANSFORM_THIS_FILE, meta.mapper)
-        let child = ds.sink.new_diagnostic_args(0, std.u32.MAX, 0, failure.message, failure.args)
+        let child = add_file_diagnostic(mut ds.sink,0,failure)
         ds.sink.add_chain(d,child)
         ds.syntactic.push(d)
         return

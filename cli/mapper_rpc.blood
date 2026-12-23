@@ -1,0 +1,178 @@
+namespace cli
+
+// A single owner of each pipe, including bytes received beyond a message.
+// Loader workers submit requests under the pool lock and can drain replies
+// for one another. Never hold the lock waiting for a specific transform.
+struct MapperConnection {
+    name: str
+    identity: str
+    debug: bool
+    children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    source: str = ""
+    utf16: bool = false
+    failure: Option<ast.FileDiagnostic> = .None
+    terminal: str = ""
+    sequence: u64 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    stderr: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: u64 = 0
+    body: bool = false
+    pending: Set<str> = Set.new<str>()
+    responses: Map<str,base.json.Value> = Map.new<str,base.json.Value>()
+}
+
+fn rpc_text(v: base.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(value) && value.as_str_view() is .Some(s) { return s.to_owned() }
+    ""
+}
+
+priv fn MapperConnection.log(c: MapperConnection, direction: str, data: [u8]) needs { std.sys.Stdio } {
+    if !c.debug { return }
+    let line = std.bytes.Bytes.new()
+    line.push_str("[content mapper: ${c.name}] $direction: ")
+    line.push_bytes(data)
+    line.push_byte(10)
+    std.sys.Stdio.write_err_bytes(line.view_of()) ?? { return }
+}
+
+fn MapperConnection.read_log(mut c: MapperConnection, flush: bool) needs { std.sys.Stdio } {
+    if !c.debug || c.children.is_empty() { return }
+    let _ = c.children[0].read_stderr_within(mut c.stderr,0) ?? 0
+    while !c.stderr.is_empty() {
+        let data = c.stderr.view_of()
+        let n = for i in 0..data.len() { if data[i] == 10 { break i } } else { data.len() }
+        if n == data.len() && !flush { break }
+        let end = if n > 0 && data[n-1] == 13 { n-1 } else { n }
+        c.log("stderr",data[0..end])
+        c.stderr.consume(std.num.min(n+1,data.len()))
+    }
+}
+
+fn MapperConnection.stop(mut c: MapperConnection) needs { std.sys.Process, std.sys.Stdio } {
+    c.read_log(true)
+    let children = std.mem.replace(mut c.children,Vec.new_linear<std.sys.IoChild>())
+    children.drain_with { move child => std.sys.IoChild.abort(move child) }
+}
+
+priv fn MapperConnection.write(mut c: MapperConnection, data: [u8]) needs { std.sys.Stdio } {
+    if c.terminal != "" || c.children.is_empty() { return }
+    c.log("send",data)
+    let header = "Content-Length: ${data.len()}\r\n\r\n"
+    if (try c.children[0].write_all(header)) is .Err(_) || (try c.children[0].write_all(data)) is .Err(_) {
+        c.terminal = "ipc: connection closed"
+    }
+}
+
+fn MapperConnection.send(mut c: MapperConnection, method: str, params: [u8]) -> str needs { std.sys.Stdio } {
+    c.sequence += 1
+    let id = "api${c.sequence}"
+    let w = base.json.Writer.new()
+    w.begin_object()
+    w.key("jsonrpc"); w.str_bytes("2.0")
+    w.key("id"); w.str_bytes(id)
+    w.key("method"); w.str_bytes(method)
+    w.key("params"); w.raw_value(params)
+    w.end_object()
+    let _ = c.pending.insert(id.clone())
+    c.write(w.finish_bytes())
+    id
+}
+
+priv fn MapperConnection.receive(mut c: MapperConnection, data: [u8]) needs { std.sys.Stdio } {
+    let msg = base.json.parse(data) ?? { c.terminal = "ipc: connection closed\njson: invalid character"; return }
+    if msg.get_view("jsonrpc").is_some() && rpc_text(msg,"jsonrpc") != "2.0" {
+        c.terminal = "ipc: connection closed\ninvalid JSON-RPC version"
+        return
+    }
+    c.log("receive",data)
+    let .Some(raw) = msg.get_view("id") else { return }
+    let method = rpc_text(msg,"method")
+    if method != "" {
+        let w = base.json.Writer.new()
+        w.begin_object()
+        w.key("jsonrpc"); w.str_bytes("2.0")
+        w.key("id"); w.write_value(raw) ?? { return }
+        w.key("error"); w.begin_object()
+        w.key("code"); w.i64(-32603)
+        w.key("message"); w.str_bytes("content mapper sent an unexpected request: $method")
+        w.end_object()
+        w.end_object()
+        c.write(w.finish_bytes())
+    } else {
+        let id = rpc_text(msg,"id")
+        if c.pending.contains(id) { c.responses.insert(move id,move msg) }
+    }
+}
+
+// Content-Length is a byte count. Wait for actual bytes before allocating
+// a body, even if a broken peer advertises a very large payload.
+priv fn MapperConnection.frame(mut c: MapperConnection) -> bool needs { std.sys.Stdio } {
+    while !c.body {
+        let data = c.input.view_of()
+        let end = for i in 0..data.len() { if data[i] == 10 { break i+1 } } else { return false }
+        let line = std.bytes.to_str(data[0..end]) ?? ""
+        c.input.consume(end)
+        if line == "\r\n" {
+            if c.size == 0 { c.terminal = "ipc: connection closed\njsonrpc: no content length"; return false }
+            c.body = true
+        } else if line.starts_with("Content-Length:") {
+            let value = std.text.trim(line[15..])
+            c.size = std.num.parse_u64(value) ?? { c.terminal = "ipc: connection closed\njsonrpc: invalid content length"; return false }
+        } else if !line.contains(":") {
+            let w = base.json.Writer.new()
+            w.str_bytes(line)
+            c.terminal = "ipc: connection closed\njsonrpc: invalid header: ${w.finish_str()}"
+            return false
+        }
+    }
+    if c.input.len() < c.size { return false }
+    let bytes = c.input.view_of()[0..c.size].to_vec()
+    c.input.consume(c.size)
+    c.size = 0
+    c.body = false
+    c.receive(bytes)
+    true
+}
+
+fn MapperConnection.poll(mut c: MapperConnection, id: str, timeout: u64) -> bool needs { std.sys.Stdio } {
+    if c.responses.contains(id) || c.terminal != "" { return true }
+    let read = try c.children[0].read_stdout_within(mut c.input,timeout)
+    c.read_log(false)
+    match read {
+        .Err(e) if e.kind is .TimedOut => return false,
+        .Ok(n) if n != 0 => {
+            while c.terminal == "" && c.frame() {}
+        },
+        _ => c.terminal = "ipc: connection closed",
+    }
+    c.responses.contains(id) || c.terminal != ""
+}
+
+struct RpcResult {
+    value: base.json.Value = .Null
+    error: str = ""
+    timeout: bool = false
+}
+
+fn MapperConnection.take(mut c: MapperConnection, id: str) -> RpcResult {
+    let _ = c.pending.remove(id)
+    let .Some(msg) = c.responses.remove(id) else { return RpcResult { error: c.terminal.clone() } }
+    if msg.get_view("error") is .Some(e) && !e.is_null() {
+        let code = if e.get_view("code") is .Some(n) { n.as_i64() ?? 0 } else { 0i64 }
+        let message = rpc_text(e,"message")
+        return RpcResult { error: "ipc: remote error [$code]: $message" }
+    }
+    if msg.get_view("result") is .Some(v) { return RpcResult { value: v.to_owned() } }
+    RpcResult { error: "unexpected end of JSON input" }
+}
+
+fn MapperConnection.call(mut c: MapperConnection, method: str, params: [u8]) -> RpcResult needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    let id = c.send(method,params)
+    loop {
+        let elapsed = std.perf.now_ns()-start
+        if method == "initialize" && elapsed >= 5000000000 { return RpcResult { timeout: true } }
+        let wait = if method == "initialize" { 5000000000u64-elapsed } else { 1000000000u64 }
+        if c.poll(id,wait) { return c.take(id) }
+    }
+}

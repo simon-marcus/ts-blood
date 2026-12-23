@@ -32,3 +32,29 @@ directory, compares stdout, stderr, status and files, and times alternating
 invocations after a warmup. The open-source projects use `--noEmit` and the
 comparison checks for changes outside .git and node_modules. The empty project
 contains one empty source file with noEmit and skipLibCheck enabled.
+
+## Native watch and mapper checks
+
+Run these separately from the in-memory suite with Node on PATH and the
+matching Go compiler in `.ref/bin/tsc-go`.
+
+```sh
+mkdir -p out/cli-live
+python3 tools/execute/live_mappers.py out/execute/tsc
+python3 tools/execute/live_watch.py out/execute/tsc
+```
+
+The mapper tests create disposable projects and use only the Node scripts
+in this directory. They compare status, stdout, stderr, the mapper call
+journal and every file, including incremental build info. Watch timestamps
+are removed from both transcripts. Use `--mode compile build watch edits`
+and `--cases verbatim dynamic` to select runs. The concurrent mapper
+withholds its first response until it receives a second request, then
+answers in reverse order. The timeout scenario takes five seconds on each
+compiler. The early-exit case can race between Go reporting an exit code
+and a closed connection. The comparison reports either difference.
+
+The watch test times 32 live edits, checks diagnostics and current outputs
+against a fresh Go compile after each edit, then compares all retained files
+across the two live runs. A watcher can leave older outputs after a rename
+or deletion. Idle CPU is sampled with `ps` at the available resolution.

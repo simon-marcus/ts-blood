@@ -43,6 +43,7 @@ compiler with `tools/setup.sh`. From the repository root run
 mkdir -p out/cli-live
 blood build --dev tsc.main -o out/cli-live/tsc
 python3 tools/execute/live_watch.py out/cli-live/tsc
+python3 tools/execute/live_mappers.py out/cli-live/tsc
 ```
 
 The watch test runs 32 changes through each executable, including moves,
@@ -53,6 +54,10 @@ The idle CPU sample should stay at zero. Confirm the Blood process has an
 when idle. Also exercise a low inotify watch quota in an isolated runner
 and check that edits still rebuild via the polling fallback. Test moving
 a populated directory into the source tree, then editing a nested file.
+
+The mapper test requires Node on PATH. Compare process lifecycle, both
+output streams, exit code and build info for compile, build and watch.
+Check that no mapper starts in the denied, false, response or config cases.
 
 ## Benchmarks
 
