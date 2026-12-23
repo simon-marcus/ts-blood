@@ -1,0 +1,148 @@
+/// Port of internal/symlinks tests.
+namespace resolve
+
+test "new known symlink" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    assert cache.case_sensitivity() is .CaseSensitive
+    cache.close()
+}
+
+test "set directory" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    let symlink_path = cache.case_sensitivity.path_key("/test/symlink")
+    let real_directory = KnownDirectoryLink {
+        symlink: "",
+        real: "/real/path",
+        real_path: cache.case_sensitivity.path_key("/real/path"),
+    }
+    cache.set_directory("/test/symlink", symlink_path.clone(), .Some(real_directory.clone()))
+    let stored = cache.lookup_directory(symlink_path.clone())
+    assert stored.is_some()
+    let .Some(link) = stored else { assert false; return }
+    assert link.real == "/real/path"
+    assert link.real_path == real_directory.real_path
+    assert link.symlink == "/test/symlink"
+    assert cache.directories_by_realpath_contains(real_directory.real_path.clone(), "/test/symlink")
+    cache.close()
+}
+
+test "known directory link preserves child spelling" {
+    let cache = new_known_symlinks(.CaseInsensitive)
+    let symlink = "/Project/Node_Modules/pkg"
+    let symlink_path = cache.case_sensitivity.path_key(symlink)
+    cache.set_directory(symlink, symlink_path.clone(), .Some(KnownDirectoryLink {
+        symlink: "",
+        real: "/Real/Package",
+        real_path: base.path.path_key_from_canonical("/real/package"),
+    }))
+    let stored = cache.lookup_directory(symlink_path)
+    assert stored.is_some()
+    let .Some(link) = stored else { assert false; return }
+    let resolved = link.resolve_file_path("/PROJECT/node_modules/pkg/Src/File.ts", .CaseInsensitive)
+    assert resolved.is_some()
+    let .Some(path) = resolved else { assert false; return }
+    assert path == "/Real/Package/Src/File.ts"
+    cache.close()
+}
+
+test "set file" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    let symlink = "/test/symlink/file.ts"
+    let symlink_path = cache.case_sensitivity.path_key(symlink)
+    cache.set_file(symlink, symlink_path.clone(), "/real/path/file.ts")
+    let stored = cache.lookup_file(symlink_path)
+    assert stored.is_some()
+    let .Some(path) = stored else { assert false; return }
+    assert path == "/real/path/file.ts"
+    cache.close()
+}
+
+test "process resolution" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    cache.process_resolution("", "")
+    cache.process_resolution("/original", "")
+    cache.process_resolution("", "/resolved")
+    let original = "/test/original/file.ts"
+    let resolved = "/test/resolved/file.ts"
+    cache.process_resolution(original, resolved)
+    let key = cache.case_sensitivity.path_key(original)
+    let stored = cache.lookup_file(key)
+    assert stored.is_some()
+    let .Some(path) = stored else { assert false; return }
+    assert path == resolved
+    cache.close()
+}
+
+test "guess directory symlink" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    let cases = [
+        ("/test/path/file.ts", "/test/path/file.ts", "/", "/"),
+        ("/test/path/file1.ts", "/test/path/file2.ts", "", ""),
+        ("/test/path1/file.ts", "/test/path2/file.ts", "/test/path1", "/test/path2"),
+        ("/test/node_modules/pkg/file.ts", "/test/node_modules/pkg/file.ts", "/test/node_modules/pkg", "/test/node_modules/pkg"),
+        ("/test/node_modules/@scope/pkg/file.ts", "/test/node_modules/@scope/pkg/file.ts", "/test/node_modules/@scope/pkg", "/test/node_modules/@scope/pkg"),
+    ]
+    for i in 0..cases.len() {
+        let a = base.path.to_rooted_file_path(cases[i].0, "/test/dir")
+        let b = base.path.to_rooted_file_path(cases[i].1, "/test/dir")
+        let (r, o) = cache.guess_directory_symlink_from_file_paths(a, b)
+        assert r == cases[i].2
+        assert o == cases[i].3
+    }
+    cache.close()
+}
+
+test "is node modules or scoped package directory" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    assert cache.is_node_modules_or_scoped_package_directory("node_modules")
+    assert cache.is_node_modules_or_scoped_package_directory("@scope")
+    assert !cache.is_node_modules_or_scoped_package_directory("src")
+    assert !cache.is_node_modules_or_scoped_package_directory("")
+    assert !cache.is_node_modules_or_scoped_package_directory("NODE_MODULES")
+    assert cache.is_node_modules_or_scoped_package_directory("@SCOPE")
+    cache.close()
+}
+
+test "set symlinks from resolutions" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    let pairs: Vec<(str, str)> = [
+        ("/test/original/file1.ts", "/test/resolved/file1.ts"),
+        ("/test/original/file2.ts", "/test/resolved/file2.ts"),
+    ]
+    cache.set_symlinks_from_resolutions(pairs)
+    for i in 0..2 {
+        let orig = if i == 0 { "/test/original/file1.ts" } else { "/test/original/file2.ts" }
+        let res = if i == 0 { "/test/resolved/file1.ts" } else { "/test/resolved/file2.ts" }
+        let key = cache.case_sensitivity.path_key(orig)
+        let stored = cache.lookup_file(key)
+        assert stored.is_some()
+        let .Some(path) = stored else { assert false; return }
+        assert path == res
+    }
+    cache.close()
+}
+
+test "known symlinks thread safety" {
+    let cache = new_known_symlinks(.CaseSensitive)
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..10u64 {
+        names.push("/test/symlink${i}")
+    }
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_map(names.view_of(), |name: str| -> u64 {
+            let symlink_path = cache.case_sensitivity.path_key(name)
+            cache.set_directory(name, symlink_path.clone(), .Some(KnownDirectoryLink {
+                symlink: "",
+                real: "/real/path${name}",
+                real_path: cache.case_sensitivity.path_key("/real/path${name}"),
+            }))
+            let stored = cache.lookup_directory(symlink_path)
+            match stored {
+                .Some(link) => if link.real == "/real/path${name}" { 1u64 } else { 0u64 },
+                .None => 0u64,
+            }
+        })
+    }
+    assert cache.directory_count() == 10u64
+    cache.close()
+}
