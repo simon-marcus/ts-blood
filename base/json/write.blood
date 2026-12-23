@@ -1,0 +1,314 @@
+/// Streaming JSON writer and value marshaler matching Go's `internal/json` (`encoding/json/v2`
+/// with `jsontext.AllowInvalidUTF8(true)`) byte-for-byte.
+namespace base.json
+
+priv const LOWER_HEX: [u8; 16] = b"0123456789abcdef"
+
+/// Appends `bytes` as a JSON string matching Go's `internal/json` (`encoding/json/v2` + `AllowInvalidUTF8(true)`):
+/// - `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00xx` (lowercase) for other ASCII controls `< 0x20`.
+/// - `<`, `>`, `&`, `/`, `0x7F`, U+2028, U+2029, and valid non-ASCII UTF-8 are written verbatim.
+/// - Invalid UTF-8 bytes are replaced 1-for-1 with UTF-8 U+FFFD (`EF BF BD`), matching Go's `utf8.DecodeRune`.
+pub fn push_json_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let n: u64 = bytes.len()
+    out.reserve(n + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        if b >= 0x20 && b < 0x80 && b != '"' && b != '\\' {
+            i += 1
+            continue
+        }
+        if b >= 0x80 {
+            let d: base.text.DecodedRune = base.text.decode_rune(bytes, i)
+            if d.ch != base.text.RUNE_ERROR || (d.size == 3 && bytes[i] == 0xEF && bytes[i + 1] == 0xBF && bytes[i + 2] == 0xBD) {
+                i += d.size
+                continue
+            }
+            // Invalid UTF-8 byte: flush clean run and emit U+FFFD (EF BF BD).
+            if i > run_start {
+                out.push_bytes(bytes[run_start..i])
+            }
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            i += 1
+            run_start = i
+            continue
+        }
+        // Escape `"`, `\`, or control byte `< 0x20`.
+        if i > run_start {
+            out.push_bytes(bytes[run_start..i])
+        }
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            0x08u8 => out.push_str("\\b"),
+            0x0Cu8 => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                out.push_str("\\u00")
+                out.push_byte(LOWER_HEX[(b >> 4).to_u64()])
+                out.push_byte(LOWER_HEX[(b & 0x0F).to_u64()])
+            },
+        }
+        i += 1
+        run_start = i
+    }
+    if n > run_start {
+        out.push_bytes(bytes[run_start..n])
+    }
+    out.push_byte('"')
+}
+
+/// Appends a finite `f64` matching Go's `encoding/json/v2` (`-0.0` writes `"-0"`, all other finite
+/// numbers match ECMAScript `Number::toString`). Fails `NonFiniteNumber` on NaN/Inf.
+pub fn push_json_f64(mut out: std.bytes.Bytes, x: f64) fails { JsonError } {
+    if !x.is_finite() {
+        fail JsonError { offset: out.len(), kind: .NonFiniteNumber }
+    }
+    if x.to_bits() == 0x8000_0000_0000_0000u64 {
+        out.push_str("-0")
+        return
+    }
+    base.jsnum.push_number_str(mut out, base.jsnum.Number.new(x))
+}
+
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    Array
+    Object
+}
+
+@derive(Copy, Eq)
+priv struct Scope {
+    kind: ScopeKind
+    count: u64
+    expect_value: bool
+}
+
+/// Streaming JSON writer supporting both compact and `MarshalIndent`-style output.
+pub struct Writer {
+    priv out: std.bytes.Bytes
+    priv scopes: Vec<Scope>
+    priv prefix: str
+    priv indent: str
+    priv multiline: bool
+}
+
+pub fn Writer.new() -> Writer {
+    Writer {
+        out: std.bytes.Bytes.new(),
+        scopes: [],
+        prefix: "",
+        indent: "",
+        multiline: false,
+    }
+}
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer {
+        out: std.bytes.Bytes.with_capacity(cap),
+        scopes: [],
+        prefix: "",
+        indent: "",
+        multiline: false,
+    }
+}
+
+/// Creates a writer with `prefix` and `indent` matching Go's `internal/json.MarshalIndent`.
+/// When both `prefix` and `indent` are empty, compact single-line output is produced.
+pub fn Writer.with_indent(prefix: str, indent: str) -> Writer {
+    let multiline: bool = prefix.len() > 0 || indent.len() > 0
+    Writer {
+        out: std.bytes.Bytes.new(),
+        scopes: [],
+        prefix: prefix.clone(),
+        indent: indent.clone(),
+        multiline,
+    }
+}
+
+priv fn Writer.write_newline_indent(mut w: Writer, depth: u64) {
+    w.out.push_byte('\n')
+    if w.prefix.len() > 0 {
+        w.out.push_str(w.prefix)
+    }
+    if w.indent.len() > 0 {
+        for _ in 0..depth {
+            w.out.push_str(w.indent)
+        }
+    }
+}
+
+priv fn Writer.before_value(mut w: Writer) {
+    let depth: u64 = w.scopes.len()
+    if depth == 0 { return }
+    let top: Scope = w.scopes[depth - 1]
+    if top.kind == .Object && top.expect_value {
+        w.scopes[depth - 1].expect_value = false
+        return
+    }
+    if top.count > 0 {
+        w.out.push_byte(',')
+    }
+    if w.multiline {
+        w.write_newline_indent(depth)
+    }
+    w.scopes[depth - 1].count = top.count + 1
+}
+
+pub fn Writer.begin_object(mut w: Writer) {
+    w.before_value()
+    w.out.push_byte('{')
+    w.scopes.push(Scope { kind: .Object, count: 0, expect_value: false })
+}
+
+pub fn Writer.end_object(mut w: Writer) {
+    let depth: u64 = w.scopes.len()
+    assert depth > 0
+    let top: Scope = w.scopes[depth - 1]
+    w.scopes.truncate(depth - 1)
+    if w.multiline && top.count > 0 {
+        w.write_newline_indent(depth - 1)
+    }
+    w.out.push_byte('}')
+}
+
+pub fn Writer.begin_array(mut w: Writer) {
+    w.before_value()
+    w.out.push_byte('[')
+    w.scopes.push(Scope { kind: .Array, count: 0, expect_value: false })
+}
+
+pub fn Writer.end_array(mut w: Writer) {
+    let depth: u64 = w.scopes.len()
+    assert depth > 0
+    let top: Scope = w.scopes[depth - 1]
+    w.scopes.truncate(depth - 1)
+    if w.multiline && top.count > 0 {
+        w.write_newline_indent(depth - 1)
+    }
+    w.out.push_byte(']')
+}
+
+pub fn Writer.key(mut w: Writer, name: [u8]) {
+    let depth: u64 = w.scopes.len()
+    assert depth > 0
+    let top: Scope = w.scopes[depth - 1]
+    if top.count > 0 {
+        w.out.push_byte(',')
+    }
+    if w.multiline {
+        w.write_newline_indent(depth)
+    }
+    push_json_string(mut w.out, name)
+    w.out.push_byte(':')
+    if w.multiline {
+        w.out.push_byte(' ')
+    }
+    w.scopes[depth - 1].count = top.count + 1
+    w.scopes[depth - 1].expect_value = true
+}
+
+pub fn Writer.null(mut w: Writer) {
+    w.before_value()
+    w.out.push_str("null")
+}
+
+pub fn Writer.bool(mut w: Writer, v: bool) {
+    w.before_value()
+    if v { w.out.push_str("true") } else { w.out.push_str("false") }
+}
+
+pub fn Writer.i64(mut w: Writer, v: i64) {
+    w.before_value()
+    w.out.push_i64(v)
+}
+
+pub fn Writer.u64(mut w: Writer, v: u64) {
+    w.before_value()
+    w.out.push_u64(v)
+}
+
+pub fn Writer.f64(mut w: Writer, v: f64) fails { JsonError } {
+    w.before_value()
+    push_json_f64(mut w.out, v)?
+}
+
+pub fn Writer.str_bytes(mut w: Writer, s: [u8]) {
+    w.before_value()
+    push_json_string(mut w.out, s)
+}
+
+pub fn Writer.raw_value(mut w: Writer, raw: [u8]) {
+    w.before_value()
+    w.out.push_bytes(raw)
+}
+
+pub fn Writer.write_value(mut w: Writer, v: Value) fails { JsonError } {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Number(n) => w.f64(n)?,
+        .Str(s) => w.str_bytes(s),
+        .Array(items) => {
+            w.begin_array()
+            for i in 0..items.len() {
+                w.write_value(items[i])?
+            }
+            w.end_array()
+        },
+        .Object(obj) => {
+            w.begin_object()
+            for i in 0..obj.len() {
+                if obj.key_view_at(i) is .Some(k) {
+                    if obj.value_view_at(i) is .Some(val) {
+                        w.key(k)
+                        w.write_value(val)?
+                    }
+                }
+            }
+            w.end_object()
+        },
+    }
+}
+
+pub fn Writer.finish_bytes(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+pub fn Writer.finish_str(move w: Writer) -> str {
+    w.out.to_str() ?? ""
+}
+
+/// Marshals `v` as compact JSON bytes matching Go's `internal/json.Marshal`.
+pub fn marshal(v: Value) -> Vec<u8> fails { JsonError } {
+    let w: Writer = Writer.new()
+    w.write_value(v)?
+    w.finish_bytes()
+}
+
+/// Marshals `v` as compact JSON text matching Go's `internal/json.Marshal`.
+pub fn marshal_str(v: Value) -> str fails { JsonError } {
+    let w: Writer = Writer.new()
+    w.write_value(v)?
+    w.finish_str()
+}
+
+/// Marshals `v` as indented JSON bytes matching Go's `internal/json.MarshalIndent`.
+pub fn marshal_indent(v: Value, prefix: str, indent: str) -> Vec<u8> fails { JsonError } {
+    let w: Writer = Writer.with_indent(prefix, indent)
+    w.write_value(v)?
+    w.finish_bytes()
+}
+
+/// Marshals `v` as indented JSON text matching Go's `internal/json.MarshalIndent`.
+pub fn marshal_indent_str(v: Value, prefix: str, indent: str) -> str fails { JsonError } {
+    let w: Writer = Writer.with_indent(prefix, indent)
+    w.write_value(v)?
+    w.finish_str()
+}

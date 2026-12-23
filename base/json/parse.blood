@@ -1,0 +1,361 @@
+/// Strict RFC 8259 JSON parser matching Go's `internal/json` (`encoding/json/v2`) semantics.
+namespace base.json
+
+/// Options controlling JSON parsing.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Whether duplicate object member names are allowed (last value wins, keeping first key's position).
+    /// Matches Go's `json.AllowDuplicateNames`. Default is `false` (rejects duplicates).
+    pub allow_duplicate_names: bool = false
+    /// Maximum nesting depth of arrays and objects.
+    pub max_depth: u64 = 10000
+}
+
+priv fn skip_ws(bytes: [u8], pos: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = pos
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn parse_hex4(bytes: [u8], pos: u64) -> u32 fails { JsonError } {
+    if pos + 4 > bytes.len() {
+        fail JsonError { offset: pos, kind: .InvalidEscape }
+    }
+    let .Some(h0) = hex_val(bytes[pos]) else { fail JsonError { offset: pos, kind: .InvalidEscape } }
+    let .Some(h1) = hex_val(bytes[pos + 1]) else { fail JsonError { offset: pos + 1, kind: .InvalidEscape } }
+    let .Some(h2) = hex_val(bytes[pos + 2]) else { fail JsonError { offset: pos + 2, kind: .InvalidEscape } }
+    let .Some(h3) = hex_val(bytes[pos + 3]) else { fail JsonError { offset: pos + 3, kind: .InvalidEscape } }
+    (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+/// Parses a JSON string starting at the opening `"` at `pos`, advancing `pos` past the closing `"`.
+priv fn parse_string(bytes: [u8], mut pos: u64) -> str fails { JsonError } {
+    let n: u64 = bytes.len()
+    if pos >= n || bytes[pos] != '"' {
+        fail JsonError { offset: pos, kind: .UnexpectedByte }
+    }
+    pos += 1
+    let start: u64 = pos
+
+    // Fast path: scan for closing quote with no escapes and valid UTF-8.
+    let has_non_ascii: bool = false
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == '"' {
+            let slice: [u8] = bytes[start..pos]
+            pos += 1
+            if !has_non_ascii {
+                return std.text.from_utf8_slice(slice) ?? ""
+            }
+            return try {
+                std.text.from_utf8_slice(slice)?
+            } catch {
+                std.Malformed { at } => fail JsonError { offset: start + at, kind: .InvalidUtf8 },
+            }
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail JsonError { offset: pos, kind: .InvalidString }
+        }
+        if b >= 0x80 {
+            has_non_ascii = true
+        }
+        pos += 1
+    }
+
+    if pos >= n {
+        fail JsonError { offset: pos, kind: .UnexpectedEof }
+    }
+
+    // Slow path: string contains escape sequences.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos - start + 16)
+    if pos > start {
+        let prefix: [u8] = bytes[start..pos]
+        if has_non_ascii && !std.bytes.is_valid_utf8(prefix) {
+            fail JsonError { offset: start, kind: .InvalidUtf8 }
+        }
+        out.push_bytes(prefix)
+    }
+
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == '"' {
+            pos += 1
+            return out.to_str() ?? ""
+        }
+        if b == '\\' {
+            pos += 1
+            if pos >= n {
+                fail JsonError { offset: pos, kind: .UnexpectedEof }
+            }
+            let esc: u8 = bytes[pos]
+            pos += 1
+            match esc {
+                '"' => out.push_byte('"'),
+                '\\' => out.push_byte('\\'),
+                '/' => out.push_byte('/'),
+                'b' => out.push_byte(0x08u8),
+                'f' => out.push_byte(0x0Cu8),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                'u' => {
+                    let u1: u32 = parse_hex4(bytes, pos)?
+                    pos += 4
+                    if base.text.is_high_surrogate(u1) {
+                        if pos + 6 > n || bytes[pos] != '\\' || bytes[pos + 1] != 'u' {
+                            fail JsonError { offset: pos, kind: .InvalidSurrogate }
+                        }
+                        let u2: u32 = parse_hex4(bytes, pos + 2)?
+                        if !base.text.is_low_surrogate(u2) {
+                            fail JsonError { offset: pos, kind: .InvalidSurrogate }
+                        }
+                        pos += 6
+                        let cp: u32 = base.text.surrogate_pair_to_code_point(u1, u2)
+                        base.text.push_utf8_rune(mut out, cp)
+                    } else if base.text.is_low_surrogate(u1) {
+                        fail JsonError { offset: pos - 4, kind: .InvalidSurrogate }
+                    } else {
+                        base.text.push_utf8_rune(mut out, u1)
+                    }
+                },
+                _ => fail JsonError { offset: pos - 1, kind: .InvalidEscape },
+            }
+        } else if b < 0x20 {
+            fail JsonError { offset: pos, kind: .InvalidString }
+        } else if b < 0x80 {
+            let run_start: u64 = pos
+            pos += 1
+            while pos < n {
+                let c: u8 = bytes[pos]
+                if c < 0x20 || c == '"' || c == '\\' || c >= 0x80 { break }
+                pos += 1
+            }
+            out.push_bytes(bytes[run_start..pos])
+        } else {
+            let dec: std.text.Decoded = try {
+                std.bytes.decode_utf8_at(bytes, pos)?
+            } catch {
+                std.Malformed { at } => fail JsonError { offset: at, kind: .InvalidUtf8 },
+            }
+            out.push_bytes(bytes[pos..pos + dec.len])
+            pos += dec.len
+        }
+    }
+
+    fail JsonError { offset: pos, kind: .UnexpectedEof }
+}
+
+priv fn parse_number(bytes: [u8], mut pos: u64) -> f64 fails { JsonError } {
+    let n: u64 = bytes.len()
+    let start: u64 = pos
+
+    if pos < n && bytes[pos] == '-' {
+        pos += 1
+    }
+    if pos >= n {
+        fail JsonError { offset: pos, kind: .InvalidNumber }
+    }
+
+    if bytes[pos] == '0' {
+        pos += 1
+        if pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            fail JsonError { offset: pos, kind: .InvalidNumber }
+        }
+    } else if bytes[pos] >= '1' && bytes[pos] <= '9' {
+        pos += 1
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1
+        }
+    } else {
+        fail JsonError { offset: pos, kind: .InvalidNumber }
+    }
+
+    if pos < n && bytes[pos] == '.' {
+        pos += 1
+        let frac_start: u64 = pos
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1
+        }
+        if pos == frac_start {
+            fail JsonError { offset: pos, kind: .InvalidNumber }
+        }
+    }
+
+    if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1
+        }
+        let exp_start: u64 = pos
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1
+        }
+        if pos == exp_start {
+            fail JsonError { offset: pos, kind: .InvalidNumber }
+        }
+    }
+
+    let num_slice: [u8] = bytes[start..pos]
+    let f: f64 = try {
+        std.num.parse_f64_bytes(num_slice)?
+    } catch {
+        std.Malformed { .. } => fail JsonError { offset: start, kind: .InvalidNumber },
+    }
+    if !f.is_finite() {
+        fail JsonError { offset: start, kind: .InvalidNumber }
+    }
+    f
+}
+
+priv fn expect_literal(bytes: [u8], mut pos: u64, lit: [u8]) fails { JsonError } {
+    let ln: u64 = lit.len()
+    if pos + ln > bytes.len() {
+        fail JsonError { offset: pos, kind: .UnexpectedEof }
+    }
+    if !bytes[pos..pos + ln].eq(lit) {
+        fail JsonError { offset: pos, kind: .UnexpectedByte }
+    }
+    pos += ln
+}
+
+priv fn parse_value(bytes: [u8], mut pos: u64, opts: ParseOptions, depth: u64) -> Value fails { JsonError } {
+    pos = skip_ws(bytes, pos)
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail JsonError { offset: pos, kind: .UnexpectedEof }
+    }
+    let b: u8 = bytes[pos]
+    if b == 'n' {
+        expect_literal(bytes, mut pos, b"null")?
+        return .Null
+    }
+    if b == 't' {
+        expect_literal(bytes, mut pos, b"true")?
+        return .Bool(true)
+    }
+    if b == 'f' {
+        expect_literal(bytes, mut pos, b"false")?
+        return .Bool(false)
+    }
+    if b == '"' {
+        let s: str = parse_string(bytes, mut pos)?
+        return .Str(s)
+    }
+    if b == '[' {
+        if depth >= opts.max_depth {
+            fail JsonError { offset: pos, kind: .MaxDepth }
+        }
+        pos += 1
+        pos = skip_ws(bytes, pos)
+        let items: Vec<Value> = []
+        if pos < n && bytes[pos] == ']' {
+            pos += 1
+            return .Array(items)
+        }
+        loop {
+            let elem: Value = parse_value(bytes, mut pos, opts, depth + 1)?
+            items.push(move elem)
+            pos = skip_ws(bytes, pos)
+            if pos >= n {
+                fail JsonError { offset: pos, kind: .UnexpectedEof }
+            }
+            if bytes[pos] == ',' {
+                pos += 1
+                continue
+            }
+            if bytes[pos] == ']' {
+                pos += 1
+                break
+            }
+            fail JsonError { offset: pos, kind: .UnexpectedByte }
+        }
+        return .Array(items)
+    }
+    if b == '{' {
+        if depth >= opts.max_depth {
+            fail JsonError { offset: pos, kind: .MaxDepth }
+        }
+        pos += 1
+        pos = skip_ws(bytes, pos)
+        let obj: Object = Object.new()
+        if pos < n && bytes[pos] == '}' {
+            pos += 1
+            return .Object(obj)
+        }
+        loop {
+            pos = skip_ws(bytes, pos)
+            if pos >= n {
+                fail JsonError { offset: pos, kind: .UnexpectedEof }
+            }
+            let key_off: u64 = pos
+            let key: str = parse_string(bytes, mut pos)?
+            if !opts.allow_duplicate_names && obj.contains(key) {
+                fail JsonError { offset: key_off, kind: .DuplicateKey }
+            }
+            pos = skip_ws(bytes, pos)
+            if pos >= n {
+                fail JsonError { offset: pos, kind: .UnexpectedEof }
+            }
+            if bytes[pos] != ':' {
+                fail JsonError { offset: pos, kind: .UnexpectedByte }
+            }
+            pos += 1
+            let val: Value = parse_value(bytes, mut pos, opts, depth + 1)?
+            obj.set(move key, move val)
+            pos = skip_ws(bytes, pos)
+            if pos >= n {
+                fail JsonError { offset: pos, kind: .UnexpectedEof }
+            }
+            if bytes[pos] == ',' {
+                pos += 1
+                continue
+            }
+            if bytes[pos] == '}' {
+                pos += 1
+                break
+            }
+            fail JsonError { offset: pos, kind: .UnexpectedByte }
+        }
+        return .Object(obj)
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let num: f64 = parse_number(bytes, mut pos)?
+        return .Number(num)
+    }
+    fail JsonError { offset: pos, kind: .UnexpectedByte }
+}
+
+/// Parses one complete JSON value with default options (strict RFC 8259, duplicates rejected),
+/// matching Go's `internal/json.Unmarshal`.
+pub fn parse(bytes: [u8]) -> Value fails { JsonError } {
+    parse_with(bytes, ParseOptions {})?
+}
+
+/// Parses one complete JSON value with custom `ParseOptions`.
+pub fn parse_with(bytes: [u8], opts: ParseOptions) -> Value fails { JsonError } {
+    let pos: u64 = 0
+    let v: Value = parse_value(bytes, mut pos, opts, 0)?
+    pos = skip_ws(bytes, pos)
+    if pos != bytes.len() {
+        fail JsonError { offset: pos, kind: .TrailingData }
+    }
+    v
+}

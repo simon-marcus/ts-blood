@@ -1,0 +1,112 @@
+namespace base.json
+
+test "parse and marshal preserve key order and exact Go bytes" {
+    let src: str = "{\"z\":1,\"a\":[true,false,null,\"hi\"],\"m\":{\"b\":2.5,\"c\":{}}}"
+    let v: Value = parse(src)?
+    assert marshal_str(v)? == src
+
+    let .Some(z) = v.get_view("z") else { assert false; return }
+    assert z.as_i64() == .Some(1i64)
+    let .Some(a) = v.get_view("a") else { assert false; return }
+    let .Some(a3) = a.at_view(3) else { assert false; return }
+    assert a3.as_str_view() == .Some("hi")
+}
+
+test "duplicate keys rejected by default and overwrite in place when allowed" {
+    let dup: str = "{\"a\":1,\"b\":2,\"a\":3}"
+    let r: Result<Value, JsonError> = try parse(dup)
+    assert r is .Err(JsonError { kind: .DuplicateKey, .. })
+
+    let v: Value = parse_with(dup, ParseOptions { allow_duplicate_names: true })?
+    // Keeps first key's position ("a" before "b") and overwrites value with last (3).
+    assert marshal_str(v)? == "{\"a\":3,\"b\":2}"
+}
+
+test "string escaping and invalid UTF-8 match Go internal/json" {
+    // Valid characters: <, >, &, /, DEL, U+2028, U+2029 stay verbatim; controls < 0x20 escaped lowercase.
+    let w: Writer = Writer.new()
+    let raw_ctrl: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_ctrl.push_byte(0x00u8)
+    raw_ctrl.push_byte(0x01u8)
+    raw_ctrl.push_byte(0x07u8)
+    raw_ctrl.push_byte(0x08u8)
+    raw_ctrl.push_byte(0x09u8)
+    raw_ctrl.push_byte(0x0Au8)
+    raw_ctrl.push_byte(0x0Bu8)
+    raw_ctrl.push_byte(0x0Cu8)
+    raw_ctrl.push_byte(0x0Du8)
+    raw_ctrl.push_byte(0x1Fu8)
+    raw_ctrl.push_str("\"\\/<>&\x7F\u{2028}\u{2029}é😀")
+    w.str_bytes(raw_ctrl.view_of())
+    let got: str = w.finish_str()
+    assert got == "\"\\u0000\\u0001\\u0007\\b\\t\\n\\u000b\\f\\r\\u001f\\\"\\\\/<>&\x7F\u{2028}\u{2029}é😀\""
+
+    // Invalid UTF-8 bytes replaced 1-for-1 with UTF-8 U+FFFD on write (AllowInvalidUTF8(true)).
+    let w2: Writer = Writer.new()
+    w2.str_bytes(b"a\x80b\xED\xA0\x80c\xFF")
+    assert w2.finish_bytes().view_of().eq("\"a\u{FFFD}b\u{FFFD}\u{FFFD}\u{FFFD}c\u{FFFD}\"")
+
+    // Unmarshal rejects invalid UTF-8 and lone surrogates, accepts surrogate pairs.
+    assert (try parse(b"\"a\x80b\"")) is .Err(JsonError { kind: .InvalidUtf8, .. })
+    assert (try parse("\"\\uD800\"")) is .Err(JsonError { kind: .InvalidSurrogate, .. })
+    assert (try parse("\"\\uDC00\"")) is .Err(JsonError { kind: .InvalidSurrogate, .. })
+    let emoji: Value = parse("\"\\uD83D\\uDE00\"")?
+    assert emoji.as_str_view() == .Some("😀")
+}
+
+test "marshal_indent and negative zero match Go MarshalIndent" {
+    let root: Object = Object.new()
+    root.set("emptyObj", .Object(Object.new()))
+    root.set("emptyArr", .Array([]))
+    let arr: Vec<Value> = []
+    arr.push(Value.from_i64(1))
+    arr.push(.Str("x"))
+    arr.push(.Bool(true))
+    arr.push(.Null)
+    arr.push(.Number(0.0))
+    arr.push(.Number(base.jsnum.negative_zero().value))
+    arr.push(.Number(1e21))
+    arr.push(.Number(1e20))
+    arr.push(.Number(1e-6))
+    arr.push(.Number(1e-7))
+    root.set("arr", .Array(move arr))
+    let sub: Object = Object.new()
+    sub.set("k", .Str("v"))
+    root.set("obj", .Object(move sub))
+    let v: Value = .Object(move root)
+
+    let want_ind2: str = "{\n  \"emptyObj\": {},\n  \"emptyArr\": [],\n  \"arr\": [\n    1,\n    \"x\",\n    true,\n    null,\n    0,\n    -0,\n    1e+21,\n    100000000000000000000,\n    0.000001,\n    1e-7\n  ],\n  \"obj\": {\n    \"k\": \"v\"\n  }\n}"
+    assert marshal_indent_str(v, "", "  ")? == want_ind2
+    assert marshal_indent_str(v, "", "")? == marshal_str(v)?
+
+    let want_prefixed: str = "{\n   \"emptyObj\": {},\n   \"emptyArr\": [],\n   \"arr\": [\n     1,\n     \"x\",\n     true,\n     null,\n     0,\n     -0,\n     1e+21,\n     100000000000000000000,\n     0.000001,\n     1e-7\n   ],\n   \"obj\": {\n     \"k\": \"v\"\n   }\n }"
+    assert marshal_indent_str(v, " ", "  ")? == want_prefixed
+}
+
+test "strict RFC 8259 error cases and Value.is_falsy" {
+    assert (try parse("")).is_err()
+    assert (try parse("{")).is_err()
+    assert (try parse("[1,]")).is_err()
+    assert (try parse("{\"a\":1,}")).is_err()
+    assert (try parse("01")).is_err()
+    assert (try parse("+1")).is_err()
+    assert (try parse("1.")).is_err()
+    assert (try parse(".1")).is_err()
+    assert (try parse("1e")).is_err()
+    assert (try parse("1e1000")).is_err()
+    assert (try parse("1 2")) is .Err(JsonError { kind: .TrailingData, .. })
+    assert (try parse("\"\n\"")) is .Err(JsonError { kind: .InvalidString, .. })
+
+    assert (try marshal(.Number(std.f64.NAN))) is .Err(JsonError { kind: .NonFiniteNumber, .. })
+    assert (try marshal(.Number(std.f64.INFINITY))) is .Err(JsonError { kind: .NonFiniteNumber, .. })
+
+    assert Value.Null.is_falsy()
+    assert Value.Bool(false).is_falsy()
+    assert !Value.Bool(true).is_falsy()
+    assert Value.Number(0.0).is_falsy()
+    assert !Value.Number(1.0).is_falsy()
+    assert Value.Str("").is_falsy()
+    assert !Value.Str("a").is_falsy()
+    assert !Value.Array([]).is_falsy()
+    assert !Value.Object(Object.new()).is_falsy()
+}
