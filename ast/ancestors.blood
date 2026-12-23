@@ -1,0 +1,140 @@
+namespace ast
+
+pub fn position_is_synthesized(pos: u32) -> bool { pos >= 0x80000000 }
+pub fn range_is_synthesized(span: Span) -> bool {
+    position_is_synthesized(span.pos) || position_is_synthesized(span.end)
+}
+pub fn Tree.node_is_synthesized(t: Tree, n: Node) -> bool { range_is_synthesized(t.span(n)) }
+pub fn Tree.node_is_missing(t: Tree, n: Node) -> bool {
+    let s = t.span(n)
+    n.id == 0 || (s.pos == s.end && !position_is_synthesized(s.pos) && t.kind(n) != Kind.EndOfFile)
+}
+pub fn Tree.node_is_present(t: Tree, n: Node) -> bool { !t.node_is_missing(n) }
+pub fn Tree.find_last_visible_node(t: Tree, l: List) -> Node {
+    let i = t.list_len(l)
+    while i > 0 {
+        i -= 1
+        let n = t.list_at(l, i)
+        if (t.flags(n) & NF_REPARSED) == 0 { return n }
+    }
+    Node {}
+}
+pub fn Tree.node_kind_is(t: Tree, n: Node, kinds: [Kind]) -> bool {
+    for k in kinds { if t.kind(n) == k { return true } }
+    false
+}
+pub fn Tree.find_ancestor(t: Tree, node: Node, callback: Node -> bool) -> Node {
+    let n = node
+    while n.id != 0 {
+        if callback(n) { return n }
+        n = t.parent(n)
+    }
+    Node {}
+}
+pub fn Tree.find_many_ancestors(t: Tree, node: Node, count: u32, callback: (u32, Node) -> bool) -> Vec<Node> {
+    let result: Vec<Node> = [Node {} for _ in 0..count]
+    let found: u32 = 0
+    let n = node
+    while n.id != 0 && found < count {
+        for i in 0..count {
+            if result[i.to_u64()].id == 0 && callback(i, n) {
+                result[i.to_u64()] = n
+                found += 1
+                break
+            }
+        }
+        n = t.parent(n)
+    }
+    result
+}
+@derive(Copy, Eq)
+pub enum FindAncestorResult { False, True, Quit }
+pub fn to_find_ancestor_result(b: bool) -> FindAncestorResult { if b { .True } else { .False } }
+pub fn Tree.find_ancestor_or_quit(t: Tree, node: Node, callback: Node -> FindAncestorResult) -> Node {
+    let n = node
+    while n.id != 0 {
+        match callback(n) {
+            .True => { return n },
+            .Quit => { return Node {} },
+            .False => { n = t.parent(n) }
+        }
+    }
+    Node {}
+}
+pub fn Tree.get_source_file_of_node(t: Tree, node: Node) -> Node { t.find_ancestor_kind(node, .SourceFile) }
+pub fn Tree.get_containing_class(t: Tree, node: Node) -> Node { t.find_ancestor(t.parent(node)) { n => t.is_class_like(n) } }
+pub fn Tree.get_containing_function(t: Tree, node: Node) -> Node { t.find_ancestor(t.parent(node)) { n => t.is_function_like(n) } }
+pub fn Tree.get_enclosing_block_scope_container(t: Tree, node: Node) -> Node {
+    t.find_ancestor(t.parent(node)) { n => t.is_block_scope(n, t.parent(n)) }
+}
+
+@derive(Copy)
+pub struct ThisOptions {
+    pub include_arrow_functions: bool = false
+    pub include_class_computed_property_name: bool = false
+}
+pub fn Tree.get_super_container(t: Tree, node: Node, stop_on_functions: bool) -> Node {
+    let n = t.parent(node)
+    while n.id != 0 {
+        match t.kind(n) {
+            .ComputedPropertyName => { n = t.parent(n) },
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunction => { if stop_on_functions { return n } },
+            .PropertyDeclaration | .PropertySignature | .MethodDeclaration | .MethodSignature |
+            .Constructor | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration => { return n },
+            .Decorator => {
+                let parent = t.parent(n)
+                if t.is_parameter_declaration(parent) && t.is_class_element(t.parent(parent)) { n = t.parent(parent) }
+                else if t.is_class_element(parent) { n = parent }
+            },
+            _ => {}
+        }
+        n = t.parent(n)
+    }
+    Node {}
+}
+pub fn Tree.for_each_return_statement(t: Tree, body: Node, visit: Node -> bool) -> bool {
+    match t.kind(body) {
+        .ReturnStatement => visit(body),
+        .CaseBlock | .Block | .IfStatement | .DoStatement | .WhileStatement | .ForStatement |
+        .ForInStatement | .ForOfStatement | .WithStatement | .SwitchStatement | .CaseClause |
+        .DefaultClause | .LabeledStatement | .TryStatement | .CatchClause => {
+            let c = t.children(body)
+            loop {
+                let child = t.next_child(mut c)
+                if child.id == 0 { return false }
+                if t.for_each_return_statement(child, visit) { return true }
+            }
+        },
+        _ => false
+    }
+}
+
+pub fn Tree.is_var_const_like(t: Tree, node: Node) -> bool {
+    let f = t.get_combined_node_flags(node) & NF_BLOCK_SCOPED
+    f == NF_CONST || f == NF_USING || f == NF_AWAIT_USING
+}
+pub fn Tree.is_unterminated_literal(t: Tree, node: Node) -> bool {
+    (is_literal_kind(t.kind(node)) && (t.token_flags(node) & TOK_UNTERMINATED) != 0) ||
+    (is_template_literal_kind(t.kind(node)) && (t.template_flags(node) & TOK_UNTERMINATED) != 0)
+}
+pub fn Tree.find_constructor_declaration(t: Tree, node: Node) -> Node {
+    let l = t.members(node)
+    for i in 0..t.list_len(l) {
+        let m = t.list_at(l, i)
+        if t.kind(m) is .Constructor && t.node_is_present(t.body(m)) { return m }
+    }
+    Node {}
+}
+pub fn Tree.get_first_constructor_with_body(t: Tree, node: Node) -> Node { t.find_constructor_declaration(node) }
+pub fn Tree.index_of_node(t: Tree, l: List, node: Node) -> i32 {
+    for i in 0..t.list_len(l) { if t.list_at(l, i) == node { return i.to_i32() } }
+    -1
+}
+priv fn signed_pos(p: u32) -> i64 {
+    if position_is_synthesized(p) { p.to_i64() - 4294967296 } else { p.to_i64() }
+}
+pub fn Tree.compare_node_positions(t: Tree, a: Node, b: Node) -> i64 {
+    let x = t.span(a)
+    let y = t.span(b)
+    if x.pos != y.pos { signed_pos(x.pos) - signed_pos(y.pos) } else { signed_pos(x.end) - signed_pos(y.end) }
+}

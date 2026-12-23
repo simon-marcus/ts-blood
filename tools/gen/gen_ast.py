@@ -284,6 +284,8 @@ def syntax(layouts):
             getters += [f"pub fn {owner}.{field}({tree[0]}: {owner}, n: Node) -> {t} {{", f"    match {tree}.kind(n) {{"]
             getters += [f"        .{k} => {tree[0]}.{fn}(n)," for k, fn in cases]
             fallback = unpack(t, "0")
+            if field == "type_node":
+                getters.append(f"        .JSDocParameterTag | .JSDocPropertyTag => {tree[0]}.type_expression(n),")
             if field == "question_token":
                 fallback = f"{{ let q = {tree[0]}.postfix_token(n); if {tree}.kind(q) is .QuestionToken {{ q }} else {{ Node {{}} }} }}"
             if field == "is_type_only":
@@ -389,7 +391,7 @@ def atoms():
         val = values.setdefault(data, len(values) + 1)
         assert names.setdefault(key, val) == val, key
 
-    for word in "this defer source prototype arguments exports module require constructor length name then meta globalThis undefined default value done next iterator asyncIterator toString __proto__".split():
+    for word in "this defer source prototype arguments exports module require constructor length name then meta globalThis undefined default value done next iterator asyncIterator toString __proto__ push unshift 0 defineProperty Infinity NaN React jsx jsxDEV createElement".split():
         add(snake(word).upper(), word)
     scanner = (GO / "scanner/scanner.go").read_text().split("var textToKeyword = ")[1].split("\n}")[0]
     for word in re.findall(r'"(\w+)":', scanner):
