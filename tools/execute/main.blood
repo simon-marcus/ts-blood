@@ -1,0 +1,144 @@
+namespace replay
+
+extern service Deep { fn run() -> i32 = "tsb_run_deep"; }
+
+priv fn number(data: [u8], mut pos: u64) -> u64 {
+    let n = 0u64
+    for i in 0..4 { n += data[pos + i].to_u64() << (8*i).to_u32() }
+    pos += 4
+    n
+}
+priv fn field(data: [u8], mut pos: u64) -> str {
+    let n = number(data, mut pos)
+    pos += n
+    std.bytes.to_str(data[pos-n..pos]) ?? base.todo("replay: invalid UTF-8")
+}
+
+priv struct Snapshot {
+    files: Map<str,str> = Map.new<str,str>()
+    libs: Set<str> = Set.new<str>()
+    changes: Map<str,str> = Map.new<str,str>()
+}
+
+priv fn Snapshot.update(mut snap: Snapshot, path: str, content: str, written: bool) {
+    let change = if snap.files.get_view(path) is .Some(old) {
+        if old != content { "*modified* \n$content" }
+        else if written { "*rewrite with same content*" }
+        else { "*mTime changed*" }
+    } else { "*new* \n$content" }
+    snap.files.insert(path.clone(), content.clone())
+    snap.changes.insert(path.clone(), move change)
+}
+
+priv fn Snapshot.flush(mut snap: Snapshot, mut out: str) {
+    let paths = [p.clone() for p in snap.changes.keys_view()]
+    paths.sort()
+    for p in paths {
+        let line = snap.changes.remove(p) ?? base.todo("replay: missing diff")
+        out.push("//// [$p] $line\n")
+    }
+    out.push("\n")
+}
+
+priv fn Snapshot.report(mut snap: Snapshot, c: Changes, mut out: str) {
+    for p in c.read.items_view() {
+        if snap.libs.remove(p) && snap.files.get_view(p) is .Some(text) {
+            snap.changes.insert(p.clone(), "*Lib*\n$text")
+        }
+    }
+    for p in c.touched.items_view() { snap.changes.insert(p.clone(), "*mTime changed*") }
+    for p in c.written.keys_view() {
+        if c.written.get_view(p) is .Some(text) { snap.update(p, text.to_owned(), true) }
+    }
+    for p in c.deleted.items_view() {
+        let _ = snap.files.remove(p)
+        snap.changes.insert(p.clone(), "*deleted*")
+    }
+    snap.flush(mut out)
+}
+
+priv fn run_case(data: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs } {
+    let pos = 0u64
+    let cwd = field(data, mut pos)
+    let lib = field(data, mut pos)
+    let content = field(data, mut pos)
+    let sensitive = number(data, mut pos) != 0
+    let sys = cli.System { cwd: cwd.clone(), default_library_path: move lib, testing: true }
+    sys.tty = number(data, mut pos) != 0
+    sys.width = number(data, mut pos)
+    let vars = number(data, mut pos)
+    for _ in 0..vars {
+        let key = field(data, mut pos)
+        sys.env.insert(move key, field(data, mut pos))
+    }
+    let out = "currentDirectory::$cwd\nuseCaseSensitiveFileNames::$sensitive\nInput::\n"
+    let snap = Snapshot {}
+    let state = base.vfs.memory_new(if sensitive { .CaseSensitive } else { .CaseInsensitive })
+    let steps = number(data, mut pos)
+    provide { base.vfs.Files.Memory(move state) } {
+        for step in 0..steps {
+            let caption = field(data, mut pos)
+            let _expected_diff = field(data, mut pos)
+            let count = number(data, mut pos)
+            let args = [field(data, mut pos) for _ in 0..count]
+            if step > 0 { out.push("\n\nEdit [${step-1}]:: $caption\n") }
+            let files = number(data, mut pos)
+            for _ in 0..files {
+                let path = field(data, mut pos)
+                let kind = field(data, mut pos)
+                let text = if kind == "lib" { content.clone() } else { field(data, mut pos) }
+                if kind == "" {
+                    let _ = base.vfs.Files.remove(path)
+                    let _ = snap.files.remove(path)
+                    snap.changes.insert(path.clone(), "*deleted*")
+                } else if kind == "link" {
+                    snap.changes.insert(path.clone(), "-> $text *new*")
+                } else {
+                    if !base.vfs.Files.write_file(path, text) { return "replay: cannot write $path" }
+                    if kind == "lib" {
+                        let _ = snap.libs.insert(path.clone())
+                        snap.files.insert(path.clone(), move text)
+                    } else { snap.update(path, text, false) }
+                }
+            }
+            snap.flush(mut out)
+            out.push("tsc ${std.text.join(args, " ")}\n")
+            sys.output.clear()
+            let (status, changes) = record(mut sys, args)
+            let label = "$status".replace("ExitStatus.", "")
+            out.push("ExitStatus:: $label\nOutput::\n")
+            let output = sys.output.to_str() ?? base.todo("replay: invalid stdout")
+            out.push(output.replace("'7.1.2'", "'FakeTSVersion'").replace("Version 7.1.2", "Version FakeTSVersion").replace("Verze 7.1.2", "Verze FakeTSVersion"))
+            snap.report(changes, mut out)
+        }
+    }
+    assert pos == data.len()
+    out
+}
+
+priv fn serve() -> i32 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    loop {
+        packet.clear()
+        while packet.len() < 4 {
+            if std.sys.Stdio.read_in(mut packet)? == 0 { return if packet.len() == 0 { 0 } else { 2 } }
+        }
+        let pos = 0u64
+        let n = number(packet.view_of(), mut pos)
+        while packet.len() < n + 4 { if std.sys.Stdio.read_in(mut packet)? == 0 { return 2 } }
+        let text = run_case(packet.view_of()[4..])
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(text.len().to_u32())
+        bytes.push_str(text)
+        std.sys.Stdio.write_out(bytes.view_of())?
+    }
+}
+
+@c_fn("stk_program")
+pub fn worker() -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { serve() ?? 2 }
+}
+pub fn main() -> u8 {
+    if false { let _ = worker() }
+    provide { Deep } { Deep.run().to_u8() }
+}

@@ -1,0 +1,62 @@
+namespace replay
+
+struct Changes {
+    read: Set<str> = Set.new<str>()
+    written: Map<str, str> = Map.new<str, str>()
+    deleted: Set<str> = Set.new<str>()
+    touched: Set<str> = Set.new<str>()
+}
+
+priv service Journal {
+    fn drain() -> Changes;
+}
+
+/// Keep raw data, including BOMs. Files.read_file returns decoded data.
+priv layer Recording(move state: std.sync.Shared<std.sync.Mutex<Changes>>): base.vfs.Files, Journal needs { base.vfs.Files } {
+    fn drain() -> Changes {
+        std.sync.Shared.with_mutex<Changes, Changes>(state, |mut c: Changes| -> Changes { std.mem.replace(mut c, Changes {}) })
+    }
+    fn case_sensitivity() -> base.path.CaseSensitivity { base.vfs.Files.case_sensitivity() }
+    fn file_exists(path: view str) -> bool { base.vfs.Files.file_exists(path) }
+    fn read_file(path: view str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<Changes, ()>(state, |mut c: Changes| { let _ = c.read.insert(path.to_owned()) })
+        base.vfs.Files.read_file(path)
+    }
+    fn write_file(path: view str, data: [u8]) -> bool {
+        if !base.vfs.Files.write_file(path, data) { return false }
+        std.sync.Shared.with_mutex<Changes, ()>(state, |mut c: Changes| {
+            c.written.insert(path.to_owned(), std.bytes.to_str(data) ?? base.todo("replay: invalid output text"))
+        })
+        true
+    }
+    fn append_file(path: view str, data: [u8]) -> bool {
+        if !base.vfs.Files.append_file(path, data) { return false }
+        let bytes = base.vfs.Files.read_file(path) ?? { return false }
+        std.sync.Shared.with_mutex<Changes, ()>(state, |mut c: Changes| {
+            c.written.insert(path.to_owned(), std.bytes.to_str(bytes) ?? base.todo("replay: invalid append"))
+        })
+        true
+    }
+    fn remove(path: view str) -> bool {
+        if !base.vfs.Files.remove(path) { return false }
+        std.sync.Shared.with_mutex<Changes, ()>(state, |mut c: Changes| { let _ = c.deleted.insert(path.to_owned()) })
+        true
+    }
+    fn chtimes(path: view str, a: i64, m: i64) -> bool {
+        if !base.vfs.Files.chtimes(path, a, m) { return false }
+        std.sync.Shared.with_mutex<Changes, ()>(state, |mut c: Changes| { let _ = c.touched.insert(path.to_owned()) })
+        true
+    }
+    fn directory_exists(path: view str) -> bool { base.vfs.Files.directory_exists(path) }
+    fn get_accessible_entries(path: view str) -> base.vfs.Entries { base.vfs.Files.get_accessible_entries(path) }
+    fn stat(path: view str) -> Option<base.vfs.FileInfo> { base.vfs.Files.stat(path) }
+    fn realpath(path: view str) -> str { base.vfs.Files.realpath(path) }
+}
+
+fn record(mut sys: cli.System, args: [str]) -> (cli.ExitStatus, Changes) needs { base.vfs.Files, std.tasks.Tasks, std.sys.Fs } {
+    let changes = std.sync.Shared.new_mutex<Changes>(Changes {})
+    provide { Recording(move changes) } {
+        let status = cli.command_line(mut sys, args)
+        (status, Journal.drain())
+    }
+}
