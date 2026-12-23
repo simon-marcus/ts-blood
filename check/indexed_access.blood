@@ -3,27 +3,79 @@ namespace check
 
 // checker.go:27783
 pub fn Checker.get_index_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getIndexType")
+    c.get_index_type_ex(p, t, ast.INDEX_NONE)
 }
 
 // checker.go:27787
 pub fn Checker.get_index_type_ex(mut c: Checker, p: ast.Program, move t: ast.Ty, index_flags: u32) -> ast.Ty {
-    base.todo("check: getIndexTypeEx")
+    let u = c.get_reduced_type(p, t)
+    if c.is_no_infer_type(p, u) { return c.get_no_infer_type(p, c.get_index_type_ex(p, c.substitution(u).base_type, index_flags)) }
+    if c.should_defer_index_type(p, u, index_flags) { return c.get_index_type_for_generic_type(p, u, index_flags) }
+    if (c.flags(u) & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let parts = c.types_of(u)
+        let types: Vec<ast.Ty> = Vec.with_capacity(parts.len().to_u64())
+        for i in 0..parts.len() { types.push(c.get_index_type_ex(p, parts.at(c, i), index_flags)) }
+        return if (c.flags(u) & ast.TF_UNION) != 0 { c.get_intersection_type(p, types) } else { c.get_union_type(p, types) }
+    }
+    if (c.object_flags(u) & ast.OF_MAPPED) != 0 { return c.get_index_type_for_mapped_type(p, u, index_flags) }
+    if u == c.wildcard_type { return u }
+    if (c.flags(u) & ast.TF_UNKNOWN) != 0 { return c.never_type }
+    if (c.flags(u) & (ast.TF_ANY | ast.TF_NEVER)) != 0 { return c.string_number_symbol_type }
+    let include = if (index_flags & ast.INDEX_NO_INDEX_SIGNATURES) != 0 { ast.TF_STRING_LITERAL } else { ast.TF_STRING_LIKE }
+    if (index_flags & ast.INDEX_STRINGS_ONLY) == 0 { include |= ast.TF_NUMBER_LIKE | ast.TF_ES_SYMBOL_LIKE }
+    c.get_literal_type_from_properties(p, u, include, index_flags == ast.INDEX_NONE)
 }
 
 // checker.go:27812
 pub fn Checker.get_extract_string_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getExtractStringType")
+    let alias = c.global_symbol(p, .Extract)
+    if alias.id != 0 { return c.get_type_alias_instantiation(p, alias, c.tys([t, c.string_type]), TypeAlias {}) }
+    c.string_type
 }
 
 // checker.go:27820
 pub fn Checker.get_literal_type_from_properties(mut c: Checker, p: ast.Program, move t: ast.Ty, include: u32, include_origin: bool) -> ast.Ty {
-    base.todo("check: getLiteralTypeFromProperties")
+    let key = pair_key(t.id, include, if include_origin { 1 } else { 0 })
+    let cached = c.properties_types.get(key)
+    if cached.id != 0 { return cached }
+    let origin = ast.Ty {}
+    if include_origin && (c.object_flags(t) & (ast.OF_CLASS_OR_INTERFACE | ast.OF_REFERENCE)) != 0 || c.type_alias(t).id != 0 {
+        origin = c.new_index_type(t, ast.INDEX_NONE)
+    }
+    let props = c.get_layout_properties_of_type(p, t)
+    let infos = c.get_index_infos_of_type(p, t)
+    let types: Vec<ast.Ty> = Vec.with_capacity((props.len() + infos.len()).to_u64())
+    for i in 0..props.len() { types.push(c.get_literal_type_from_property(p, props.at(c, i), include, false)) }
+    for i in 0..infos.len() {
+        let info = infos.at(c, i)
+        let k = c.index_info(info).key_type
+        if info != c.enum_number_index_info && c.is_key_type_included(p, k, include) {
+            types.push(if k == c.string_type && (include & ast.TF_NUMBER) != 0 { c.string_or_number_type } else { k })
+        }
+    }
+    let result = c.get_union_type_ex(p, types, .Literal, TypeAlias {}, origin)
+    c.properties_types.set(key, result)
+    result
 }
 
 // checker.go:27849
 pub fn Checker.get_literal_type_from_property(mut c: Checker, p: ast.Program, move prop: ast.Sym, include: u32, include_non_public: bool) -> ast.Ty {
-    base.todo("check: getLiteralTypeFromProperty")
+    if include_non_public || (c.get_declaration_modifier_flags_from_symbol(p, prop) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER) == 0 {
+        let bound = c.get_late_bound_symbol(p, prop)
+        let t = c.value_symbol_extra.get(bound.id).name_type
+        if t.id == 0 {
+            if c.sym_name(p, prop) == ast.ATOM_INTERNAL_DEFAULT {
+                t = c.get_string_literal_type(ast.ATOM_DEFAULT)
+            } else {
+                let decl = c.sym_value_declaration(p, prop)
+                let name = if decl.id == 0 { ast.Node {} } else { p.tree.get_name_of_declaration(decl) }
+                if name.id != 0 { t = c.get_literal_type_from_property_name(p, name) }
+                if t.id == 0 && !c.is_known_symbol(p, prop) { t = c.get_string_literal_type(c.symbol_name(p, prop)) }
+            }
+        }
+        if t.id != 0 && (c.flags(t) & include) != 0 { return t }
+    }
+    c.never_type
 }
 
 // checker.go:27872
@@ -39,7 +91,11 @@ pub fn Checker.get_literal_type_from_property_name(mut c: Checker, p: ast.Progra
 
 // checker.go:27892
 pub fn Checker.is_key_type_included(c: Checker, p: ast.Program, key_type: ast.Ty, include: u32) -> bool {
-    base.todo("check: isKeyTypeIncluded")
+    if (c.flags(key_type) & include) != 0 { return true }
+    if (c.flags(key_type) & ast.TF_INTERSECTION) != 0 {
+        for u in c.types_of(key_type).view_of(c) { if c.is_key_type_included(p, u, include) { return true } }
+    }
+    false
 }
 
 // checker.go:27899
@@ -73,32 +129,71 @@ pub fn Checker.check_computed_property_name(mut c: Checker, p: ast.Program, move
 
 // checker.go:27925
 pub fn Checker.is_no_infer_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isNoInferType")
+    (c.flags(t) & ast.TF_SUBSTITUTION) != 0 && (c.flags(c.substitution(t).constraint) & ast.TF_UNKNOWN) != 0
 }
 
 // checker.go:27930
 pub fn Checker.get_substitution_intersection(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getSubstitutionIntersection")
+    let s = c.substitution(t)
+    if c.is_no_infer_type(p, t) { return s.base_type }
+    c.get_intersection_type(p, [s.constraint, s.base_type])
 }
 
 // checker.go:27937
 pub fn Checker.should_defer_index_type(mut c: Checker, p: ast.Program, move t: ast.Ty, index_flags: u32) -> bool {
-    base.todo("check: shouldDeferIndexType")
+    let flags = c.flags(t)
+    if (flags & ast.TF_INSTANTIABLE_NON_PRIMITIVE) != 0 || c.is_generic_tuple_type(p, t) ||
+        c.is_generic_mapped_type(p, t) && c.get_name_type_from_mapped_type(p, t).id != 0 ||
+        (flags & ast.TF_UNION) != 0 && (index_flags & ast.INDEX_NO_REDUCIBLE_CHECK) == 0 && c.is_generic_reducible_type(p, t) { return true }
+    if (flags & ast.TF_INTERSECTION) != 0 && c.maybe_type_of_kind(p, t, ast.TF_INSTANTIABLE) {
+        let parts = c.types_of(t)
+        for i in 0..parts.len() { if c.is_empty_anonymous_object_type(p, parts.at(c, i)) { return true } }
+    }
+    false
 }
 
 // checker.go:27945
 pub fn Checker.get_mapped_type_name_type_kind(mut c: Checker, p: ast.Program, move t: ast.Ty) -> MappedTypeNameTypeKind {
-    base.todo("check: getMappedTypeNameTypeKind")
+    let name = c.get_name_type_from_mapped_type(p, t)
+    if name.id == 0 { return .None }
+    if c.is_type_assignable_to(p, name, c.get_type_parameter_from_mapped_type(p, t)) { .Filtering } else { .Remapping }
 }
 
 // checker.go:27956
 pub fn Checker.get_index_type_for_generic_type(mut c: Checker, p: ast.Program, move t: ast.Ty, index_flags: u32) -> ast.Ty {
-    base.todo("check: getIndexTypeForGenericType")
+    let kind: CachedTypeKind = if (index_flags & ast.INDEX_STRINGS_ONLY) != 0 { .StringIndexType } else { .IndexType }
+    let cached = c.cached_type(kind, t)
+    if cached.id != 0 { return cached }
+    let index = c.new_index_type(t, index_flags & ast.INDEX_STRINGS_ONLY)
+    c.set_cached_type(kind, t, index)
+    index
 }
 
 // checker.go:27974
 pub fn Checker.get_index_type_for_mapped_type(mut c: Checker, p: ast.Program, move t: ast.Ty, index_flags: u32) -> ast.Ty {
-    base.todo("check: getIndexTypeForMappedType")
+    let param = c.get_type_parameter_from_mapped_type(p, t)
+    let constraint = c.get_constraint_type_from_mapped_type(p, t)
+    let target = c.object(t).target
+    let name = c.get_name_type_from_mapped_type(p, if target.id == 0 { t } else { target })
+    let no_index = (index_flags & ast.INDEX_NO_INDEX_SIGNATURES) != 0
+    if name.id == 0 && !no_index { return constraint }
+    let keys: Vec<ast.Ty> = []
+    if c.is_generic_index_type(p, constraint) {
+        if c.is_mapped_type_with_keyof_constraint_declaration(p, t) { return c.get_index_type_for_generic_type(p, t, index_flags) }
+        c.for_each_type(p, constraint, { c, p, key => keys.push(c.mapped_index_key(p, t, name, param, key)) })
+    } else if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        let modifiers = c.get_apparent_type(p, c.get_modifiers_type_from_mapped_type(p, t))
+        c.for_each_mapped_type_property_key_type_and_index_signature_key_type(p, modifiers, ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE,
+            (index_flags & ast.INDEX_STRINGS_ONLY) != 0, { c, p, key => keys.push(c.mapped_index_key(p, t, name, param, key)) })
+    } else {
+        let lower = c.get_lower_bound_of_key_type(p, constraint)
+        c.for_each_type(p, lower, { c, p, key => keys.push(c.mapped_index_key(p, t, name, param, key)) })
+    }
+    let result = c.get_union_type(p, keys)
+    if no_index { result = c.filter_type(p, result, { c, _, u => (c.flags(u) & (ast.TF_ANY | ast.TF_STRING)) == 0 }) }
+    if (c.flags(result) & c.flags(constraint) & ast.TF_UNION) != 0 &&
+        get_type_list_key(c, c.types_of(result)) == get_type_list_key(c, c.types_of(constraint)) { return constraint }
+    result
 }
 
 // checker.go:28026
@@ -115,7 +210,42 @@ pub fn Checker.get_indexed_access_type_ex(mut c: Checker, p: ast.Program, move o
 
 // checker.go:28038
 pub fn Checker.get_indexed_access_type_or_undefined(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move index_type: ast.Ty, access_flags: u32, move access_node: ast.Node, alias: TypeAlias) -> ast.Ty {
-    base.todo("check: getIndexedAccessTypeOrUndefined")
+    if object_type == c.wildcard_type || index_type == c.wildcard_type { return c.wildcard_type }
+    let obj = c.get_reduced_type(p, object_type)
+    let index = index_type
+    let flags = access_flags
+    if c.is_string_index_signature_only_type_worker(p, obj) && (c.flags(index) & ast.TF_NULLABLE) == 0 &&
+        c.is_type_assignable_to_kind(p, index, ast.TF_STRING | ast.TF_NUMBER) { index = c.string_type }
+    if c.options.no_unchecked_indexed_access && (flags & ast.ACCESS_EXPRESSION_POSITION) != 0 { flags |= ast.ACCESS_INCLUDE_UNDEFINED }
+    if c.should_defer_indexed_access_type(p, obj, index, access_node) {
+        if (c.flags(obj) & ast.TF_ANY_OR_UNKNOWN) != 0 { return obj }
+        let persistent = flags & ast.ACCESS_PERSISTENT
+        let key = get_indexed_access_key(c, obj, index, persistent, alias)
+        let t = c.indexed_access_types.get(key)
+        if t.id == 0 {
+            t = c.new_indexed_access_type(obj, index, persistent)
+            c.set_type_alias(t, alias)
+            c.indexed_access_types.set(key, t)
+        }
+        return t
+    }
+    let apparent = c.get_reduced_apparent_type(p, obj)
+    if (c.flags(index) & ast.TF_UNION) != 0 && (c.flags(index) & ast.TF_BOOLEAN) == 0 {
+        let types: Vec<ast.Ty> = []
+        let missing = false
+        let parts = c.types_of(index)
+        for i in 0..parts.len() {
+            let extra = if missing { ast.ACCESS_SUPPRESS_NO_IMPLICIT_ANY_ERROR } else { 0u32 }
+            let prop = c.get_property_type_for_index_type(p, obj, apparent, parts.at(c, i), index, access_node, flags | extra)
+            if prop.id != 0 { types.push(prop) }
+            else if access_node.id == 0 { return ast.Ty {} }
+            else { missing = true }
+        }
+        if missing { return ast.Ty {} }
+        if (flags & ast.ACCESS_WRITING) != 0 { return c.get_intersection_type_ex(p, types, ast.INTER_NONE, alias) }
+        return c.get_union_type_ex(p, types, .Literal, alias, ast.Ty {})
+    }
+    c.get_property_type_for_index_type(p, obj, apparent, index, index, access_node, flags | ast.ACCESS_CACHE_SYMBOL | ast.ACCESS_REPORT_DEPRECATED)
 }
 
 // checker.go:28104
@@ -180,40 +310,93 @@ pub fn Checker.get_declaring_constructor(c: Checker, p: ast.Program, symbol: ast
 
 // checker.go:28458
 pub fn Checker.get_property_name_from_index(mut c: Checker, p: ast.Program, move index_type: ast.Ty, move access_node: ast.Node) -> ast.Atom {
-    base.todo("check: getPropertyNameFromIndex")
+    if c.is_type_usable_as_property_name(p, index_type) { return c.get_property_name_from_type(p, index_type) }
+    if access_node.id != 0 && c.read(p).is_property_name(access_node) {
+        let name = c.read(p).get_property_name_for_property_name_node(access_node)
+        return c.atom(p, name)
+    }
+    ast.ATOM_INTERNAL_MISSING
 }
 
 // checker.go:28468
 pub fn Checker.is_string_index_signature_only_type_worker(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: isStringIndexSignatureOnlyTypeWorker")
+    if (c.flags(t) & ast.TF_OBJECT) != 0 && (c.object_flags(t) & (ast.OF_CLASS_OR_INTERFACE | ast.OF_REFERENCE)) == 0 &&
+        !c.is_generic_mapped_type(p, t) && c.get_property_count_of_type(p, t) == 0 && c.get_index_infos_of_type(p, t).len() == 1 &&
+        c.get_index_info_of_type(p, t, c.string_type).id != 0 { return true }
+    if (c.flags(t) & ast.TF_UNION_OR_INTERSECTION) == 0 { return false }
+    let parts = c.types_of(t)
+    for i in 0..parts.len() { if !c.is_string_index_signature_only_type_worker(p, parts.at(c, i)) { return false } }
+    true
 }
 
 // checker.go:28473
 pub fn Checker.should_defer_indexed_access_type(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move index_type: ast.Ty, move access_node: ast.Node) -> bool {
-    base.todo("check: shouldDeferIndexedAccessType")
+    if c.is_generic_index_type(p, index_type) { return true }
+    if access_node.id != 0 && c.read(p).kind(access_node) != .IndexedAccessType {
+        return c.is_generic_tuple_type(p, object_type) && !c.index_type_less_than(p, index_type, c.get_total_fixed_element_count(p, c.target(object_type)))
+    }
+    c.is_generic_object_type(p, object_type) &&
+        !(c.is_tuple_type(p, object_type) && c.index_type_less_than(p, index_type, c.get_total_fixed_element_count(p, c.target(object_type)))) ||
+        c.is_generic_reducible_type(p, object_type)
 }
 
 // checker.go:28484
 pub fn Checker.index_type_less_than(mut c: Checker, p: ast.Program, move index_type: ast.Ty, limit: u32) -> bool {
-    base.todo("check: indexTypeLessThan")
+    c.every_type(p, index_type, { c, p, t =>
+        if (c.flags(t) & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+            let name = c.get_property_name_from_type(p, t)
+            let text = c.atom_text(p, name)
+            if base.jsnum.is_numeric_literal_name(text) {
+                let index = base.jsnum.from_string(text).value
+                return index >= 0.0 && index < limit.to_f64()
+            }
+        }
+        false
+    })
 }
 
 // checker.go:28497
 pub fn Checker.get_no_infer_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getNoInferType")
+    if c.is_no_infer_target_type(p, t) {
+        let constraint = c.unknown_type
+        return c.get_or_create_substitution_type(p, t, constraint)
+    }
+    t
 }
 
 // checker.go:28504
 pub fn Checker.is_no_infer_target_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: isNoInferTargetType")
+    let flags = c.flags(t)
+    if (flags & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let parts = c.types_of(t)
+        for i in 0..parts.len() { if c.is_no_infer_target_type(p, parts.at(c, i)) { return true } }
+    }
+    (flags & ast.TF_SUBSTITUTION) != 0 && !c.is_no_infer_type(p, t) && c.is_no_infer_target_type(p, c.substitution(t).base_type) ||
+        (flags & ast.TF_OBJECT) != 0 && !c.is_empty_anonymous_object_type(p, t) ||
+        (flags & (ast.TF_INSTANTIABLE & ~ast.TF_SUBSTITUTION)) != 0 && !c.is_pattern_literal_type(p, t)
 }
 
 // checker.go:28514
 pub fn Checker.get_substitution_type(mut c: Checker, p: ast.Program, move base_type: ast.Ty, move constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: getSubstitutionType")
+    if (c.flags(constraint) & ast.TF_ANY_OR_UNKNOWN) != 0 || constraint == base_type || (c.flags(base_type) & ast.TF_ANY) != 0 { return base_type }
+    c.get_or_create_substitution_type(p, base_type, constraint)
 }
 
 // checker.go:28521
 pub fn Checker.get_or_create_substitution_type(mut c: Checker, p: ast.Program, move base_type: ast.Ty, move constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: getOrCreateSubstitutionType")
+    let key = pair_key(base_type.id, constraint.id, 0)
+    let cached = c.substitution_types.get(key)
+    if cached.id != 0 { return cached }
+    let result = c.new_substitution_type(base_type, constraint)
+    c.substitution_types.set(key, result)
+    result
+}
+
+priv fn Checker.mapped_index_key(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Ty, param: ast.Ty, key: ast.Ty) -> ast.Ty {
+    let prop = key
+    if name.id != 0 {
+        let mapper = c.append_type_mapping(p, c.object(t).mapper, param, key)
+        prop = c.instantiate_type(p, name, mapper)
+    }
+    if prop == c.string_type { c.string_or_number_type } else { prop }
 }
