@@ -19,9 +19,10 @@ The chain runs the TypeScript, module and inlining passes in emitter order.
 The numeric suffix is the Go script target followed by the module kind.
 The Go program supplies the per-file module format. Legacy decorators and
 metadata are enabled. The optional `-helpers` suffix enables helper imports,
-relative extension rewriting and JSX preservation. JSX lowering, other ES
-downleveling, use-strict insertion and
-declarations have their own tests outside this chain.
+relative extension rewriting and JSX preservation. With `@OPTIONS`, as for the
+steps in `emit/README.md`, the chain is the whole emitter with JSX, ES
+downleveling and use-strict insertion, and the options replace those of the
+name: `tools/emitbench/matrix.sh`. Declarations have their own tests.
 
 Both sides bind the input. Name lookups use the binder reference resolver.
 For `elision`, `values`, `inline` and `chain-*`, a single-file Go checker

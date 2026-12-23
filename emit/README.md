@@ -82,10 +82,18 @@ Blood and compares the bytes of text and source map. Output is in `out/printer/`
 | `stress` | a transformer without a meaning that uses factory, helpers, environments, flags and names wherever it can |
 | `STEP+STEP@OPTION,OPTION` | transformers in this order, like `erase+es-decorator+class-fields@es2015,set` |
 
-Steps are `erase`, `runtime`, `legacy-decorator`, `es-decorator`, `class-fields`, `use-strict` and `es`, the chain that the target
-gives. Options are a target, `set` (no define semantics for fields), `legacy` (decorators), `commonjs` and `preserve`. They run with
-the names that the binder knows and without a checker; `runtime` knows no values of enum members. Add a step in `transformers.go` and
-`transformers.blood`. `OUT=out/mine` keeps programs and output of a worktree apart.
+Steps are `erase`, `runtime`, `legacy-decorator`, `jsx`, `use-strict`, `module`, `es` (the chain that the target gives) and its parts
+`es-decorator`, `class-fields`, `using`, `logical-assignment`, `nullish-coalescing`, `optional-chain`, `optional-catch`,
+`object-rest-spread`, `for-await`, `tagged-template`, `async` and `exponentiation`. Options are a target (`es5` to `esnext`), `set` (no
+define semantics for fields), `legacy` (decorators), `metadata`, `helpers`, `isolated`, `verbatim`, `commonjs`, `preserve`, `module=`,
+`jsx=`, `jsxFactory=`, `jsxFragmentFactory=`, `jsxImportSource=` and `reactNamespace=`. They run with the names that the binder knows
+and without a checker; `runtime` knows no values of enum members. Add a step in `transformers.go` and `transformers.blood`.
+`OUT=out/mine` keeps programs and output of a worktree apart.
+
+`modules-chain-99-99@OPTIONS` is all that `getScriptTransformers` runs, with a checker in Go for the values of enum members and the
+imports to keep. `tools/emitbench/matrix.sh` runs the steps and this chain for all targets, module kinds, JSX modes and factories: 1,397
+variants, under an hour. The names still come from the binder there, so what only a checker says about a name (an import of a type used as
+a value) needs both compilers on a program: `program/jsx_tests.blood`.
 
 `stress.go` and `stress.blood` do the same step by step. If you change the context or the factory, run it.
 Go panics on 30 files with a `JSImportDeclaration`, in all but `erased`. They are counted as skipped.
