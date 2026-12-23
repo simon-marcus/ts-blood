@@ -29,31 +29,37 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out/linux"
 
 
-def install(name):
-    slug, sha = REPOS[name]
-    cwd = OUT / name
+def checkout(cwd, slug, sha, manager_dir):
+    """Fetches one commit and installs its locked dependencies. No script of the project runs."""
     cwd.mkdir(parents=True)
 
     def run(*args):
         subprocess.run(args, cwd=cwd, check=True)
 
     run("git", "init", "-q")
-    run("git", "fetch", "--depth=1", f"https://github.com/{slug}.git", sha)
-    run("git", "checkout", "--detach", sha)
+    run("git", "fetch", "-q", "--depth=1", f"https://github.com/{slug}.git", sha)
+    run("git", "checkout", "-q", "--detach", sha)
     if (cwd / "pnpm-lock.yaml").exists():
-        manager = json.loads((cwd / "package.json").read_text())["packageManager"]
+        manager = json.loads((cwd / "package.json").read_text())["packageManager"].split("+")[0]
         if not re.fullmatch(r"pnpm@\d+\.\d+\.\d+", manager):
             raise ValueError(manager)
-        prefix = OUT / "manager"
+        prefix = manager_dir / manager
         subprocess.run(["npm", "install", "--prefix", prefix, "--ignore-scripts",
                         "--no-audit", "--no-fund", manager], cwd=ROOT, check=True)
         # pnpm 12's postinstall normally replaces an empty shim with the
         # platform executable. Call the packaged binary directly instead.
         modules = prefix / "node_modules"
-        pnpm = modules / ("@pnpm/exe.linux-x64/pnpm" if manager.startswith("pnpm@12.") else ".bin/pnpm")
+        system = "darwin-arm64" if sys.platform == "darwin" else "linux-x64"
+        pnpm = modules / (f"@pnpm/exe.{system}/pnpm" if manager.startswith("pnpm@12.") else ".bin/pnpm")
         run(pnpm, "install", "--ignore-scripts", "--ignore-pnpmfile", "--frozen-lockfile")
     else:
         run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+
+
+def install(name):
+    slug, sha = REPOS[name]
+    cwd = OUT / name
+    checkout(cwd, slug, sha, OUT / "manager")
     if name == "excalidraw":
         # TS 7 removed baseUrl. This project has no paths to rebase.
         config = json.loads((cwd / "tsconfig.json").read_text())
