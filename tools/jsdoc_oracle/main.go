@@ -5,6 +5,11 @@
 //
 // JavaScript files: a field "clone" for each of ReparsedClones, and a field "reparsed" for each node within JSDoc, which
 // has what GetReparsedNodeForNode gives for it.
+//
+//	oracle PACK LAZY              expected results for PACK
+//	oracle PACK LAZY COUNT NEW SEED
+//	                              changes the comments of the files of PACK at random, writes COUNT of the results with
+//	                              their trees and diagnostics to NEW, and what is above for them to LAZY
 package main
 
 import (
@@ -61,21 +66,16 @@ func main() {
 		size, _ := strconv.Atoi(parts[2])
 		entries = append(entries, entry{parts[0], body[at : at+size]})
 	}
+	if len(os.Args) > 3 {
+		count, err := strconv.Atoi(os.Args[3])
+		must(err)
+		seed, err := strconv.ParseUint(os.Args[5], 10, 64)
+		must(err)
+		entries = mutated(entries, count, seed)
+		writeChanged(entries, os.Args[4])
+	}
 	results := make([][]byte, len(entries))
-	var wg sync.WaitGroup
-	work := make(chan int)
-	for range runtime.GOMAXPROCS(0) {
-		wg.Go(func() {
-			for i := range work {
-				results[i] = one(entries[i].data)
-			}
-		})
-	}
-	for i := range entries {
-		work <- i
-	}
-	close(work)
-	wg.Wait()
+	parallel(len(entries), func(i int) { results[i] = one(entries[i].data) })
 	f, err := os.Create(os.Args[2])
 	must(err)
 	w := bufio.NewWriter(f)
@@ -88,30 +88,53 @@ func main() {
 	must(f.Close())
 }
 
-func one(data []byte) []byte {
-	var opts ast.SourceFileParseOptions
-	var kind core.ScriptKind
-	var text string
-	for text == "" {
+func parallel(count int, f func(int)) {
+	var wg sync.WaitGroup
+	work := make(chan int)
+	for range runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for i := range work {
+				f(i)
+			}
+		})
+	}
+	for i := range count {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+}
+
+type input struct {
+	opts ast.SourceFileParseOptions
+	kind core.ScriptKind
+	text string
+}
+
+func read(data []byte) (in input) {
+	for {
 		name, value, rest := next(data)
 		data = rest
 		switch name {
 		case "parseOptions":
-			must(json.Unmarshal(value, &opts))
+			must(json.Unmarshal(value, &in.opts))
 		case "scriptKind":
 			for k := core.ScriptKindUnknown; k <= core.ScriptKindJSON; k++ {
 				if k.String() == string(value) {
-					kind = k
+					in.kind = k
 				}
 			}
 		case "text":
-			text = string(value)
-			if text == "" {
-				return nil
-			}
+			in.text = string(value)
+			return in
 		}
 	}
-	f := parser.ParseSourceFile(opts, text, kind)
+}
+
+func one(data []byte) []byte {
+	in := read(data)
+	kind := in.kind
+	f := parser.ParseSourceFile(in.opts, in.text, kind)
 	var out bytes.Buffer
 	js := kind == core.ScriptKindJS || kind == core.ScriptKindJSX
 	if js {
@@ -153,6 +176,7 @@ type walker struct {
 	ids   map[*ast.Node]int
 	depth int
 	each  func(*ast.Node, int)
+	plain bool // as in tools/oracle/dump.go, without parents
 }
 
 func (w *walker) visit(n *ast.Node) *ast.Node {
@@ -174,7 +198,11 @@ func (w *walker) visit(n *ast.Node) *ast.Node {
 			text = n.Text()
 		}
 	}
-	field(w.out, "node", fmt.Sprintf("%d %d %s %d\n%s", id, w.depth, describe(n), w.ids[n.Parent], text))
+	parent := ""
+	if !w.plain {
+		parent = fmt.Sprintf(" %d", w.ids[n.Parent])
+	}
+	field(w.out, "node", fmt.Sprintf("%d %d %s%s\n%s", id, w.depth, describe(n), parent, text))
 	if w.each != nil {
 		w.each(n, id)
 	}
