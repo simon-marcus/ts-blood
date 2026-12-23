@@ -1,0 +1,176 @@
+// Copyright 2009, 2010, 2017 The Go Authors. See NOTICE.md.
+// Go 1.27 math/{pow,frexp,ldexp,modf,log,log10}.go, log_amd64.s and exp_{arm64,amd64}.s.
+// The rounding at each operation affects the compiler's emitted constant.
+namespace base.jsnum
+
+priv const EXP_MASK: u64 = 0x7ff0_0000_0000_0000
+priv const LN2_HI: f64 = 6.93147180369123816490e-01
+priv const LN2_LO: f64 = 1.90821492927058770002e-10
+priv const LOG2_E: f64 = 1.44269504088896340736
+
+priv fn normalize(x: f64) -> (f64, i64) {
+    if x.abs() < std.f64.MIN_POSITIVE { return (x * 4503599627370496.0, -52) }
+    (x, 0)
+}
+
+priv fn split_exponent(x: f64) -> (f64, i64) {
+    let bits = x.to_bits()
+    let frac = std.f64.from_bits((bits & ~EXP_MASK) | (1022u64 << 52))
+    (frac, ((bits & EXP_MASK) >> 52).to_i64() - 1022)
+}
+
+priv fn frexp(x: f64) -> (f64, i64) {
+    if x == 0.0 || !x.is_finite() { return (x, 0) }
+    let (n, shift) = normalize(x)
+    let (frac, exp) = split_exponent(n)
+    (frac, exp + shift)
+}
+
+priv fn ldexp(frac: f64, exp: i64) -> f64 {
+    if frac == 0.0 || !frac.is_finite() { return frac }
+    let (n, shift) = normalize(frac)
+    let bits = n.to_bits()
+    let e = exp + shift + ((bits & EXP_MASK) >> 52).to_i64() - 1023
+    if e < -1075 { return std.f64.copysign(0.0, frac) }
+    if e > 1023 { return std.f64.copysign(std.f64.INFINITY, frac) }
+    let m: f64 = 1.0
+    if e < -1022 {
+        e += 53
+        m = 1.0 / 9007199254740992.0
+    }
+    m * std.f64.from_bits((bits & ~EXP_MASK) | ((e + 1023).to_u64() << 52))
+}
+
+priv fn modf(x: f64) -> (f64, f64) {
+    let i = x.trunc()
+    (i, std.f64.copysign(x - i, x))
+}
+
+priv fn is_odd_int(x: f64) -> bool {
+    if x.abs() >= 9007199254740992.0 { return false }
+    let (i, f) = modf(x)
+    f == 0.0 && (i.to_i64() & 1) == 1
+}
+
+@inline
+priv fn madd(fused: bool, a: f64, b: f64, c: f64) -> f64 {
+    if fused { std.f64.fma(a, b, c) } else { a * b + c }
+}
+
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+priv fn go_log(x: f64, arm: bool) -> f64 {
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    if x < 0.0 { return nan().value }
+    if !x.is_finite() { return x }
+    // amd64's inlined Frexp does not normalize subnormals. CMPSD tests <=.
+    let (frac, exp) = if arm { frexp(x) } else { split_exponent(x) }
+    let threshold: f64 = 7.07106781186547524401e-01
+    if frac < threshold || (!arm && frac == threshold) {
+        frac *= 2.0
+        exp -= 1
+    }
+    let f = frac - 1.0
+    let k = exp.to_f64()
+    let s = f / (2.0 + f)
+    let s2 = s * s
+    let s4 = s2 * s2
+    // Follow Go's arm64 FMADDD/FNMSUBD sites, including both uses of hfsq.
+    let odd = madd(arm, s4, 1.479819860511658591e-01, 1.818357216161805012e-01)
+    odd = madd(arm, s4, odd, 2.857142874366239149e-01)
+    odd = madd(arm, s4, odd, 6.666666666666735130e-01)
+    let even = madd(arm, s4, 1.531383769920937332e-01, 2.222219843214978396e-01)
+    even = madd(arm, s4, even, 3.999999999940941908e-01)
+    let r = madd(arm, s2, odd, s4 * even)
+    let sum = madd(arm, 0.5 * f, f, r)
+    let correction = madd(arm, s, sum, k * LN2_LO)
+    let delta = madd(arm, 0.5 * f, f, -correction) - f
+    madd(arm, k, LN2_HI, -delta)
+}
+
+priv fn go_log2(x: f64, arm: bool) -> f64 {
+    let (frac, exp) = frexp(x)
+    if frac == 0.5 { return (exp - 1).to_f64() }
+    madd(arm, go_log(frac, arm), LOG2_E, exp.to_f64())
+}
+
+// Pow only calls Exp with |x| <= 0.5 * |Log(smallest subnormal)| < 373.
+// Neither assembly routine's overflow or denormal scaling path is reachable.
+priv fn exp_arm64(x: f64) -> f64 {
+    if x.abs() < std.f64.from_bits(0x3e30_0000_0000_0000) { return 1.0 + x }
+    let k = std.f64.fma(LOG2_E, x, std.f64.copysign(0.5, x)).trunc()
+    let hi = std.f64.fma(-k, LN2_HI, x)
+    let lo = k * LN2_LO
+    let r = hi - lo
+    let t = r * r
+    let p = std.f64.fma(t, 4.13813679705723846039e-08, -1.65339022054652515390e-06)
+    p = std.f64.fma(t, p, 6.61375632143793436117e-05)
+    p = std.f64.fma(t, p, -2.77777777770155933842e-03)
+    p = std.f64.fma(t, p, 1.66666666666666657415e-01)
+    let c = std.f64.fma(-t, p, r)
+    ldexp(1.0 - ((lo - (r * c) / (2.0 - c)) - hi), k.to_i64())
+}
+
+priv fn exp_amd64(x: f64, fused: bool) -> f64 {
+    let k = (x * LOG2_E).round_ties_even()
+    let hi = madd(fused, -k, 0.69314718055966295651160180568695068359375, x)
+    let r = madd(fused, -k, 0.28235290563031577122588448175013436025525412068e-12, hi) * 0.0625
+    let p = madd(fused, r, 2.4801587301587301587e-5, 1.9841269841269841270e-4)
+    p = madd(fused, r, p, 1.3888888888888888889e-3)
+    p = madd(fused, r, p, 8.3333333333333333333e-3)
+    p = madd(fused, r, p, 4.1666666666666666667e-2)
+    p = madd(fused, r, p, 1.6666666666666666667e-1)
+    p = madd(fused, r, p, 0.5)
+    p = madd(fused, r, p, 1.0) * r
+    for _ in 0..3 { p *= 2.0 + p }
+    ldexp(madd(fused, p, 2.0 + p, 1.0), k.to_i64())
+}
+
+priv fn go_pow(x: f64, y: f64, arm: bool) -> f64 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if y == 1.0 { return x }
+    if x.is_nan() || y.is_nan() { return nan().value }
+    if x == 0.0 {
+        let sign: f64 = if is_odd_int(y) { x } else { 0.0 }
+        return if y < 0.0 { std.f64.copysign(std.f64.INFINITY, sign) } else { sign }
+    }
+    if y.is_infinite() {
+        if x == -1.0 { return 1.0 }
+        return if (x.abs() < 1.0) == (y > 0.0) { 0.0 } else { std.f64.INFINITY }
+    }
+    if x.is_infinite() {
+        if x < 0.0 { return go_pow(negative_zero().value, -y, arm) }
+        return if y < 0.0 { 0.0 } else { std.f64.INFINITY }
+    }
+    if y == 0.5 { return x.sqrt() }
+    if y == -0.5 { return 1.0 / x.sqrt() }
+
+    let (yi, yf) = modf(y.abs())
+    if yf != 0.0 && x < 0.0 { return nan().value }
+    if yi >= 9223372036854775808.0 {
+        if x == -1.0 { return 1.0 }
+        return if (x.abs() < 1.0) == (y > 0.0) { 0.0 } else { std.f64.INFINITY }
+    }
+    let a1: f64 = 1.0
+    let ae: i64 = 0
+    if yf != 0.0 {
+        if yf > 0.5 { yf -= 1.0; yi += 1.0 }
+        let z = yf * go_log(x, arm)
+        a1 = if arm { exp_arm64(z) } else { exp_amd64(z, std.os.target() != .MacOs) }
+    }
+    let (x1, xe) = frexp(x)
+    let i = yi.to_i64()
+    while i != 0 {
+        if xe < -4096 || xe > 4096 { ae += xe; break }
+        if (i & 1) == 1 { a1 *= x1; ae += xe }
+        x1 *= x1
+        xe *= 2
+        if x1 < 0.5 { x1 += x1; xe -= 1 }
+        i = i >> 1
+    }
+    if y < 0.0 { a1 = 1.0 / a1; ae = -ae }
+    ldexp(a1, ae)
+}

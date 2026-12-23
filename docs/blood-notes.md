@@ -68,9 +68,9 @@ Suffix the literal: `1e-6f64.to_bits()`.
   buffer with zero heap allocation (using `serde_json` thresholds `16`/`-4` and `.0`); re-laying those digits
   with ECMAScript thresholds (`21`/`-6`, no `.0`) matches Go's `jsnum.Number.String` on 5,010,110/5,010,110
   doubles with 0 mismatches.
-- `std.f64.pow` is more accurate than Go's `math.Pow` on extreme non-integer exponents (matches system libm
-  to 0 ULP on cases where Go's `math.Pow` drifts >100 ULP), and `std.bigint.BigInt.to_f64` performs exact
-  IEEE-754 round-to-nearest-even conversion.
+- `std.f64.pow` rounds differently from Go even for ordinary inputs such as `9 ** 1.2`. Use
+  `base.jsnum.Number.exponentiate`. Go 1.27's arm64 compiler fuses multiply-adds in Log, while
+  Blood requires explicit `std.f64.fma`. Go's amd64 Log skips subnormal normalization.
 - `std.OrderedMap.insert` keeps an existing key's original position and overwrites its value in place, matching
   Go's `collections.OrderedMap.Set`.
 
@@ -79,3 +79,10 @@ Suffix the literal: `1e-6f64.to_bits()`.
 `blood` rejects symlinked package directories (`is a symbolic link, and a package path is a real directory inside
 the checkout`) and rejects a standalone package referencing a workspace member via `.Path` unless both share a
 `workspace.blood`. Standalone oracle drivers can stage a real copy of `base/` under gitignored `out/`.
+
+## Cross-compiling to macOS amd64
+
+On an arm64 Mac, even a main calling `std.os.host_cpu()` can fail to link with
+`blood build --target x86_64-apple-darwin` (unsupported relocation with subtraction
+expression between shards). Add `--lto full`. Run `GOARCH=amd64 tools/base_oracle/run.sh`
+with Rosetta to compare two amd64 executables.
