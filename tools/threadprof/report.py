@@ -119,6 +119,7 @@ elif args.critical:
     r, per = re.compile(args.critical), collections.Counter()
     for s in samples:
         if any(r.search(f) for f in s[6]): per[s[1]] += s[2]
+    if not per: raise SystemExit("no sample below such a function. It may be inlined: try its caller")
     top = sorted(per.values(), reverse=True); busy = [c for c in top if c * 10 >= top[0]]
     print(f"sum {sum(top)/1e9:.3f} G, largest {top[0]/1e9:.3f} G, mean of {len(busy)}: {sum(busy)/len(busy)/1e9:.3f} G  " + " ".join(f"{c/1e9:.2f}" for c in busy))
 elif args.threads:
