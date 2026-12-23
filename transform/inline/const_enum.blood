@@ -1,0 +1,66 @@
+//! Go: inliners/constenum.go and tstransforms/utilities.go.
+namespace transform.inline
+
+struct ConstEnumInlining { remove_comments: bool }
+
+pub fn inline_const_enums(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut resolver: check.Checker, remove_comments: bool) -> ast.Node {
+    let tx = ConstEnumInlining { remove_comments }
+    tx.visit(mut c, p, file, mut resolver)
+}
+
+priv fn ConstEnumInlining.visit(mut tx: ConstEnumInlining, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, mut resolver: check.Checker) -> ast.Node {
+    if c.reader(p).kind(n) is .PropertyAccessExpression | .ElementAccessExpression {
+        let parsed = c.parse_node(p, n)
+        if parsed.id != 0 {
+            let value = resolver.resolver_get_constant_value(p, parsed)
+            if !(value is .None) {
+                let replacement = constant_expression(mut c, p, resolver, value)
+                if !tx.remove_comments {
+                    let original = c.most_original(n)
+                    if original.id != 0 && !c.reader(p).node_is_synthesized(original) {
+                        let text = syntax.scan.get_text_of_node_from_source_text(p.tree, p.file_of(original).text, original, false)
+                        let _ = c.add_synthetic_trailing_comment(p, replacement, .MultiLineCommentTrivia, safe_multi_line_comment(text), false)
+                    }
+                }
+                return replacement
+            }
+        }
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+}
+
+fn constant_expression(mut c: emit.EmitContext, p: ast.Program, resolver: check.Checker, value: check.Value) -> ast.Node {
+    match value {
+        .Str(a) => c.new_string_literal(p, resolver.atom_text(p, a)),
+        .Num(x) => number_expression(mut c, p, x),
+        .BigInt { negative, digits } => {
+            let text = if digits.id == 0 { c.overlay.intern(p, "0") } else { c.overlay.intern(p, resolver.atom_text(p, digits)) }
+            let literal = c.overlay.new_big_int_literal(text, 0)
+            if negative { c.overlay.new_prefix_unary_expression(.MinusToken, literal) } else { literal }
+        },
+        _ => transform.NONE,
+    }
+}
+
+fn number_expression(mut c: emit.EmitContext, p: ast.Program, x: f64) -> ast.Node {
+    let value = base.jsnum.Number.new(x)
+    if value.is_nan() { return c.new_identifier(p, "NaN") }
+    let literal = if value.is_inf() { c.new_identifier(p, "Infinity") } else { c.new_numeric_literal(p, value.abs().to_str()) }
+    if x < 0.0 { c.overlay.new_prefix_unary_expression(.MinusToken, literal) } else { literal }
+}
+
+fn safe_multi_line_comment(text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte(' ')
+    let start = 0u64
+    for i in 1..text.len() {
+        if text[i-1] == '*' && text[i] == '/' {
+            out.push_bytes(text[start..i])
+            out.push_str("_/")
+            start = i + 1
+        }
+    }
+    out.push_bytes(text[start..])
+    out.push_byte(' ')
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,91 @@
+//! Go: tstransforms/importelision.go. Only enter module bodies and import/export syntax.
+namespace transform.ts
+
+struct ImportElision { external: bool = false }
+
+pub fn elide_imports(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut resolver: check.Checker, options: transform.Options) -> ast.Node {
+    assert !options.verbatim_module_syntax
+    let tx = ImportElision {}
+    tx.visit(mut c, p, file, mut resolver)
+}
+
+priv fn ImportElision.node(mut tx: ImportElision, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, mut resolver: check.Checker) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+}
+
+priv fn ImportElision.visit(mut tx: ImportElision, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, mut resolver: check.Checker) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .SourceFile => {
+            let file = c.most_original(n)
+            resolver.resolver_mark_linked_references_recursively(p, file)
+            let saved = tx.external
+            tx.external = p.file_of(file).is_external_module()
+            let updated = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+            tx.external = saved
+            return updated
+        },
+        .ImportEqualsDeclaration => {
+            if !should_emit_alias_declaration(c, p, n, mut resolver) {
+                if r.is_external_module_import_equals_declaration(n) || tx.external { return NONE }
+                let parsed = c.parse_node(p, n)
+                if parsed.id == 0 || !resolver.resolver_is_top_level_value_import_equals_with_entity_name(p, parsed) { return NONE }
+            }
+        },
+        .ImportDeclaration => {
+            let old = r.import_clause(n)
+            if old.id != 0 {
+                let (mods, spec, attrs) = (r.modifiers(n), r.module_specifier(n), r.attributes(n))
+                let clause = tx.node(mut c, p, old, mut resolver)
+                if clause.id == 0 { return NONE }
+                let attributes = tx.node(mut c, p, attrs, mut resolver)
+                if clause == old && attributes == attrs { return n }
+                return c.update(p, c.overlay.new_import_declaration(mods, clause, spec, attributes), n)
+            }
+        },
+        .ImportClause => {
+            let phase = r.import_clause_phase_modifier(n)
+            let (old_name, old) = (r.name(n), r.import_clause_named_bindings(n))
+            let name = if should_emit_alias_declaration(c, p, n, mut resolver) { old_name } else { NONE }
+            let bindings = tx.node(mut c, p, old, mut resolver)
+            if name.id == 0 && bindings.id == 0 { return NONE }
+            if name == old_name && bindings == old { return n }
+            return c.update(p, c.overlay.new_import_clause(phase, name, bindings), n)
+        },
+        .NamespaceImport | .ImportSpecifier => {
+            return if should_emit_alias_declaration(c, p, n, mut resolver) { n } else { NONE }
+        },
+        .NamedImports | .NamedExports => {
+            let imports = r.is_named_imports(n)
+            let old = r.elements(n)
+            let elements = c.visit_nodes(p, old) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+            if c.reader(p).list_len(elements) == 0 { return NONE }
+            if elements == old { return n }
+            return c.update(p, if imports { c.overlay.new_named_imports(elements) } else { c.overlay.new_named_exports(elements) }, n)
+        },
+        .ExportSpecifier | .ExportAssignment => {
+            let parsed = c.parse_node(p, n)
+            if parsed.id != 0 && !resolver.resolver_is_value_alias_declaration(p, parsed) { return NONE }
+            if r.is_export_specifier(n) { return n }
+        },
+        .ExportDeclaration => {
+            let (old, spec, attrs) = (r.export_declaration_export_clause(n), r.module_specifier(n), r.attributes(n))
+            let plain = r.modifiers(n).id == 0 && !r.is_type_only(n)
+            let clause = tx.node(mut c, p, old, mut resolver)
+            if old.id != 0 && clause.id == 0 { return NONE }
+            let specifier = tx.node(mut c, p, spec, mut resolver)
+            let attributes = tx.node(mut c, p, attrs, mut resolver)
+            if plain && old == clause && spec == specifier && attrs == attributes { return n }
+            return c.update(p, c.overlay.new_export_declaration(NO_LIST, false, clause, specifier, attributes), n)
+        },
+        .ModuleDeclaration | .ModuleBlock => {},
+        _ => { return n },
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+}
+
+priv fn should_emit_alias_declaration(c: emit.EmitContext, p: ast.Program, n: ast.Node, mut resolver: check.Checker) -> bool {
+    if c.reader(p).is_in_js_file(n) { return true }
+    let parsed = c.parse_node(p, n)
+    parsed.id == 0 || resolver.resolver_is_referenced_alias_declaration(p, parsed)
+}
