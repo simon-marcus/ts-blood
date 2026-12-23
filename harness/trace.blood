@@ -1,0 +1,1204 @@
+/// Module resolution trace baselines from the cases pack.
+namespace harness
+
+struct TraceOptions {
+    resolve: resolve.ResolveOptions = resolve.ResolveOptions {}
+    libs: Vec<str> = []
+    has_libs: bool = false
+    no_lib: bool = false
+    import_helpers: bool = false
+    jsx_import_source: str = ""
+    no_resolve: bool = false
+    max_node_module_js_depth: i64 = 0
+    content_mappers: Option<resolve.ContentMapperResolution> = .None
+}
+
+struct TraceFile {
+    path: str
+    text: Vec<u8>
+}
+
+struct TraceCase {
+    key: str
+    name: str
+    cwd: str
+    base: str
+    case_sensitive: bool
+    roots: Vec<str>
+    options: TraceOptions
+    files: Vec<TraceFile>
+    symlinks: Vec<(str, str)>
+    trace: Range
+}
+
+struct TraceLibs {
+    texts: Map<str, Vec<u8>>
+}
+
+// --- JSON helpers ---
+
+fn tjson_bool(v: base.json.Value, key: view str, fallback: bool) -> bool {
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn tjson_u64(v: base.json.Value, key: view str, fallback: u64) -> u64 {
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n.to_u64(),
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn tjson_str(v: base.json.Value, key: view str) -> str {
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn tjson_str_list(v: base.json.Value, key: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_array_view() {
+            .Some(arr) => {
+                for i in 0..arr.len() {
+                    let .Some(el) = arr.get_view(i) else { continue }
+                    match el.as_str_view() {
+                        .Some(s) => out.push(s.to_owned()),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+fn tjson_tristate(v: base.json.Value, key: view str) -> resolve.Tristate {
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => if b { .True } else { .False },
+            .None => .Unknown,
+        },
+        .None => .Unknown,
+    }
+}
+
+fn tjson_has(v: base.json.Value, key: view str) -> bool {
+    base.json.Value.get_view(v, key).is_some()
+}
+
+fn module_kind_from_number(n: u64) -> resolve.ModuleKind {
+    match n {
+        1 => .CommonJS,
+        2 => .AMD,
+        3 => .UMD,
+        4 => .System,
+        5 => .ES2015,
+        6 => .ES2020,
+        7 => .ES2022,
+        99 => .ESNext,
+        100 => .Node16,
+        101 => .Node18,
+        102 => .Node20,
+        199 => .NodeNext,
+        200 => .Preserve,
+        _ => .None,
+    }
+}
+
+fn module_kind_value(k: resolve.ModuleKind) -> u64 {
+    match k {
+        .None => 0,
+        .CommonJS => 1,
+        .AMD => 2,
+        .UMD => 3,
+        .System => 4,
+        .ES2015 => 5,
+        .ES2020 => 6,
+        .ES2022 => 7,
+        .ESNext => 99,
+        .Node16 => 100,
+        .Node18 => 101,
+        .Node20 => 102,
+        .NodeNext => 199,
+        .Preserve => 200,
+    }
+}
+
+fn module_resolution_from_number(n: u64) -> resolve.ModuleResolutionKind {
+    match n {
+        1 => .Classic,
+        2 => .Node10,
+        3 => .Node16,
+        99 => .NodeNext,
+        100 => .Bundler,
+        _ => .Unknown,
+    }
+}
+
+fn script_target_from_number(n: u64) -> resolve.ScriptTarget {
+    match n {
+        1 => .ES5,
+        2 => .ES2015,
+        3 => .ES2016,
+        4 => .ES2017,
+        5 => .ES2018,
+        6 => .ES2019,
+        7 => .ES2020,
+        8 => .ES2021,
+        9 => .ES2022,
+        10 => .ES2023,
+        11 => .ES2024,
+        12 => .ES2025,
+        13 => .ES2026,
+        99 => .ESNext,
+        100 => .JSON,
+        _ => .None,
+    }
+}
+
+fn jsx_from_number(n: u64) -> resolve.JsxEmit {
+    match n {
+        1 => .Preserve,
+        2 => .React,
+        3 => .ReactNative,
+        4 => .ReactJSX,
+        5 => .ReactJSXDev,
+        _ => .None,
+    }
+}
+
+fn jsx_value(j: resolve.JsxEmit) -> u32 {
+    match j {
+        .None => 0,
+        .Preserve => 1,
+        .React => 2,
+        .ReactNative => 3,
+        .ReactJSX => 4,
+        .ReactJSXDev => 5,
+    }
+}
+
+fn trace_options_from_json(v: base.json.Value) -> TraceOptions {
+    let o = resolve.ResolveOptions {}
+    o.module = module_kind_from_number(tjson_u64(v, "module", 0))
+    o.module_resolution = module_resolution_from_number(tjson_u64(v, "moduleResolution", 0))
+    o.target = script_target_from_number(tjson_u64(v, "target", 0))
+    o.jsx = jsx_from_number(tjson_u64(v, "jsx", 0))
+    o.allow_js = tjson_tristate(v, "allowJs")
+    o.check_js = tjson_tristate(v, "checkJs")
+    o.strict = tjson_tristate(v, "strict")
+    o.no_implicit_any = tjson_tristate(v, "noImplicitAny")
+    o.resolve_json_module = tjson_tristate(v, "resolveJsonModule")
+    o.resolve_package_json_exports = tjson_tristate(v, "resolvePackageJsonExports")
+    o.resolve_package_json_imports = tjson_tristate(v, "resolvePackageJsonImports")
+    o.preserve_symlinks = tjson_tristate(v, "preserveSymlinks")
+    o.allow_arbitrary_extensions = tjson_tristate(v, "allowArbitraryExtensions")
+    o.no_dts_resolution = tjson_tristate(v, "noDtsResolution")
+    o.trace_resolution = tjson_tristate(v, "traceResolution")
+    o.allow_importing_ts_extensions = tjson_tristate(v, "allowImportingTsExtensions")
+    o.rewrite_relative_import_extensions = tjson_tristate(v, "rewriteRelativeImportExtensions")
+    o.declaration = tjson_tristate(v, "declaration")
+    o.composite = tjson_tristate(v, "composite")
+    o.declaration_map = tjson_tristate(v, "declarationMap")
+    o.emit_declaration_only = tjson_tristate(v, "emitDeclarationOnly")
+    o.isolated_modules = tjson_tristate(v, "isolatedModules")
+    o.verbatim_module_syntax = tjson_tristate(v, "verbatimModuleSyntax")
+    o.lib_replacement = tjson_tristate(v, "libReplacement")
+    o.custom_conditions = tjson_str_list(v, "customConditions")
+    o.module_suffixes = tjson_str_list(v, "moduleSuffixes")
+    o.root_dirs = tjson_str_list(v, "rootDirs")
+    if tjson_has(v, "typeRoots") { o.type_roots = .Some(tjson_str_list(v, "typeRoots")) }
+    if tjson_has(v, "types") { o.types = .Some(tjson_str_list(v, "types")) }
+    if tjson_has(v, "paths") {
+        match base.json.Value.get_view(v, "paths") {
+            .Some(p) => match p.as_object_view() {
+                .Some(obj) => {
+                    let map: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+                    for i in 0..obj.len() {
+                        let .Some(k) = obj.key_view_at(i) else { continue }
+                        let .Some(val) = obj.value_view_at(i) else { continue }
+                        let vals: Vec<str> = Vec.new<str>()
+                        match val.as_array_view() {
+                            .Some(arr) => {
+                                for j in 0..arr.len() {
+                                    let .Some(el) = arr.get_view(j) else { continue }
+                                    match el.as_str_view() {
+                                        .Some(s) => vals.push(s.to_owned()),
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                        map.insert(k.to_owned(), move vals)
+                    }
+                    o.paths = .Some(map)
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    o.paths_base_path = tjson_str(v, "pathsBasePath")
+    o.base_url = tjson_str(v, "baseUrl")
+    o.config_file_path = tjson_str(v, "configFilePath")
+    o.root_dir = tjson_str(v, "rootDir")
+    o.out_dir = tjson_str(v, "outDir")
+    o.declaration_dir = tjson_str(v, "declarationDir")
+    let topts = TraceOptions {
+        resolve: o,
+        libs: [],
+        has_libs: tjson_has(v, "lib"),
+        no_lib: tjson_bool(v, "noLib", false),
+        import_helpers: tjson_bool(v, "importHelpers", false),
+        jsx_import_source: tjson_str(v, "jsxImportSource"),
+        no_resolve: tjson_bool(v, "noResolve", false),
+        max_node_module_js_depth: tjson_u64(v, "maxNodeModuleJsDepth", 0).to_i64(),
+        content_mappers: .None,
+    }
+    if tjson_has(v, "lib") {
+        let raw = tjson_str_list(v, "lib")
+        for i in 0..raw.len() {
+            let name: str = raw[i].clone()
+            if name.starts_with("lib.") {
+                topts.libs.push(name)
+            } else if name == "es6" {
+                topts.libs.push("lib.es2015.d.ts".clone())
+            } else if name == "es7" {
+                topts.libs.push("lib.es2016.d.ts".clone())
+            } else {
+                topts.libs.push("lib.${name}.d.ts")
+            }
+        }
+    }
+    topts
+}
+
+fn default_lib_file_name(target: resolve.ScriptTarget) -> str {
+    match target {
+        .ESNext => "lib.esnext.full.d.ts",
+        .ES2026 => "lib.es2026.full.d.ts",
+        .ES2025 => "lib.es2025.full.d.ts",
+        .ES2024 => "lib.es2024.full.d.ts",
+        .ES2023 => "lib.es2023.full.d.ts",
+        .ES2022 => "lib.es2022.full.d.ts",
+        .ES2021 => "lib.es2021.full.d.ts",
+        .ES2020 => "lib.es2020.full.d.ts",
+        .ES2019 => "lib.es2019.full.d.ts",
+        .ES2018 => "lib.es2018.full.d.ts",
+        .ES2017 => "lib.es2017.full.d.ts",
+        .ES2016 => "lib.es2016.full.d.ts",
+        .ES2015 => "lib.es6.d.ts",
+        _ => "lib.d.ts",
+    }
+}
+
+fn strip_jsonc(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    let n: u64 = input.len()
+    let i: u64 = 0
+    let in_str: bool = false
+    while i < n {
+        let c: u8 = input[i]
+        if in_str {
+            out.push(c)
+            if c == '\\' && i + 1 < n {
+                i += 1
+                out.push(input[i])
+            } else if c == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && input[i + 1] == '/' {
+            i += 2
+            while i < n && input[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && input[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(input[i] == '*' && input[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if c == ',' {
+            let j: u64 = i + 1
+            while j < n && (input[j] == ' ' || input[j] == '\t' || input[j] == '\n' || input[j] == '\r') { j += 1 }
+            if j < n && (input[j] == '}' || input[j] == ']') {
+                i += 1
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+fn content_mappers_from_config(config_text: [u8], base_dir: view str, cs: base.path.CaseSensitivity) -> Option<resolve.ContentMapperResolution> {
+    let cleaned: Vec<u8> = strip_jsonc(config_text)
+    let root: base.json.Value = try { base.json.parse(cleaned.view_of())? } catch { base.json.JsonError { .. } => return .None }
+    let .Some(cm) = base.json.Value.get_view(root, "contentMappers") else { return .None }
+    let .Some(arr) = cm.as_array_view() else { return .None }
+    let mappers: Vec<resolve.Mapper> = Vec.new<resolve.Mapper>()
+    let extensions: Vec<str> = Vec.new<str>()
+    for i in 0..arr.len() {
+        let .Some(el) = arr.get_view(i) else { continue }
+        let exts: Vec<str> = Vec.new<str>()
+        match base.json.Value.get_view(el, "extensions") {
+            .Some(x) => match x.as_array_view() {
+                .Some(ea) => {
+                    for j in 0..ea.len() {
+                        let .Some(e) = ea.get_view(j) else { continue }
+                        match e.as_str_view() {
+                            .Some(s) => {
+                                exts.push(s.to_owned())
+                                let dup: bool = false
+                                for k in 0..extensions.len() { if extensions[k] == s { dup = true; break } }
+                                if !dup { extensions.push(s.to_owned()) }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let include: Option<Vec<str>> = if base.json.Value.get_view(el, "include").is_some() {
+            let inc = tjson_str_list(el, "include")
+            .Some(inc)
+        } else {
+            .None
+        }
+        mappers.push(resolve.Mapper { extensions: exts, include })
+    }
+    let matcher = resolve.new_file_matcher(mappers, base_dir, cs)
+    .Some(resolve.ContentMapperResolution { extensions, file_matcher: .Some(matcher) })
+}
+
+// --- Trace sanitizer ---
+
+struct TraceSanitizer {
+    cwd: str
+    cs: base.path.CaseSensitivity
+    package_json_cache: Map<base.path.PathKey, bool>
+}
+
+fn TraceSanitizer.new(cwd: str, cs: base.path.CaseSensitivity) -> TraceSanitizer {
+    TraceSanitizer { cwd: cwd.clone(), cs, package_json_cache: Map.new<base.path.PathKey, bool>() }
+}
+
+fn has_suffix_str(s: view str, suffix: view str) -> bool {
+    if s.len() < suffix.len() { return false }
+    s[s.len() - suffix.len()..] == suffix
+}
+
+fn has_prefix_str(s: view str, prefix: view str) -> bool {
+    if s.len() < prefix.len() { return false }
+    s[0..prefix.len()] == prefix
+}
+
+fn TraceSanitizer.sanitize(mut t: TraceSanitizer, msg: str) -> str {
+    let version_old: str = "'${base.TS_VERSION}'"
+    let version_new: str = "'FakeTSVersion'"
+    match std.text.find_sub_in(msg, 0, msg.len(), version_old) {
+        .Some(idx) => {
+            return "${msg[0..idx]}${version_new}${msg[idx + version_old.len()..]}"
+        },
+        .None => {},
+    }
+    let suffix_cached_missing: str = "' does not exist according to earlier cached lookups."
+    if has_suffix_str(msg, suffix_cached_missing) {
+        let file: str = msg[6..msg.len() - suffix_cached_missing.len()].clone()
+        if has_prefix_str(msg, "File '") {
+            let file_path = base.path.to_rooted_path(file, t.cwd)
+            let key: base.path.PathKey = t.cs.path_key(file_path)
+            if t.package_json_cache.contains(key.clone()) {
+                return msg.clone()
+            } else {
+                t.package_json_cache.insert(key, false)
+            }
+            return "File '${file}' does not exist."
+        }
+    }
+    let suffix_cached_exists: str = "' exists according to earlier cached lookups."
+    if has_suffix_str(msg, suffix_cached_exists) {
+        if has_prefix_str(msg, "File '") {
+            let file: str = msg[6..msg.len() - suffix_cached_exists.len()].clone()
+            let file_path = base.path.to_rooted_path(file, t.cwd)
+            let key: base.path.PathKey = t.cs.path_key(file_path)
+            if t.package_json_cache.contains(key.clone()) {
+                return msg.clone()
+            } else {
+                t.package_json_cache.insert(key, true)
+            }
+            return "Found 'package.json' at '${file}'."
+        }
+    }
+    let suffix_missing: str = "' does not exist."
+    if has_suffix_str(msg, suffix_missing) {
+        if has_prefix_str(msg, "File '") {
+            let file: str = msg[6..msg.len() - suffix_missing.len()].clone()
+            let file_path = base.path.to_rooted_path(file, t.cwd)
+            let key: base.path.PathKey = t.cs.path_key(file_path)
+            if !t.package_json_cache.contains(key.clone()) {
+                t.package_json_cache.insert(key, false)
+                return msg.clone()
+            } else {
+                return "File '${file}' does not exist according to earlier cached lookups."
+            }
+        }
+    }
+    let prefix_found: str = "Found 'package.json' at '"
+    if has_prefix_str(msg, prefix_found) {
+        if has_suffix_str(msg, "'.") {
+            let file: str = msg[prefix_found.len()..msg.len() - 2u64].clone()
+            let file_path = base.path.to_rooted_path(file, t.cwd)
+            let key: base.path.PathKey = t.cs.path_key(file_path)
+            if !t.package_json_cache.contains(key.clone()) {
+                t.package_json_cache.insert(key, true)
+                return msg.clone()
+            } else {
+                return "File '${file}' exists according to earlier cached lookups."
+            }
+        }
+    }
+    msg.clone()
+}
+
+// --- Pack reading ---
+
+fn pack_record(index: Map<str, Range>, key: str) -> Option<Range> {
+    index.get_cloned_str(key)
+}
+
+fn file_record(data: [u8], record: Range) -> Option<(str, Vec<u8>)> {
+    let pos = record.at
+    let path_range = read_value(data, mut pos, "path") ?? return .None
+    let text_range = read_value(data, mut pos, "text") ?? return .None
+    let path = path_range.string(data)
+    let text = text_range.bytes(data).to_vec()
+    .Some((path, text))
+}
+
+fn abs_case_path(path: view str, cwd: view str) -> str {
+    if base.path.path_is_absolute(path) {
+        base.path.get_normalized_absolute_path(path, cwd)
+    } else {
+        base.path.get_normalized_absolute_path(path, cwd)
+    }
+}
+
+fn parse_case(data: [u8], key: str, record: Range, index: Map<str, Range>, libs: Map<str, Vec<u8>>) -> Option<TraceCase> {
+    let name: str = "".clone()
+    let cwd: str = "".clone()
+    let base_dir: str = "".clone()
+    let case_sensitive: bool = true
+    let roots: Vec<str> = Vec.new<str>()
+    let options: TraceOptions = TraceOptions {}
+    let file_hashes: Vec<str> = Vec.new<str>()
+    let symlinks: Vec<(str, str)> = Vec.new<(str, str)>()
+    let config_hash: str = "".clone()
+    let trace_range: Range = Range { at: 0, end: 0 }
+    let has_trace: bool = false
+    let pos: u64 = record.at
+    while pos < record.end {
+        let f = read_field(data, mut pos) ?? return .None
+        let k = f.key.string(data)
+        if k == "name" {
+            name = f.value.string(data)
+        } else if k == "cwd" {
+            cwd = f.value.string(data)
+        } else if k == "base" {
+            base_dir = f.value.string(data)
+        } else if k == "caseSensitive" {
+            case_sensitive = f.value.string(data) == "true"
+        } else if k == "roots" {
+            let json: base.json.Value = try { base.json.parse(f.value.bytes(data))? } catch { base.json.JsonError { .. } => return .None }
+            match json.as_array_view() {
+                .Some(arr) => {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.get_view(i) else { continue }
+                        match el.as_str_view() {
+                            .Some(s) => roots.push(s.to_owned()),
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if k == "options" {
+            let json: base.json.Value = try { base.json.parse(f.value.bytes(data))? } catch { base.json.JsonError { .. } => return .None }
+            options = trace_options_from_json(json)
+        } else if k == "file" {
+            file_hashes.push(f.value.string(data))
+        } else if k == "symlinks" {
+            let json: base.json.Value = try { base.json.parse(f.value.bytes(data))? } catch { base.json.JsonError { .. } => return .None }
+            match json.as_object_view() {
+                .Some(obj) => {
+                    for i in 0..obj.len() {
+                        let .Some(link_key) = obj.key_view_at(i) else { continue }
+                        let .Some(val) = obj.value_view_at(i) else { continue }
+                        match val.as_str_view() {
+                            .Some(target) => symlinks.push((link_key.to_owned(), target.to_owned())),
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if k == "config" {
+            config_hash = f.value.string(data)
+        } else if k == "trace" {
+            trace_range = f.value
+            has_trace = true
+        }
+    }
+    if !has_trace { return .None }
+    let cs: base.path.CaseSensitivity = if case_sensitive { .CaseSensitive } else { .CaseInsensitive }
+    let files: Vec<TraceFile> = Vec.new<TraceFile>()
+    for i in 0..file_hashes.len() {
+        let key_file: str = "file ${file_hashes[i]}"
+        match pack_record(index, key_file) {
+            .Some(rec) => match file_record(data, rec) {
+                .Some((path, text)) => files.push(TraceFile { path: abs_case_path(path, cwd), text }),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if config_hash != "" {
+        match pack_record(index, "file ${config_hash}") {
+            .Some(rec) => match file_record(data, rec) {
+                .Some((_, text)) => {
+                    match content_mappers_from_config(text.view_of(), base_dir, cs) {
+                        .Some(cm) => options.content_mappers = .Some(cm),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    .Some(TraceCase {
+        key: key.clone(),
+        name,
+        cwd,
+        base: base_dir,
+        case_sensitive,
+        roots,
+        options,
+        files,
+        symlinks,
+        trace: trace_range,
+    })
+}
+
+// --- Resolution metadata and modes ---
+
+struct SourceMeta {
+    package_type: str = ""
+    package_dir: str = ""
+    implied: u32 = 0
+}
+
+fn import_syntax_affects_module_resolution(o: resolve.ResolveOptions) -> bool {
+    let mr = o.get_module_resolution_kind()
+    (mr == .Node16 || mr == .NodeNext) || o.get_resolve_package_json_exports() || o.get_resolve_package_json_imports()
+}
+
+fn module_kind_non_node_esm(kind: u32) -> bool {
+    kind >= 5 && kind <= 99
+}
+
+fn resolution_mode_from_raw(raw: u32) -> resolve.ModuleKind {
+    if raw == ast.MODULE_ES_NEXT { return .ESNext }
+    if raw == ast.MODULE_COMMON_JS { return .CommonJS }
+    .None
+}
+
+fn get_default_resolution_mode_for_file(file_name: str, meta: SourceMeta, o: resolve.ResolveOptions) -> resolve.ModuleKind {
+    if !import_syntax_affects_module_resolution(o) { return .None }
+    let emit_kind: u32 = module_kind_value(o.get_emit_module_kind()).to_u32()
+    let implied: u32 = ast.get_implied_node_format_for_emit_worker(file_name, emit_kind, meta.implied, meta.package_type.clone())
+    resolution_mode_from_raw(implied)
+}
+
+fn emit_syntax_for_usage_worker(f: ast.File, file_name: str, meta: SourceMeta, parent: ast.Node, o: resolve.ResolveOptions) -> resolve.ModuleKind {
+    let t = f.tree
+    let grand = if parent.id != 0 { t.parent(parent) } else { ast.Node {} }
+    if t.is_require_call(parent, false) || (t.is_external_module_reference(parent) && t.is_import_equals_declaration(grand)) {
+        return .CommonJS
+    }
+    let emit_kind: u32 = module_kind_value(o.get_emit_module_kind()).to_u32()
+    let file_emit_mode: u32 = ast.get_emit_module_format_of_file_worker(file_name, emit_kind, meta.implied, meta.package_type.clone())
+    let call = if parent.id != 0 { t.walk_up_parenthesized_expressions(parent) } else { ast.Node {} }
+    if call.id != 0 && t.is_import_call(call) {
+        if t.is_source_phase_import_call(call) { return .ESNext }
+        if ast.should_transform_import_call(emit_kind, file_emit_mode) { return .CommonJS }
+        return .ESNext
+    }
+    if file_emit_mode == ast.MODULE_COMMON_JS { return .CommonJS }
+    if module_kind_non_node_esm(file_emit_mode) || file_emit_mode == 200u32 { return .ESNext }
+    .None
+}
+
+fn get_mode_for_usage_location(f: ast.File, file_name: str, meta: SourceMeta, node: ast.Node, o: resolve.ResolveOptions) -> resolve.ModuleKind {
+    let t = f.tree
+    if node.id != 0 {
+        let parent = t.parent(node)
+        let k = t.kind(parent)
+        if k is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration | .JSDocImportTag {
+            if t.is_exclusively_type_only_import_or_export(parent) {
+                let attrs = t.attributes(parent)
+                let override_mode: u32 = t.get_resolution_mode_override(attrs) { _, _ => false }
+                if override_mode != 0 { return resolution_mode_from_raw(override_mode) }
+            }
+        }
+        if k is .LiteralType {
+            let grand = t.parent(parent)
+            if t.is_import_type_node(grand) {
+                let attrs = t.attributes(grand)
+                let override_mode: u32 = t.get_resolution_mode_override(attrs) { _, _ => false }
+                if override_mode != 0 { return resolution_mode_from_raw(override_mode) }
+            }
+        }
+        if import_syntax_affects_module_resolution(o) {
+            return emit_syntax_for_usage_worker(f, file_name, meta, parent, o)
+        }
+        return .None
+    }
+    if import_syntax_affects_module_resolution(o) {
+        return emit_syntax_for_usage_worker(f, file_name, meta, ast.Node {}, o)
+    }
+    .None
+}
+
+fn get_mode_for_type_reference_directive(ref_mode: u32, file_name: str, meta: SourceMeta, o: resolve.ResolveOptions) -> resolve.ModuleKind {
+    if ref_mode != 0 { return resolution_mode_from_raw(ref_mode) }
+    get_default_resolution_mode_for_file(file_name, meta, o)
+}
+
+fn script_kind_for(file_name: view str) -> u32 {
+    if file_name.ends_with(".tsx") { return syntax.parse.TSX }
+    if file_name.ends_with(".jsx") { return syntax.parse.JSX }
+    if file_name.ends_with(".js") || file_name.ends_with(".mjs") || file_name.ends_with(".cjs") { return syntax.parse.JS }
+    if file_name.ends_with(".json") { return syntax.parse.JSON }
+    syntax.parse.TS
+}
+
+fn file_is_js_extension(ext: view str) -> bool {
+    ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs"
+}
+
+fn supported_ts_with_json_extension(ext: view str) -> bool {
+    ext == ".ts" || ext == ".tsx" || ext == ".d.ts" || ext == ".cts" || ext == ".d.cts" || ext == ".mts" || ext == ".d.mts" || ext == ".json"
+}
+
+struct TraceSubTask {
+    file_name: str
+    package_id: str = ""
+    has_package_id: bool = false
+    increase_depth: bool = false
+    elide_on_depth: bool = false
+    is_lib: bool = false
+}
+
+struct TraceRun {
+    opts: TraceOptions
+    cwd: str
+    base_dir: str
+    cs: base.path.CaseSensitivity
+    resolver: view resolve.Resolver
+    libs: view Map<str, Vec<u8>>
+    visited: Set<base.path.PathKey>
+    package_seen: Set<str>
+    lib_cache: Map<str, str>
+    lib_traces: Vec<(base.path.PathKey, Vec<resolve.DiagAndArgs>)>
+    sanitizer: TraceSanitizer
+    out: std.bytes.Bytes
+    trace_enabled: bool
+}
+
+fn TraceRun.read_content(r: TraceRun, path: view str) -> Option<Vec<u8>> needs { base.vfs.Files } {
+    if path.starts_with("bundled:///libs/") {
+        let name: str = base.path.get_base_file_name_from_normalized(path).to_owned()
+        return r.libs.get_cloned_str(name)
+    }
+    base.vfs.Files.read_file(path)
+}
+
+fn TraceRun.path_for_lib_file(mut r: TraceRun, name: view str) -> str needs { base.vfs.Files } {
+    match r.lib_cache.get_cloned_str(name) {
+        .Some(p) => return p,
+        .None => {},
+    }
+    let path: str = if r.opts.resolve.lib_replacement.is_true() && name != "lib.d.ts" {
+        let library_name: str = resolve.get_library_name_from_lib_file_name(name)
+        let resolve_from: str = resolve.get_inferred_library_name_resolve_from(r.base_dir, name)
+        let (res, traces) = r.resolver.resolve_module_name(library_name, resolve_from, .CommonJS, .None)
+        let key: base.path.PathKey = r.cs.path_key(resolve_from)
+        r.lib_traces.push((key, traces))
+        if res.is_resolved() { res.resolved_file_name.clone() } else { "bundled:///libs/${name}" }
+    } else {
+        "bundled:///libs/${name}"
+    }
+    r.lib_cache.insert(name.to_owned(), path.clone())
+    path
+}
+
+fn lib_name_to_file(libs: Map<str, Vec<u8>>, name: view str) -> Option<str> {
+    let candidate: str = if name.starts_with("lib.") {
+        name.to_owned()
+    } else if name == "es6" {
+        "lib.es2015.d.ts".clone()
+    } else if name == "es7" {
+        "lib.es2016.d.ts".clone()
+    } else {
+        "lib.${name}.d.ts"
+    }
+    if libs.contains(candidate.clone()) { .Some(candidate) } else { .None }
+}
+
+fn TraceRun.load_meta(r: TraceRun, file_name: view str, is_lib: bool) -> SourceMeta needs { base.vfs.Files } {
+    if is_lib {
+        return SourceMeta { package_type: "", package_dir: "", implied: ast.MODULE_COMMON_JS }
+    }
+    let dir: str = base.path.rooted_path_directory(file_name)
+    let scope = r.resolver.get_package_scope_for_path(dir)
+    let package_type: str = "".clone()
+    let package_dir: str = "".clone()
+    match scope {
+        .Some(entry) => {
+            package_dir = entry.package_directory.name.clone()
+            match entry.contents {
+                .Some(pkg) => match pkg.fields.type_field.get_value() {
+                    .Some(value) => {
+                        let special: bool = base.path.file_extension_is_one_of(file_name, [".mts", ".cts", ".mjs", ".cjs"])
+                        let mr = r.opts.resolve.get_module_resolution_kind()
+                        let use_type: bool = (!special && (mr == .Node16 || mr == .NodeNext)) || file_name.contains("/node_modules/")
+                        if use_type { package_type = value.to_owned() }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let implied: u32 = ast.get_implied_node_format_for_file(file_name.to_owned(), package_type.clone())
+    SourceMeta { package_type, package_dir, implied }
+}
+
+fn TraceRun.write_trace(mut r: TraceRun, traces: Vec<resolve.DiagAndArgs>) {
+    if !r.trace_enabled { return }
+    for i in 0..traces.len() {
+        let text: str = diag.Message.format(traces[i].message, traces[i].args.view_of())
+        let sanitized: str = r.sanitizer.sanitize(text)
+        r.out.push_str(sanitized)
+        r.out.push_byte(10)
+    }
+}
+
+fn node_text(f: ast.File, node: ast.Node) -> str {
+    let bytes: [u8] = f.atoms.text(f.tree.text(node))
+    std.bytes.to_str(bytes) ?? ""
+}
+
+fn TraceRun.resolve_reference_path(r: TraceRun, containing_file: view str, ref_name: view str) -> Option<str> needs { base.vfs.Files } {
+    let normalized: str = base.path.rooted_directory_path_resolve_file(base.path.rooted_file_path_directory(containing_file), ref_name)
+    let has_ext: bool = base.path.has_extension(normalized)
+    if has_ext {
+        if base.vfs.Files.file_exists(normalized) { return .Some(normalized) }
+        return .None
+    }
+    let exts: [str; 5] = [".ts", ".tsx", ".d.ts", ".js", ".jsx"]
+    let count: u64 = if r.opts.resolve.get_allow_js() { 5u64 } else { 3u64 }
+    for i in 0..count {
+        let candidate: str = base.path.rooted_file_path_append_suffix(normalized, exts[i])
+        if base.vfs.Files.file_exists(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+struct ModuleEntry {
+    name: str
+    node: Option<ast.Node> = .None
+    import_index: i64 = -1
+}
+
+fn TraceRun.process_task(mut r: TraceRun, file_name: str, package_id: str, has_package_id: bool, is_lib: bool, depth: u64, elide_on_depth: bool) needs { base.vfs.Files } {
+    let key: base.path.PathKey = r.cs.path_key(file_name)
+    if r.visited.contains(key.clone()) { return }
+    r.visited.insert(key)
+    if elide_on_depth && depth > r.opts.max_node_module_js_depth.to_u64() { return }
+    let content_opt: Option<Vec<u8>> = r.read_content(file_name)
+    let .Some(content) = content_opt else { return }
+    let meta: SourceMeta = r.load_meta(file_name, is_lib)
+    let script_kind: u32 = script_kind_for(file_name)
+    let path_key_str: str = r.cs.path_key(file_name).as_string().to_owned()
+    let f = syntax.parse.parse_source_file(content.view_of(), ast.ParseOptions { script_kind }, file_name.clone(), path_key_str)
+    let t = f.tree
+    let ropts: resolve.ResolveOptions = r.opts.resolve.clone()
+
+    let ref_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+    for i in 0..f.info.referenced_files.len() {
+        let ref_name: str = f.info.referenced_files[i].file_name.clone()
+        match r.resolve_reference_path(file_name, ref_name) {
+            .Some(path) => ref_tasks.push(TraceSubTask { file_name: path }),
+            .None => {},
+        }
+    }
+
+    let type_traces: Vec<resolve.DiagAndArgs> = Vec.new<resolve.DiagAndArgs>()
+    let type_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+    for i in 0..f.info.type_reference_directives.len() {
+        let ref_name: str = f.info.type_reference_directives[i].file_name.clone()
+        let ref_mode: u32 = f.info.type_reference_directives[i].resolution_mode
+        let mode: resolve.ModuleKind = get_mode_for_type_reference_directive(ref_mode, file_name.clone(), meta, ropts.clone())
+        let (res, traces) = r.resolver.resolve_type_reference_directive(ref_name, file_name.clone(), mode, .None)
+        for j in 0..traces.len() { type_traces.push(traces[j].clone()) }
+        if res.is_resolved() {
+            type_tasks.push(TraceSubTask {
+                file_name: res.resolved_file_name.clone(),
+                package_id: res.package_id.to_string(),
+                has_package_id: res.package_id.name != "",
+                increase_depth: res.is_external_library_import,
+            })
+        }
+    }
+
+    let lib_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+    if !r.opts.no_lib {
+        for i in 0..f.info.lib_reference_directives.len() {
+            let lib_name: str = f.info.lib_reference_directives[i].file_name.clone()
+            match lib_name_to_file(r.libs, lib_name) {
+                .Some(lib_file) => {
+                    let path: str = r.path_for_lib_file(lib_file)
+                    lib_tasks.push(TraceSubTask { file_name: path, is_lib: true })
+                },
+                .None => {},
+            }
+        }
+    }
+
+    let entries: Vec<ModuleEntry> = Vec.new<ModuleEntry>()
+    let imports_len: u64 = f.info.imports.len()
+    let is_js_file: bool = f.info.is_source_file_js()
+    let is_decl: bool = f.info.is_declaration_file
+    let is_ext: bool = f.info.is_external_module()
+    if (is_js_file || (!is_decl && (ropts.get_isolated_modules() || is_ext))) && r.opts.import_helpers {
+        entries.push(ModuleEntry { name: "tslib".clone(), node: .None, import_index: -1i64 })
+    }
+    if is_js_file || script_kind == syntax.parse.TSX {
+        let jsx_num: u32 = jsx_value(ropts.jsx)
+        let jsx_base: str = f.info.get_jsx_implicit_import_base(jsx_num, r.opts.jsx_import_source.clone())
+        let jsx_import: str = ast.get_jsx_runtime_import(jsx_base, jsx_num)
+        if jsx_import != "" {
+            entries.push(ModuleEntry { name: jsx_import, node: .None, import_index: -1i64 })
+        }
+    }
+    for i in 0..f.info.imports.len() {
+        let node: ast.Node = f.info.imports[i]
+        entries.push(ModuleEntry { name: node_text(f, node), node: .Some(node), import_index: i.to_i64() })
+    }
+    for i in 0..f.info.module_augmentations.len() {
+        let node: ast.Node = f.info.module_augmentations[i]
+        if t.kind(node) is .StringLiteral {
+            entries.push(ModuleEntry { name: node_text(f, node), node: .Some(node), import_index: (imports_len + i).to_i64() })
+        }
+    }
+
+    let resolution_traces: Vec<resolve.DiagAndArgs> = Vec.new<resolve.DiagAndArgs>()
+    let import_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+    for ei in 0..entries.len() {
+        let module_name: str = entries[ei].name.clone()
+        if module_name == "" { continue }
+        let node_opt = entries[ei].node
+        if node_opt.is_some() {
+            let .Some(node) = node_opt else { continue }
+            let parent: ast.Node = t.parent(node)
+            if parent.id != 0 && t.is_source_phase_import(parent) { continue }
+        }
+        let ambient: bool = false
+        for ai in 0..f.info.ambient_module_names.len() {
+            let an: str = std.bytes.to_str(f.atoms.text(f.info.ambient_module_names[ai])) ?? ""
+            if an == module_name { ambient = true; break }
+        }
+        if ambient {
+            if r.trace_enabled {
+                let args: Vec<str> = Vec.new<str>()
+                args.push(module_name.clone())
+                args.push(file_name.clone())
+                resolution_traces.push(resolve.DiagAndArgs {
+                    message: diag.MODULE_0_WAS_RESOLVED_AS_LOCALLY_DECLARED_AMBIENT_MODULE_IN_FILE_1,
+                    args,
+                })
+            }
+            continue
+        }
+        let usage_node: ast.Node = match node_opt {
+            .Some(n) => n,
+            .None => ast.Node {},
+        }
+        let mode: resolve.ModuleKind = get_mode_for_usage_location(f, file_name.clone(), meta, usage_node, ropts.clone())
+        let (res, traces) = r.resolver.resolve_module_name(module_name.clone(), file_name.clone(), mode, .None)
+        for j in 0..traces.len() { resolution_traces.push(traces[j].clone()) }
+        if res.is_resolved() {
+            let is_from_nm: bool = res.is_external_library_import
+            let is_js: bool = !res.resolved_using_extra_extensions && !supported_ts_with_json_extension(res.extension)
+            let is_js_nm: bool = is_from_nm && is_js && res.resolved_file_name.contains("/node_modules/")
+            let diag_ok: bool = resolve.get_resolution_diagnostic(ropts.clone(), res.clone(), is_decl) is .None
+            let add: bool = module_name != "" && diag_ok && !r.opts.no_resolve && !(is_js && !ropts.get_allow_js())
+            let idx: i64 = entries[ei].import_index
+            if add && idx >= 0 {
+                if idx < imports_len.to_i64() {
+                    let imp_node: ast.Node = f.info.imports[idx.to_u64()]
+                    add = is_js_file || (t.flags(imp_node) & ast.NF_JSDOC) == 0
+                } else {
+                    add = false
+                }
+            }
+            if add {
+                import_tasks.push(TraceSubTask {
+                    file_name: res.resolved_file_name.clone(),
+                    package_id: res.package_id.to_string(),
+                    has_package_id: res.package_id.name != "",
+                    increase_depth: is_from_nm,
+                    elide_on_depth: is_js_nm,
+                })
+            }
+        }
+    }
+
+    r.write_trace(type_traces)
+    r.write_trace(resolution_traces)
+
+    if has_package_id {
+        if r.package_seen.contains(package_id.clone()) { return }
+        r.package_seen.insert(package_id.clone())
+    }
+
+    for i in 0..ref_tasks.len() {
+        let next_depth: u64 = if ref_tasks[i].increase_depth { depth + 1u64 } else { depth }
+        let fname: str = ref_tasks[i].file_name.clone()
+        r.process_task(fname, "".clone(), false, ref_tasks[i].is_lib, next_depth, ref_tasks[i].elide_on_depth)
+    }
+    for i in 0..type_tasks.len() {
+        let next_depth: u64 = if type_tasks[i].increase_depth { depth + 1u64 } else { depth }
+        let fname: str = type_tasks[i].file_name.clone()
+        let pid: str = type_tasks[i].package_id.clone()
+        let has_pid: bool = type_tasks[i].has_package_id
+        let elide: bool = type_tasks[i].elide_on_depth
+        r.process_task(fname, pid, has_pid, type_tasks[i].is_lib, next_depth, elide)
+    }
+    for i in 0..lib_tasks.len() {
+        let next_depth: u64 = if lib_tasks[i].increase_depth { depth + 1u64 } else { depth }
+        let fname: str = lib_tasks[i].file_name.clone()
+        r.process_task(fname, "".clone(), false, lib_tasks[i].is_lib, next_depth, lib_tasks[i].elide_on_depth)
+    }
+    for i in 0..import_tasks.len() {
+        let next_depth: u64 = if import_tasks[i].increase_depth { depth + 1u64 } else { depth }
+        let fname: str = import_tasks[i].file_name.clone()
+        let pid: str = import_tasks[i].package_id.clone()
+        let has_pid: bool = import_tasks[i].has_package_id
+        let elide: bool = import_tasks[i].elide_on_depth
+        r.process_task(fname, pid, has_pid, import_tasks[i].is_lib, next_depth, elide)
+    }
+}
+
+fn run_trace_case(data: [u8], c: TraceCase, libs: Map<str, Vec<u8>>) -> Vec<u8> needs { base.vfs.Files } {
+    let resolver = resolve.new_resolver(resolve.ResolverOptions {
+        base_directory: c.base.clone(),
+        compiler_options: c.options.resolve.clone(),
+        content_mappers: c.options.content_mappers.clone(),
+    })
+    let sanitizer = TraceSanitizer.new(c.cwd.clone(), if c.case_sensitive { .CaseSensitive } else { .CaseInsensitive })
+    let run = TraceRun {
+        opts: c.options.clone(),
+        cwd: c.cwd.clone(),
+        base_dir: c.base.clone(),
+        cs: if c.case_sensitive { .CaseSensitive } else { .CaseInsensitive },
+        resolver,
+        libs,
+        visited: Set.new<base.path.PathKey>(),
+        package_seen: Set.new<str>(),
+        lib_cache: Map.new<str, str>(),
+        lib_traces: Vec.new<(base.path.PathKey, Vec<resolve.DiagAndArgs>)>(),
+        sanitizer,
+        out: std.bytes.Bytes.with_capacity(4096),
+        trace_enabled: c.options.resolve.trace_resolution.is_true(),
+    }
+    let lib_root_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+    if !c.options.no_lib {
+        if c.options.has_libs {
+            for i in 0..c.options.libs.len() {
+                let path: str = run.path_for_lib_file(c.options.libs[i].clone())
+                lib_root_tasks.push(TraceSubTask { file_name: path, is_lib: true })
+            }
+        } else {
+            let lib_file: str = default_lib_file_name(c.options.resolve.get_emit_script_target())
+            let path: str = run.path_for_lib_file(lib_file)
+            lib_root_tasks.push(TraceSubTask { file_name: path, is_lib: true })
+        }
+    }
+    for i in 0..c.roots.len() {
+        run.process_task(c.roots[i].clone(), "".clone(), false, false, 0u64, false)
+    }
+    for i in 0..lib_root_tasks.len() {
+        let fname: str = lib_root_tasks[i].file_name.clone()
+        run.process_task(fname, "".clone(), false, true, 0u64, false)
+    }
+    // Automatic type directive task.
+    let auto_names: Vec<str> = resolve.get_automatic_type_directive_names(c.options.resolve.clone(), c.base.clone())
+    if auto_names.len() > 0 {
+        let containing: str = base.path.rooted_directory_path_resolve_file(c.base.clone(), resolve.INFERRED_TYPES_CONTAINING_FILE)
+        let type_traces: Vec<resolve.DiagAndArgs> = Vec.new<resolve.DiagAndArgs>()
+        let type_tasks: Vec<TraceSubTask> = Vec.new<TraceSubTask>()
+        for i in 0..auto_names.len() {
+            let (res, traces) = run.resolver.resolve_type_reference_directive(auto_names[i].clone(), containing.clone(), .None, .None)
+            for j in 0..traces.len() { type_traces.push(traces[j].clone()) }
+            if res.is_resolved() {
+                type_tasks.push(TraceSubTask {
+                    file_name: res.resolved_file_name.clone(),
+                    package_id: res.package_id.to_string(),
+                    has_package_id: res.package_id.name != "",
+                    increase_depth: res.is_external_library_import,
+                })
+            }
+        }
+        run.write_trace(type_traces)
+        for i in 0..type_tasks.len() {
+            let next_depth: u64 = if type_tasks[i].increase_depth { 1u64 } else { 0u64 }
+            let fname: str = type_tasks[i].file_name.clone()
+            let pid: str = type_tasks[i].package_id.clone()
+            let has_pid: bool = type_tasks[i].has_package_id
+            run.process_task(fname, pid, has_pid, false, next_depth, false)
+        }
+    }
+    // Library replacement traces are emitted at the end, sorted by resolveFrom key.
+    let lib_traces = run.lib_traces
+    let order: Vec<u64> = [i for i in 0..lib_traces.len()]
+    order.sort_by { a: u64, b: u64 => base.path.compare_strings_case_sensitive(lib_traces[a].0.as_string(), lib_traces[b].0.as_string()).cmp(0i64) }
+    for oi in 0..order.len() {
+        let idx: u64 = order[oi]
+        run.write_trace(lib_traces[idx].1.clone())
+    }
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move run.out)
+    resolver.close()
+    out
+}
+
+fn load_shared_libs(data: [u8], index: Map<str, Range>) -> Map<str, Vec<u8>> {
+    let libs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    match pack_record(index, "shared libs".clone()) {
+        .Some(rec) => {
+            let pos: u64 = rec.at
+            while pos < rec.end {
+                let f = read_field(data, mut pos) ?? break
+                if f.key.string(data) == "file" {
+                    let hash: str = f.value.string(data)
+                    match pack_record(index, "file ${hash}") {
+                        .Some(fr) => match file_record(data, fr) {
+                            .Some((path, text)) => {
+                                let name: str = base.path.get_base_file_name_from_normalized(path).to_owned()
+                                libs.insert(name, move text)
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    libs
+}
+
+pub fn run_trace(pack_path: str, filter: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data: Vec<u8> = try { std.sys.Fs.read(pack_path)? } catch { std.sys.IoError { .. } => return 2u8 }
+    let pack: Pack = read_pack(data.view_of()) ?? {
+        std.sys.Stdio.eprintln("invalid oracle pack")
+        return 2u8
+    }
+    let index: Map<str, Range> = Map.new<str, Range>()
+    for i in 0..pack.entries.len() {
+        let key: str = pack.entries[i].key.clone()
+        index.insert(key, pack.entries[i].record)
+    }
+    let libs: Map<str, Vec<u8>> = load_shared_libs(data.view_of(), index)
+    let total: u64 = 0
+    let passed: u64 = 0
+    let first_diff: str = "".clone()
+    for i in 0..pack.entries.len() {
+        let key: str = pack.entries[i].key.clone()
+        if !key.starts_with("case ") { continue }
+        if filter != "" && !key.contains(filter) { continue }
+        let case_key: str = key[5..].clone()
+        let record: Range = pack.entries[i].record
+        match parse_case(data.view_of(), case_key.clone(), record, index, libs.clone()) {
+            .None => continue,
+            .Some(c) => {
+                total += 1
+                let st = base.vfs.memory_new(if c.case_sensitive { .CaseSensitive } else { .CaseInsensitive })
+                for fi in 0..c.files.len() {
+                    base.vfs.memory_add_file(st, c.files[fi].path.clone(), c.files[fi].text.view_of())
+                }
+                for si in 0..c.symlinks.len() {
+                    let src: str = abs_case_path(c.symlinks[si].0, c.cwd)
+                    let dst: str = abs_case_path(c.symlinks[si].1, c.cwd)
+                    base.vfs.memory_add_symlink(st, src, dst)
+                }
+                let output: Vec<u8> = provide { base.vfs.Files.Memory(move st) } {
+                    run_trace_case(data.view_of(), c.clone(), libs)
+                }
+                let expected: [u8] = c.trace.bytes(data.view_of())
+                let actual: [u8] = output.view_of()
+                if expected.len() == actual.len() && expected.eq(actual) {
+                    passed += 1
+                } else {
+                    // Find the first differing line for the report.
+                    let exp_str: str = std.bytes.to_str(expected) ?? "<binary>"
+                    let act_str: str = std.bytes.to_str(actual) ?? "<binary>"
+                    let exp_lines = exp_str.lines()
+                    let act_lines = act_str.lines()
+                    let n: u64 = if exp_lines.len() < act_lines.len() { exp_lines.len() } else { act_lines.len() }
+                    let line: u64 = 0
+                    while line < n && exp_lines[line] == act_lines[line] { line += 1 }
+                    let e_line: str = if line < exp_lines.len() { exp_lines[line].clone() } else { "<end>" }
+                    let a_line: str = if line < act_lines.len() { act_lines[line].clone() } else { "<end>" }
+                    let diff = "${case_key} line ${line + 1}:\n  expected: ${e_line}\n  actual:   ${a_line}"
+                    if first_diff == "" { first_diff = diff.clone() }
+                    std.sys.Stdio.write_out("${diff}\n") ?? ()
+                }
+            },
+        }
+    }
+    std.sys.Stdio.write_out("trace passed $passed/$total, differences ${total - passed}\n") ?? ()
+    if passed == total { 0u8 } else { 1u8 }
+}
