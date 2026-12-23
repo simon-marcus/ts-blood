@@ -1,0 +1,138 @@
+namespace cli
+
+priv fn global_scope(t: ast.Tree, f: ast.FileRec) -> bool {
+    for name in f.module_augmentations {
+        if t.is_global_scope_augmentation(t.parent(name)) { return true }
+    }
+    if f.is_external_or_common_js_module() || f.is_json_source_file() { return false }
+    let list = t.statements(f.root)
+    for i in 0..t.list_len(list) {
+        if !t.is_module_with_string_literal_name(t.list_at(list,i)) { return true }
+    }
+    false
+}
+
+priv fn snapshot_issue(d: ast.FileDiagnostic, g: program.Graph) -> incremental.SnapshotDiagnostic {
+    let cat: u8 = match d.category ?? d.message.category() { .Warning => 0, .Error => 1, .Suggestion => 2, .Message => 3 }
+    let result = incremental.SnapshotDiagnostic {
+        pos: d.span.pos.to_i64(), end: d.span.end.to_i64(), code: d.message.code(), category: cat,
+        message_key: d.message.key(), message_args: d.args.clone(), skipped_on_no_emit: d.skipped_on_no_emit,
+        reports_unnecessary: d.message.reports_unnecessary(), reports_deprecated: d.message.reports_deprecated()
+    }
+    if d.file is .Some(id) {
+        if id == 0 { result.no_file = true }
+        else if id.to_u64() <= g.files.len() { result.file = g.files[id.to_u64()-1].key.clone() }
+    }
+    for c in d.chain { result.message_chain.push(snapshot_issue(c,g)) }
+    for c in d.related { result.related_information.push(snapshot_issue(c,g)) }
+    result
+}
+
+priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerOptions,
+    s: incremental.Snapshot, signatures: [str]) {
+    if sys.program_baselines != "" { sys.program_baselines.push("\n") }
+    if o.config_file_path != "" {
+        let name = p.graph.cs.relative_path_from_directory(sys.cwd,o.config_file_path) ?? o.config_file_path.clone()
+        sys.program_baselines.push("$name::\n")
+    }
+    sys.program_baselines.push("SemanticDiagnostics::\n")
+    for f in p.graph.files {
+        if s.semantic_diagnostics_per_file.contains(f.key) { sys.program_baselines.push("*refresh*    ${f.name}\n") }
+        else { sys.program_baselines.push("*not cached* ${f.name}\n") }
+    }
+    sys.program_baselines.push("Signatures::\n")
+    for name in signatures { sys.program_baselines.push("(stored at emit) $name\n") }
+}
+
+fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Program, cfg: program.Config, ds: program.Diagnostics,
+    checks: program.CheckerDiagnostics, mut result: program.EmitResult) needs { base.vfs.Files } {
+    let o = parsed.compiler_options()
+    let path = parsed.get_build_info_file_name()
+    if path == "" && !sys.testing { return }
+    let s = incremental.Snapshot { options: o.to_owned(), check_pending: o.no_check.is_true(), hash_with_text: sys.testing }
+    let model = incremental.BuildInfoProgram { case_sensitivity: p.graph.cs, command_line_file_names: parsed.file_names() }
+    let errors = !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty() ||
+        !ds.include.is_empty() || !ds.options.is_empty() || !checks.globals.is_empty() || !checks.deferred_globals.is_empty()
+    s.has_errors = if errors || (!o.is_incremental() && !result.diagnostics.is_empty()) { .TSTrue } else { .TSFalse }
+    let stored: Vec<str> = []
+    let written = Set.new<str>()
+    for name in result.emitted_files {
+        if base.path.is_declaration_file_name(name) { let _ = written.insert(name.clone()) }
+    }
+    let paths = cfg.output_options()
+    let refs = Map.new<str,Set<str>>()
+    for i in 0..p.graph.files.len() {
+        let f = p.syntax.files[i]
+        let meta = p.graph.files[i]
+        if i < checks.files.len() {
+            let issues = incremental.SnapshotDiagnostics {}
+            for d in checks.files[i] { issues.diagnostics.push(snapshot_issue(d,p.graph)) }
+            if !issues.diagnostics.is_empty() && !o.is_incremental() && !s.has_errors.is_true() { s.has_semantic_errors = true }
+            s.semantic_diagnostics_per_file.insert(meta.key.clone(),move issues)
+        }
+        if !o.is_incremental() && !sys.watch.active { continue }
+        model.files.push(incremental.BuildInfoProgramFile {
+            path_key: meta.key.clone(), default_lib_name: base.path.get_base_file_name(meta.name),
+            is_default_library: meta.library, is_json: f.is_json_source_file(), may_be_emitted: meta.emit
+        })
+        for r in meta.reasons {
+            if r.kind == 4 && r.index >= 0 && r.index.to_u64() < model.command_line_file_names.len() {
+                model.root_files.push((meta.key.clone(),p.graph.cs.canonicalize(model.command_line_file_names[r.index.to_u64()])))
+            } else if r.kind < 4 && r.from != "" && r.from != meta.key {
+                let set = refs.remove(r.from) ?? Set.new<str>()
+                let _ = set.insert(meta.key.clone())
+                refs.insert(r.from.clone(),move set)
+            }
+        }
+        let version = incremental.compute_hash_of_bytes(f.text,sys.testing)
+        let signature = version.clone()
+        if !written.is_empty() && meta.emit {
+            let target = emit.sourcemap.get_output_paths_for(f.file_name,f.is_json_source_file(),f.content_mapper(),paths,p.graph,emit.sourcemap.ForceEmitPaths {})
+            let dts = target.declaration_file_path
+            if written.contains(dts) && base.vfs.Files.read_file(dts) is .Some(data) {
+                let end = data.len()
+                if o.declaration_map.is_true() {
+                    let marker = b"//# sourceMappingURL="
+                    while end >= marker.len() {
+                        if data[end-marker.len()..end].eq(marker) { end -= marker.len(); break }
+                        end -= 1
+                    }
+                    if end < marker.len() { end = data.len() }
+                }
+                signature = incremental.compute_hash_of_bytes(data[..end],sys.testing)
+                if signature != version { stored.push(meta.name.clone()) }
+                if o.composite.is_true() {
+                    s.emit_signatures.insert(meta.key.clone(),incremental.EmitSignature { signature: signature.clone() })
+                    s.latest_changed_dts_file = dts.clone()
+                }
+            }
+        }
+        s.file_infos.insert(meta.key.clone(),incremental.FileInfo {
+            version,signature,implied_node_format: meta.implied,affects_global_scope: global_scope(p.syntax.tree,f)
+        })
+        if result.emit_skipped || o.no_emit.is_true() {
+            s.add_file_to_affected_files_pending_emit(meta.key,incremental.get_file_emit_kind(o))
+        }
+    }
+    for key in refs.keys_view() {
+        if refs.get_view(key) is .Some(set) { s.referenced_map.store_references(key,set) }
+    }
+    for issue in result.diagnostics {
+        if issue.file is .Some(i) {
+            let key = p.graph.files[i.to_u64()].key
+            let items = s.emit_diagnostics_per_file.remove(key) ?? incremental.SnapshotDiagnostics {}
+            items.diagnostics.push(snapshot_issue(issue.diagnostic,p.graph))
+            s.emit_diagnostics_per_file.insert(key.clone(),move items)
+        }
+    }
+    if sys.testing { program_report(mut sys,p,o,s,stored) }
+    if path == "" || ds.blocked.contains(p.graph.cs.canonicalize(path)) { return }
+    let .Some(info) = incremental.snapshot_to_build_info(s,model,path) else { return }
+    let text = incremental.build_info_to_json(info)
+    if base.vfs.Files.write_file(path,text) { result.emitted_files.push(path.clone()) }
+    else {
+        result.diagnostics.push(program.EmitDiagnostic { file: .None, diagnostic: ast.FileDiagnostic {
+            span: ast.Span { pos: std.u32.MAX, end: std.u32.MAX }, message: diag.COULD_NOT_WRITE_FILE_0_COLON_1,
+            args: [path.clone(),"write failed"] } })
+    }
+}

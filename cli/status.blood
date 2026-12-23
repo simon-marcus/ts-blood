@@ -1,0 +1,131 @@
+namespace cli
+
+/// The verbose report uses paths relative to cwd. Preserve the original names
+/// until reporting, including for files named relative to the build info.
+struct BuildDecision {
+    message: diag.Message
+    paths: Vec<str> = []
+    version: str = ""
+    skip: bool = false
+    touch: bool = false
+    newest: i64 = 0
+}
+
+priv fn older(output: str, input: str) -> BuildDecision {
+    BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_OUTPUT_1_IS_OLDER_THAN_INPUT_2, paths: [output.clone(),input.clone()] }
+}
+
+priv fn missing(name: str) -> BuildDecision {
+    BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_INPUT_1_DOES_NOT_EXIST, paths: [name.clone()] }
+}
+
+priv fn missing_output(name: str) -> BuildDecision {
+    BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_OUTPUT_FILE_1_DOES_NOT_EXIST, paths: [name.clone()] }
+}
+
+priv fn unchanged(path: str, info: incremental.BuildInfoFileInfo, testing: bool) -> bool needs { base.vfs.Files } {
+    let version = incremental.build_info_file_info_get_file_info(info).version
+    if version == "" { return false }
+    let bytes = base.vfs.Files.read_file(path) ?? { return false }
+    version == incremental.compute_hash_of_bytes(bytes,testing)
+}
+
+fn decide_build(sys: System, config: options.ParsedCommandLine, upstream: Map<str,i64>) -> BuildDecision needs { base.vfs.Files } {
+    let o = config.compiler_options()
+    let cs = config.case_sensitivity
+    let path = config.get_build_info_file_name()
+    let dir = base.path.rooted_file_path_directory(path)
+    let host = incremental.Host {}
+    let oldest = host.get_m_time(path)
+    let output = path.clone()
+    let raw = base.vfs.Files.read_file(path) ?? { return missing_output(path) }
+    let info = incremental.parse_build_info(raw) ?? { return missing_output(path) }
+    if !info.is_valid_version() {
+        return BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_OUTPUT_FOR_IT_WAS_GENERATED_WITH_VERSION_1_THAT_DIFFERS_WITH_CURRENT_VERSION_2, version: info.version.clone() }
+    }
+    let errors = BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THAT_PROGRAM_NEEDS_TO_REPORT_ERRORS, paths: [path.clone()] }
+    if info.errors || (!o.no_check.is_true() && (info.semantic_errors || info.check_pending)) { return errors }
+    if o.is_incremental() {
+        if !info.is_incremental() {
+            return BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THERE_IS_CHANGE_IN_COMPILEROPTIONS, paths: [path.clone()] }
+        }
+        if (o.get_emit_declarations() && !info.emit_diagnostics_per_file.is_empty()) ||
+            (!o.no_check.is_true() && (!info.change_file_set.is_empty() || !info.semantic_diagnostics_per_file.is_empty())) { return errors }
+        if !o.no_emit.is_true() && (!info.change_file_set.is_empty() || !info.affected_files_pending_emit.is_empty()) {
+            return BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THAT_SOME_OF_THE_CHANGES_WERE_NOT_EMITTED, paths: [path.clone()] }
+        }
+        let pending = incremental.get_pending_emit_kind_with_options(o,info.get_compiler_options(dir))
+        if o.no_emit.is_true() { pending &= incremental.FILE_EMIT_KIND_DTS_ERRORS }
+        if pending != 0 {
+            return BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THERE_IS_CHANGE_IN_COMPILEROPTIONS, paths: [path.clone()] }
+        }
+    }
+    let newest = 0i64
+    let input = ""
+    let touch = false
+    let roots = info.get_build_info_root_info_reader(dir,cs)
+    let seen = Set.new<str>()
+    for name in config.file_names() {
+        let time = host.get_m_time(name)
+        if time == 0 { return missing(name) }
+        let key = cs.canonicalize(name)
+        let _ = seen.insert(key.clone())
+        if time > oldest {
+            let (entry, resolved) = roots.get_build_info_file_info(key)
+            let .Some(file) = entry else { return older(path,name) }
+            if !unchanged(resolved,file,sys.testing) { return older(path,name) }
+            touch = true
+        }
+        if time > newest { newest = time; input = name.clone() }
+    }
+    for root in roots.roots() {
+        if !seen.contains(root) {
+            return BuildDecision { message: diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THAT_FILE_2_WAS_ROOT_FILE_OF_COMPILATION_BUT_NOT_ANY_MORE, paths: [path.clone(),roots.root_file_name(root)] }
+        }
+        let (_,resolved) = roots.get_build_info_file_info(root)
+        if resolved != "" { let _ = seen.insert(cs.canonicalize(resolved)) }
+    }
+    for i in 0..info.file_infos.len() {
+        if i >= info.file_names.len() { return missing_output(path) }
+        let name = info.file_names[i]
+        if incremental.is_build_info_file_name_default_library(name) { continue }
+        let file = incremental.resolve_build_info_file_name(name,dir,sys.default_library_path)
+        if seen.contains(cs.canonicalize(file)) { continue }
+        let time = host.get_m_time(file)
+        if time == 0 { return missing(file) }
+        if time > oldest {
+            if !unchanged(file,info.file_infos[i],sys.testing) { return older(path,file) }
+            touch = true
+        }
+    }
+    if !o.is_incremental() {
+        for name in config.get_output_file_names() {
+            let time = host.get_m_time(name)
+            if time == 0 { return missing_output(name) }
+            if time < newest { return older(name,input) }
+            if time < oldest { oldest = time; output = name.clone() }
+        }
+    }
+    if config.parsed_config.project_references is .Some(refs) {
+        for ref in refs {
+            let dep = cs.canonicalize(options.resolve_project_reference_path(ref))
+            if upstream.get_view(dep) is .Some(time) && (time == 0 || time >= oldest) { return older(output,ref.path) }
+        }
+    }
+    if host.get_m_time(o.config_file_path) > oldest { return older(output,o.config_file_path) }
+    for file in config.extended_source_files() {
+        if host.get_m_time(file) > oldest { return older(output,file) }
+    }
+    for file in info.get_package_jsons(dir) {
+        let time = host.get_m_time(file)
+        if time == 0 { return missing(file) }
+        if time > oldest { return older(output,file) }
+    }
+    for file in info.get_missing_package_jsons(dir) {
+        if host.get_m_time(file) != 0 { return older(output,file) }
+    }
+    if touch {
+        return BuildDecision { message: diag.PROJECT_0_IS_UP_TO_DATE_BUT_NEEDS_TO_UPDATE_TIMESTAMPS_OF_OUTPUT_FILES_THAT_ARE_OLDER_THAN_INPUT_FILES, skip: true, touch: true }
+    }
+    BuildDecision { message: diag.PROJECT_0_IS_UP_TO_DATE_BECAUSE_NEWEST_INPUT_1_IS_OLDER_THAN_OUTPUT_2, paths: [input,output], skip: true, newest }
+}

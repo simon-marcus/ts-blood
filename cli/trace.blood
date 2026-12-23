@@ -7,6 +7,35 @@ priv const FLAG_NAMES: [str; 29] = [
     "IndexedAccess", "Conditional", "Union", "Intersection"
 ]
 
+priv fn trace_position(mut w: base.json.Writer, f: ast.FileRec, pos: u32) {
+    let (line,ch) = syntax.scan.get_ecma_line_and_utf16_character_of_position(f.text,f.line_starts,pos)
+    w.begin_object()
+    w.key("line"); w.u64(line.to_u64()+1)
+    w.key("character"); w.u64(ch.to_u64()+1)
+    w.end_object()
+}
+
+priv fn location(mut w: base.json.Writer, key: str, p: ast.Program, n: ast.Node) {
+    if n.id == 0 || n.id > p.tree.node_count() { return }
+    let f = p.file_of(n)
+    let span = p.tree.span(n)
+    if span.pos > span.end || span.end.to_u64() > f.text.len() { return }
+    let start = syntax.scan.get_token_pos_of_node(p.tree,n,f.text)
+    w.key(key)
+    w.begin_object()
+    w.key("path"); w.str_bytes(base.path.CaseSensitivity.CaseInsensitive.canonicalize(f.file_name))
+    w.key("start"); trace_position(mut w,f,start)
+    w.key("end"); trace_position(mut w,f,span.end)
+    w.end_object()
+}
+
+priv fn type_ids(mut w: base.json.Writer, key: str, types: [ast.Ty]) {
+    if types.is_empty() { return }
+    w.key(key); w.begin_array()
+    for item in types { w.u64(item.id.to_u64()) }
+    w.end_array()
+}
+
 priv fn type_descriptors(mut c: check.Checker, p: ast.Program) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
@@ -25,9 +54,11 @@ priv fn type_descriptors(mut c: check.Checker, p: ast.Program) -> std.bytes.Byte
             w.str_bytes(c.atom_text(p,c.intrinsic_name(t)))
         }
         let sym = c.type_symbol(t)
+        let alias = c.type_alias(t)
+        if alias.id != 0 && c.alias(alias).symbol.id != 0 { sym = c.alias(alias).symbol }
         if sym.id != 0 {
             w.key("symbolName")
-            w.str_bytes(c.atom_text(p,c.symbol_name(p,sym)))
+            w.str_bytes(ast.escape_all_internal_symbol_names(c.atom_text(p,c.symbol_name(p,sym))))
         }
         let identity = match c.get_recursion_identity(p,t) {
             .Type(id) => id.id.to_u64()*3, .Node(id) => id.id.to_u64()*3 + 1, .Symbol(id) => id.id.to_u64()*3 + 2
@@ -42,13 +73,42 @@ priv fn type_descriptors(mut c: check.Checker, p: ast.Program) -> std.bytes.Byte
             for item in c.types_of(t).view_of(c) { w.u64(item.id.to_u64()) }
             w.end_array()
         }
+        if alias.id != 0 { type_ids(mut w,"aliasTypeArguments",c.alias(alias).type_arguments.view_of(c)) }
+        if (flags & ast.TF_INDEX) != 0 { w.key("keyofType"); w.u64(c.index_type(t).target.id.to_u64()) }
+        if (flags & ast.TF_INDEXED_ACCESS) != 0 {
+            let a = c.indexed_access(t)
+            w.key("indexedAccessObjectType"); w.u64(a.object_type.id.to_u64())
+            w.key("indexedAccessIndexType"); w.u64(a.index_type.id.to_u64())
+        }
+        if (flags & ast.TF_CONDITIONAL) != 0 {
+            let a = c.conditional(t)
+            w.key("conditionalCheckType"); w.u64(a.check_type.id.to_u64())
+            w.key("conditionalExtendsType"); w.u64(a.extends_type.id.to_u64())
+            w.key("conditionalTrueType"); w.i64(if a.resolved_true_type.id == 0 { -1 } else { a.resolved_true_type.id.to_i64() })
+            w.key("conditionalFalseType"); w.i64(if a.resolved_false_type.id == 0 { -1 } else { a.resolved_false_type.id.to_i64() })
+        }
+        if (flags & ast.TF_SUBSTITUTION) != 0 {
+            let a = c.substitution(t)
+            w.key("substitutionBaseType"); w.u64(a.base_type.id.to_u64())
+            w.key("constraintType"); w.u64(a.constraint.id.to_u64())
+        }
+        if (flags & ast.TF_OBJECT) != 0 && (c.object_flags(t) & ast.OF_REFERENCE) != 0 {
+            let r = c.object(t)
+            if r.target.id != 0 { w.key("instantiatedType"); w.u64(r.target.id.to_u64()) }
+            type_ids(mut w,"typeArguments",r.resolved_type_arguments.view_of(c))
+            location(mut w,"referenceLocation",p,r.node)
+        }
+        if sym.id != 0 {
+            let decls = c.sym_declarations(p,sym)
+            if decls.len() != 0 { location(mut w,"firstDeclaration",p,decls.at(c,p,0)) }
+        }
         w.key("flags")
         w.begin_array()
         for i in 0..FLAG_NAMES.len() {
             if (flags & (1u32 << i.to_u32())) != 0 { w.str_bytes(FLAG_NAMES[i]) }
         }
         w.end_array()
-        if c.kind(t) is .Literal {
+        if (flags & ast.TF_LITERAL) != 0 || (c.object_flags(t) & ast.OF_ANONYMOUS) != 0 {
             let display = c.type_to_string(p,t,ast.Node {})
             w.key("display")
             w.str_bytes(display.view_of(c))
@@ -69,24 +129,49 @@ struct Trace {
 }
 
 fn Trace.event(mut t: Trace, phase: str, category: str, name: str, config: str) {
+    t.write_event(phase,category,name,config,1,false)
+}
+
+priv fn Trace.write_event(mut t: Trace, phase: str, category: str, name: str, config: str, tid: u64, source: bool) {
     if !t.enabled { return }
     let w = base.json.Writer.new()
     w.begin_object()
     w.key("pid"); w.u64(1)
-    w.key("tid"); w.u64(1)
+    w.key("tid"); w.u64(tid)
     w.key("ph"); w.str_bytes(phase)
     w.key("cat"); w.str_bytes(category)
     if phase != "M" { t.tick += 1 }
-    w.key("ts"); w.u64(if t.testing { t.tick } else { (std.perf.now_ns()-t.start)/1000 })
+    w.key("ts"); w.u64(if t.testing { if phase == "M" { 1 } else { t.tick } } else { (std.perf.now_ns()-t.start)/1000 })
     w.key("name"); w.str_bytes(name)
     if config != "" {
         w.key("args"); w.begin_object()
-        w.key(if phase == "M" { "name" } else { "configFilePath" }); w.str_bytes(config)
+        if source && category == "check" { w.key("checkerId"); w.u64(tid-2) }
+        w.key(if phase == "M" { "name" } else if source { "path" } else { "configFilePath" }); w.str_bytes(config)
         w.end_object()
     }
     w.end_object()
     if !t.events.is_empty() { t.events.push_str(",\n") } else { t.events.push_str("[\n") }
     t.events.push_bytes(base.json.Writer.finish_bytes(move w))
+}
+
+/// The test clock is a counter. Reproduce single-threaded traversal order
+/// from the graph, including reverse work order when binding.
+fn Trace.sources(mut t: Trace, p: program.Program, category: str, event: str) {
+    if !t.enabled || !t.testing { return }
+    let seen = Set.new<u64>()
+    for n in 0..p.graph.files.len() {
+        let i = if category == "bind" { p.graph.files.len()-1-n } else { n }
+        let path = p.graph.files[i].name
+        let key = "file:$path"
+        let checker = p.assignment.checker[i].to_u64()
+        let tid = if category == "check" { checker + 2 } else { 1000000 + incremental.hash64(key) % 1000000000 }
+        if category != "bind" && seen.insert(tid) {
+            let label = if category == "check" { "checker:$checker" } else { key.clone() }
+            t.write_event("M","__metadata","thread_name",label,tid,false)
+        }
+        t.write_event("B",category,event,path,tid,true)
+        t.write_event("E",category,event,path,tid,true)
+    }
 }
 
 fn start_tracing(o: options.CompilerOptions, testing: bool) -> Trace {
