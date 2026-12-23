@@ -1,0 +1,544 @@
+namespace emit.printer
+
+//
+// Parentheses that aren't in the tree
+//
+
+/// An expression that gets parentheses, seen from outside: see emit_expression_no_asi. The functions below ask about the
+/// operand of an expression with this in mind.
+@inline
+fn Printer.is_wrapped(p: Printer, n: ast.Node) -> bool { n.id != 0 && n.id == p.paren_target.id && !p.paren_open }
+@inline
+fn Printer.expression_kind(p: Printer, s: Source, n: ast.Node) -> ast.Kind { if p.is_wrapped(n) { .ParenthesizedExpression } else { s.r.kind(n) } }
+fn Printer.skip_partially_emitted(p: Printer, s: Source, n: ast.Node) -> ast.Node {
+    let at = n
+    while p.expression_kind(s, at) is .PartiallyEmittedExpression { at = s.r.expression(at) }
+    at
+}
+/// The parenthesized expression of the source that a PartiallyEmittedExpression stands for, or none.
+priv fn restored_parentheses(s: Source, n: ast.Node) -> ast.Node {
+    if !(s.r.kind(n) is .PartiallyEmittedExpression) { return ast.Node {} }
+    let parsed = s.c.parse_node(s.p, n)
+    if parsed.id != 0 && s.r.kind(parsed) is .ParenthesizedExpression { parsed } else { ast.Node {} }
+}
+fn Printer.expression_span(p: Printer, s: Source, n: ast.Node) -> ast.Span {
+    if !p.is_wrapped(n) { return s.r.span(n) }
+    let parsed = restored_parentheses(s, n)
+    if parsed.id != 0 { s.r.span(parsed) } else { ast.SYNTHETIC }
+}
+@inline
+fn Printer.expression_end(p: Printer, s: Source, n: ast.Node) -> u32 { p.expression_span(s, n).end }
+
+/// Parentheses with what stands in them, without the node around.
+fn Printer.emit_parentheses(mut p: Printer, s: Source, inner: ast.Node, context: TokenContext) {
+    let parent = Parent { node: context.node, span: context.span }
+    let _ = p.emit_token_in(s, .OpenParenToken, context.span.pos, context, 0)
+    let indented = p.write_line_separators_and_indent_before(s, inner, parent)
+    p.emit_expression(s, inner, ast.OP_COMMA)
+    p.write_line_separators_after(s, inner, parent)
+    p.decrease_indent_if(indented)
+    let _ = p.emit_token_in(s, .CloseParenToken, s.r.span(inner).end, context, 0)
+}
+/// Go makes a ParenthesizedExpression with `span` around `n`.
+fn Printer.emit_new_parentheses(mut p: Printer, s: Source, n: ast.Node, span: ast.Span) {
+    let state = NodeState {
+        kind: .ParenthesizedExpression, flags: 0, comments: true, maps: true, has_data: false, comment_range: span, map_range: span,
+        container_pos: p.container_pos, container_end: p.container_end, declaration_list_container_end: p.declaration_list_container_end
+    }
+    p.enter_state(s, ast.Node {}, mut state)
+    p.emit_parentheses(s, n, TokenContext { node: ast.Node {}, kind: .ParenthesizedExpression, span, is_parsed: false })
+    p.exit_node(s, ast.Node {}, state)
+}
+/// Go makes a ParenthesizedExpression with `n` as its original: it has the flags of `n` and the position of `parsed`.
+fn Printer.emit_restored_parentheses(mut p: Printer, s: Source, n: ast.Node, parsed: ast.Node) {
+    let span = s.r.span(parsed)
+    let state = NodeState {
+        kind: .ParenthesizedExpression, flags: s.c.emit_flags(n), comments: true, maps: true, has_data: false,
+        comment_range: s.c.comment_range_or(n, span), map_range: s.c.source_map_range_or(n, span),
+        container_pos: p.container_pos, container_end: p.container_end, declaration_list_container_end: p.declaration_list_container_end
+    }
+    p.enter_state(s, ast.Node {}, mut state)
+    p.emit_parentheses(s, s.r.expression(n), TokenContext { node: ast.Node {}, kind: .ParenthesizedExpression, span, is_parsed: true })
+    p.exit_node(s, ast.Node {}, state)
+}
+fn Printer.emit_wrapped(mut p: Printer, s: Source, n: ast.Node) {
+    p.paren_open = true
+    let parsed = restored_parentheses(s, n)
+    if parsed.id != 0 { p.emit_restored_parentheses(s, n, parsed) } else { p.emit_new_parentheses(s, n, ast.SYNTHETIC) }
+    p.paren_open = false
+}
+
+priv fn will_emit_new_line(c: syntax.scan.CommentRange) -> bool { c.kind is .SingleLineCommentTrivia || c.has_trailing_new_line }
+priv fn has_synthetic_leading_comment_introducing_new_line(s: Source, n: ast.Node) -> bool {
+    if !s.c.has_emit_data(n) { return false }
+    for c in s.c.get_synthetic_leading_comments(n) {
+        if c.kind is .SingleLineCommentTrivia || c.has_leading_new_line || c.has_trailing_new_line || base.text.contains_line_break(s.r.atom_text(c.text)) { return true }
+    }
+    false
+}
+fn Printer.will_emit_leading_new_line(p: Printer, s: Source, n: ast.Node) -> bool {
+    if p.file != NO_FILE && !no_comments_at(s.text(p.file), s.r.span(n).pos, false) {
+        let comments = syntax.scan.get_leading_comment_ranges(s.text(p.file), s.r.span(n).pos)
+        if comments.len() != 0 {
+            let parsed = s.c.parse_node(s.p, n)
+            if parsed.id != 0 && s.r.kind(s.r.parent(parsed)) is .ParenthesizedExpression { return true }
+        }
+        for c in comments { if will_emit_new_line(c) { return true } }
+    }
+    if has_synthetic_leading_comment_introducing_new_line(s, n) { return true }
+    if !(s.r.kind(n) is .PartiallyEmittedExpression) { return false }
+    let inner = s.r.expression(n)
+    let pos = s.r.span(inner).pos
+    if p.file != NO_FILE && s.r.span(n).pos != pos && !no_comments_at(s.text(p.file), pos, true) {
+        for c in syntax.scan.get_trailing_comment_ranges(s.text(p.file), pos) { if will_emit_new_line(c) { return true } }
+    }
+    p.will_emit_leading_new_line(s, inner)
+}
+/// Which expression needs parentheses because a comment before it would bring a line break between `return` and the expression.
+/// Only one at the start of `n` can. Go: parenthesizeExpressionForNoAsi, which rebuilds the expression with them
+fn Printer.find_paren_target(p: Printer, s: Source, n: ast.Node) -> ast.Node {
+    if p.comments_disabled { return ast.Node {} }
+    let at = n
+    loop {
+        let kind = s.r.kind(at)
+        if kind is .PartiallyEmittedExpression { if p.will_emit_leading_new_line(s, at) { return at } }
+        else if has_synthetic_leading_comment_introducing_new_line(s, at) { return at }
+        at = match kind {
+            .PartiallyEmittedExpression | .PropertyAccessExpression | .ElementAccessExpression | .CallExpression | .AsExpression |
+                .SatisfiesExpression | .NonNullExpression => s.r.expression(at),
+            .TaggedTemplateExpression => s.r.tagged_template_expression_tag(at),
+            .PostfixUnaryExpression => s.r.postfix_unary_expression_operand(at),
+            .BinaryExpression => s.r.binary_expression_left(at),
+            .ConditionalExpression => s.r.conditional_expression_condition(at),
+            _ => { return ast.Node {} },
+        }
+    }
+}
+/// Behind `return`, `throw` and `yield` no line may end before the expression starts.
+fn Printer.emit_expression_no_asi(mut p: Printer, s: Source, n: ast.Node, precedence: i32) {
+    let saved = p.paren_target
+    let saved_open = p.paren_open
+    p.paren_target = p.find_paren_target(s, n)
+    p.paren_open = false
+    p.emit_expression(s, n, precedence)
+    p.paren_target = saved
+    p.paren_open = saved_open
+}
+
+//
+// Expressions
+//
+
+fn Printer.emit_expression(mut p: Printer, s: Source, n: ast.Node, precedence: i32) {
+    let inner = p.skip_partially_emitted(s, n)
+    let parens = (if p.is_wrapped(inner) { ast.OP_PARENTHESES } else { s.r.get_expression_precedence(inner) }) < precedence
+    if parens { p.write_byte('(') }
+    if p.is_wrapped(n) { p.emit_wrapped(s, n) } else { p.emit_expression_node(s, n) }
+    if parens { p.write_byte(')') }
+}
+fn Printer.emit_expression_node(mut p: Printer, s: Source, n: ast.Node) {
+    let kind = s.r.kind(n)
+    match kind {
+        .Identifier => p.emit_identifier_reference(s, n),
+        .PrivateIdentifier => p.emit_private_identifier(s, n),
+        .TrueKeyword | .FalseKeyword | .NullKeyword | .ThisKeyword | .SuperKeyword | .ImportKeyword => p.emit_token_node(s, n),
+        .NumericLiteral | .BigIntLiteral | .StringLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral => p.emit_literal_node(s, n),
+        .PartiallyEmittedExpression => p.emit_partially_emitted_expression(s, n),
+        .JsxElement => p.emit_jsx_element(s, n),
+        .JsxSelfClosingElement => p.emit_jsx_self_closing_element(s, n),
+        .JsxFragment => p.emit_jsx_fragment(s, n),
+        .NotEmittedStatement => {},
+        .PropertyAccessExpression => p.emit_property_access_expression(s, n),
+        .CallExpression => p.emit_call_expression(s, n),
+        .BinaryExpression => p.emit_binary_expression(s, n),
+        .ObjectLiteralExpression => p.emit_object_literal_expression(s, n),
+        .ArrayLiteralExpression => p.emit_array_literal_expression(s, n),
+        .ArrowFunction => p.emit_arrow_function(s, n),
+        .FunctionExpression => p.emit_function_expression(s, n),
+        .ClassExpression => p.emit_class_like_declaration(s, n),
+        .ConditionalExpression => p.emit_conditional_expression(s, n),
+        _ => p.emit_other_expression(s, n, kind),
+    }
+}
+/// `delete x` and the like
+fn Printer.emit_operator_expression(mut p: Printer, s: Source, token: ast.Kind, n: ast.Node) {
+    let _ = p.emit_token(s, token, s.r.span(n).pos, n)
+    p.write_space()
+    p.emit_expression(s, s.r.expression(n), ast.OP_UNARY)
+}
+fn Printer.emit_other_expression(mut p: Printer, s: Source, n: ast.Node, kind: ast.Kind) {
+    let state = p.enter_node(s, n)
+    match kind {
+        .ElementAccessExpression => p.emit_element_access_expression(s, n),
+        .NewExpression => p.emit_new_expression(s, n),
+        .TaggedTemplateExpression => {
+            p.emit_callee(s, s.r.tagged_template_expression_tag(n), n)
+            p.emit_type_arguments(s, n, s.r.type_arguments(n))
+            p.write_space()
+            p.emit_expression(s, s.r.tagged_template_expression_template(n), ast.OP_LOWEST)
+        },
+        .TypeAssertionExpression => {
+            p.write_byte('<')
+            p.emit_type_node_outside_extends(s, s.r.type_node(n))
+            p.write_byte('>')
+            p.emit_expression(s, s.r.expression(n), ast.OP_UPDATE)
+        },
+        .ParenthesizedExpression => p.emit_parentheses(s, s.r.expression(n), TokenContext { node: n, kind, span: s.r.span(n), is_parsed: is_similar_to_parse_node(s, n) }),
+        .DeleteExpression => p.emit_operator_expression(s, .DeleteKeyword, n),
+        .TypeOfExpression => p.emit_operator_expression(s, .TypeOfKeyword, n),
+        .VoidExpression => p.emit_operator_expression(s, .VoidKeyword, n),
+        .AwaitExpression => p.emit_operator_expression(s, .AwaitKeyword, n),
+        .PrefixUnaryExpression => p.emit_prefix_unary_expression(s, n),
+        .PostfixUnaryExpression => {
+            let operand = s.r.postfix_unary_expression_operand(n)
+            p.emit_expression(s, operand, ast.OP_LEFT_HAND_SIDE)
+            let _ = p.emit_token(s, s.r.postfix_unary_expression_operator(n), p.expression_end(s, operand), n)
+        },
+        .TemplateExpression => {
+            p.emit_literal_node(s, s.r.template_expression_head(n))
+            p.emit_list(s, .TemplateSpan, n, s.r.template_expression_template_spans(n), LF_TEMPLATE_EXPRESSION_SPANS)
+        },
+        .YieldExpression => {
+            let _ = p.emit_token(s, .YieldKeyword, s.r.span(n).pos, n)
+            p.emit_token_node(s, s.r.asterisk_token(n))
+            if s.r.expression(n).id != 0 {
+                p.write_space()
+                p.emit_expression_no_asi(s, s.r.expression(n), ast.OP_DISALLOW_COMMA)
+            }
+        },
+        .SpreadElement => {
+            let _ = p.emit_token(s, .DotDotDotToken, s.r.span(n).pos, n)
+            p.emit_expression(s, s.r.expression(n), ast.OP_DISALLOW_COMMA)
+        },
+        .OmittedExpression => {},
+        .AsExpression | .SatisfiesExpression => {
+            p.emit_expression(s, s.r.expression(n), ast.OP_RELATIONAL)
+            p.write(if kind is .AsExpression { " as " } else { " satisfies " })
+            p.emit_type_node_outside_extends(s, s.r.type_node(n))
+        },
+        .NonNullExpression => {
+            p.emit_expression(s, s.r.expression(n), ast.OP_MEMBER)
+            p.write_byte('!')
+        },
+        .ExpressionWithTypeArguments => {
+            p.emit_expression(s, s.r.expression(n), ast.OP_MEMBER)
+            p.emit_type_arguments(s, n, s.r.type_arguments(n))
+        },
+        .MetaProperty => {
+            let pos = p.emit_token(s, s.r.meta_property_keyword_token(n), s.r.span(n).pos, n)
+            let _ = p.emit_token(s, .DotToken, pos, n)
+            p.emit_identifier_name(s, s.r.name(n))
+        },
+        // SyntheticExpression, SyntheticReferenceExpression and SyntaxList should never be printed.
+        _ => { assert false },
+    }
+    p.exit_node(s, n, state)
+}
+
+fn Printer.emit_array_literal_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let multi = s.r.array_literal_expression_multi_line(n)
+    p.emit_list(s, .Expression, n, s.r.elements(n), if multi { LF_ARRAY_LITERAL_EXPRESSION_ELEMENTS | LF_PREFER_NEW_LINE } else { LF_ARRAY_LITERAL_EXPRESSION_ELEMENTS })
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_object_literal_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let indented = has_flag(s, n, emit.EF_INDENTED)
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(s, n)
+    let properties = s.r.properties(n)
+    p.generate_all_member_names(s, properties)
+    // Go: shouldAllowTrailingComma
+    let is_json = p.file == NO_FILE || s.file(p.file).is_json_source_file()
+    p.emit_list(s, .ObjectLiteralElement, n, properties, LF_OBJECT_LITERAL_EXPRESSION_PROPERTIES |
+        (if s.r.object_literal_expression_multi_line(n) { LF_PREFER_NEW_LINE } else { 0 }) | (if is_json { 0 } else { LF_ALLOW_TRAILING_COMMA }))
+    p.pop_name_generation_scope(s, n)
+    p.decrease_indent_if(indented)
+    p.exit_node(s, n, state)
+}
+
+/// `1..toString` is a valid property access: a dot after the literal. Also if the expression is an integer that a
+/// transformer put there for a member of a const enum.
+fn Printer.may_need_dot_dot_for_property_access(mut p: Printer, s: Source, expression: ast.Node) -> bool {
+    let n = p.skip_partially_emitted(s, expression)
+    if !(p.expression_kind(s, n) is .NumericLiteral) || s.r.token_flags(n) & ast.TOK_WITH_SPECIFIER != 0 { return false }
+    p.scratch.clear()
+    s.append_literal_text(n, p.file, p.names.literal_flags | LIT_NEVER_ASCII_ESCAPE, mut p.scratch)
+    for b in p.scratch.view_of() { if b == '.' || b == 'e' || b == 'E' { return false } }
+    true
+}
+fn Printer.emit_property_access_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let expression = s.r.expression(n)
+    let name = s.r.name(n)
+    p.emit_expression(s, expression, if s.r.is_optional_chain(n) { ast.OP_OPTIONAL_CHAIN } else { ast.OP_MEMBER })
+    let question_dot = s.r.question_dot_token(n)
+    let expression_span = p.expression_span(s, expression)
+    // A dot has no node. Its span is what is between the expression and the name.
+    let dot_span = if question_dot.id != 0 { s.r.span(question_dot) } else { ast.Span { pos: expression_span.end, end: s.r.span(name).pos } }
+    let no_indentation = has_flag(s, n, emit.EF_NO_INDENTATION)
+    let before = if no_indentation { 0 } else {
+        p.get_lines_between_spans(s, n, p.lines_span(s, expression), dot_span, question_dot.id != 0 && has_flag(s, question_dot, emit.EF_START_ON_NEW_LINE))
+    }
+    p.write_line_repeat(before)
+    p.increase_indent_if(before > 0)
+    if question_dot.id != 0 { p.emit_token_node(s, question_dot) } else {
+        if !p.w.has_trailing_comment() && p.may_need_dot_dot_for_property_access(s, expression) && !p.w.has_trailing_whitespace() { p.write_byte('.') }
+        let _ = p.emit_token(s, .DotToken, expression_span.end, n)
+    }
+    let after = if no_indentation { 0 } else { p.get_lines_between_spans(s, n, dot_span, s.r.span(name), has_flag(s, name, emit.EF_START_ON_NEW_LINE)) }
+    p.write_line_repeat(after)
+    p.increase_indent_if(after > 0)
+    p.emit_member_name(s, name)
+    p.decrease_indent_if(after > 0)
+    p.decrease_indent_if(before > 0)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_element_access_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let expression = s.r.expression(n)
+    p.emit_expression(s, expression, if s.r.is_optional_chain(n) { ast.OP_OPTIONAL_CHAIN } else { ast.OP_MEMBER })
+    let question_dot = s.r.question_dot_token(n)
+    p.emit_token_node(s, question_dot)
+    let _ = p.emit_token(s, .OpenBracketToken, greatest_end_of(s, greatest_end(NO_POS, p.expression_end(s, expression)), question_dot), n)
+    let argument = s.r.element_access_expression_argument_expression(n)
+    p.emit_expression(s, argument, ast.OP_COMMA)
+    let _ = p.emit_token(s, .CloseBracketToken, s.r.span(argument).end, n)
+}
+fn Printer.emit_callee(mut p: Printer, s: Source, callee: ast.Node, parent: ast.Node) {
+    if has_flag(s, parent, emit.EF_INDIRECT_CALL) {
+        p.write("(0, ")
+        p.emit_expression(s, callee, ast.OP_COMMA)
+        p.write_byte(')')
+        return
+    }
+    if s.r.kind(parent) is .CallExpression {
+        // `new C` inside of a call must be treated as `(new C)()` and not `new C()`.
+        let inner = p.skip_partially_emitted(s, callee)
+        if p.expression_kind(s, inner) is .NewExpression && s.r.arguments(inner).id == 0 {
+            p.emit_expression(s, callee, ast.OP_PARENTHESES)
+            return
+        }
+    }
+    p.emit_expression(s, callee, if s.r.is_optional_chain(parent) { ast.OP_OPTIONAL_CHAIN } else { ast.OP_MEMBER })
+}
+fn Printer.emit_call_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_callee(s, s.r.expression(n), n)
+    p.emit_token_node(s, s.r.question_dot_token(n))
+    p.emit_type_arguments(s, n, s.r.type_arguments(n))
+    p.emit_list(s, .Expression, n, s.r.arguments(n), LF_CALL_EXPRESSION_ARGUMENTS)
+    p.exit_node(s, n, state)
+}
+/// `new C().D()` would be parsed as `(new C()).D()` rather than `new (C().D)()`.
+/// Go: hasUnparenthesizedCallAtStartOfMemberChain
+priv fn has_unparenthesized_call_at_start_of_member_chain(s: Source, n: ast.Node) -> bool {
+    let at = n
+    loop {
+        while s.r.kind(at) is .PartiallyEmittedExpression { at = s.r.expression(at) }
+        // Each expression of the chain is emitted with member precedence. Parentheses end it.
+        if s.r.get_expression_precedence(at) < ast.OP_MEMBER { return false }
+        at = match s.r.kind(at) {
+            .CallExpression => { return true },
+            .PropertyAccessExpression | .ElementAccessExpression | .ExpressionWithTypeArguments => s.r.expression(at),
+            .TaggedTemplateExpression => s.r.tagged_template_expression_tag(at),
+            _ => { return false },
+        }
+    }
+}
+fn Printer.emit_new_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_token(s, .NewKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let expression = s.r.expression(n)
+    p.emit_expression(s, expression, if has_unparenthesized_call_at_start_of_member_chain(s, expression) { ast.OP_PARENTHESES } else { ast.OP_MEMBER })
+    p.emit_type_arguments(s, n, s.r.type_arguments(n))
+    p.emit_list(s, .Expression, n, s.r.arguments(n), LF_NEW_EXPRESSION_ARGUMENTS)
+}
+
+/// Also a declaration.
+fn Printer.emit_function_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_function(s, n)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_function(mut p: Printer, s: Source, n: ast.Node) {
+    let name = s.r.name(n)
+    p.generate_name_if_needed(s, name)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.write("function")
+    p.emit_token_node(s, s.r.asterisk_token(n))
+    p.write_space()
+    p.emit_identifier_name(s, name)
+    p.emit_signature_and_body(s, n, s.r.body(n))
+}
+fn Printer.emit_concise_body(mut p: Printer, s: Source, n: ast.Node) {
+    if s.r.kind(n) is .Block { p.emit_function_body(s, n) }
+    // The parentheses come after the comments of a PartiallyEmittedExpression.
+    else if s.r.kind(s.r.get_leftmost_expression(n, false)) is .ObjectLiteralExpression { p.emit_new_parentheses(s, n, s.r.span(n)) }
+    else { p.emit_expression(s, n, ast.OP_YIELD) }
+}
+fn Printer.emit_arrow_function(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    let indented = has_flag(s, n, emit.EF_INDENTED)
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(s, n)
+    p.emit_type_parameters(s, n, s.r.type_parameters(n))
+    p.emit_parameters_for_arrow(s, n, s.r.parameters(n))
+    p.emit_type_annotation(s, s.r.type_node(n))
+    p.write_space()
+    p.emit_token_node(s, s.r.arrow_function_equals_greater_than_token(n))
+    p.write_space()
+    p.emit_concise_body(s, s.r.body(n))
+    p.pop_name_generation_scope(s, n)
+    p.decrease_indent_if(indented)
+    p.exit_node(s, n, state)
+}
+
+fn Printer.emit_prefix_unary_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let operator = s.r.prefix_unary_expression_operator(n)
+    let operand = s.r.prefix_unary_expression_operand(n)
+    let _ = p.emit_token(s, operator, s.r.span(n).pos, n)
+    // (+(+1)) and (+(++1)) need a space, or they would become increments: `++1`, `+++1`. The same is true of minus.
+    if s.r.kind(operand) is .PrefixUnaryExpression {
+        let inner = s.r.prefix_unary_expression_operator(operand)
+        if (operator is .PlusToken && inner is .PlusToken | .PlusPlusToken) || (operator is .MinusToken && inner is .MinusToken | .MinusMinusToken) { p.write_space() }
+    }
+    p.emit_expression(s, operand, ast.OP_UNARY)
+}
+
+/// The kind of literal if the expression is one or only consists of additions of the same kind of literals.
+/// Go: getLiteralKindOfBinaryPlusOperand
+fn Printer.literal_kind_of_plus_operand(p: Printer, s: Source, operand: ast.Node) -> ast.Kind {
+    let n = p.skip_partially_emitted(s, operand)
+    let kind = p.expression_kind(s, n)
+    if ast.is_literal_kind(kind) { return kind }
+    if kind is .BinaryExpression && s.r.kind(s.r.binary_expression_operator_token(n)) is .PlusToken {
+        let left = p.literal_kind_of_plus_operand(s, s.r.binary_expression_left(n))
+        if ast.is_literal_kind(left) && left == p.literal_kind_of_plus_operand(s, s.r.binary_expression_right(n)) { return left }
+    }
+    .Unknown
+}
+/// `n` as it is emitted, if it is a binary expression with that operator.
+fn Printer.is_binary_operation(p: Printer, s: Source, n: ast.Node, operator: ast.Kind) -> bool {
+    let inner = p.skip_partially_emitted(s, n)
+    p.expression_kind(s, inner) is .BinaryExpression && s.r.kind(s.r.binary_expression_operator_token(inner)) == operator
+}
+/// The precedences that the left and the right operand need.
+fn Printer.get_binary_expression_precedence(p: Printer, s: Source, n: ast.Node, operator: ast.Kind) -> (i32, i32) {
+    let precedence = s.r.get_expression_precedence(n)
+    // Operands of these need no parentheses on either side as the operations are associative: x,(a,b) => x,a,b
+    if precedence == ast.OP_COMMA || precedence == ast.OP_BITWISE_OR || precedence == ast.OP_BITWISE_XOR || precedence == ast.OP_BITWISE_AND { return (precedence, precedence) }
+    // Right-associative.
+    if precedence == ast.OP_ASSIGNMENT { return (ast.OP_CONDITIONAL, ast.OP_YIELD) }
+    if precedence == ast.OP_EXPONENTIATION { return (ast.OP_UPDATE, precedence) }
+    if precedence == ast.OP_LOGICAL_OR { return (precedence, ast.OP_LOGICAL_AND) }
+    if precedence == ast.OP_LOGICAL_AND { return (precedence, ast.OP_BITWISE_OR) }
+    if precedence == ast.OP_EQUALITY { return (precedence, ast.OP_RELATIONAL) }
+    if precedence == ast.OP_RELATIONAL { return (precedence, ast.OP_SHIFT) }
+    if precedence == ast.OP_SHIFT { return (precedence, ast.OP_ADDITIVE) }
+    let right = s.r.binary_expression_right(n)
+    if precedence == ast.OP_ADDITIVE {
+        if operator is .PlusToken && p.is_binary_operation(s, right, .PlusToken) {
+            // If all operands are literals of the same kind there is no need for parentheses:
+            //  "a"+(1+2)       => "a"+(1+2)
+            //  "a"+("b"+"c")   => "a"+"b"+"c"
+            let kind = p.literal_kind_of_plus_operand(s, s.r.binary_expression_left(n))
+            if ast.is_literal_kind(kind) && kind == p.literal_kind_of_plus_operand(s, right) { return (precedence, precedence) }
+        }
+        return (precedence, ast.OP_MULTIPLICATIVE)
+    }
+    assert precedence == ast.OP_MULTIPLICATIVE
+    // x*(a*b)     => x*a*b
+    if operator is .AsteriskToken && p.is_binary_operation(s, right, .AsteriskToken) { return (precedence, precedence) }
+    (precedence, ast.OP_EXPONENTIATION)
+}
+/// `??` can't be mixed with `||` and `&&`. What was parsed has the parentheses already.
+fn Printer.mixing_requires_parentheses(p: Printer, s: Source, operand: ast.Node, operator: ast.Kind) -> bool {
+    if !(operator is .QuestionQuestionToken | .BarBarToken | .AmpersandAmpersandToken) { return false }
+    let n = p.skip_partially_emitted(s, operand)
+    if !(p.expression_kind(s, n) is .BinaryExpression) || !(s.r.node_is_synthesized(n) || s.r.flags(n) & ast.NF_SYNTHESIZED != 0) { return false }
+    let inner = s.r.kind(s.r.binary_expression_operator_token(n))
+    if operator is .QuestionQuestionToken { inner is .AmpersandAmpersandToken | .BarBarToken } else { inner is .QuestionQuestionToken }
+}
+fn Printer.emit_binary_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let left = s.r.binary_expression_left(n)
+    let operator = s.r.binary_expression_operator_token(n)
+    let right = s.r.binary_expression_right(n)
+    let kind = s.r.kind(operator)
+    let (left_precedence, right_precedence) = p.get_binary_expression_precedence(s, n, kind)
+    let left_precedence = if p.mixing_requires_parentheses(s, left, kind) { ast.OP_HIGHEST } else { left_precedence }
+    let right_precedence = if p.mixing_requires_parentheses(s, right, kind) { ast.OP_HIGHEST } else { right_precedence }
+    let state = p.enter_node(s, n)
+    p.emit_expression(s, left, left_precedence)
+    let before = p.get_lines_between_nodes(s, n, left, operator)
+    let after = p.get_lines_between_nodes(s, n, operator, right)
+    p.write_lines_and_indent(before, !(kind is .CommaToken))
+    p.emit_token_node_ex(s, operator, TEF_NO_SOURCE_MAPS)
+    // Binary operators should have a space before the comment starts.
+    p.write_lines_and_indent(after, true)
+    p.emit_expression(s, right, right_precedence)
+    p.decrease_indent_if(after > 0)
+    p.decrease_indent_if(before > 0)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_conditional_expression(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let condition = s.r.conditional_expression_condition(n)
+    let question = s.r.question_token(n)
+    let when_true = s.r.conditional_expression_when_true(n)
+    let colon = s.r.conditional_expression_colon_token(n)
+    let when_false = s.r.conditional_expression_when_false(n)
+    let before_question = p.get_lines_between_nodes(s, n, condition, question)
+    let after_question = p.get_lines_between_nodes(s, n, question, when_true)
+    let before_colon = p.get_lines_between_nodes(s, n, when_true, colon)
+    let after_colon = p.get_lines_between_nodes(s, n, colon, when_false)
+    p.emit_expression(s, condition, if p.is_binary_operation(s, condition, .QuestionQuestionToken) { ast.OP_COALESCE } else { ast.OP_LOGICAL_OR })
+    p.write_lines_and_indent(before_question, true)
+    p.emit_token_node(s, question)
+    p.write_lines_and_indent(after_question, true)
+    p.emit_expression(s, when_true, ast.OP_YIELD)
+    p.decrease_indent_if(after_question > 0)
+    p.decrease_indent_if(before_question > 0)
+    p.write_lines_and_indent(before_colon, true)
+    p.emit_token_node(s, colon)
+    p.write_lines_and_indent(after_colon, true)
+    p.emit_expression(s, when_false, ast.OP_YIELD)
+    p.decrease_indent_if(after_colon > 0)
+    p.decrease_indent_if(before_colon > 0)
+    p.exit_node(s, n, state)
+}
+
+@derive(Copy)
+priv struct Entered { node: ast.Node, state: NodeState }
+fn Printer.emit_partially_emitted_expression(mut p: Printer, s: Source, start: ast.Node) {
+    // Avoid parentheses for nested ones.
+    let stack: Vec<Entered> = []
+    let n = start
+    loop {
+        let state = p.enter_node(s, n)
+        let inner = s.r.expression(n)
+        let pos = p.expression_span(s, inner).pos
+        if s.c.emit_flags(n) & emit.EF_NO_LEADING_COMMENTS == 0 && s.r.span(n).pos != pos { p.emit_trailing_comments_of_position(s, pos, .Plain) }
+        stack.push(Entered { node: n, state })
+        if !(p.expression_kind(s, inner) is .PartiallyEmittedExpression) { break }
+        n = inner
+    }
+    p.emit_expression(s, s.r.expression(n), ast.OP_LOWEST)
+    while stack.try_pop() is .Some(e) {
+        // Go is one behind on the way back: after the innermost one it leaves that once more, with the state of the next.
+        let end = p.expression_end(s, s.r.expression(n))
+        if s.c.emit_flags(n) & emit.EF_NO_TRAILING_COMMENTS == 0 && s.r.span(n).end != end && !p.comments_disabled && end != NO_POS { let _ = p.emit_leading_comments(s, end, false) }
+        let state = e.state
+        state.kind = s.r.kind(n)
+        state.has_data = s.c.has_emit_data(n)
+        p.exit_node(s, n, state)
+        n = e.node
+    }
+}
+
+fn Printer.emit_template_span(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_expression(s, s.r.expression(n), ast.OP_COMMA)
+    p.emit_literal_node(s, s.r.template_span_literal(n))
+    p.exit_node(s, n, state)
+}

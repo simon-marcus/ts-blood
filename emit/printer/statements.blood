@@ -1,0 +1,750 @@
+namespace emit.printer
+
+fn Printer.emit_statement(mut p: Printer, s: Source, n: ast.Node) {
+    if s.c.has_emit_data(n) && s.c.snippet_element(n) is .Some(order) {
+        assert s.r.kind(n) is .EmptyStatement
+        p.scratch.clear()
+        p.scratch.push_byte('$')
+        p.scratch.push_i64(order.to_i64())
+        p.w.raw_write(p.scratch.view_of())
+        return
+    }
+    let kind = s.r.kind(n)
+    match kind {
+        .Block => p.emit_block(s, n),
+        .EmptyStatement => p.emit_empty_statement(s, n, false),
+        .IfStatement => p.emit_if_statement(s, n),
+        // Missing declarations do not emit a statement.
+        .MissingDeclaration => {},
+        .VariableStatement => p.emit_variable_statement(s, n),
+        .ExpressionStatement => p.emit_expression_statement(s, n),
+        .FunctionDeclaration => p.emit_function_expression(s, n),
+        .ClassDeclaration => p.emit_class_like_declaration(s, n),
+        .ReturnStatement => p.emit_return_statement(s, n),
+        _ => {
+            let state = p.enter_node(s, n)
+            p.emit_statement_content(s, n, kind)
+            p.exit_node(s, n, state)
+        },
+    }
+}
+priv fn Printer.emit_statement_content(mut p: Printer, s: Source, n: ast.Node, kind: ast.Kind) {
+    match kind {
+        .DoStatement => p.emit_do_statement(s, n),
+        .WhileStatement => {
+            p.emit_while_clause(s, n, s.r.span(n).pos)
+            p.emit_embedded_statement(s, n, s.r.statement(n))
+        },
+        .ForStatement => p.emit_for_statement(s, n),
+        .ForInStatement | .ForOfStatement => p.emit_for_in_or_of_statement(s, n, kind),
+        .ContinueStatement | .BreakStatement => {
+            let _ = p.emit_token(s, if kind is .ContinueStatement { .ContinueKeyword } else { .BreakKeyword }, s.r.span(n).pos, n)
+            let label = s.r.label(n)
+            if label.id != 0 {
+                p.write_space()
+                p.emit_identifier_name(s, label)
+            }
+            p.w.write_trailing_semicolon()
+        },
+        .WithStatement => {
+            p.emit_head(s, .WithKeyword, n)
+            p.emit_embedded_statement(s, n, s.r.statement(n))
+        },
+        .SwitchStatement => {
+            p.emit_head(s, .SwitchKeyword, n)
+            p.write_space()
+            p.emit_case_block(s, s.r.switch_statement_case_block(n))
+        },
+        .LabeledStatement => {
+            let label = s.r.label(n)
+            p.emit_identifier_name(s, label)
+            let _ = p.emit_token(s, .ColonToken, s.r.span(label).end, n)
+            // Go: TODO: use emitEmbeddedStatement rather than writeSpace/emitStatement here after Strada migration
+            p.write_space()
+            p.emit_statement(s, s.r.statement(n))
+        },
+        .ThrowStatement => {
+            let _ = p.emit_token(s, .ThrowKeyword, s.r.span(n).pos, n)
+            p.write_space()
+            p.emit_expression_no_asi(s, s.r.expression(n), ast.OP_LOWEST)
+            p.w.write_trailing_semicolon()
+        },
+        .TryStatement => p.emit_try_statement(s, n),
+        .DebuggerStatement => {
+            let _ = p.emit_token(s, .DebuggerKeyword, s.r.span(n).pos, n)
+            p.w.write_trailing_semicolon()
+        },
+        .NotEmittedStatement => {},
+        .InterfaceDeclaration => p.emit_interface_declaration(s, n),
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => p.emit_type_alias_content(s, n),
+        .EnumDeclaration => p.emit_enum_declaration(s, n),
+        .ModuleDeclaration => p.emit_module_declaration(s, n),
+        .NamespaceExportDeclaration => {
+            let pos = p.emit_token(s, .ExportKeyword, s.r.span(n).pos, n)
+            p.write_space()
+            let pos = p.emit_token(s, .AsKeyword, pos, n)
+            p.write_space()
+            let _ = p.emit_token(s, .NamespaceKeyword, pos, n)
+            p.write_space()
+            p.emit_binding_identifier(s, s.r.name(n))
+            p.w.write_trailing_semicolon()
+        },
+        .ImportEqualsDeclaration => p.emit_import_equals_declaration(s, n),
+        .ImportDeclaration => p.emit_import_declaration(s, n),
+        .ExportAssignment => p.emit_export_assignment(s, n),
+        .ExportDeclaration => p.emit_export_declaration(s, n),
+        // Go doesn't know JSImportDeclaration here either: a transformer has to replace it.
+        _ => { assert false },
+    }
+}
+
+//
+// Statements
+//
+
+priv fn Printer.is_empty_block(p: Printer, s: Source, block: ast.Node) -> bool {
+    let span = s.r.span(block)
+    s.r.list_len(s.r.statements(block)) == 0 && (p.file == NO_FILE || range_end_is_on_same_line_as_range_start(s.file(p.file), span, span))
+}
+fn Printer.emit_block(mut p: Printer, s: Source, n: ast.Node) { p.emit_block_with(s, n, !s.r.block_multi_line(n)) }
+fn Printer.emit_module_block(mut p: Printer, s: Source, n: ast.Node) { p.emit_block_with(s, n, true) }
+priv fn Printer.emit_block_with(mut p: Printer, s: Source, n: ast.Node, may_be_single_line: bool) {
+    let state = p.enter_node(s, n)
+    p.generate_names(s, n)
+    let _ = p.emit_token(s, .OpenBraceToken, s.r.span(n).pos, n)
+    let single_line = (may_be_single_line && p.is_empty_block(s, n)) || has_flag(s, n, emit.EF_SINGLE_LINE)
+    let list = s.r.statements(n)
+    p.emit_list(s, .Statement, n, list, if single_line { LF_SINGLE_LINE_BLOCK_STATEMENTS } else { LF_MULTI_LINE_BLOCK_STATEMENTS })
+    let _ = p.emit_token_ex(s, .CloseBraceToken, s.r.list_span(list).end, n, if single_line { 0 } else { TEF_INDENT_LEADING_COMMENTS })
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_variable_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.emit_variable_declaration_list(s, s.r.variable_statement_declaration_list(n))
+    p.w.write_trailing_semicolon()
+    p.exit_node(s, n, state)
+}
+/// Most trailing semicolons may be omitted, but an embedded empty statement is significant.
+priv fn Printer.emit_empty_statement(mut p: Printer, s: Source, n: ast.Node, is_embedded_statement: bool) {
+    let state = p.enter_node(s, n)
+    if is_embedded_statement { p.write_byte(';') } else { p.w.write_trailing_semicolon() }
+    p.exit_node(s, n, state)
+}
+priv fn skip_partially_emitted_expressions(s: Source, n: ast.Node) -> ast.Node {
+    let at = n
+    while s.r.kind(at) is .PartiallyEmittedExpression { at = s.r.expression(at) }
+    at
+}
+/// The call if it is one of a function expression or an arrow function, else none.
+/// Go: isImmediatelyInvokedFunctionExpressionOrArrowFunction
+priv fn immediately_invoked_call(s: Source, n: ast.Node) -> ast.Node {
+    let call = skip_partially_emitted_expressions(s, n)
+    if s.r.kind(call) is .CallExpression && s.r.kind(skip_partially_emitted_expressions(s, s.r.expression(call))) is .FunctionExpression | .ArrowFunction { call } else { ast.Node {} }
+}
+priv fn Printer.emit_expression_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let expression = s.r.expression(n)
+    let is_json = p.file != NO_FILE && s.file(p.file).is_json_source_file()
+    if is_json { p.emit_expression(s, expression, ast.OP_COMMA) } else {
+        let call = immediately_invoked_call(s, expression)
+        if call.id != 0 {
+            // Parentheses around just the callee, not the whole call: (function() { })()
+            let inner = p.enter_node(s, call)
+            p.write_byte('(')
+            p.emit_expression(s, s.r.expression(call), ast.OP_LOWEST)
+            p.write_byte(')')
+            p.emit_token_node(s, s.r.question_dot_token(call))
+            p.emit_type_arguments(s, call, s.r.type_arguments(call))
+            p.emit_list(s, .Expression, call, s.r.arguments(call), LF_CALL_EXPRESSION_ARGUMENTS)
+            p.exit_node(s, call, inner)
+        } else {
+            let parens = s.r.kind(s.r.get_leftmost_expression(expression, false)) is .FunctionExpression | .ObjectLiteralExpression
+            p.emit_expression(s, expression, if parens { ast.OP_PARENTHESES } else { ast.OP_COMMA })
+        }
+    }
+    // No semicolon in JSON, unless something was put around it.
+    if !is_json || s.r.node_is_synthesized(expression) { p.w.write_trailing_semicolon() }
+    p.exit_node(s, n, state)
+}
+
+/// Keyword, expression in parentheses
+priv fn Printer.emit_head(mut p: Printer, s: Source, token: ast.Kind, n: ast.Node) { p.emit_head_at(s, token, n, s.r.span(n).pos) }
+priv fn Printer.emit_head_at(mut p: Printer, s: Source, token: ast.Kind, n: ast.Node, start: u32) {
+    let pos = p.emit_token(s, token, start, n)
+    p.write_space()
+    let _ = p.emit_token(s, .OpenParenToken, pos, n)
+    let expression = s.r.expression(n)
+    p.emit_expression(s, expression, ast.OP_LOWEST)
+    let _ = p.emit_token(s, .CloseParenToken, s.r.span(expression).end, n)
+}
+priv fn Printer.emit_while_clause(mut p: Printer, s: Source, n: ast.Node, start: u32) { p.emit_head_at(s, .WhileKeyword, n, start) }
+
+priv fn Printer.emit_if_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_head(s, .IfKeyword, n)
+    let then_statement = s.r.if_statement_then_statement(n)
+    p.emit_embedded_statement(s, n, then_statement)
+    let else_statement = s.r.if_statement_else_statement(n)
+    if else_statement.id != 0 {
+        p.write_line_or_space(s, n, then_statement, else_statement)
+        let _ = p.emit_token(s, .ElseKeyword, s.r.span(then_statement).end, n)
+        if s.r.kind(else_statement) is .IfStatement {
+            p.write_space()
+            p.emit_if_statement(s, else_statement)
+        } else { p.emit_embedded_statement(s, n, else_statement) }
+    }
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_do_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_token(s, .DoKeyword, s.r.span(n).pos, n)
+    let statement = s.r.statement(n)
+    p.emit_embedded_statement(s, n, statement)
+    if s.r.kind(statement) is .Block && !p.options.preserve_source_newlines { p.write_space() }
+    else { p.write_line_or_space(s, n, statement, s.r.expression(n)) }
+    p.emit_while_clause(s, n, s.r.span(statement).end)
+    p.w.write_trailing_semicolon()
+}
+priv fn Printer.emit_for_initializer(mut p: Printer, s: Source, n: ast.Node) {
+    if s.r.kind(n) is .VariableDeclarationList { p.emit_variable_declaration_list(s, n) } else { p.emit_expression(s, n, ast.OP_LOWEST) }
+}
+priv fn Printer.emit_for_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let pos = p.emit_token(s, .ForKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    pos = p.emit_token(s, .OpenParenToken, pos, n)
+    let initializer = s.r.initializer(n)
+    if initializer.id != 0 {
+        p.emit_for_initializer(s, initializer)
+        pos = s.r.span(initializer).end
+    }
+    pos = p.emit_token(s, .SemicolonToken, pos, n)
+    let condition = s.r.for_statement_condition(n)
+    if condition.id != 0 {
+        p.write_space()
+        p.emit_expression(s, condition, ast.OP_LOWEST)
+        pos = s.r.span(condition).end
+    }
+    pos = p.emit_token(s, .SemicolonToken, pos, n)
+    let incrementor = s.r.for_statement_incrementor(n)
+    if incrementor.id != 0 {
+        p.write_space()
+        p.emit_expression(s, incrementor, ast.OP_LOWEST)
+        pos = s.r.span(incrementor).end
+    }
+    let _ = p.emit_token(s, .CloseParenToken, pos, n)
+    p.emit_embedded_statement(s, n, s.r.statement(n))
+}
+priv fn Printer.emit_for_in_or_of_statement(mut p: Printer, s: Source, n: ast.Node, kind: ast.Kind) {
+    let pos = p.emit_token(s, .ForKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let await_modifier = if kind is .ForOfStatement { s.r.for_of_statement_await_modifier(n) } else { ast.Node {} }
+    if await_modifier.id != 0 {
+        p.emit_token_node(s, await_modifier)
+        p.write_space()
+    }
+    let _ = p.emit_token(s, .OpenParenToken, pos, n)
+    let initializer = s.r.initializer(n)
+    p.emit_for_initializer(s, initializer)
+    p.write_space()
+    let _ = p.emit_token(s, if kind is .ForOfStatement { .OfKeyword } else { .InKeyword }, s.r.span(initializer).end, n)
+    p.write_space()
+    let expression = s.r.expression(n)
+    p.emit_expression(s, expression, ast.OP_LOWEST)
+    let _ = p.emit_token(s, .CloseParenToken, s.r.span(expression).end, n)
+    p.emit_embedded_statement(s, n, s.r.statement(n))
+}
+priv fn Printer.emit_return_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_token(s, .ReturnKeyword, s.r.span(n).pos, n)
+    let expression = s.r.expression(n)
+    if expression.id != 0 {
+        p.write_space()
+        p.emit_expression_no_asi(s, expression, ast.OP_LOWEST)
+    }
+    p.w.write_trailing_semicolon()
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_try_statement(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_token(s, .TryKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let last = s.r.try_statement_try_block(n)
+    p.emit_block(s, last)
+    let catch_clause = s.r.try_statement_catch_clause(n)
+    if catch_clause.id != 0 {
+        p.write_line_or_space(s, n, last, catch_clause)
+        p.emit_catch_clause(s, catch_clause)
+        last = catch_clause
+    }
+    let finally_block = s.r.try_statement_finally_block(n)
+    if finally_block.id != 0 {
+        p.write_line_or_space(s, n, last, finally_block)
+        let _ = p.emit_token(s, .FinallyKeyword, s.r.span(last).end, n)
+        p.write_space()
+        p.emit_block(s, finally_block)
+    }
+}
+priv fn Printer.emit_embedded_statement(mut p: Printer, s: Source, parent: ast.Node, n: ast.Node) {
+    let kind = s.r.kind(n)
+    if kind is .Block || has_flag(s, parent, emit.EF_SINGLE_LINE) ||
+        (p.options.preserve_source_newlines && p.get_leading_line_terminator_count(s, parent_of(s, parent), n, LF_NONE) == 0) {
+        p.write_space()
+        p.emit_statement(s, n)
+        return
+    }
+    p.w.write_line()
+    p.w.increase_indent()
+    if kind is .EmptyStatement { p.emit_empty_statement(s, n, true) } else { p.emit_statement(s, n) }
+    p.w.decrease_indent()
+}
+
+//
+// Clauses
+//
+
+fn Printer.emit_case_block(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_token(s, .OpenBraceToken, s.r.span(n).pos, n)
+    let clauses = s.r.case_block_clauses(n)
+    p.emit_list(s, .CaseOrDefaultClause, n, clauses, LF_CASE_BLOCK_CLAUSES)
+    let _ = p.emit_token_ex(s, .CloseBraceToken, s.r.list_span(clauses).end, n, TEF_INDENT_LEADING_COMMENTS)
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_case_or_default_clause_statements(mut p: Printer, s: Source, n: ast.Node, colon_pos: u32) {
+    let list = s.r.statements(n)
+    let format = LF_CASE_OR_DEFAULT_CLAUSE_STATEMENTS
+    // Nodes without a position count as located on the same line.
+    let single = s.r.list_len(list) == 1 && {
+        let first = s.r.span(s.r.list_at(list, 0))
+        let span = s.r.span(n)
+        p.file == NO_FILE || ast.range_is_synthesized(span) || ast.range_is_synthesized(first) || range_start_positions_are_on_same_line(s.file(p.file), span, first)
+    }
+    if single {
+        // The trailing comments of the colon would come again with the statement.
+        p.write(": ")
+        format &= ~(LF_MULTI_LINE | LF_INDENTED)
+    } else { let _ = p.emit_token(s, .ColonToken, colon_pos, n) }
+    p.emit_list(s, .Statement, n, list, format)
+}
+fn Printer.emit_case_clause(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_token(s, .CaseKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let expression = s.r.expression(n)
+    p.emit_expression(s, expression, ast.OP_LOWEST)
+    p.emit_case_or_default_clause_statements(s, n, s.r.span(expression).end)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_default_clause(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let pos = p.emit_token(s, .DefaultKeyword, s.r.span(n).pos, n)
+    p.emit_case_or_default_clause_statements(s, n, pos)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_heritage_clause(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write_space()
+    let _ = p.emit_token(s, s.r.heritage_clause_token(n), s.r.span(n).pos, n)
+    p.write_space()
+    p.emit_list(s, .HeritageClauseElement, n, s.r.heritage_clause_types(n), LF_HERITAGE_CLAUSE_TYPES)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_catch_clause(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let pos = p.emit_token(s, .CatchKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let variable = s.r.catch_clause_variable_declaration(n)
+    if variable.id != 0 {
+        let _ = p.emit_token(s, .OpenParenToken, pos, n)
+        p.emit_variable_declaration(s, variable)
+        let _ = p.emit_token(s, .CloseParenToken, s.r.span(variable).end, n)
+        p.write_space()
+    }
+    p.emit_block(s, s.r.catch_clause_block(n))
+    p.exit_node(s, n, state)
+}
+
+//
+// Declarations
+//
+
+fn Printer.emit_variable_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let name = s.r.name(n)
+    p.emit_binding_name(s, name)
+    p.emit_token_node(s, s.r.variable_declaration_exclamation_token(n))
+    let type_node = s.r.type_node(n)
+    p.emit_type_annotation(s, type_node)
+    let initializer = s.r.initializer(n)
+    if initializer.id != 0 {
+        let end = greatest_end_of(s, greatest_end_of(s, s.r.span(name).end, s.c.get_type_node(name)), type_node)
+        p.emit_initializer(s, initializer, end, n)
+    }
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_variable_declaration_list(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write(if s.r.is_var_let(n) { "let " } else if s.r.is_var_const(n) { "const " } else if s.r.is_var_using(n) { "using " }
+        else if s.r.is_var_await_using(n) { "await using " } else { "var " })
+    p.emit_list(s, .VariableDeclaration, n, s.r.variable_declaration_list_declarations(n), LF_VARIABLE_DECLARATION_LIST)
+    p.exit_node(s, n, state)
+}
+/// Go: emitClassDeclaration and emitClassExpression
+fn Printer.emit_class_like_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let name = s.r.name(n)
+    p.generate_name_if_needed(s, name)
+    let pos = p.emit_modifier_list(s, n, true)
+    let _ = p.emit_token(s, .ClassKeyword, pos, n)
+    if name.id != 0 {
+        p.write_space()
+        p.emit_identifier_name(s, name)
+    }
+    let indented = has_flag(s, n, emit.EF_INDENTED)
+    p.increase_indent_if(indented)
+    p.emit_type_parameters(s, n, s.r.type_parameters(n))
+    p.emit_list(s, .HeritageClause, n, s.r.heritage_clauses(n), LF_CLASS_HERITAGE_CLAUSES)
+    p.write(" {")
+    p.push_name_generation_scope(s, n)
+    let members = s.r.members(n)
+    p.generate_all_member_names(s, members)
+    p.emit_list(s, .ClassElement, n, members, LF_CLASS_MEMBERS)
+    p.pop_name_generation_scope(s, n)
+    p.write_byte('}')
+    p.decrease_indent_if(indented)
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_interface_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    p.write("interface ")
+    p.emit_binding_identifier(s, s.r.name(n))
+    p.emit_type_parameters(s, n, s.r.type_parameters(n))
+    p.emit_list(s, .HeritageClause, n, s.r.heritage_clauses(n), LF_HERITAGE_CLAUSES)
+    p.write(" {")
+    p.push_name_generation_scope(s, n)
+    let members = s.r.members(n)
+    p.generate_all_member_names(s, members)
+    p.emit_list(s, .TypeElement, n, members, LF_INTERFACE_MEMBERS)
+    p.pop_name_generation_scope(s, n)
+    p.write_byte('}')
+}
+/// A class can have one as an element.
+fn Printer.emit_type_alias_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_type_alias_content(s, n)
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_type_alias_content(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    p.write("type ")
+    p.emit_binding_identifier(s, s.r.name(n))
+    p.emit_type_parameters(s, n, s.r.type_parameters(n))
+    p.write(" = ")
+    p.emit_type_node_outside_extends(s, s.r.type_node(n))
+    p.w.write_trailing_semicolon()
+}
+priv fn Printer.emit_enum_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    p.write("enum ")
+    p.emit_binding_identifier(s, s.r.name(n))
+    p.write(" {")
+    p.emit_list(s, .EnumMember, n, s.r.members(n), LF_ENUM_MEMBERS)
+    p.write_byte('}')
+}
+priv fn Printer.emit_module_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    let keyword = s.r.module_declaration_keyword(n)
+    if !(keyword is .GlobalKeyword) { p.write(if keyword is .NamespaceKeyword { "namespace " } else { "module " }) }
+    p.emit_module_name(s, s.r.name(n))
+    let body = s.r.body(n)
+    while body.id != 0 && s.r.kind(body) is .ModuleDeclaration {
+        p.write_byte('.')
+        p.emit_property_name(s, s.r.name(body))
+        body = s.r.body(body)
+    }
+    let attributes = s.r.attributes(n)
+    if attributes.id != 0 {
+        p.write(" with ")
+        p.emit_type_node(s, attributes, ast.TP_NON_ARRAY)
+    }
+    if body.id == 0 { p.w.write_trailing_semicolon() } else {
+        p.write_space()
+        p.emit_module_block(s, body)
+    }
+}
+
+//
+// Imports and exports
+//
+
+priv fn Printer.emit_import_equals_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    let pos = p.emit_token(s, .ImportKeyword, greatest_end_of_list(s, s.r.span(n).pos, s.r.modifiers(n)), n)
+    p.write_space()
+    if s.r.is_type_only(n) {
+        let _ = p.emit_token(s, .TypeKeyword, pos, n)
+        p.write_space()
+    }
+    let name = s.r.name(n)
+    p.emit_binding_identifier(s, name)
+    p.write_space()
+    let _ = p.emit_token(s, .EqualsToken, s.r.span(name).end, n)
+    p.write_space()
+    let reference = s.r.import_equals_declaration_module_reference(n)
+    if s.r.kind(reference) is .ExternalModuleReference { p.emit_external_module_reference(s, reference) } else { p.emit_entity_name(s, reference) }
+    p.w.write_trailing_semicolon()
+}
+fn Printer.emit_external_module_reference(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write("require(")
+    p.emit_expression(s, s.r.expression(n), ast.OP_DISALLOW_COMMA)
+    p.write_byte(')')
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_import_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    let _ = p.emit_token(s, .ImportKeyword, greatest_end_of_list(s, s.r.span(n).pos, s.r.modifiers(n)), n)
+    p.write_space()
+    let clause = s.r.import_clause(n)
+    if clause.id != 0 {
+        p.emit_import_clause(s, clause)
+        p.write_space()
+        let _ = p.emit_token(s, .FromKeyword, s.r.span(clause).end, n)
+        p.write_space()
+    }
+    p.emit_expression(s, s.r.module_specifier(n), ast.OP_LOWEST)
+    p.emit_attributes_and_semicolon(s, n)
+}
+priv fn Printer.emit_attributes_and_semicolon(mut p: Printer, s: Source, n: ast.Node) {
+    let attributes = s.r.attributes(n)
+    if attributes.id != 0 {
+        p.write_space()
+        p.emit_import_attributes(s, attributes)
+    }
+    p.w.write_trailing_semicolon()
+}
+fn Printer.emit_import_clause(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let phase = s.r.import_clause_phase_modifier(n)
+    if !(phase is .Unknown) {
+        let _ = p.emit_token(s, phase, s.r.span(n).pos, n)
+        p.write_space()
+    }
+    let name = s.r.name(n)
+    let bindings = s.r.import_clause_named_bindings(n)
+    if name.id != 0 {
+        p.emit_binding_identifier(s, name)
+        if bindings.id != 0 {
+            let _ = p.emit_token(s, .CommaToken, s.r.span(name).end, n)
+            p.write_space()
+        }
+    }
+    if bindings.id != 0 { if s.r.kind(bindings) is .NamespaceImport { p.emit_namespace_import(s, bindings) } else { p.emit_named_imports_or_exports(s, bindings) } }
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_star_as(mut p: Printer, s: Source, n: ast.Node) {
+    let pos = p.emit_token(s, .AsteriskToken, s.r.span(n).pos, n)
+    p.write_space()
+    let _ = p.emit_token(s, .AsKeyword, pos, n)
+    p.write_space()
+}
+fn Printer.emit_namespace_import(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_star_as(s, n)
+    p.emit_binding_identifier(s, s.r.name(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_namespace_export(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_star_as(s, n)
+    p.emit_property_name(s, s.r.name(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_named_imports_or_exports(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write_byte('{')
+    p.emit_list(s, if s.r.kind(n) is .NamedImports { .ImportSpecifier } else { .ExportSpecifier }, n, s.r.elements(n), LF_NAMED_IMPORTS_OR_EXPORTS_ELEMENTS)
+    p.write_byte('}')
+    p.exit_node(s, n, state)
+}
+/// `type x as`
+priv fn Printer.emit_specifier_start(mut p: Printer, s: Source, n: ast.Node) {
+    if s.r.is_type_only(n) { p.write("type ") }
+    let name = s.r.property_name(n)
+    if name.id != 0 {
+        p.emit_property_name(s, name)
+        p.write_space()
+        let _ = p.emit_token(s, .AsKeyword, s.r.span(name).end, n)
+        p.write_space()
+    }
+}
+fn Printer.emit_import_specifier(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_specifier_start(s, n)
+    p.emit_binding_identifier(s, s.r.name(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_export_specifier(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_specifier_start(s, n)
+    p.emit_property_name(s, s.r.name(n))
+    p.exit_node(s, n, state)
+}
+priv fn Printer.emit_export_assignment(mut p: Printer, s: Source, n: ast.Node) {
+    let is_export_equals = s.r.export_assignment_is_export_equals(n)
+    let pos = p.emit_token(s, .ExportKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    let _ = p.emit_token(s, if is_export_equals { .EqualsToken } else { .DefaultKeyword }, pos, n)
+    p.write_space()
+    let expression = s.r.expression(n)
+    // `export default class {}` and `export default function () {}` would be declarations.
+    let parens = !is_export_equals && s.r.kind(s.r.get_leftmost_expression(expression, false)) is .ClassExpression | .FunctionExpression
+    p.emit_expression(s, expression, if parens { ast.OP_PARENTHESES } else { ast.OP_ASSIGNMENT })
+    p.w.write_trailing_semicolon()
+}
+priv fn Printer.emit_export_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let _ = p.emit_modifier_list(s, n, false)
+    let pos = p.emit_token(s, .ExportKeyword, s.r.span(n).pos, n)
+    p.write_space()
+    if s.r.is_type_only(n) {
+        pos = p.emit_token(s, .TypeKeyword, pos, n)
+        p.write_space()
+    }
+    let clause = s.r.export_declaration_export_clause(n)
+    if clause.id == 0 { pos = p.emit_token(s, .AsteriskToken, pos, n) }
+    else if s.r.kind(clause) is .NamespaceExport { p.emit_namespace_export(s, clause) }
+    else { p.emit_named_imports_or_exports(s, clause) }
+    let specifier = s.r.module_specifier(n)
+    if specifier.id != 0 {
+        p.write_space()
+        let _ = p.emit_token(s, .FromKeyword, greatest_end_of(s, pos, clause), n)
+        p.write_space()
+        p.emit_expression(s, specifier, ast.OP_LOWEST)
+    }
+    p.emit_attributes_and_semicolon(s, n)
+}
+fn Printer.emit_import_attributes(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_token(s, s.r.import_attributes_token(n), s.r.span(n).pos, n)
+    p.write_space()
+    p.emit_list(s, .ImportAttribute, n, s.r.import_attributes_attributes(n), LF_IMPORT_ATTRIBUTES)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_import_attribute(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_value(s, s.r.import_attribute_value(n))
+    p.exit_node(s, n, state)
+}
+
+//
+// Source files
+//
+
+/// The statements at the start that are directives. Returns their number.
+fn Printer.emit_prologue_directives(mut p: Printer, s: Source, list: ast.List) -> u32 {
+    let len = s.r.list_len(list)
+    for i in 0..len {
+        let statement = s.r.list_at(list, i)
+        if !s.r.is_prologue_directive(statement) { return i }
+        p.w.write_line()
+        p.emit_statement(s, statement)
+    }
+    len
+}
+fn Printer.emit_helpers(mut p: Printer, s: Source, n: ast.Node) {
+    if !s.c.has_emit_data(n) || s.c.get_emit_helpers(n).len() == 0 { return }
+    let should_skip = p.options.no_emit_helpers || (p.file != NO_FILE && s.c.has_recorded_external_helpers(s.p, p.file_node))
+    // The order is stable, and those without a priority come last.
+    let helpers = [h for h in s.c.get_emit_helpers(n)]
+    for i in 1..helpers.len() {
+        let at = i
+        while at > 0 && comes_before(helpers[at], helpers[at - 1]) {
+            helpers.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    for h in helpers {
+        if h.scoped() { p.emit_scoped_helper(s, h) }
+        // A helper that can be imported isn't written with --importHelpers, nor any with --noEmitHelpers.
+        else if !should_skip { p.write_lines(h.text()) }
+    }
+}
+/// Go: compareEmitHelpers
+priv fn comes_before(a: emit.EmitHelper, b: emit.EmitHelper) -> bool { a.priority() >= 0 && (b.priority() < 0 || a.priority() < b.priority()) }
+/// Go: TextCallback
+priv fn Printer.emit_scoped_helper(mut p: Printer, s: Source, h: emit.EmitHelper) {
+    let atom = p.names.make_file_level_optimistic_unique_name(s, "_superIndex")
+    let name = std.text.from_utf8_lossy(p.names.text(atom))
+    p.write_lines(if h == emit.EmitHelper.AsyncSuper { "\nconst $name = name => super[name];" } else {
+        """
+
+        const $name = (function (geti, seti) {
+            const cache = Object.create(null);
+            return name => cache[name] || (cache[name] = { get value() { return geti(name); }, set value(v) { seti(name, v); } });
+        })(name => super[name], (name, value) => super[name] = value);
+        """
+    })
+}
+fn Printer.emit_source_file(mut p: Printer, s: Source, n: ast.Node) {
+    let saved_node = p.file_node
+    let saved_declaration = p.is_declaration_file
+    let saved_comments_disabled = p.comments_disabled
+    p.file_node = n
+    p.is_declaration_file = p.file != NO_FILE && p.declares(s, n)
+    p.w.write_line()
+    p.push_name_generation_scope(s, n)
+    let list = s.r.statements(n)
+    p.generate_all_names(s, list)
+    let range = s.r.list_span(list)
+    let index: u32 = 0
+    let is_json = p.file != NO_FILE && s.file(p.file).is_json_source_file()
+    if !is_json {
+        if p.file != NO_FILE && !s.r.node_is_synthesized(n) {
+            let shebang = syntax.scan.get_shebang(s.text(p.file))
+            if shebang.len() != 0 {
+                p.w.write_comment(shebang)
+                p.w.write_line()
+            }
+        }
+        index = p.emit_prologue_directives(s, list)
+        if !p.w.is_at_start_of_line() { p.w.write_line() }
+    }
+    let detached = p.emit_detached_comments_before_statement_list(s, n, range)
+    if !is_json {
+        p.emit_helpers(s, n)
+        if p.is_declaration_file { p.emit_triple_slash_directives(s, n) }
+    }
+    p.emit_list_from(s, .Statement, n, list, LF_MULTI_LINE, index)
+    p.pop_name_generation_scope(s, n)
+    p.emit_detached_comments_after_statement_list(s, range, detached)
+    p.file_node = saved_node
+    p.is_declaration_file = saved_declaration
+    p.comments_disabled = saved_comments_disabled
+}
+priv fn Printer.emit_triple_slash_directives(mut p: Printer, s: Source, n: ast.Node) {
+    if s.c.declaration_file(n) is .Some(d) {
+        p.emit_directives("path", d.referenced_files)
+        p.emit_directives("types", d.type_reference_directives)
+        p.emit_directives("lib", d.lib_reference_directives)
+    } else {
+        let f = s.file(p.file)
+        p.emit_directives("path", f.referenced_files)
+        p.emit_directives("types", f.type_reference_directives)
+        p.emit_directives("lib", f.lib_reference_directives)
+    }
+}
+priv fn Printer.emit_directives(mut p: Printer, kind: str, references: [ast.FileReference]) {
+    for r in references {
+        p.scratch.clear()
+        p.scratch.push_str("/// <reference ")
+        p.scratch.push_str(kind)
+        p.scratch.push_str("=\"")
+        p.scratch.push_str(r.file_name)
+        p.scratch.push_str("\" ")
+        if r.resolution_mode != 0 { p.scratch.push_str(if r.resolution_mode == ast.MODULE_ES_NEXT { "resolution-mode=\"import\" " } else { "resolution-mode=\"require\" " }) }
+        if r.preserve { p.scratch.push_str("preserve=\"true\" ") }
+        p.scratch.push_str("/>")
+        p.w.write_comment(p.scratch.view_of())
+        p.w.write_line()
+    }
+}

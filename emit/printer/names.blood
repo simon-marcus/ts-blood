@@ -1,0 +1,330 @@
+namespace emit.printer
+
+/// Go: namegenerator.go. The names it makes are atoms of its own table.
+pub struct NameGenerator {
+    /// Names of this file and of the globals are never generated.
+    pub file: u32 = NO_FILE
+    /// Flags of the literal text, from the options of the printer.
+    pub literal_flags: u32 = 0
+    pub globals: Set<ast.Atom> = Set.new()
+    priv atoms: ast.Atoms
+    /// Generated names of nodes, and private ones.
+    priv names_of_nodes: Map<u32, ast.Atom> = Map.new()
+    priv private_names_of_nodes: Map<u32, ast.Atom> = Map.new()
+    /// By the id of the generated name.
+    priv names_of_ids: Vec<ast.Atom> = []
+    priv scopes: Vec<NameScope> = []
+    priv private_scopes: Vec<NameScope> = []
+    /// Go puts them all into one set too, though they should have scopes.
+    priv generated_names: Set<u32> = Set.new()
+    /// The names and literals of `identifiers_file`, collected when a generated name is one of the program's.
+    priv identifiers: Set<ast.Atom> = Set.new()
+    priv identifiers_file: u32 = NO_FILE
+}
+
+priv struct NameScope {
+    temp_flags: u32 = 0
+    /// Counters for names with a prefix or suffix.
+    formatted: Vec<FormattedFlags> = []
+    reserved: Vec<u32> = []
+}
+@derive(Copy)
+priv struct FormattedFlags { key: u32, flags: u32 }
+
+// Go: tempFlags
+priv const TEMP_AUTO: u32 = 0
+priv const TEMP_COUNT_MASK: u32 = 0x0fffffff
+priv const TEMP_I: u32 = 0x10000000
+
+/// Go: the parameters of makeUniqueName
+@derive(Copy)
+priv struct UniqueName {
+    /// Only look at names of the file and globals.
+    file_level: bool = false
+    optimistic: bool = false
+    scoped: bool = false
+    private: bool = false
+    prefix: ast.Atom = ast.Atom {}
+    suffix: ast.Atom = ast.Atom {}
+}
+
+pub fn NameGenerator.new() -> NameGenerator { NameGenerator { atoms: ast.Atoms.new_empty() } }
+pub fn NameGenerator.text(g: NameGenerator, name: ast.Atom) -> [u8] from { g } { g.atoms.text(name) }
+
+pub fn NameGenerator.push_scope(mut g: NameGenerator, reuse_temp_variable_scope: bool) {
+    g.private_scopes.push(NameScope {})
+    if !reuse_temp_variable_scope { g.scopes.push(NameScope {}) }
+}
+pub fn NameGenerator.pop_scope(mut g: NameGenerator, reuse_temp_variable_scope: bool) {
+    let _ = g.private_scopes.try_pop()
+    if !reuse_temp_variable_scope { let _ = g.scopes.try_pop() }
+}
+
+priv fn NameGenerator.temp_flags(g: NameGenerator, private: bool, key: ast.Atom) -> u32 {
+    let scopes = if private { g.private_scopes.view_of() } else { g.scopes.view_of() }
+    if scopes.len() == 0 { return TEMP_AUTO }
+    let last = scopes.len() - 1
+    if key.id == 0 { return scopes[last].temp_flags }
+    for f in scopes[last].formatted { if f.key == key.id { return f.flags } }
+    TEMP_AUTO
+}
+priv fn NameGenerator.set_temp_flags(mut g: NameGenerator, private: bool, key: ast.Atom, flags: u32) {
+    if private { set_scope_flags(mut g.private_scopes, key, flags) } else { set_scope_flags(mut g.scopes, key, flags) }
+}
+priv fn set_scope_flags(mut scopes: Vec<NameScope>, key: ast.Atom, flags: u32) {
+    if scopes.len() == 0 { scopes.push(NameScope {}) }
+    let last = scopes.len() - 1
+    if key.id == 0 {
+        scopes[last].temp_flags = flags
+        return
+    }
+    for f in mut scopes[last].formatted {
+        if f.key == key.id {
+            f.flags = flags
+            return
+        }
+    }
+    scopes[last].formatted.push(FormattedFlags { key: key.id, flags })
+}
+/// Temporary names aren't remembered outside of their scope: their counter keeps them apart.
+priv fn NameGenerator.reserve_name(mut g: NameGenerator, name: ast.Atom, private: bool, scoped: bool, temp: bool) {
+    if private || scoped {
+        if private { reserve_in_scope(mut g.private_scopes, name) } else { reserve_in_scope(mut g.scopes, name) }
+    } else if !temp { let _ = g.generated_names.insert(name.id) }
+}
+priv fn reserve_in_scope(mut scopes: Vec<NameScope>, name: ast.Atom) {
+    if scopes.len() == 0 { scopes.push(NameScope {}) }
+    let last = scopes.len() - 1
+    scopes[last].reserved.push(name.id)
+}
+
+/// The text of a generated Identifier or PrivateIdentifier. It is the same each time.
+/// Go: GenerateName
+pub fn NameGenerator.generate_name(mut g: NameGenerator, s: Source, name: ast.Node) -> ast.Atom {
+    let private = s.r.kind(name) is .PrivateIdentifier
+    if s.c.get_auto_generate_info(name) is .Some(info) {
+        if info.kind() == emit.GEN_NODE {
+            return g.generate_name_for_node_cached(s, s.c.get_node_for_generated_name(s.p, name), info.flags, UniqueName { private, prefix: info.prefix, suffix: info.suffix })
+        }
+        let id = info.id.to_u64()
+        if id < g.names_of_ids.len() && g.names_of_ids[id].id != 0 { return g.names_of_ids[id] }
+        let text = g.make_name(s, name, info)
+        if g.names_of_ids.len() <= id {
+            g.names_of_ids.reserve(id + 1 - g.names_of_ids.len())
+            while g.names_of_ids.len() <= id { g.names_of_ids.push(ast.Atom {}) }
+        }
+        g.names_of_ids[id] = text
+        return text
+    }
+    g.text_of_node(s, name)
+}
+
+/// Go: getTextOfNode of the printer
+priv fn NameGenerator.text_of_node(mut g: NameGenerator, s: Source, n: ast.Node) -> ast.Atom {
+    let from = n
+    while s.has_text_source(from) { from = s.c.text_source(from) }
+    if s.r.is_member_name(from) && s.c.has_auto_generate_info(from) { return g.generate_name(s, from) }
+    let out = std.bytes.Bytes.new()
+    append_text_of_node(s, from, g.file, g.literal_flags, mut out)
+    g.atoms.intern(out.view_of())
+}
+/// For a node without a generated name.
+fn append_text_of_node(s: Source, n: ast.Node, file: u32, literal_flags: u32, mut out: std.bytes.Bytes) {
+    if s.r.kind(n) is .Identifier | .PrivateIdentifier | .JsxNamespacedName {
+        if s.has_source_name(file, n) { s.append_source_text(file, n, mut out) } else { s.append_node_text(n, mut out) }
+    } else { s.append_literal_text(n, file, literal_flags, mut out) }
+}
+
+priv fn NameGenerator.generate_name_for_node_cached(mut g: NameGenerator, s: Source, n: ast.Node, flags: u32, how: UniqueName) -> ast.Atom {
+    let known = if how.private { g.private_names_of_nodes.get_cloned(n.id) } else { g.names_of_nodes.get_cloned(n.id) }
+    if known is .Some(name) { return name }
+    let name = g.generate_name_for_node(s, n, flags, how)
+    let _ = if how.private { g.private_names_of_nodes.put(n.id, name) } else { g.names_of_nodes.put(n.id, name) }
+    name
+}
+priv fn NameGenerator.generate_name_for_node(mut g: NameGenerator, s: Source, n: ast.Node, flags: u32, how: UniqueName) -> ast.Atom {
+    let kind = s.r.kind(n)
+    if kind is .Identifier | .PrivateIdentifier {
+        let unique = how
+        unique.optimistic = flags & emit.GEN_OPTIMISTIC != 0
+        unique.scoped = flags & emit.GEN_RESERVED_IN_NESTED_SCOPES != 0
+        let base = g.text_of_node(s, n)
+        return g.make_unique_name(s, base, unique)
+    }
+    if kind is .MethodDeclaration | .GetAccessor | .SetAccessor && s.r.kind(s.r.name(n)) is .Identifier {
+        return g.generate_name_for_node_cached(s, s.r.name(n), 0, how)
+    }
+    if !(kind is .ModuleDeclaration | .EnumDeclaration | .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration |
+        .FunctionDeclaration | .ClassDeclaration | .ExportAssignment | .ClassExpression) {
+        return g.make_temp_variable_name(s, TEMP_AUTO, UniqueName { scoped: kind is .ComputedPropertyName, private: how.private, prefix: how.prefix, suffix: how.suffix })
+    }
+    // Generated names of these can't be private and have neither a prefix nor a suffix.
+    assert !how.private && how.prefix.id == 0 && how.suffix.id == 0
+    match kind {
+        .ModuleDeclaration | .EnumDeclaration => {
+            let name = g.text_of_node(s, s.r.name(n))
+            if is_unique_local_name(s, g.atoms.text(name), n) { name } else { g.make_unique_name(s, name, UniqueName {}) }
+        },
+        .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => {
+            let e = s.r.get_external_module_name(n)
+            let base = if s.r.kind(e) is .StringLiteral {
+                let name = make_identifier_from_module_name(s.r.atom_text(s.r.text(e)))
+                g.atoms.intern(name)
+            } else { g.atoms.intern("module") }
+            g.make_unique_name(s, base, UniqueName {})
+        },
+        .FunctionDeclaration | .ClassDeclaration if s.r.name(n).id != 0 => g.generate_name_for_node(s, s.r.name(n), flags, UniqueName {}),
+        _ => {
+            let base = g.atoms.intern(if kind is .ClassExpression { "class" } else { "default" })
+            g.make_unique_name(s, base, UniqueName {})
+        },
+    }
+}
+
+priv fn NameGenerator.make_name(mut g: NameGenerator, s: Source, name: ast.Node, info: emit.AutoGenerateInfo) -> ast.Atom {
+    let how = UniqueName {
+        file_level: info.flags & emit.GEN_FILE_LEVEL != 0,
+        optimistic: info.flags & emit.GEN_OPTIMISTIC != 0,
+        scoped: info.flags & emit.GEN_RESERVED_IN_NESTED_SCOPES != 0,
+        private: s.r.kind(name) is .PrivateIdentifier,
+        prefix: info.prefix,
+        suffix: info.suffix,
+    }
+    if info.kind() == emit.GEN_UNIQUE {
+        let base = g.atoms.intern(s.r.atom_text(s.r.text(name)))
+        return g.make_unique_name(s, base, how)
+    }
+    g.make_temp_variable_name(s, if info.kind() == emit.GEN_LOOP { TEMP_I } else { TEMP_AUTO }, how)
+}
+
+priv fn NameGenerator.format_name(mut g: NameGenerator, s: Source, how: UniqueName, base: [u8]) -> ast.Atom {
+    let out = std.bytes.Bytes.new()
+    let prefix = if how.prefix.id == 0 { base[0..0] } else { s.r.atom_text(how.prefix) }
+    let suffix = if how.suffix.id == 0 { base[0..0] } else { s.r.atom_text(how.suffix) }
+    emit.format_generated_name(how.private, prefix, base, suffix, mut out)
+    g.atoms.intern(out.view_of())
+}
+
+/// The next name in the pattern _a ... _z, _0, _1, ... that is free. `_i` can be preferred.
+/// Go: makeTempVariableName
+priv fn NameGenerator.make_temp_variable_name(mut g: NameGenerator, s: Source, preferred: u32, how: UniqueName) -> ast.Atom {
+    let simple = how.prefix.id == 0 && how.suffix.id == 0
+    // A name with a prefix or suffix counts on its own.
+    let key = if simple { ast.Atom {} } else { g.format_name(s, how, "") }
+    let flags = g.temp_flags(how.private, key)
+    if preferred != 0 && flags & preferred == 0 {
+        let name = g.format_name(s, how, "_i")
+        if g.is_unique_name(s, name, how.private) {
+            g.reserve_name(name, how.private, how.scoped, true)
+            g.set_temp_flags(how.private, key, flags | preferred)
+            return name
+        }
+    }
+    loop {
+        let count = flags & TEMP_COUNT_MASK
+        flags += 1
+        // Skip over 'i' and 'n'.
+        if count == 8 || count == 13 { continue }
+        let base = std.bytes.Bytes.new()
+        base.push_byte('_')
+        if count < 26 { base.push_byte('a' + count.to_u8()) } else { base.push_u64((count - 26).to_u64()) }
+        let name = g.format_name(s, how, base.view_of())
+        if g.is_unique_name(s, name, how.private) {
+            g.reserve_name(name, how.private, how.scoped, true)
+            g.set_temp_flags(how.private, key, flags)
+            return name
+        }
+    }
+}
+
+/// `base_1`, `base_2`, ... or `base` itself if that is allowed and free.
+/// Go: makeUniqueName
+priv fn NameGenerator.make_unique_name(mut g: NameGenerator, s: Source, base_name: ast.Atom, how: UniqueName) -> ast.Atom {
+    let base = std.bytes.Bytes.new()
+    base.push_bytes(emit.remove_leading_hash(g.atoms.text(base_name)))
+    if how.optimistic {
+        let name = g.format_name(s, how, base.view_of())
+        if g.check_unique_name(s, name, how) {
+            g.reserve_name(name, how.private, how.scoped, false)
+            return name
+        }
+    }
+    let n = base.len()
+    if n > 0 && base.byte(n - 1) != '_' {
+        base.push_byte('_')
+        n += 1
+    }
+    let i: u64 = 1
+    loop {
+        base.truncate(n)
+        base.push_u64(i)
+        let name = g.format_name(s, how, base.view_of())
+        if g.check_unique_name(s, name, how) {
+            g.reserve_name(name, how.private, how.scoped, false)
+            return name
+        }
+        i += 1
+    }
+}
+/// Go: MakeFileLevelOptimisticUniqueName
+pub fn NameGenerator.make_file_level_optimistic_unique_name(mut g: NameGenerator, s: Source, name: [u8]) -> ast.Atom {
+    let base = g.atoms.intern(name)
+    g.make_unique_name(s, base, UniqueName { file_level: true, optimistic: true })
+}
+
+priv fn NameGenerator.check_unique_name(mut g: NameGenerator, s: Source, name: ast.Atom, how: UniqueName) -> bool {
+    if how.file_level { g.is_file_level_unique_name(s, name) } else { g.is_unique_name(s, name, how.private) }
+}
+priv fn NameGenerator.is_unique_name(mut g: NameGenerator, s: Source, name: ast.Atom, private: bool) -> bool {
+    g.is_file_level_unique_name(s, name) && !g.is_reserved_name(name, private)
+}
+priv fn NameGenerator.is_reserved_name(g: NameGenerator, name: ast.Atom, private: bool) -> bool {
+    if g.generated_names.contains(name.id) { return true }
+    for scope in if private { g.private_scopes.view_of() } else { g.scopes.view_of() } {
+        for r in scope.reserved { if r == name.id { return true } }
+    }
+    false
+}
+/// Neither a global nor anywhere in the file.
+/// Go: isFileLevelUniqueNameInCurrentFile
+priv fn NameGenerator.is_file_level_unique_name(mut g: NameGenerator, s: Source, name: ast.Atom) -> bool {
+    if g.file == NO_FILE { return true }
+    // A name that no file contains is new.
+    let known = s.p.atoms.lookup(g.atoms.text(name))
+    if known.id == 0 { return true }
+    if g.globals.contains(known) { return false }
+    if g.identifiers_file != g.file {
+        g.identifiers_file = g.file
+        g.identifiers.clear()
+        collect_identifiers(s, s.file(g.file).root, mut g.identifiers)
+    }
+    !g.identifiers.contains(known)
+}
+/// Go: collectIdentifiersForSourceFile
+priv fn collect_identifiers(s: Source, n: ast.Node, mut out: Set<ast.Atom>) {
+    if s.r.kind(n) is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral {
+        let _ = out.insert(s.r.text(n))
+    }
+    let c = s.r.children(n)
+    loop {
+        let child = s.r.next_child(mut c)
+        if child.id == 0 { return }
+        collect_identifiers(s, child, mut out)
+    }
+}
+
+/// Go: isUniqueLocalName. Aliases count too: some are emitted as locals.
+priv fn is_unique_local_name(s: Source, name: [u8], container: ast.Node) -> bool {
+    let atom = s.p.atoms.lookup(name)
+    if atom.id == 0 { return true }
+    let n = container
+    while n.id != 0 && s.r.is_node_descendant_of(n, container) {
+        let locals = s.r.locals(n)
+        if locals.id != 0 {
+            let local = s.p.symbols.get(locals, atom)
+            if local.id != 0 && s.p.symbols.record(local).flags & (ast.SF_VALUE | ast.SF_EXPORT_VALUE | ast.SF_ALIAS) != 0 { return false }
+        }
+        n = s.r.next_container(n)
+    }
+    true
+}

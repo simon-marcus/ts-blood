@@ -1,0 +1,152 @@
+//! Prints the files of ast.pack and compares with Go's output. See emit/README.md.
+namespace emitbench
+
+struct Job {
+    input: harness.Input
+    /// Go printed this.
+    want: harness.Range
+    panics: bool
+    difference: Option<harness.Difference> = .None
+    left: Vec<u8> = []
+}
+
+fn options(variant: str) -> emit.printer.Options {
+    match variant {
+        "no-comments" => emit.printer.Options { crlf: true, remove_comments: true, inline_sources: true, omit_brace_source_map_positions: true },
+        "newlines" => emit.printer.Options { preserve_source_newlines: true, never_ascii_escape: true, omit_trailing_semicolon: true, target: .ES2021 },
+        "jsdoc-style" => emit.printer.Options { only_print_jsdoc_style: true, terminate_unterminated_literals: true },
+        "single-line" => emit.printer.Options { remove_comments: true, omit_trailing_semicolon: true, never_ascii_escape: true },
+        _ => emit.printer.Options {},
+    }
+}
+fn new_generator() -> emit.sourcemap.Generator { emit.sourcemap.Generator.new("out.js", "", "/", .CaseSensitive) }
+
+fn put(mut out: std.bytes.Bytes, name: str, value: [u8]) {
+    out.push_str("@field ")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_u64(value.len())
+    out.push_byte('\n')
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+fn parse(data: [u8], item: harness.Input) -> ast.File { syntax.parse.parse_source_file(item.text.bytes(data), item.options, item.file_name, item.path_key) }
+
+/// Several files in each program, so that they don't all start at node 1.
+fn print_batch(data: [u8], wanted: [u8], variant: str, mut jobs: [Job]) needs { std.tasks.Tasks } {
+    let files: Vec<ast.File> = Vec.with_capacity(jobs.len())
+    for job in jobs {
+        let f = parse(data, job.input)
+        if variant == "synthetic" { f.tree.mark_synthetic(f.info.root) }
+        files.push(move f)
+    }
+    let program = ast.Program.freeze(move files)
+    let context = emit.EmitContext.new(program)
+    let s = emit.printer.Source.new(program, context)
+    let p = if variant == "single-line" { emit.printer.Printer.new_single_line(options(variant)) } else { emit.printer.Printer.new(options(variant)) }
+    for i in 0..jobs.len() {
+        if jobs[i].panics { continue }
+        let out = std.bytes.Bytes.new()
+        let root = program.files[i].root
+        if variant == "single-line" {
+            let lines = std.bytes.Bytes.new()
+            let list = s.r.statements(root)
+            for k in 0..s.r.list_len(list) {
+                lines.push_bytes(p.emit(s, s.r.list_at(list, k), i.to_u32()))
+                lines.push_byte('\n')
+            }
+            put(mut out, "text", lines.view_of())
+        } else if variant == "synthetic" { put(mut out, "text", p.emit_file(s, root)) } else {
+            let g = new_generator()
+            put(mut out, "text", p.emit_file_with_source_map(s, root, mut g))
+            put(mut out, "map", g.to_json_bytes())
+        }
+        jobs[i].difference = harness.compare(jobs[i].want.bytes(wanted), out.view_of())
+    }
+}
+
+fn bench(data: [u8], jobs: [Job], rounds: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let files: Vec<ast.File> = []
+    let size: u64 = 0
+    for job in jobs {
+        if job.panics { continue }
+        size += job.input.text.end - job.input.text.at
+        files.push(parse(data, job.input))
+    }
+    let program = ast.Program.freeze(move files)
+    let context = emit.EmitContext.new(program)
+    let s = emit.printer.Source.new(program, context)
+    for maps in [false, true] {
+        for _ in 0..rounds {
+            let written: u64 = 0
+            let allocations = std.perf.heap_allocs()
+            let start = std.perf.now_ns()
+            let p = emit.printer.Printer.new(options("plain"))
+            for f in program.files {
+                if maps {
+                    let g = new_generator()
+                    written += p.emit_file_with_source_map(s, f.root, mut g).len()
+                    written += g.to_json_bytes().len()
+                } else { written += p.emit_file(s, f.root).len() }
+            }
+            let dt = std.perf.now_ns() - start
+            std.sys.Stdio.write_out("files=${program.files.len()} maps=$maps in=$size out=$written ns=$dt MB/s=${size * 1000 / dt} allocations=${std.perf.heap_allocs() - allocations}\n")?
+        }
+    }
+}
+
+struct Count { name: str, count: u64 }
+fn count(mut counts: Vec<Count>, name: str) {
+    for c in mut counts { if c.name == name { c.count += 1
+        return } }
+    counts.push(Count { name: name.clone(), count: 1 })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.write_err_bytes("usage: emitbench VARIANT|bench ast.pack GO.pack [FILTER] [ROUNDS]\n")?
+        return 2
+    }
+    let data = std.sys.Fs.read(args[1])?
+    let wanted = std.sys.Fs.read(args[2])?
+    let pack = harness.read_pack(data) ?? { return 2 }
+    let go_pack = harness.read_pack(wanted) ?? { return 2 }
+    let filter = if args.len() > 3 { args[3].clone() } else { "" }
+    let jobs: Vec<Job> = []
+    let at: u64 = 0
+    let panics: Vec<Count> = []
+    for item in pack.entries {
+        if !item.key.starts_with("file ") { continue }
+        assert go_pack.entries[at].key == item.key
+        let want = go_pack.entries[at].record
+        at += 1
+        let info = harness.input(data, item.record) ?? { return 2 }
+        if !info.path.contains(filter) && !item.key.contains(filter) { continue }
+        let pos = want.at
+        let first = harness.read_field(wanted, mut pos) ?? { return 2 }
+        let is_panic = first.key.bytes(wanted).eq("panic")
+        if is_panic { count(mut panics, first.value.string(wanted)) }
+        jobs.push(Job { input: move info, want, panics: is_panic })
+    }
+    if args[0] == "bench" {
+        let rounds: u64 = if args.len() > 4 { std.text.parse_u64(args[4]) ?? 3 } else { 3 }
+        provide { std.tasks.PoolTasks } { bench(data, jobs, rounds)? }
+        return 0
+    }
+    let variant: view str = args[0]
+    provide { std.tasks.PoolTasks } { std.tasks.par_for_chunks_mut(mut jobs, 32) { _, mut chunk => print_batch(data, wanted, variant, mut chunk) } }
+    let equal: u64 = 0
+    let skipped: u64 = 0
+    let different: u64 = 0
+    for job in jobs {
+        if job.panics { skipped += 1 }
+        else if job.difference is .Some(d) {
+            different += 1
+            std.sys.Stdio.write_out("${job.input.path} ${d.category} ${d.message}\n")?
+        } else { equal += 1 }
+    }
+    for c in panics { std.sys.Stdio.write_out("Go panics: ${c.count} x ${c.name}\n")? }
+    std.sys.Stdio.write_out("$variant: files ${jobs.len()} compared ${equal + different} equal $equal different $different skipped because Go panics $skipped\n")?
+    if different == 0 { 0 } else { 1 }
+}

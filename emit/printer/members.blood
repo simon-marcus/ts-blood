@@ -1,0 +1,502 @@
+namespace emit.printer
+
+//
+// Names
+//
+
+/// The text of a name, as it stands in the source if it is from there.
+fn Printer.write_name(mut p: Printer, s: Source, n: ast.Node) {
+    if s.c.has_generated_names() && s.c.has_auto_generate_info(n) {
+        let name = p.names.generate_name(s, n)
+        p.w.write_token(p.names.text(name))
+    } else if p.file == NO_FILE || !s.has_source_name(p.file, n) { p.w.write_token(s.r.atom_text(s.r.text(n))) }
+    else if s.has_changed_text(n) {
+        p.scratch.clear()
+        s.append_source_text(p.file, n, mut p.scratch)
+        p.w.write(p.scratch.view_of())
+    } else { p.w.write_token(s.source_slice(p.file, n)) }
+}
+/// Any identifier: emitIdentifierName, emitLabelIdentifier
+fn Printer.emit_identifier_name(mut p: Printer, s: Source, n: ast.Node) {
+    if n.id == 0 { return }
+    let state = p.enter_node(s, n)
+    p.write_name(s, n)
+    if state.has_data { p.emit_display_type_arguments(s, n) }
+    p.exit_node(s, n, state)
+}
+/// Go: the clone of a helper's name or its substitute. Such a node has the flags and positions but not the synthesized comments.
+fn Printer.enter_clone(mut p: Printer, s: Source, n: ast.Node, kind: ast.Kind, flags: u32) -> NodeState {
+    let state = NodeState {
+        kind, flags, comments: true, maps: true, has_data: false,
+        comment_range: s.c.comment_range(s.r, n), map_range: s.c.source_map_range(s.r, n), container_pos: p.container_pos, container_end: p.container_end,
+        declaration_list_container_end: p.declaration_list_container_end
+    }
+    p.enter_state(s, ast.Node {}, mut state)
+    state
+}
+fn Printer.get_unique_helper_name(mut p: Printer, s: Source, name: ast.Atom) -> ast.Atom {
+    for h in p.unique_helper_names { if h.name == name { return h.unique } }
+    let unique = p.names.make_file_level_optimistic_unique_name(s, s.r.atom_text(name))
+    p.unique_helper_names.push(HelperName { name, unique })
+    unique
+}
+/// Substitute `__helper` with `__helper_1` if there is a conflict in an ES module.
+fn Printer.emit_unique_helper_name(mut p: Printer, s: Source, n: ast.Node) {
+    let name = p.get_unique_helper_name(s, s.r.text(n))
+    let state = p.enter_clone(s, n, .Identifier, 0)
+    p.w.write_token(p.names.text(name))
+    p.exit_node(s, ast.Node {}, state)
+}
+/// Substitute `__helper` with `tslib_1.__helper`.
+fn Printer.emit_external_helper_name(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_clone(s, n, .PropertyAccessExpression, 0)
+    p.emit_expression(s, p.external_helpers_module_name, ast.OP_MEMBER)
+    p.write_byte('.')
+    let new_line = has_flag(s, n, emit.EF_START_ON_NEW_LINE)
+    if new_line {
+        p.w.write_line()
+        p.w.increase_indent()
+    }
+    let inner = p.enter_clone(s, n, .Identifier, s.c.emit_flags(n))
+    p.w.write_token(s.r.atom_text(s.r.text(n)))
+    p.exit_node(s, ast.Node {}, inner)
+    if new_line { p.w.decrease_indent() }
+    p.exit_node(s, ast.Node {}, state)
+}
+fn Printer.emit_identifier_reference(mut p: Printer, s: Source, n: ast.Node) {
+    if (p.external_helpers_module_name.id != 0 || p.has_unique_helper_names) && has_flag(s, n, emit.EF_HELPER_NAME) {
+        if p.external_helpers_module_name.id != 0 { p.emit_external_helper_name(s, n) } else { p.emit_unique_helper_name(s, n) }
+    } else { p.emit_identifier_name(s, n) }
+}
+fn Printer.emit_binding_identifier(mut p: Printer, s: Source, n: ast.Node) {
+    if p.has_unique_helper_names && has_flag(s, n, emit.EF_HELPER_NAME) { p.emit_unique_helper_name(s, n) } else { p.emit_identifier_name(s, n) }
+}
+fn Printer.emit_private_identifier(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write_name(s, n)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_qualified_name(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_entity_name(s, s.r.qualified_name_left(n))
+    p.write_byte('.')
+    p.emit_member_name(s, s.r.qualified_name_right(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_computed_property_name(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write_byte('[')
+    p.emit_expression(s, s.r.expression(n), ast.OP_DISALLOW_COMMA)
+    p.write_byte(']')
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_entity_name(mut p: Printer, s: Source, n: ast.Node) {
+    if s.r.kind(n) is .QualifiedName { p.emit_qualified_name(s, n) } else { p.emit_identifier_reference(s, n) }
+}
+fn Printer.emit_binding_name(mut p: Printer, s: Source, n: ast.Node) {
+    if n.id == 0 { return }
+    if s.r.kind(n) is .Identifier { p.emit_binding_identifier(s, n) } else { p.emit_binding_pattern(s, n) }
+}
+/// Also the other names that can be literals: emitModuleExportName, emitImportAttributeName, emitNestedModuleName
+fn Printer.emit_property_name(mut p: Printer, s: Source, n: ast.Node) {
+    if n.id == 0 { return }
+    match s.r.kind(n) {
+        .Identifier => p.emit_identifier_name(s, n),
+        .PrivateIdentifier => p.emit_private_identifier(s, n),
+        .ComputedPropertyName => p.emit_computed_property_name(s, n),
+        _ => p.emit_literal_node(s, n),
+    }
+}
+fn Printer.emit_member_name(mut p: Printer, s: Source, n: ast.Node) {
+    if n.id == 0 { return }
+    if s.r.kind(n) is .PrivateIdentifier { p.emit_private_identifier(s, n) } else { p.emit_identifier_name(s, n) }
+}
+fn Printer.emit_module_name(mut p: Printer, s: Source, n: ast.Node) {
+    if s.r.kind(n) is .Identifier { p.emit_binding_identifier(s, n) } else { p.emit_literal_node(s, n) }
+}
+
+//
+// Signature elements
+//
+
+/// Returns the position behind the modifiers.
+fn Printer.emit_modifier_list(mut p: Printer, s: Source, parent: ast.Node, allow_decorators: bool) -> u32 {
+    let list = s.r.modifiers(parent)
+    let len = s.r.list_len(list)
+    let start_pos = s.r.span(parent).pos
+    if len == 0 { return start_pos }
+    let decorators: u32 = 0
+    for i in 0..len { if s.r.kind(s.r.list_at(list, i)) is .Decorator { decorators += 1 } }
+    if decorators == 0 { p.emit_list(s, .ModifierLike, parent, list, LF_MODIFIERS) }
+    else if decorators == len {
+        if !allow_decorators { return start_pos }
+        p.emit_list(s, .ModifierLike, parent, list, LF_DECORATORS)
+    } else {
+        // Modifiers and decorators in turn. Each chunk gets consistent formatting.
+        let start: u32 = 0
+        while start < len {
+            let is_decorator = s.r.kind(s.r.list_at(list, start)) is .Decorator
+            let end = start + 1
+            while end < len && (s.r.kind(s.r.list_at(list, end)) is .Decorator) == is_decorator { end += 1 }
+            if allow_decorators || !is_decorator {
+                let items = Items { list, start, end }
+                p.emit_list_items(s, .ModifierLike, parent, items, if is_decorator { LF_DECORATORS } else { LF_MODIFIERS }, if end == len - 1 { s.r.list_span(list).end } else { NO_POS })
+            }
+            start = end
+        }
+    }
+    greatest_end_of(s, start_pos, s.r.list_at(list, len - 1))
+}
+
+fn Printer.emit_type_parameter(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.emit_binding_identifier(s, s.r.name(n))
+    let constraint = s.r.type_parameter_constraint(n)
+    if constraint.id != 0 {
+        p.write(" extends ")
+        p.emit_type_node_outside_extends(s, constraint)
+    }
+    let default_type = s.r.type_parameter_default_type(n)
+    if default_type.id != 0 {
+        p.write(" = ")
+        p.emit_type_node_outside_extends(s, default_type)
+    }
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_parameter(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, true)
+    p.emit_token_node(s, s.r.dot_dot_dot_token(n))
+    let name = s.r.name(n)
+    p.emit_binding_name(s, name)
+    let question = s.r.question_token(n)
+    p.emit_token_node(s, question)
+    let type_node = s.r.type_node(n)
+    p.emit_type_annotation(s, type_node)
+    // The parser can make parameter declarations with just an initializer.
+    let initializer = s.r.initializer(n)
+    if initializer.id != 0 {
+        let end = greatest_end_of_list(s, s.r.span(n).pos, s.r.modifiers(n))
+        end = greatest_end_of(s, greatest_end_of(s, greatest_end_of(s, end, name), question), type_node)
+        p.emit_initializer(s, initializer, end, n)
+    }
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_decorator(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write_byte('@')
+    p.emit_expression(s, s.r.expression(n), ast.OP_LEFT_HAND_SIDE)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_type_parameters(mut p: Printer, s: Source, parent: ast.Node, list: ast.List) {
+    // Go: TODO: preserve trailing comma after Strada migration
+    if list.id != 0 { p.emit_list(s, .TypeParameter, parent, list, if s.r.kind(parent) is .ArrowFunction { LF_TYPE_PARAMETERS | LF_ALLOW_TRAILING_COMMA } else { LF_TYPE_PARAMETERS }) }
+}
+fn Printer.emit_signature_type_arguments_or_parameters(mut p: Printer, s: Source, n: ast.Node) {
+    if s.c.has_emit_data(n) && s.c.display_type_arguments(n).id != 0 { p.emit_display_type_arguments(s, n) } else { p.emit_type_parameters(s, n, s.r.type_parameters(n)) }
+}
+fn Printer.emit_type_annotation(mut p: Printer, s: Source, n: ast.Node) {
+    if n.id == 0 { return }
+    p.write(": ")
+    p.emit_type_node_outside_extends(s, n)
+}
+fn Printer.emit_initializer(mut p: Printer, s: Source, n: ast.Node, equals_pos: u32, context: ast.Node) {
+    if n.id == 0 { return }
+    p.write_space()
+    let _ = p.emit_token(s, .EqualsToken, equals_pos, context)
+    p.write_space()
+    p.emit_expression(s, n, ast.OP_DISALLOW_COMMA)
+}
+fn Printer.emit_parameters(mut p: Printer, s: Source, parent: ast.Node, list: ast.List) {
+    p.generate_all_names(s, list)
+    p.emit_list(s, .Parameter, parent, list, LF_PARAMETERS)
+}
+/// An arrow function with nothing but one name before the arrow.
+priv fn can_emit_simple_arrow_head(s: Source, parent: ast.Node, list: ast.List) -> bool {
+    let r = s.r
+    if !(r.kind(parent) is .ArrowFunction) || r.list_len(list) != 1 { return false }
+    let parameter = r.list_at(list, 0)
+    r.span(parameter).pos == r.span(parent).pos && r.type_parameters(parent).id == 0 && r.type_node(parent).id == 0 && r.list_len(r.modifiers(parent)) == 0 &&
+        !list_has_trailing_comma(r, list) && r.modifiers(parameter).id == 0 && r.dot_dot_dot_token(parameter).id == 0 && r.question_token(parameter).id == 0 &&
+        r.type_node(parameter).id == 0 && r.initializer(parameter).id == 0 && r.kind(r.name(parameter)) is .Identifier
+}
+fn Printer.emit_parameters_for_arrow(mut p: Printer, s: Source, parent: ast.Node, list: ast.List) {
+    if can_emit_simple_arrow_head(s, parent, list) {
+        p.generate_all_names(s, list)
+        p.emit_list(s, .Parameter, parent, list, LF_SINGLE_ARROW_PARAMETER)
+    } else { p.emit_parameters(s, parent, list) }
+}
+fn Printer.emit_signature(mut p: Printer, s: Source, n: ast.Node) {
+    p.emit_signature_type_arguments_or_parameters(s, n)
+    p.emit_parameters(s, n, s.r.parameters(n))
+    p.emit_type_annotation(s, s.r.type_node(n))
+}
+
+fn Printer.should_emit_block_function_body_on_single_line(p: Printer, s: Source, body: ast.Node) -> bool {
+    // It must be on a single line if it is marked so, and on several ones if that is marked, if the body in the source
+    // has several lines or if any statement starts on a new line.
+    if has_flag(s, body, emit.EF_SINGLE_LINE) { return true }
+    if s.r.block_multi_line(body) { return false }
+    let span = s.r.span(body)
+    if !ast.range_is_synthesized(span) && p.file != NO_FILE && !range_is_on_single_line(s.file(p.file), span) { return false }
+    let list = s.r.statements(body)
+    let len = s.r.list_len(list)
+    let last = if len == 0 { ast.Node {} } else { s.r.list_at(list, len - 1) }
+    let parent = parent_of(s, body)
+    if p.get_leading_line_terminator_count(s, parent, s.r.first_or_none(list), LF_PRESERVE_LINES) > 0 ||
+        p.get_closing_line_terminator_count(s, parent, last, LF_PRESERVE_LINES, s.r.list_span(list).end) > 0 { return false }
+    let previous = ast.Node {}
+    for i in 0..len {
+        let statement = s.r.list_at(list, i)
+        if p.get_separating_line_terminator_count(s, previous, statement, LF_PRESERVE_LINES) > 0 { return false }
+        previous = statement
+    }
+    true
+}
+/// The block itself has no source map positions, only its closing brace. Go sets EFNoSourceMap on it, which nothing else looks at.
+fn Printer.emit_function_body(mut p: Printer, s: Source, body: ast.Node) {
+    p.generate_names(s, body)
+    p.write_byte('{')
+    p.w.increase_indent()
+    let list = s.r.statements(body)
+    let range = s.r.list_span(list)
+    let detached = p.emit_detached_comments_before_statement_list(s, body, range)
+    let offset = p.emit_prologue_directives(s, list)
+    let pos = p.w.text_pos()
+    p.emit_helpers(s, body)
+    if p.should_emit_block_function_body_on_single_line(s, body) && offset == 0 && pos == p.w.text_pos() {
+        p.w.decrease_indent()
+        p.emit_list_from(s, .Statement, body, list, LF_SINGLE_LINE_FUNCTION_BODY_STATEMENTS, offset)
+        p.w.increase_indent()
+    } else { p.emit_list_from(s, .Statement, body, list, LF_MULTI_LINE_FUNCTION_BODY_STATEMENTS, offset) }
+    p.emit_detached_comments_after_statement_list(s, range, detached)
+    p.w.decrease_indent()
+    let _ = p.emit_token_ex(s, .CloseBraceToken, range.end, body, TEF_NO_COMMENTS)
+}
+fn Printer.emit_function_body_node(mut p: Printer, s: Source, body: ast.Node) {
+    if body.id == 0 { p.w.write_trailing_semicolon() } else {
+        p.write_space()
+        p.emit_function_body(s, body)
+    }
+}
+
+//
+// Members of types and classes
+//
+
+/// What comes behind the name of anything like a function: signature and body, or a semicolon.
+fn Printer.emit_signature_and_body(mut p: Printer, s: Source, n: ast.Node, body: ast.Node) {
+    let indented = has_flag(s, n, emit.EF_INDENTED)
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(s, n)
+    p.emit_signature(s, n)
+    p.emit_function_body_node(s, body)
+    p.pop_name_generation_scope(s, n)
+    p.decrease_indent_if(indented)
+}
+fn Printer.emit_property_signature(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_token_node(s, s.r.postfix_token(n))
+    p.emit_type_annotation(s, s.r.type_node(n))
+    p.w.write_trailing_semicolon()
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_property_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, true)
+    let name = s.r.name(n)
+    let postfix = s.r.postfix_token(n)
+    let type_node = s.r.type_node(n)
+    p.emit_property_name(s, name)
+    p.emit_token_node(s, postfix)
+    p.emit_type_annotation(s, type_node)
+    p.emit_initializer(s, s.r.initializer(n), greatest_end_of(s, greatest_end_of(s, s.r.span(name).end, postfix), type_node), n)
+    p.w.write_trailing_semicolon()
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_method_signature(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_token_node(s, s.r.postfix_token(n))
+    p.emit_signature_and_body(s, n, ast.Node {})
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_method_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, true)
+    p.emit_token_node(s, s.r.asterisk_token(n))
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_token_node(s, s.r.postfix_token(n))
+    p.emit_signature_and_body(s, n, s.r.body(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_class_static_block_declaration(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write("static")
+    p.push_name_generation_scope(s, n)
+    p.emit_function_body_node(s, s.r.body(n))
+    p.pop_name_generation_scope(s, n)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_constructor(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    p.write("constructor")
+    p.emit_signature_and_body(s, n, s.r.body(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_accessor_declaration(mut p: Printer, s: Source, token: ast.Kind, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let pos = p.emit_modifier_list(s, n, true)
+    let _ = p.emit_token(s, token, pos, n)
+    p.write_space()
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_signature_and_body(s, n, s.r.body(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_call_signature(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_signature_and_body(s, n, ast.Node {})
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_construct_signature(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.write("new ")
+    p.emit_signature_and_body(s, n, ast.Node {})
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_index_signature(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let _ = p.emit_modifier_list(s, n, false)
+    let indented = has_flag(s, n, emit.EF_INDENTED)
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(s, n)
+    p.generate_all_names(s, s.r.parameters(n))
+    p.emit_list(s, .Parameter, n, s.r.parameters(n), LF_INDEX_SIGNATURE_PARAMETERS)
+    p.emit_type_annotation(s, s.r.type_node(n))
+    p.w.write_trailing_semicolon()
+    p.pop_name_generation_scope(s, n)
+    p.decrease_indent_if(indented)
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_semicolon_class_element(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.w.write_trailing_semicolon()
+    p.exit_node(s, n, state)
+}
+
+fn Printer.emit_class_element(mut p: Printer, s: Source, n: ast.Node) {
+    match s.r.kind(n) {
+        .PropertyDeclaration => p.emit_property_declaration(s, n),
+        .MethodDeclaration => p.emit_method_declaration(s, n),
+        .ClassStaticBlockDeclaration => p.emit_class_static_block_declaration(s, n),
+        .Constructor => p.emit_constructor(s, n),
+        .GetAccessor => p.emit_accessor_declaration(s, .GetKeyword, n),
+        .SetAccessor => p.emit_accessor_declaration(s, .SetKeyword, n),
+        .IndexSignature => p.emit_index_signature(s, n),
+        .SemicolonClassElement => p.emit_semicolon_class_element(s, n),
+        .NotEmittedStatement => p.emit_nothing(s, n),
+        .JSTypeAliasDeclaration => p.emit_type_alias_declaration(s, n),
+        _ => { assert false },
+    }
+}
+fn Printer.emit_type_element(mut p: Printer, s: Source, n: ast.Node) {
+    match s.r.kind(n) {
+        .PropertySignature => p.emit_property_signature(s, n),
+        .MethodSignature => p.emit_method_signature(s, n),
+        .CallSignature => p.emit_call_signature(s, n),
+        .ConstructSignature => p.emit_construct_signature(s, n),
+        .GetAccessor => p.emit_accessor_declaration(s, .GetKeyword, n),
+        .SetAccessor => p.emit_accessor_declaration(s, .SetKeyword, n),
+        .IndexSignature => p.emit_index_signature(s, n),
+        .NotEmittedTypeElement => p.emit_nothing(s, n),
+        _ => { assert false },
+    }
+}
+fn Printer.emit_object_literal_element(mut p: Printer, s: Source, n: ast.Node) {
+    match s.r.kind(n) {
+        .PropertyAssignment => p.emit_property_assignment(s, n),
+        .ShorthandPropertyAssignment => p.emit_shorthand_property_assignment(s, n),
+        .SpreadAssignment => p.emit_spread_assignment(s, n),
+        .MethodDeclaration => p.emit_method_declaration(s, n),
+        .GetAccessor => p.emit_accessor_declaration(s, .GetKeyword, n),
+        .SetAccessor => p.emit_accessor_declaration(s, .SetKeyword, n),
+        _ => { assert false },
+    }
+}
+
+//
+// Property assignments and enum members
+//
+
+/// The value behind a colon:
+///     id: /*comment1*/ () => void
+/// "comment1" isn't a leading comment of the initializer but a trailing one of what comes before.
+fn Printer.emit_value(mut p: Printer, s: Source, value: ast.Node) {
+    p.write(": ")
+    if !has_flag(s, value, emit.EF_NO_LEADING_COMMENTS) { p.emit_trailing_comments(s, s.c.comment_range(s.r, value).pos, SEPARATOR_AFTER) }
+    p.emit_expression(s, value, ast.OP_DISALLOW_COMMA)
+}
+fn Printer.emit_property_assignment(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_property_name(s, s.r.name(n))
+    p.emit_value(s, s.r.initializer(n))
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_shorthand_property_assignment(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_property_name(s, s.r.name(n))
+    let initializer = s.r.shorthand_property_assignment_object_assignment_initializer(n)
+    if initializer.id != 0 {
+        p.write(" = ")
+        p.emit_expression(s, initializer, ast.OP_DISALLOW_COMMA)
+    }
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_spread_assignment(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    if s.r.expression(n).id != 0 {
+        let _ = p.emit_token(s, .DotDotDotToken, s.r.span(n).pos, n)
+        p.emit_expression(s, s.r.expression(n), ast.OP_DISALLOW_COMMA)
+    }
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_enum_member(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let name = s.r.name(n)
+    p.emit_property_name(s, name)
+    p.emit_initializer(s, s.r.initializer(n), s.r.span(name).end, n)
+    p.exit_node(s, n, state)
+}
+
+//
+// Binding patterns
+//
+
+fn Printer.emit_binding_pattern(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    let object = s.r.kind(n) is .ObjectBindingPattern
+    p.write_byte(if object { '{' } else { '[' })
+    p.emit_list(s, .BindingElement, n, s.r.elements(n), if object { LF_OBJECT_BINDING_PATTERN_ELEMENTS } else { LF_ARRAY_BINDING_PATTERN_ELEMENTS })
+    p.write_byte(if object { '}' } else { ']' })
+    p.exit_node(s, n, state)
+}
+fn Printer.emit_binding_element(mut p: Printer, s: Source, n: ast.Node) {
+    let state = p.enter_node(s, n)
+    p.emit_token_node(s, s.r.dot_dot_dot_token(n))
+    if s.r.property_name(n).id != 0 {
+        p.emit_property_name(s, s.r.property_name(n))
+        p.write(": ")
+    }
+    // An elision has no name.
+    let name = s.r.name(n)
+    if name.id != 0 {
+        p.emit_binding_name(s, name)
+        p.emit_initializer(s, s.r.initializer(n), s.r.span(name).end, n)
+    }
+    p.exit_node(s, n, state)
+}

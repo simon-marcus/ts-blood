@@ -1,0 +1,204 @@
+namespace emit.printer
+
+/// Go: textwriter.go, singlelinestringwriter.go and semicolon_writer.go in one.
+/// Text goes to one buffer. Lines and columns are those of the output, columns in UTF-16 units.
+pub struct Writer {
+    priv out: std.bytes.Bytes
+    priv crlf: bool = false
+    /// Writes a space for every line break: for types in messages.
+    priv single_line: bool = false
+    pub omit_trailing_semicolon: bool = false
+    priv pending_semicolon: bool = false
+    priv at_line_start: bool = true
+    priv has_trailing_comment: bool = false
+    priv indent: i32 = 0
+    priv line: u32 = 0
+    priv line_pos: u64 = 0
+    /// The UTF-16 units from line_pos to column_pos.
+    priv column_pos: u64 = 0
+    priv column: u64 = 0
+}
+
+pub const INDENT_SIZE: i32 = 4
+
+pub fn Writer.new(crlf: bool) -> Writer { Writer { out: std.bytes.Bytes.new(), crlf } }
+pub fn Writer.new_single_line() -> Writer { Writer { out: std.bytes.Bytes.new(), single_line: true, at_line_start: false } }
+
+pub fn Writer.clear(mut w: Writer) {
+    w.out.clear()
+    w.pending_semicolon = false
+    w.at_line_start = !w.single_line
+    w.has_trailing_comment = false
+    w.indent = 0
+    w.line = 0
+    w.line_pos = 0
+    w.column_pos = 0
+    w.column = 0
+}
+pub fn Writer.text(w: Writer) -> [u8] from { w } { w.out.view_of() }
+/// The text, without a copy. The writer is empty afterwards.
+pub fn Writer.take(mut w: Writer) -> Vec<u8> {
+    let out = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    w.clear()
+    std.bytes.Bytes.into_vec(move out)
+}
+pub fn Writer.text_pos(w: Writer) -> u64 { w.out.len() }
+pub fn Writer.is_at_start_of_line(w: Writer) -> bool { w.at_line_start }
+pub fn Writer.has_trailing_comment(w: Writer) -> bool { w.has_trailing_comment }
+pub fn Writer.has_trailing_whitespace(w: Writer) -> bool {
+    if w.out.len() == 0 { return false }
+    let last = base.text.decode_last_rune(w.out.view_of())
+    last.ch != 0xfffd && base.text.is_white_space_like(last.ch)
+}
+pub fn Writer.line(w: Writer) -> u32 { w.line }
+pub fn Writer.column(mut w: Writer) -> u64 {
+    if w.single_line { return 0 }
+    if w.at_line_start { return (w.indent * INDENT_SIZE).to_u64() }
+    let from_pos = if w.column_pos >= w.line_pos { w.column_pos } else { w.column = 0; w.line_pos }
+    w.column += base.text.utf16_len(w.out.view_of()[from_pos..])
+    w.column_pos = w.out.len()
+    w.column
+}
+pub fn Writer.indent(w: Writer) -> i32 { if w.single_line { 0 } else { w.indent } }
+pub fn Writer.increase_indent(mut w: Writer) {
+    w.commit_semicolon()
+    w.indent += 1
+}
+pub fn Writer.decrease_indent(mut w: Writer) {
+    w.commit_semicolon()
+    w.indent -= 1
+}
+
+@inline
+priv fn Writer.commit_semicolon(mut w: Writer) { if w.pending_semicolon { w.write_pending_semicolon() } }
+priv fn Writer.write_pending_semicolon(mut w: Writer) {
+    w.pending_semicolon = false
+    w.start_text()
+    w.out.push_byte(';')
+}
+/// Before any text that isn't a comment.
+@inline
+priv fn Writer.start_text(mut w: Writer) {
+    w.has_trailing_comment = false
+    if w.at_line_start {
+        w.write_indent()
+        w.at_line_start = false
+    }
+}
+priv fn Writer.write_indent(mut w: Writer) {
+    let spaces: [u8] = "                                "
+    let n = (w.indent * INDENT_SIZE).to_u64()
+    while n > 32 {
+        w.out.push_bytes(spaces)
+        n -= 32
+    }
+    w.out.push_bytes(spaces[0..n])
+}
+
+/// Text without line breaks: names and tokens.
+@inline
+pub fn Writer.write_token(mut w: Writer, text: [u8]) {
+    w.commit_semicolon()
+    if text.len() == 0 { return }
+    w.start_text()
+    w.out.push_bytes(text)
+}
+@inline
+pub fn Writer.write_byte(mut w: Writer, b: u8) {
+    w.commit_semicolon()
+    w.start_text()
+    w.out.push_byte(b)
+}
+pub fn Writer.write_space(mut w: Writer) { w.write_byte(' ') }
+/// Any text. Line breaks in it count.
+pub fn Writer.write(mut w: Writer, text: [u8]) {
+    w.commit_semicolon()
+    if text.len() == 0 { return }
+    w.start_text()
+    w.out.push_bytes(text)
+    w.count_lines(text)
+}
+pub fn Writer.write_comment(mut w: Writer, text: [u8]) {
+    w.commit_semicolon()
+    if text.len() == 0 { return }
+    w.start_text()
+    w.has_trailing_comment = !w.single_line
+    w.out.push_bytes(text)
+    w.count_lines(text)
+}
+/// Without indentation.
+pub fn Writer.raw_write(mut w: Writer, text: [u8]) {
+    w.commit_semicolon()
+    if text.len() != 0 {
+        w.out.push_bytes(text)
+        w.has_trailing_comment = false
+    }
+    w.at_line_start = false
+    w.count_lines(text)
+}
+/// Starts a line with that many spaces, if there are any to write.
+fn Writer.raw_write_spaces(mut w: Writer, count: i32) {
+    w.raw_write("")
+    let spaces: [u8] = "                                "
+    let n = if count > 0 { count.to_u64() } else { 0 }
+    while n > 32 {
+        w.out.push_bytes(spaces)
+        n -= 32
+    }
+    w.out.push_bytes(spaces[0..n])
+    if count > 0 { w.has_trailing_comment = false }
+}
+pub fn Writer.reserve(mut w: Writer, n: u64) { w.out.reserve(n) }
+pub fn Writer.write_trailing_semicolon(mut w: Writer) {
+    if w.omit_trailing_semicolon { w.pending_semicolon = true } else { w.write_byte(';') }
+}
+
+pub fn Writer.write_line(mut w: Writer) {
+    w.commit_semicolon()
+    if !w.at_line_start { w.write_line_raw() }
+}
+/// Also if the line is empty.
+pub fn Writer.write_line_force(mut w: Writer) {
+    w.commit_semicolon()
+    w.write_line_raw()
+}
+priv fn Writer.write_line_raw(mut w: Writer) {
+    if w.single_line {
+        w.out.push_byte(' ')
+        return
+    }
+    if w.crlf { w.out.push_byte('\r') }
+    w.out.push_byte('\n')
+    w.line += 1
+    w.line_pos = w.out.len()
+    w.at_line_start = true
+    w.has_trailing_comment = false
+}
+
+/// Go: updateLineCountAndPosFor. The text is already in the buffer.
+priv fn Writer.count_lines(mut w: Writer, text: [u8]) {
+    if w.single_line { return }
+    let n = text.len()
+    let count: u32 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text[i]
+        i += 1
+        if b == '\n' { count += 1; last = i }
+        else if b == '\r' {
+            if i < n && text[i] == '\n' { i += 1 }
+            count += 1
+            last = i
+        } else if b == 0xe2 && i + 1 < n && text[i] == 0x80 && (text[i + 1] == 0xa8 || text[i + 1] == 0xa9) {
+            i += 2
+            count += 1
+            last = i
+        }
+    }
+    if count != 0 {
+        w.line += count
+        w.line_pos = w.out.len() - n + last
+        w.at_line_start = last == n
+    }
+}

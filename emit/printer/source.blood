@@ -1,0 +1,146 @@
+namespace emit.printer
+
+/// What the printer reads, beside its own state. All of it stays as it is while a file is printed.
+@derive(Copy)
+pub struct Source {
+    pub r: ast.Reader
+    pub p: view ast.Program
+    pub c: view emit.EmitContext
+}
+pub fn Source.new(p: ast.Program, c: emit.EmitContext) -> Source from { p, c } { Source { r: c.reader(p), p, c } }
+
+/// Go: a nil SourceFile. Else it is an index into the files of the program.
+pub const NO_FILE: u32 = 0xffffffff
+
+pub fn Source.file(s: Source, file: u32) -> view ast.FileRec from { s } { s.p.files[file.to_u64()] }
+pub fn Source.text(s: Source, file: u32) -> [u8] from { s } { s.p.files[file.to_u64()].text }
+
+/// Go: GetSourceFileOfNode
+pub fn Source.file_of_node(s: Source, n: ast.Node) -> u32 {
+    let at = n
+    while at.id != 0 {
+        if s.c.overlay.index_of(at) == 0 { return s.p.file_index(at) }
+        if s.r.kind(at) is .SourceFile {
+            let original = s.c.most_original(at)
+            return if s.c.overlay.index_of(original) == 0 { s.p.file_index(original) } else { NO_FILE }
+        }
+        at = s.r.parent(at)
+    }
+    NO_FILE
+}
+/// The same as `file_of_node(n) == file`, faster for nodes of the program.
+@inline
+fn Source.is_in_file(s: Source, n: ast.Node, file: u32) -> bool {
+    let next = file.to_u64() + 1
+    (n.id > s.p.files[file.to_u64()].node_base && next < s.p.files.len() && n.id <= s.p.files[next].node_base) || s.file_of_node(n) == file
+}
+
+pub fn Source.node_is_missing(s: Source, n: ast.Node) -> bool {
+    let span = s.r.span(n)
+    span.pos == span.end && !ast.position_is_synthesized(span.pos) && !(s.r.kind(n) is .EndOfFile)
+}
+/// The text isn't simply what stands in the source.
+fn Source.has_changed_text(s: Source, n: ast.Node) -> bool {
+    (s.r.flags(n) & (ast.NF_JSDOC | ast.NF_REPARSED | ast.NF_REPARSER_TRANSFORMED_LITERAL)) != 0
+}
+fn Source.source_slice(s: Source, file: u32, n: ast.Node) -> [u8] from { s } {
+    let text = s.text(file)
+    if s.node_is_missing(n) { return text[0..0] }
+    let span = s.r.span(n)
+    text[syntax.scan.skip_trivia(text, span.pos).to_u64()..span.end.to_u64()]
+}
+fn Source.is_jsdoc_type_expression_or_child(s: Source, n: ast.Node) -> bool {
+    if s.r.kind(n) is .JSDocTypeExpression { return true }
+    if (s.r.flags(n) & (ast.NF_JSDOC | ast.NF_REPARSED)) == 0 { return false }
+    let at = n
+    while at.id != 0 {
+        if s.r.is_type_node(at) { return true }
+        at = s.r.parent(at)
+    }
+    false
+}
+/// Go: GetSourceTextOfNodeFromSourceFile, without trivia
+fn Source.append_source_text(s: Source, file: u32, n: ast.Node, mut out: std.bytes.Bytes) {
+    let slice = s.source_slice(file, n)
+    if !s.has_changed_text(n) || s.node_is_missing(n) {
+        out.push_bytes(slice)
+        return
+    }
+    let transformed = s.r.flags(n) & ast.NF_REPARSER_TRANSFORMED_LITERAL != 0
+    if transformed && s.r.kind(n) is .Identifier {
+        out.push_bytes(s.r.atom_text(s.r.text(n)))
+        return
+    }
+    let quote: u8 = if !transformed { 0 } else if s.r.token_flags(n) & ast.TOK_SINGLE_QUOTE != 0 { '\'' } else { '"' }
+    if quote != 0 { out.push_byte(quote) }
+    if s.is_jsdoc_type_expression_or_child(n) {
+        let normal = syntax.scan.normalize_jsdoc_type_source_text(slice)
+        out.push_bytes(normal)
+    } else { out.push_bytes(slice) }
+    if quote != 0 { out.push_byte(quote) }
+}
+
+/// `n` is a name that isn't generated. Its text is the source's if it stands there.
+fn Source.has_source_name(s: Source, file: u32, n: ast.Node) -> bool {
+    file != NO_FILE && s.r.parent(n).id != 0 && !s.r.node_is_synthesized(n) && s.is_in_file(n, file)
+}
+/// Go: node.Text() of names and literals.
+pub fn Source.append_node_text(s: Source, n: ast.Node, mut out: std.bytes.Bytes) {
+    if s.r.kind(n) is .JsxNamespacedName {
+        out.push_bytes(s.r.atom_text(s.r.text(s.r.jsx_namespaced_name_namespace(n))))
+        out.push_byte(':')
+        out.push_bytes(s.r.atom_text(s.r.text(s.r.name(n))))
+    } else { out.push_bytes(s.r.atom_text(s.r.text(n))) }
+}
+
+/// Go: textSource of a string literal
+@inline
+fn Source.has_text_source(s: Source, n: ast.Node) -> bool { s.c.has_emit_data(n) && s.c.text_source(n).id != 0 }
+
+/// Go: canUseOriginalText
+fn Source.can_use_original_text(s: Source, n: ast.Node, flags: u32) -> bool {
+    if s.r.parent(n).id == 0 || s.r.node_is_synthesized(n) { return false }
+    if flags & LIT_TERMINATE_UNTERMINATED_LITERALS != 0 && s.r.is_unterminated_literal(n) { return false }
+    let kind = s.r.kind(n)
+    if kind is .NumericLiteral {
+        let token_flags = s.r.token_flags(n)
+        if token_flags & ast.TOK_IS_INVALID != 0 { return false }
+        if token_flags & ast.TOK_CONTAINS_SEPARATOR != 0 { return flags & LIT_ALLOW_NUMERIC_SEPARATOR != 0 }
+    }
+    !(kind is .BigIntLiteral)
+}
+
+/// Go: getLiteralText
+fn Source.append_literal_text(s: Source, n: ast.Node, file: u32, flags: u32, mut out: std.bytes.Bytes) {
+    if file != NO_FILE && s.can_use_original_text(n, flags) {
+        s.append_source_text(file, n, mut out)
+        return
+    }
+    let kind = s.r.kind(n)
+    let text = s.r.atom_text(s.r.text(n))
+    let escapes = if (s.c.emit_flags(n) & emit.EF_NO_ASCII_ESCAPING) != 0 { flags | LIT_NEVER_ASCII_ESCAPE } else { flags }
+    match kind {
+        .StringLiteral => {
+            let quote: u8 = if s.r.token_flags(n) & ast.TOK_SINGLE_QUOTE != 0 { '\'' } else { '"' }
+            out.push_byte(quote)
+            escape_string(mut out, text, quote, escapes)
+            out.push_byte(quote)
+        },
+        .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle | .TemplateTail => {
+            out.push_byte(if kind is .NoSubstitutionTemplateLiteral | .TemplateHead { '`' } else { '}' })
+            let raw = s.r.raw_text(n)
+            // A raw text is expected to be valid.
+            if raw.id != 0 && s.r.atom_text(raw).len() != 0 { out.push_bytes(s.r.atom_text(raw)) } else { escape_string(mut out, text, '`', escapes) }
+            out.push_bytes(if kind is .TemplateHead | .TemplateMiddle { "$${" } else { "`" })
+        },
+        .NumericLiteral | .BigIntLiteral => out.push_bytes(text),
+        .RegularExpressionLiteral => {
+            out.push_bytes(text)
+            if escapes & LIT_TERMINATE_UNTERMINATED_LITERALS != 0 && s.r.is_unterminated_literal(n) {
+                if text.len() != 0 && text[text.len() - 1] == '\\' { out.push_byte(' ') }
+                out.push_byte('/')
+            }
+        },
+        _ => { assert false },
+    }
+}
