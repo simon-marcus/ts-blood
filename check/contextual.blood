@@ -3,290 +3,1366 @@ namespace check
 
 // checker.go:30506
 pub fn Checker.get_contextual_type(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualType")
+    if (p.flags(node) & ast.NF_IN_WITH_STATEMENT) != 0 {
+        // We cannot answer semantic questions within a with block, do not proceed any further
+        return ast.Ty {}
+    }
+    // Cached contextual types are obtained with no ContextFlags, so we can only consult them for
+    // requests with no ContextFlags.
+    let index = c.find_contextual_node(p, node, context_flags == ast.CTX_NONE)
+    if index >= 0 {
+        return c.contextual_infos[index.to_u64()].t
+    }
+    let parent = p.parent(node)
+    match p.kind(parent) {
+        .VariableDeclaration | .Parameter | .PropertyDeclaration | .PropertySignature | .BindingElement =>
+            c.get_contextual_type_for_initializer_expression(p, node, context_flags),
+        .ArrowFunction | .ReturnStatement => c.get_contextual_type_for_return_expression(p, node, context_flags),
+        .YieldExpression => c.get_contextual_type_for_yield_operand(p, parent, context_flags),
+        .AwaitExpression => c.get_contextual_type_for_await_operand(p, parent, context_flags),
+        .CallExpression | .NewExpression => c.get_contextual_type_for_argument(p, parent, node),
+        .Decorator => c.get_contextual_type_for_decorator(p, parent),
+        .TypeAssertionExpression | .AsExpression => {
+            if p.tree.is_const_assertion(parent) {
+                return c.get_contextual_type(p, parent, context_flags)
+            }
+            c.get_type_from_type_node(p, p.type_node(parent))
+        }
+        .BinaryExpression => c.get_contextual_type_for_binary_operand(p, node, context_flags),
+        .PropertyAssignment | .ShorthandPropertyAssignment =>
+            c.get_contextual_type_for_object_literal_element(p, parent, context_flags),
+        .SpreadAssignment => c.get_contextual_type(p, p.parent(parent), context_flags),
+        .ArrayLiteralExpression => {
+            let t = c.get_apparent_type_of_contextual_type(p, parent, context_flags)
+            let elements = p.array_literal_expression_elements(parent)
+            let element_index = p.tree.index_of_node(elements, node)
+            if element_index < 0 {
+                return ast.Ty {}
+            }
+            let (first_spread_index, last_spread_index) = c.get_spread_indices(p, parent)
+            c.get_contextual_type_for_element_expression(p, t, element_index, p.list_len(elements).to_i32(), first_spread_index, last_spread_index)
+        }
+        .ConditionalExpression => c.get_contextual_type_for_conditional_operand(p, node, context_flags),
+        .TemplateSpan => c.get_contextual_type_for_substitution_expression(p, p.parent(parent), node),
+        .ParenthesizedExpression => c.get_contextual_type(p, parent, context_flags),
+        .NonNullExpression => c.get_contextual_type(p, parent, context_flags),
+        .SatisfiesExpression => c.get_type_from_type_node(p, p.type_node(parent)),
+        .ExportAssignment => c.try_get_type_from_type_node(p, parent),
+        .JsxExpression => c.get_contextual_type_for_jsx_expression(p, parent, context_flags),
+        .JsxAttribute | .JsxSpreadAttribute => c.get_contextual_type_for_jsx_attribute(p, parent, context_flags),
+        .JsxOpeningElement | .JsxSelfClosingElement => c.get_contextual_jsx_element_attributes_type(p, parent, context_flags),
+        .ImportAttribute => c.get_contextual_import_attribute_type(p, parent),
+        _ => ast.Ty {}
+    }
 }
 
 // checker.go:30586
 pub fn Checker.get_contextual_type_for_initializer_expression(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForInitializerExpression")
+    let declaration = p.parent(node)
+    let initializer = p.initializer(declaration)
+    if node == initializer {
+        let result = c.get_contextual_type_for_variable_like_declaration(p, declaration, context_flags)
+        if result.id != 0 {
+            return result
+        }
+        let name = p.name(declaration)
+        if (context_flags & ast.CTX_SKIP_BINDING_PATTERNS) == 0 && p.tree.is_binding_pattern(name) && p.list_len(p.elements(name)) > 0 {
+            return c.get_type_from_binding_pattern(p, name, true, false)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:30601
 pub fn Checker.get_contextual_type_for_variable_like_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForVariableLikeDeclaration")
+    let type_node = p.type_node(declaration)
+    if type_node.id != 0 {
+        return c.get_type_from_type_node(p, type_node)
+    }
+    match p.kind(declaration) {
+        .Parameter => c.get_contextually_typed_parameter_type(p, declaration),
+        .BindingElement => c.get_contextual_type_for_binding_element(p, declaration, context_flags),
+        .PropertyDeclaration => if p.tree.is_static(declaration) {
+            c.get_contextual_type_for_static_property_declaration(p, declaration, context_flags)
+        } else {
+            ast.Ty {}
+        },
+        _ => ast.Ty {}
+    }
 }
 
 // checker.go:30621
 pub fn Checker.get_contextually_typed_parameter_type(mut c: Checker, p: ast.Program, parameter: ast.Node) -> ast.Ty {
-    base.todo("check: getContextuallyTypedParameterType")
+    let fn_ = p.parent(parameter)
+    if !c.is_context_sensitive_function_or_object_literal_method(p, fn_) {
+        return ast.Ty {}
+    }
+    let iife = p.tree.get_immediately_invoked_function_expression(fn_)
+    if iife.id != 0 {
+        let args = c.get_effective_call_arguments(p, iife)
+        let parameters = p.parameters(fn_)
+        let index_of_parameter = p.tree.index_of_node(parameters, parameter)
+        if p.dot_dot_dot_token(parameter).id != 0 {
+            let any_type = c.any_type
+            let arg_count = args.len().to_i32()
+            return c.get_spread_argument_type(p, args, index_of_parameter, arg_count, any_type, InferenceContext {}, ast.MODE_NORMAL)
+        }
+        let cached = c.signature_links.get(iife.id).resolved_signature
+        let any_signature = c.any_signature
+        c.signature_links.rows[c.signature_links.place(iife.id)].resolved_signature = any_signature
+        let t = ast.Ty {}
+        if index_of_parameter < args.len().to_i32() {
+            let arg = args.at(c, p, index_of_parameter.to_u32())
+            let arg_type = c.check_expression(p, arg)
+            t = c.get_widened_literal_type(p, arg_type)
+        } else if p.initializer(parameter).id == 0 {
+            t = c.undefined_widening_type
+        }
+        c.signature_links.rows[c.signature_links.place(iife.id)].resolved_signature = cached
+        return t
+    }
+    let contextual_signature = c.get_contextual_signature(p, fn_)
+    if contextual_signature.id != 0 {
+        let parameters = p.parameters(fn_)
+        let this_parameter = p.tree.get_this_parameter(fn_)
+        let index = p.tree.index_of_node(parameters, parameter) - (if this_parameter.id != 0 { 1 } else { 0 })
+        if p.dot_dot_dot_token(parameter).id != 0 && p.list_len(parameters) != 0
+            && p.list_at(parameters, p.list_len(parameters) - 1) == parameter {
+            return c.get_rest_type_at_position(p, contextual_signature, index, false)
+        }
+        return c.try_get_type_at_position(p, contextual_signature, index)
+    }
+    ast.Ty {}
 }
 
 // checker.go:30659
 pub fn Checker.is_context_sensitive_function_or_object_literal_method(mut c: Checker, p: ast.Program, fn_: ast.Node) -> bool {
-    base.todo("check: isContextSensitiveFunctionOrObjectLiteralMethod")
+    (p.tree.is_function_expression_or_arrow_function(fn_) || p.tree.is_object_literal_method(fn_))
+        && c.is_context_sensitive_function_like_declaration(p, fn_)
 }
 
 // checker.go:30663
 pub fn Checker.get_spread_argument_type(mut c: Checker, p: ast.Program, args: Nodes, index: i32, arg_count: i32, rest_type: ast.Ty, context: InferenceContext, check_mode: u32) -> ast.Ty {
-    base.todo("check: getSpreadArgumentType")
+    let in_const_context = c.is_const_type_variable(p, rest_type, 0)
+    if arg_count > 0 && index >= arg_count - 1 {
+        let arg = args.at(c, p, (arg_count - 1).to_u32())
+        if c.is_spread_argument(p, arg) {
+            // We are inferring from a spread expression in the last argument position, i.e. both the parameter
+            // and the argument are ...x forms.
+            let spread_type = ast.Ty {}
+            if c.read(p).is_synthetic_expression(arg) {
+                spread_type = ast.Ty { id: c.read(p).synthetic_expression_type(arg) }
+            } else {
+                let arg_expr = p.expression(arg)
+                spread_type = c.check_expression_with_contextual_type(p, arg_expr, rest_type, context, check_mode)
+            }
+            if c.is_array_like_type(p, spread_type) {
+                return c.get_mutable_array_or_tuple_type(p, spread_type)
+            }
+            let spread_arg = arg
+            if p.tree.is_spread_element(arg) {
+                spread_arg = p.expression(arg)
+            }
+            let undefined_type = c.undefined_type
+            let iterated = c.check_iterated_type_or_element_type(p, ast.ITER_SPREAD, spread_type, undefined_type, spread_arg)
+            return c.create_array_type_ex(p, iterated, in_const_context)
+        }
+    }
+    let types: Vec<ast.Ty> = []
+    let infos: Vec<TupleElementInfo> = []
+    let i = index
+    while i < arg_count {
+        let arg = args.at(c, p, i.to_u32())
+        let t = ast.Ty {}
+        let info_flags = 0u32
+        let labeled = ast.Node {}
+        if c.is_spread_argument(p, arg) {
+            let spread_type = ast.Ty {}
+            if c.read(p).is_synthetic_expression(arg) {
+                spread_type = ast.Ty { id: c.read(p).synthetic_expression_type(arg) }
+            } else {
+                let arg_expr = p.expression(arg)
+                spread_type = c.check_expression(p, arg_expr)
+            }
+            if c.is_array_like_type(p, spread_type) {
+                t = spread_type
+                info_flags = ast.EF_VARIADIC
+            } else {
+                let undefined_type = c.undefined_type
+                if p.tree.is_spread_element(arg) {
+                    let arg_expr = p.expression(arg)
+                    t = c.check_iterated_type_or_element_type(p, ast.ITER_SPREAD, spread_type, undefined_type, arg_expr)
+                } else {
+                    t = c.check_iterated_type_or_element_type(p, ast.ITER_SPREAD, spread_type, undefined_type, arg)
+                }
+                info_flags = ast.EF_REST
+            }
+        } else {
+            let contextual_type = ast.Ty {}
+            if c.is_tuple_type(p, rest_type) {
+                let element_type = c.get_contextual_type_for_element_expression(p, rest_type, i - index, arg_count - index, -1, -1)
+                contextual_type = if element_type.id != 0 { element_type } else { c.unknown_type }
+            } else {
+                let number_literal = c.get_number_literal_type((i - index).to_f64())
+                contextual_type = c.get_indexed_access_type_ex(p, rest_type, number_literal, ast.ACCESS_CONTEXTUAL, ast.Node {}, TypeAlias {})
+            }
+            let arg_type = c.check_expression_with_contextual_type(p, arg, contextual_type, context, check_mode)
+            let has_primitive_contextual_type = in_const_context
+                || c.maybe_type_of_kind(p, contextual_type, ast.TF_PRIMITIVE | ast.TF_INDEX | ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)
+            if has_primitive_contextual_type {
+                t = c.get_regular_type_of_literal_type(p, arg_type)
+            } else {
+                t = c.get_widened_literal_type(p, arg_type)
+            }
+            info_flags = ast.EF_REQUIRED
+        }
+        if c.read(p).is_synthetic_expression(arg) && c.read(p).synthetic_expression_tuple_name_source(arg).id != 0 {
+            labeled = c.read(p).synthetic_expression_tuple_name_source(arg)
+        }
+        types.push(t)
+        infos.push(TupleElementInfo { flags: info_flags, labeled_declaration: labeled })
+        i += 1
+    }
+    let kept_types = c.tys(types)
+    let readonly = in_const_context && !c.some_type(p, rest_type, { c, p, u => c.is_mutable_array_like_type(p, u) })
+    c.create_tuple_type_ex(p, kept_types, infos, readonly)
 }
 
 // checker.go:30734
 pub fn Checker.get_mutable_array_or_tuple_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getMutableArrayOrTupleType")
+    if (c.flags(t) & ast.TF_UNION) != 0 {
+        return c.map_type(p, t, { c, p, u => c.get_mutable_array_or_tuple_type(p, u) })
+    }
+    if (c.flags(t) & ast.TF_ANY) != 0 || c.is_mutable_array_or_tuple(p, c.get_base_constraint_or_type(p, t)) {
+        return t
+    }
+    if c.is_tuple_type(p, t) {
+        let element_types = c.get_element_types(p, t)
+        let d = c.target_tuple(t)
+        let infos: Vec<TupleElementInfo> = Vec.with_capacity(d.element_count.to_u64())
+        for i in 0..d.element_count { infos.push(c.tuple_element_info(d, i)) }
+        return c.create_tuple_type_ex(p, element_types, infos, false)
+    }
+    let element_types = c.tys([t])
+    c.create_tuple_type_ex(p, element_types, [TupleElementInfo { flags: ast.EF_VARIADIC }], false)
 }
 
 // checker.go:30746
 pub fn Checker.get_contextual_type_for_binding_element(mut c: Checker, p: ast.Program, declaration: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForBindingElement")
+    let name = p.tree.property_name_or_name(declaration)
+    if p.tree.is_binding_pattern(name) || p.tree.is_computed_non_literal_name(name) {
+        return ast.Ty {}
+    }
+    let parent = p.parent(p.parent(declaration))
+    let parent_type = c.get_contextual_type_for_variable_like_declaration(p, parent, context_flags)
+    let pt = parent_type
+    if pt.id == 0 {
+        if !p.tree.is_binding_element(parent) && p.initializer(parent).id != 0 {
+            let mode = if p.dot_dot_dot_token(declaration).id != 0 { ast.MODE_REST_BINDING_ELEMENT } else { ast.MODE_NORMAL }
+            pt = c.check_declaration_initializer(p, parent, mode, ast.Ty {})
+        }
+    }
+    if pt.id == 0 {
+        return ast.Ty {}
+    }
+    if p.tree.is_array_binding_pattern(p.name(parent)) {
+        let elements = p.elements(p.parent(declaration))
+        let index = p.tree.index_of_node(elements, declaration)
+        if index < 0 {
+            return ast.Ty {}
+        }
+        return c.get_contextual_type_for_element_expression(p, pt, index, -1, -1, -1)
+    }
+    let name_type = c.get_literal_type_from_property_name(p, name)
+    if c.is_type_usable_as_property_name(p, name_type) {
+        let prop_name = c.get_property_name_from_type(p, name_type)
+        return c.get_type_of_property_of_type(p, pt, prop_name)
+    }
+    ast.Ty {}
 }
 
 // checker.go:30775
 pub fn Checker.get_contextual_type_for_static_property_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForStaticPropertyDeclaration")
+    let parent = p.parent(declaration)
+    if p.tree.is_expression(parent) {
+        // Don't contextually type a static property by its own class, its type might still be in-progress and that would cause spurious circularities
+        let parent_type = c.get_contextual_type(p, parent, context_flags)
+        if parent_type.id != 0 && c.type_symbol(parent_type) != c.get_symbol_of_declaration(p, parent) {
+            let symbol = c.get_symbol_of_declaration(p, declaration)
+            let name = c.sym_name(p, symbol)
+            return c.get_type_of_property_of_contextual_type(p, parent_type, name)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:30785
 pub fn Checker.get_contextual_type_for_return_expression(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForReturnExpression")
+    let fn_ = p.tree.get_containing_function(node)
+    if fn_.id != 0 {
+        let contextual_return_type = c.get_contextual_return_type(p, fn_, context_flags)
+        if contextual_return_type.id != 0 {
+            let function_flags = p.tree.get_function_flags(fn_)
+            let crt = contextual_return_type
+            if (function_flags & ast.FUNC_GENERATOR) != 0 {
+                let is_async_generator = (function_flags & ast.FUNC_ASYNC) != 0
+                if (c.flags(crt) & ast.TF_UNION) != 0 {
+                    crt = c.filter_type(p, crt, { c, p, u => c.get_iteration_type_of_generator_function_return_type(p, .Return, u, is_async_generator).id != 0 })
+                }
+                let iteration_return_type = c.get_iteration_type_of_generator_function_return_type(p, .Return, crt, (function_flags & ast.FUNC_ASYNC) != 0)
+                if iteration_return_type.id == 0 {
+                    return ast.Ty {}
+                }
+                crt = iteration_return_type
+                // falls through to unwrap Promise for AsyncGenerators
+            }
+            if (function_flags & ast.FUNC_ASYNC) != 0 {
+                // Get the awaited type without the `Awaited<T>` alias
+                let contextual_awaited_type = c.map_type(p, crt, { c, p, u => c.get_awaited_type_no_alias(p, u) })
+                if contextual_awaited_type.id == 0 {
+                    return ast.Ty {}
+                }
+                let promise_like = c.create_promise_like_type(p, contextual_awaited_type)
+                return c.get_union_type(p, [contextual_awaited_type, promise_like])
+            }
+            // Regular function or Generator function
+            return crt
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:30820
 pub fn Checker.get_contextual_iteration_type(mut c: Checker, p: ast.Program, kind: IterationTypeKind, function_decl: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualIterationType")
+    let is_async = (p.tree.get_function_flags(function_decl) & ast.FUNC_ASYNC) != 0
+    let contextual_return_type = c.get_contextual_return_type(p, function_decl, ast.CTX_NONE)
+    if contextual_return_type.id != 0 {
+        return c.get_iteration_type_of_generator_function_return_type(p, kind, contextual_return_type, is_async)
+    }
+    ast.Ty {}
 }
 
 // checker.go:30829
 pub fn Checker.get_contextual_return_type(mut c: Checker, p: ast.Program, function_decl: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualReturnType")
+    // If the containing function has a return type annotation, is a constructor, or is a get accessor whose
+    // corresponding set accessor has a type annotation, return statements in the function are contextually typed
+    let return_type = c.get_return_type_from_annotation(p, function_decl)
+    if return_type.id != 0 {
+        return return_type
+    }
+    // Otherwise, if the containing function is contextually typed by a function type with exactly one call signature
+    // and that call signature is non-generic, return statements are contextually typed by the return type of the signature
+    let signature = c.get_contextual_signature_for_function_like_declaration(p, function_decl)
+    if signature.id != 0 && !c.is_resolving_return_type_of_signature(p, signature) {
+        let return_type2 = c.get_return_type_of_signature(p, signature)
+        let function_flags = p.tree.get_function_flags(function_decl)
+        if (function_flags & ast.FUNC_GENERATOR) != 0 {
+            return c.filter_type(p, return_type2, { c, p, u =>
+                (c.flags(u) & (ast.TF_ANY_OR_UNKNOWN | ast.TF_VOID | ast.TF_INSTANTIABLE_NON_PRIMITIVE)) != 0
+                    || c.check_generator_instantiation_assignability_to_return_type(p, u, function_flags, ast.Node {})
+            })
+        }
+        if (function_flags & ast.FUNC_ASYNC) != 0 {
+            return c.filter_type(p, return_type2, { c, p, u =>
+                (c.flags(u) & (ast.TF_ANY_OR_UNKNOWN | ast.TF_VOID | ast.TF_INSTANTIABLE_NON_PRIMITIVE)) != 0
+                    || c.get_awaited_type_of_promise(p, u).id != 0
+            })
+        }
+        return return_type2
+    }
+    let iife = p.tree.get_immediately_invoked_function_expression(function_decl)
+    if iife.id != 0 {
+        return c.get_contextual_type(p, iife, context_flags)
+    }
+    ast.Ty {}
 }
 
 // checker.go:30861
 pub fn Checker.check_generator_instantiation_assignability_to_return_type(mut c: Checker, p: ast.Program, return_type: ast.Ty, function_flags: u32, error_node: ast.Node) -> bool {
-    base.todo("check: checkGeneratorInstantiationAssignabilityToReturnType")
+    // Naively, one could check that Generator<any, any, any> is assignable to the return type annotation.
+    // However, that would not catch the error in the following case.
+    //
+    //    interface BadGenerator extends Iterable<number>, Iterator<string> { }
+    //    function* g(): BadGenerator { } // Iterable and Iterator have different types!
+    //
+    let is_async = (function_flags & ast.FUNC_ASYNC) != 0
+    let gy = c.get_iteration_type_of_generator_function_return_type(p, .Yield, return_type, is_async)
+    let generator_yield_type = if gy.id != 0 { gy } else { c.any_type }
+    let gr = c.get_iteration_type_of_generator_function_return_type(p, .Return, return_type, is_async)
+    let generator_return_type = if gr.id != 0 { gr } else { generator_yield_type }
+    let gn = c.get_iteration_type_of_generator_function_return_type(p, .Next, return_type, is_async)
+    let generator_next_type = if gn.id != 0 { gn } else { c.unknown_type }
+    let generator_instantiation = c.create_generator_type(p, generator_yield_type, generator_return_type, generator_next_type, is_async)
+    c.check_type_assignable_to(p, generator_instantiation, return_type, error_node, diag.Message.none())
 }
 
 // checker.go:30875
 pub fn Checker.get_contextual_signature_for_function_like_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sig {
-    base.todo("check: getContextualSignatureForFunctionLikeDeclaration")
+    // Only function expressions, arrow functions, and object literal methods are contextually typed.
+    if p.tree.is_function_expression_or_arrow_function(node) || p.tree.is_object_literal_method(node) {
+        return c.get_contextual_signature(p, node)
+    }
+    ast.Sig {}
 }
 
 // checker.go:30883
 pub fn Checker.get_contextual_type_for_yield_operand(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForYieldOperand")
+    let fn_ = p.tree.get_containing_function(node)
+    if fn_.id != 0 {
+        let function_flags = p.tree.get_function_flags(fn_)
+        let contextual_return_type = c.get_contextual_return_type(p, fn_, context_flags)
+        if contextual_return_type.id != 0 {
+            let is_async_generator = (function_flags & ast.FUNC_ASYNC) != 0
+            let is_yield_star = p.asterisk_token(node).id != 0
+            let crt = contextual_return_type
+            if !is_yield_star && (c.flags(crt) & ast.TF_UNION) != 0 {
+                crt = c.filter_type(p, crt, { c, p, u => c.get_iteration_type_of_generator_function_return_type(p, .Return, u, is_async_generator).id != 0 })
+            }
+            if is_yield_star {
+                let iteration_types = c.get_iteration_types_of_generator_function_return_type(p, crt, is_async_generator)
+                let yield_type = if iteration_types.yield_type.id != 0 { iteration_types.yield_type } else { c.silent_never_type }
+                let contextual = c.get_contextual_type(p, node, context_flags)
+                let return_type = if contextual.id != 0 { contextual } else { c.silent_never_type }
+                let next_type = if iteration_types.next_type.id != 0 { iteration_types.next_type } else { c.unknown_type }
+                let generator_type = c.create_generator_type(p, yield_type, return_type, next_type, false)
+                if is_async_generator {
+                    let async_generator_type = c.create_generator_type(p, yield_type, return_type, next_type, true)
+                    return c.get_union_type(p, [generator_type, async_generator_type])
+                }
+                return generator_type
+            }
+            return c.get_iteration_type_of_generator_function_return_type(p, .Yield, crt, is_async_generator)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:30914
 pub fn Checker.get_contextual_type_for_await_operand(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForAwaitOperand")
+    let contextual_type = c.get_contextual_type(p, node, context_flags)
+    if contextual_type.id != 0 {
+        let contextual_awaited_type = c.get_awaited_type_no_alias(p, contextual_type)
+        if contextual_awaited_type.id != 0 {
+            let promise_like = c.create_promise_like_type(p, contextual_awaited_type)
+            return c.get_union_type(p, [contextual_awaited_type, promise_like])
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:30926
 pub fn Checker.get_contextual_type_for_argument(mut c: Checker, p: ast.Program, call_target: ast.Node, arg: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualTypeForArgument")
+    let args = c.get_effective_call_arguments(p, call_target)
+    let arg_index = args.index_of(c, p, arg)
+    // -1 for e.g. the expression of a CallExpression, or the tag of a TaggedTemplateExpression
+    if arg_index == -1 {
+        return ast.Ty {}
+    }
+    c.get_contextual_type_for_argument_at_index(p, call_target, arg_index.to_i32())
 }
 
 // checker.go:30936
 pub fn Checker.get_contextual_type_for_argument_at_index(mut c: Checker, p: ast.Program, call_target: ast.Node, arg_index: i32) -> ast.Ty {
-    base.todo("check: getContextualTypeForArgumentAtIndex")
+    if p.tree.is_import_call(call_target) {
+        if arg_index == 0 {
+            return c.string_type
+        }
+        if arg_index == 1 {
+            return c.global_type(p, .ImportCallOptions)
+        }
+        return c.any_type
+    }
+    // If we're already in the process of resolving the given signature, don't resolve again as
+    // that could cause infinite recursion. Instead, return anySignature.
+    let signature = ast.Sig {}
+    if c.signature_links.get(call_target.id).resolved_signature == c.resolving_signature {
+        signature = c.resolving_signature
+    } else {
+        signature = c.get_resolved_signature(p, call_target, ast.MODE_NORMAL)
+    }
+    if p.tree.is_jsx_opening_like_element(call_target) && arg_index == 0 {
+        return c.get_effective_first_argument_for_jsx_signature(p, signature, call_target)
+    }
+    let parameters = c.signature(signature).parameters
+    let rest_index = parameters.len().to_i32() - 1
+    if signature_has_rest_parameter(c, p, signature) && arg_index >= rest_index {
+        let rest_type = c.get_type_of_symbol(p, parameters.at(c, rest_index.to_u32()))
+        let number_literal = c.get_number_literal_type((arg_index - rest_index).to_f64())
+        return c.get_indexed_access_type_ex(p, rest_type, number_literal, ast.ACCESS_CONTEXTUAL, ast.Node {}, TypeAlias {})
+    }
+    c.get_type_at_position(p, signature, arg_index)
 }
 
 // checker.go:30965
 pub fn Checker.get_contextual_type_for_decorator(mut c: Checker, p: ast.Program, decorator: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualTypeForDecorator")
+    let signature = c.get_decorator_call_signature(p, decorator)
+    if signature.id != 0 {
+        return c.get_or_create_type_from_signature(p, signature)
+    }
+    ast.Ty {}
 }
 
 // checker.go:30973
 pub fn Checker.get_contextual_type_for_binary_operand(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForBinaryOperand")
+    let binary = p.parent(node)
+    let binary_type = p.binary_expression_type(binary)
+    if binary_type.id != 0 {
+        return c.get_type_from_type_node(p, binary_type)
+    }
+    let operator = p.binary_expression_operator_token(binary)
+    let kind = p.kind(operator)
+    if kind == .EqualsToken || kind == .AmpersandAmpersandEqualsToken || kind == .BarBarEqualsToken || kind == .QuestionQuestionEqualsToken {
+        // In an assignment expression, the right operand is contextually typed by the type of the left operand
+        // unless it's an assignment declaration.
+        if node == p.binary_expression_right(binary) {
+            let target = p.tree.get_leftmost_expression(p.binary_expression_left(binary), false)
+            let resolved = if p.tree.is_identifier(target) { c.get_resolved_symbol(p, target) } else { ast.Sym {} }
+            let is_module_exports = resolved.id != 0 && (c.sym_flags(p, resolved) & ast.SF_MODULE_EXPORTS) != 0
+            if !(p.tree.is_identifier(target) && is_module_exports) {
+                return c.get_contextual_type_for_assignment_expression(p, binary)
+            }
+        }
+    } else if kind == .BarBarToken || kind == .QuestionQuestionToken {
+        // When an || expression has a contextual type, the operands are contextually typed by that type, except
+        // when that type originates in a binding pattern, the right operand is contextually typed by the type of
+        // the left operand. When an || expression has no contextual type, the right operand is contextually typed
+        // by the type of the left operand, except for the special case of Javascript declarations of the form
+        // `namespace.prop = namespace.prop || {}`.
+        let t = c.get_contextual_type(p, binary, context_flags)
+        if node == p.binary_expression_right(binary) && (t.id == 0 || c.pattern_for_type.has(id_key(t.id))) {
+            return c.get_type_of_expression(p, p.binary_expression_left(binary))
+        }
+        return t
+    } else if kind == .AmpersandAmpersandToken || kind == .CommaToken {
+        if node == p.binary_expression_right(binary) {
+            return c.get_contextual_type(p, binary, context_flags)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:31007
 pub fn Checker.get_contextual_type_for_assignment_expression(mut c: Checker, p: ast.Program, binary: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualTypeForAssignmentExpression")
+    let left = p.binary_expression_left(binary)
+    if p.tree.is_access_expression(left) {
+        let expr = p.expression(left)
+        let kind = p.kind(expr)
+        if kind == .Identifier {
+            let symbol = c.get_export_symbol_of_value_symbol_if_exported(p, c.get_resolved_symbol(p, expr))
+            if (c.sym_flags(p, symbol) & ast.SF_MODULE_EXPORTS) != 0 {
+                // No contextual type for an expression of the form 'module.exports = expr'.
+                return ast.Ty {}
+            }
+            if p.binary_expression_symbol(binary).id != 0 {
+                // We have an assignment declaration (a binary expression with a symbol assigned by the binder) of the form
+                // 'F.id = expr' or 'F[xxx] = expr'. If 'F' is declared as a variable with a type annotation, we can obtain a
+                // contextual type from the annotated type without triggering a circularity. Otherwise, the assignment
+                // declaration has no contextual type.
+                let value_declaration = c.sym_value_declaration(p, symbol)
+                if value_declaration.id != 0 && p.tree.is_variable_declaration(value_declaration) {
+                    let type_node = p.type_node(value_declaration)
+                    if type_node.id != 0 {
+                        if p.tree.is_property_access_expression(left) {
+                            let name = p.property_access_expression_name(left)
+                            let annotated = c.get_type_from_type_node(p, type_node)
+                            return c.get_type_of_property_of_contextual_type(p, annotated, p.text(name))
+                        }
+                        let argument_expression = p.element_access_expression_argument_expression(left)
+                        let name_type = c.check_expression_cached(p, argument_expression)
+                        if c.is_type_usable_as_property_name(p, name_type) {
+                            let prop_name = c.get_property_name_from_type(p, name_type)
+                            let annotated = c.get_type_from_type_node(p, type_node)
+                            return c.get_type_of_property_of_contextual_type_ex(p, annotated, prop_name, name_type)
+                        }
+                        return c.get_type_of_expression(p, left)
+                    }
+                }
+                return ast.Ty {}
+            }
+        } else if kind == .PropertyAccessExpression || kind == .ElementAccessExpression {
+            if p.binary_expression_symbol(binary).id != 0 {
+                return ast.Ty {}
+            }
+        } else if kind == .ThisKeyword {
+            let symbol = ast.Sym {}
+            let this_type = c.get_type_of_expression(p, expr)
+            if p.tree.is_property_access_expression(left) {
+                let name = p.property_access_expression_name(left)
+                if p.tree.is_private_identifier(name) {
+                    let this_symbol = c.type_symbol(this_type)
+                    if this_symbol.id != 0 {
+                        let buf = std.bytes.Bytes.new()
+                        let prop_name = bind.get_symbol_name_for_private_identifier(p, this_symbol, p.text(name), mut buf)
+                        symbol = c.get_property_of_type(p, this_type, prop_name)
+                    }
+                } else {
+                    symbol = c.get_property_of_type(p, this_type, p.text(name))
+                }
+            } else {
+                let argument_expression = p.element_access_expression_argument_expression(left)
+                let prop_type = c.check_expression_cached(p, argument_expression)
+                if c.is_type_usable_as_property_name(p, prop_type) {
+                    symbol = c.get_property_of_type(p, this_type, c.get_property_name_from_type(p, prop_type))
+                }
+            }
+            if symbol.id != 0 {
+                let d = c.sym_value_declaration(p, symbol)
+                if d.id != 0 && (p.tree.is_property_declaration(d) || p.tree.is_property_signature_declaration(d))
+                    && p.type_node(d).id == 0 && p.initializer(d).id == 0 {
+                    // No contextual type for 'this.xxx = expr', where xxx is declared as a property with no type annotation or initializer.
+                    return ast.Ty {}
+                }
+            }
+            let binary_symbol = p.binary_expression_symbol(binary)
+            if binary_symbol.id != 0 && c.sym_value_declaration(p, binary_symbol).id != 0
+                && p.type_node(c.sym_value_declaration(p, binary_symbol)).id == 0 {
+                // We have an assignment declaration 'this.xxx = expr' with no (synthetic) type annotation
+                if !p.tree.is_object_literal_method(c.get_this_container(p, expr, false, false)) {
+                    return ast.Ty {}
+                }
+                // and now for one single case of object literal methods
+                let name = p.tree.get_element_or_property_access_name(left)
+                if name.id == 0 {
+                    return ast.Ty {}
+                } else {
+                    // !!! contextual typing for `this` in object literals
+                    return ast.Ty {}
+                }
+            }
+        }
+    }
+    c.get_type_of_expression(p, left)
 }
 
 // checker.go:31084
 pub fn Checker.get_contextual_type_for_object_literal_element(mut c: Checker, p: ast.Program, element: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForObjectLiteralElement")
+    let element_type = p.type_node(element)
+    if element_type.id != 0 && !p.tree.is_object_literal_method(element) {
+        return c.get_type_from_type_node(p, element_type)
+    }
+    let object_literal = p.parent(element)
+    let t = c.get_apparent_type_of_contextual_type(p, object_literal, context_flags)
+    if t.id != 0 {
+        if c.has_bindable_name(p, element) {
+            // For a (non-symbol) computed property, there is no reason to look up the name
+            // in the type. It will just be "__computed", which does not appear in any
+            // SymbolTable.
+            let symbol = c.get_symbol_of_declaration(p, element)
+            let name = c.sym_name(p, symbol)
+            let name_type = c.value_symbol_extra.get(symbol.id).name_type
+            return c.get_type_of_property_of_contextual_type_ex(p, t, name, name_type)
+        }
+        if p.tree.has_dynamic_name(element) {
+            let name = p.tree.get_name_of_declaration(element)
+            if name.id != 0 && p.tree.is_computed_property_name(name) {
+                let expr_type = c.check_expression(p, p.computed_property_name_expression(name))
+                if c.is_type_usable_as_property_name(p, expr_type) {
+                    let prop_type = c.get_type_of_property_of_contextual_type(p, t, c.get_property_name_from_type(p, expr_type))
+                    if prop_type.id != 0 {
+                        return prop_type
+                    }
+                }
+            }
+        }
+        if p.name(element).id != 0 {
+            let name_type = c.get_literal_type_from_property_name(p, p.name(element))
+            // We avoid calling getApplicableIndexInfo here because it performs potentially expensive intersection reduction.
+            let tt = t
+            return c.map_type_ex(p, tt, { c, p, u => {
+                let index_info = c.find_applicable_index_info(p, c.get_index_infos_of_structured_type(p, u), name_type)
+                if index_info.id == 0 {
+                    return ast.Ty {}
+                }
+                c.index_info(index_info).value_type
+            } }, true)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:31128
 pub fn Checker.get_contextual_type_for_object_literal_method(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForObjectLiteralMethod")
+    if (p.flags(node) & ast.NF_IN_WITH_STATEMENT) != 0 {
+        // We cannot answer semantic questions within a with block, do not proceed any further
+        return ast.Ty {}
+    }
+    c.get_contextual_type_for_object_literal_element(p, node, context_flags)
 }
 
 // checker.go:31136
 pub fn Checker.get_contextual_type_for_element_expression(mut c: Checker, p: ast.Program, t: ast.Ty, index: i32, length: i32, first_spread_index: i32, last_spread_index: i32) -> ast.Ty {
-    base.todo("check: getContextualTypeForElementExpression")
+    if t.id == 0 {
+        return ast.Ty {}
+    }
+    c.map_type_ex(p, t, { c, p, tt => {
+        if c.is_tuple_type(p, tt) {
+            // If index is before any spread element and within the fixed part of the contextual tuple type, return
+            // the type of the contextual tuple element.
+            if (first_spread_index < 0 || index < first_spread_index) && index < c.target_tuple(tt).fixed_length.to_i32() {
+                let type_arguments = c.get_type_arguments(p, tt)
+                let d = c.target_tuple(tt)
+                let info_flags = c.tuple_element_info(d, index.to_u32()).flags
+                return c.remove_missing_type(p, type_arguments.at(c, index.to_u32()), (info_flags & ast.EF_OPTIONAL) != 0)
+            }
+            // When the length is known and the index is after all spread elements we compute the offset from the element
+            // to the end and the number of ending fixed elements in the contextual tuple type.
+            let offset = 0
+            if length >= 0 && (last_spread_index < 0 || index > last_spread_index) {
+                offset = length - index
+            }
+            let fixed_end_length = 0u32
+            if offset > 0 && (c.target_tuple(tt).combined_flags & ast.EF_VARIABLE) != 0 {
+                fixed_end_length = c.get_end_element_count(p, tt, ast.EF_FIXED)
+            }
+            // If the offset is within the ending fixed part of the contextual tuple type, return the type of the contextual
+            // tuple element.
+            if offset > 0 && offset <= fixed_end_length.to_i32() {
+                let arity = c.get_type_reference_arity(p, tt)
+                let type_arguments = c.get_type_arguments(p, tt)
+                return type_arguments.at(c, arity - offset.to_u32())
+            }
+            // Return a union of the possible contextual element types with no subtype reduction.
+            let tuple_index = c.target_tuple(tt).fixed_length
+            if first_spread_index >= 0 {
+                let fsi = first_spread_index.to_u32()
+                if fsi < tuple_index { tuple_index = fsi }
+            }
+            let end_skip_count = fixed_end_length
+            if length >= 0 && last_spread_index >= 0 {
+                let rem = (length - last_spread_index).to_u32()
+                if rem < end_skip_count { end_skip_count = rem }
+            }
+            return c.get_element_type_of_slice_of_tuple_type(p, tt, tuple_index, end_skip_count, false, true)
+        }
+        // If element index is known and a contextual property with that name exists, return it. Otherwise return the
+        // iterated or element type of the contextual type.
+        if first_spread_index < 0 || index < first_spread_index {
+            let name = c.index_name(p, index.to_u32())
+            let prop_type = c.get_type_of_property_of_contextual_type(p, tt, name)
+            if prop_type.id != 0 {
+                return prop_type
+            }
+        }
+        let undefined_type = c.undefined_type
+        c.get_iterated_type_or_element_type(p, ast.ITER_ELEMENT, tt, undefined_type, ast.Node {}, false)
+    } }, true)
 }
 
 // checker.go:31186
 pub fn Checker.get_contextual_type_for_conditional_operand(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForConditionalOperand")
+    let conditional = p.parent(node)
+    if node == p.conditional_expression_when_true(conditional) || node == p.conditional_expression_when_false(conditional) {
+        return c.get_contextual_type(p, conditional, context_flags)
+    }
+    ast.Ty {}
 }
 
 // checker.go:31194
 pub fn Checker.get_contextual_type_for_substitution_expression(mut c: Checker, p: ast.Program, template: ast.Node, substitution_expression: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualTypeForSubstitutionExpression")
+    let parent = p.parent(template)
+    if p.tree.is_tagged_template_expression(parent) {
+        return c.get_contextual_type_for_argument(p, parent, substitution_expression)
+    }
+    ast.Ty {}
 }
 
 // checker.go:31201
 pub fn Checker.get_contextual_import_attribute_type(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getContextualImportAttributeType")
+    let attributes_type = c.global_type(p, .ImportAttributes)
+    let name = p.text(p.name(node))
+    c.get_type_of_property_of_contextual_type(p, attributes_type, name)
 }
 
 // checker.go:31692
 pub fn Checker.get_parent_type_of_class_element(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getParentTypeOfClassElement")
+    let class_symbol = c.get_symbol_of_node(p, p.parent(node))
+    if p.tree.is_static(node) {
+        return c.get_type_of_symbol(p, class_symbol)
+    }
+    c.get_declared_type_of_symbol(p, class_symbol)
 }
 
 // checker.go:31700
 pub fn Checker.get_class_element_property_key_type(mut c: Checker, p: ast.Program, element: ast.Node) -> ast.Ty {
-    base.todo("check: getClassElementPropertyKeyType")
+    let name = p.name(element)
+    let kind = p.kind(name)
+    if kind == .Identifier || kind == .NumericLiteral || kind == .StringLiteral {
+        return c.get_string_literal_type(p.text(name))
+    }
+    if kind == .ComputedPropertyName {
+        let name_type = c.check_computed_property_name(p, name)
+        if c.is_type_assignable_to_kind(p, name_type, ast.TF_ES_SYMBOL_LIKE) {
+            return name_type
+        }
+        return c.string_type
+    }
+    c.error_type
 }
 
 // checker.go:31715
 pub fn Checker.get_type_of_property_of_contextual_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Ty {
-    base.todo("check: getTypeOfPropertyOfContextualType")
+    c.get_type_of_property_of_contextual_type_ex(p, t, name, ast.Ty {})
 }
 
 // checker.go:31719
 pub fn Checker.get_type_of_property_of_contextual_type_ex(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, name_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getTypeOfPropertyOfContextualTypeEx")
+    if (c.flags(t) & ast.TF_UNION) == 0 {
+        // Handle non-union types directly to avoid allocating a closure for mapTypeEx.
+        if (c.flags(t) & ast.TF_NEVER) != 0 {
+            return t
+        }
+        return c.get_type_of_property_of_contextual_type_worker(p, t, name, name_type)
+    }
+    let tt = t
+    c.map_type_ex(p, tt, { c, p, u => c.get_type_of_property_of_contextual_type_worker(p, u, name, name_type) }, true)
 }
 
 // checker.go:31732
 pub fn Checker.get_type_of_property_of_contextual_type_worker(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, name_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getTypeOfPropertyOfContextualTypeWorker")
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let types = Tys {}
+        let index_info_candidates = Tys {}
+        let ignore_index_infos = false
+        let constituents = c.types_of(t)
+        for i in 0..constituents.len() {
+            let constituent_type = constituents.at(c, i)
+            if (c.flags(constituent_type) & ast.TF_OBJECT) == 0 {
+                continue
+            }
+            if c.is_generic_mapped_type(p, constituent_type) && c.get_mapped_type_name_type_kind(p, constituent_type) != MappedTypeNameTypeKind.Remapping {
+                let substituted_type = c.get_indexed_mapped_type_substituted_type_of_contextual_type(p, constituent_type, name, name_type)
+                types = c.append_contextual_property_type_constituent(p, types, substituted_type)
+                continue
+            }
+            let property_type = c.get_type_of_concrete_property_of_contextual_type(p, constituent_type, name)
+            if property_type.id == 0 {
+                if !ignore_index_infos {
+                    index_info_candidates = c.append_tys(index_info_candidates, constituent_type)
+                }
+                continue
+            }
+            ignore_index_infos = true
+            index_info_candidates = Tys {}
+            types = c.append_contextual_property_type_constituent(p, types, property_type)
+        }
+        for i in 0..index_info_candidates.len() {
+            let candidate = index_info_candidates.at(c, i)
+            let index_info_type = c.get_type_from_index_infos_of_contextual_type(p, candidate, name, name_type)
+            types = c.append_contextual_property_type_constituent(p, types, index_info_type)
+        }
+        if types.len() == 0 {
+            return ast.Ty {}
+        }
+        if types.len() == 1 {
+            return types.at(c, 0)
+        }
+        let list = types.to_vec(c)
+        return c.get_intersection_type(p, list)
+    }
+    if (c.flags(t) & ast.TF_OBJECT) == 0 {
+        return ast.Ty {}
+    }
+    if c.is_generic_mapped_type(p, t) && c.get_mapped_type_name_type_kind(p, t) != MappedTypeNameTypeKind.Remapping {
+        return c.get_indexed_mapped_type_substituted_type_of_contextual_type(p, t, name, name_type)
+    }
+    let result = c.get_type_of_concrete_property_of_contextual_type(p, t, name)
+    if result.id != 0 {
+        return result
+    }
+    c.get_type_from_index_infos_of_contextual_type(p, t, name, name_type)
 }
 
 // checker.go:31782
 pub fn Checker.get_indexed_mapped_type_substituted_type_of_contextual_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, name_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getIndexedMappedTypeSubstitutedTypeOfContextualType")
+    let property_name_type = if name_type.id == 0 { c.get_string_literal_type(name) } else { name_type }
+    let constraint = c.get_constraint_type_from_mapped_type(p, t)
+    // special case for conditional types pretending to be negated types
+    let mapped_name_type = c.mapped(t).name_type
+    if mapped_name_type.id != 0 && c.is_excluded_mapped_property_name(p, mapped_name_type, property_name_type)
+        || c.is_excluded_mapped_property_name(p, constraint, property_name_type) {
+        return ast.Ty {}
+    }
+    let constraint_of_constraint = c.get_base_constraint_or_type(p, constraint)
+    if !c.is_type_assignable_to(p, property_name_type, constraint_of_constraint) {
+        return ast.Ty {}
+    }
+    c.substitute_indexed_mapped_type(p, t, property_name_type)
 }
 
 // checker.go:31799
 pub fn Checker.is_excluded_mapped_property_name(mut c: Checker, p: ast.Program, t: ast.Ty, property_name_type: ast.Ty) -> bool {
-    base.todo("check: isExcludedMappedPropertyName")
+    if (c.flags(t) & ast.TF_CONDITIONAL) != 0 {
+        let true_type = c.get_true_type_from_conditional_type(p, t)
+        let reduced = c.get_reduced_type(p, true_type)
+        if (c.flags(reduced) & ast.TF_NEVER) == 0 {
+            return false
+        }
+        let false_type = c.get_false_type_from_conditional_type(p, t)
+        if c.get_actual_type_variable(p, false_type) != c.get_actual_type_variable(p, c.conditional(t).check_type) {
+            return false
+        }
+        return c.is_type_assignable_to(p, property_name_type, c.conditional(t).extends_type)
+    }
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        return c.some_type(p, t, { c, p, u => c.is_excluded_mapped_property_name(p, u, property_name_type) })
+    }
+    false
 }
 
 // checker.go:31813
 pub fn Checker.get_type_of_concrete_property_of_contextual_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Ty {
-    base.todo("check: getTypeOfConcretePropertyOfContextualType")
+    let prop = c.get_property_of_type(p, t, name)
+    if prop.id == 0 || c.is_circular_mapped_property(p, prop) {
+        return ast.Ty {}
+    }
+    let prop_type = c.get_type_of_symbol(p, prop)
+    let is_optional = (c.sym_flags(p, prop) & ast.SF_OPTIONAL) != 0
+    c.remove_missing_type(p, prop_type, is_optional)
 }
 
 // checker.go:31821
 pub fn Checker.get_type_from_index_infos_of_contextual_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, name_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getTypeFromIndexInfosOfContextualType")
+    if c.is_tuple_type(p, t) && base.jsnum.is_numeric_literal_name(c.atom_text(p, name))
+        && base.jsnum.from_string(c.atom_text(p, name)).value >= 0.0 {
+        let d = c.target_tuple(t)
+        let rest_type = c.get_element_type_of_slice_of_tuple_type(p, t, d.fixed_length, 0, false, true)
+        if rest_type.id != 0 {
+            return rest_type
+        }
+    }
+    let index_infos = c.get_index_infos_of_structured_type(p, t)
+    if index_infos.len() == 0 {
+        return ast.Ty {}
+    }
+    let nt = if name_type.id == 0 { c.get_string_literal_type(name) } else { name_type }
+    let index_info = c.find_applicable_index_info(p, index_infos, nt)
+    if index_info.id == 0 {
+        return ast.Ty {}
+    }
+    c.index_info(index_info).value_type
 }
 
 // checker.go:31842
 pub fn Checker.is_circular_mapped_property(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isCircularMappedProperty")
+    if (c.sym_check_flags(symbol) & ast.CF_MAPPED) != 0 {
+        let resolved_type = c.value_symbol_links.get(symbol.id).resolved_type
+        return resolved_type.id == 0 && c.find_resolution_cycle_start_index(.Symbol(symbol), .Type) >= 0
+    }
+    false
 }
 
 // checker.go:31850
 pub fn Checker.append_contextual_property_type_constituent(mut c: Checker, p: ast.Program, types: Tys, t: ast.Ty) -> Tys {
-    base.todo("check: appendContextualPropertyTypeConstituent")
+    // any doesn't provide any contextual information but could spoil the overall result by nullifying contextual information
+    // provided by other intersection constituents so it gets replaced with `unknown` as `T & unknown` is just `T` and all
+    // types computed based on the contextual information provided by other constituens are still assignable to any
+    if t.id == 0 {
+        return types
+    }
+    if (c.flags(t) & ast.TF_ANY) != 0 {
+        let unknown_type = c.unknown_type
+        return c.append_tys(types, unknown_type)
+    }
+    c.append_tys(types, t)
 }
 
 // checker.go:31865
 pub fn Checker.get_apparent_type_of_contextual_type(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getApparentTypeOfContextualType")
+    let contextual_type = if p.tree.is_object_literal_method(node) {
+        c.get_contextual_type_for_object_literal_method(p, node, context_flags)
+    } else {
+        c.get_contextual_type(p, node, context_flags)
+    }
+    let instantiated_type = c.instantiate_contextual_type(p, contextual_type, node, context_flags)
+    if instantiated_type.id != 0 && !((context_flags & ast.CTX_NO_CONSTRAINTS) != 0 && (c.flags(instantiated_type) & ast.TF_TYPE_VARIABLE) != 0) {
+        let it = instantiated_type
+        let apparent_type = c.map_type_ex(p, it, { c, p, u => {
+            if (c.object_flags(u) & ast.OF_MAPPED) != 0 {
+                return u
+            }
+            c.get_apparent_type(p, u)
+        } }, true)
+        if (c.flags(apparent_type) & ast.TF_UNION) != 0 && p.tree.is_object_literal_expression(node) {
+            return c.discriminate_contextual_type_by_object_members(p, node, apparent_type)
+        }
+        if (c.flags(apparent_type) & ast.TF_UNION) != 0 && p.tree.is_jsx_attributes(node) {
+            return c.discriminate_contextual_type_by_jsx_attributes(p, node, apparent_type)
+        }
+        return apparent_type
+    }
+    ast.Ty {}
 }
 
 // checker.go:31898 ObjectLiteralDiscriminator.len
 pub fn Checker.discriminator_len(c: Checker, p: ast.Program, d: Discriminator) -> u32 {
-    base.todo("check: ObjectLiteralDiscriminator.len")
+    match d {
+        .Type { props, .. } => props.len(),
+        .ObjectLiteral { props, members } => props.len() + members.len()
+    }
 }
 
 // checker.go:31902 ObjectLiteralDiscriminator.name
 pub fn Checker.discriminator_name(c: Checker, p: ast.Program, d: Discriminator, index: u32) -> ast.Atom {
-    base.todo("check: ObjectLiteralDiscriminator.name")
+    match d {
+        .Type { props, .. } => c.sym_name(p, props.at(c, index)),
+        .ObjectLiteral { props, members } => {
+            if index < props.len() {
+                let prop = props.at(c, p, index)
+                c.sym_name(p, p.symbol(prop))
+            } else {
+                c.sym_name(p, members.at(c, index - props.len()))
+            }
+        }
+    }
 }
 
 // checker.go:31909 ObjectLiteralDiscriminator.matches
 pub fn Checker.discriminator_matches(mut c: Checker, p: ast.Program, d: Discriminator, index: u32, t: ast.Ty) -> bool {
-    base.todo("check: ObjectLiteralDiscriminator.matches")
+    match d {
+        .Type { props, is_related_to } => {
+            let prop_type = c.get_type_of_symbol(p, props.at(c, index))
+            let distributed = c.distributed(prop_type)
+            for i in 0..distributed.len() {
+                let s = distributed.at(c, i)
+                if !c.apply_type_comparer(p, is_related_to, s, t, false).is_false() {
+                    return true
+                }
+            }
+            false
+        }
+        .ObjectLiteral { props, members } => {
+            let prop_type = ast.Ty {}
+            if index < props.len() {
+                let prop = props.at(c, p, index)
+                if p.tree.is_property_assignment(prop) || p.tree.is_jsx_attribute(prop) {
+                    let initializer = p.initializer(prop)
+                    if initializer.id != 0 {
+                        prop_type = c.get_context_free_type_of_expression(p, p.initializer(prop))
+                    } else {
+                        prop_type = c.true_type // JsxAttribute without initializer is always true
+                    }
+                } else {
+                    prop_type = c.get_context_free_type_of_expression(p, p.name(prop))
+                }
+            } else {
+                let _ = members
+                prop_type = c.undefined_type
+            }
+            let distributed = c.distributed(prop_type)
+            for i in 0..distributed.len() {
+                if c.is_type_assignable_to(p, distributed.at(c, i), t) {
+                    return true
+                }
+            }
+            false
+        }
+    }
 }
 
 // checker.go:31934
 pub fn Checker.discriminate_contextual_type_by_object_members(mut c: Checker, p: ast.Program, node: ast.Node, contextual_type: ast.Ty) -> ast.Ty {
-    base.todo("check: discriminateContextualTypeByObjectMembers")
+    let key = pair_key(node.id, contextual_type.id, 1)
+    let discriminated = c.discriminated_contextual_types.get(key)
+    if discriminated.id != 0 {
+        return discriminated
+    }
+    let result = c.get_matching_union_constituent_for_object_literal(p, contextual_type, node)
+    let d = result
+    if d.id == 0 {
+        let properties = p.properties(node)
+        let discriminant_properties: Vec<ast.Node> = []
+        for i in 0..p.list_len(properties) {
+            let prop = p.list_at(properties, i)
+            let symbol = p.symbol(prop)
+            if symbol.id == 0 {
+                continue
+            }
+            if p.tree.is_property_assignment(prop) {
+                if c.is_possibly_discriminant_value(p, p.initializer(prop))
+                    && c.is_discriminant_property(p, contextual_type, c.sym_name(p, symbol)) {
+                    discriminant_properties.push(prop)
+                }
+            } else if p.tree.is_shorthand_property_assignment(prop) {
+                if c.is_discriminant_property(p, contextual_type, c.sym_name(p, symbol)) {
+                    discriminant_properties.push(prop)
+                }
+            }
+        }
+        let discriminant_members: Vec<ast.Sym> = []
+        let layout_properties = c.get_layout_properties_of_type(p, contextual_type)
+        let node_symbol = p.symbol(node)
+        for i in 0..layout_properties.len() {
+            let s = layout_properties.at(c, i)
+            let name = c.sym_name(p, s)
+            if (c.sym_flags(p, s) & ast.SF_OPTIONAL) != 0
+                && c.table_get(p, c.sym_members(p, node_symbol), name).id == 0
+                && c.is_discriminant_property(p, contextual_type, name) {
+                discriminant_members.push(s)
+            }
+        }
+        let props = c.nodes(discriminant_properties)
+        let members = c.syms(discriminant_members)
+        let discriminator = Discriminator.ObjectLiteral { props, members }
+        let dd = c.discriminate_type_by_discriminable_items(p, contextual_type, discriminator)
+        c.discriminated_contextual_types.set(key, dd)
+        return dd
+    }
+    c.discriminated_contextual_types.set(key, d)
+    d
 }
 
 // checker.go:31964
 pub fn Checker.get_matching_union_constituent_for_object_literal(mut c: Checker, p: ast.Program, union_type: ast.Ty, node: ast.Node) -> ast.Ty {
-    base.todo("check: getMatchingUnionConstituentForObjectLiteral")
+    let key_property_name = c.get_key_property_name(p, union_type)
+    if key_property_name.id != 0 {
+        let properties = p.properties(node)
+        let prop_node = ast.Node {}
+        for i in 0..p.list_len(properties) {
+            let prop = p.list_at(properties, i)
+            let symbol = p.symbol(prop)
+            if symbol.id != 0 && p.tree.is_property_assignment(prop)
+                && c.sym_name(p, symbol) == key_property_name
+                && c.is_possibly_discriminant_value(p, p.initializer(prop)) {
+                prop_node = prop
+                break
+            }
+        }
+        if prop_node.id != 0 {
+            let prop_type = c.get_context_free_type_of_expression(p, p.initializer(prop_node))
+            return c.get_constituent_type_for_key_type(p, union_type, prop_type)
+        }
+    }
+    ast.Ty {}
 }
 
 // checker.go:31981
 pub fn Checker.is_possibly_discriminant_value(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isPossiblyDiscriminantValue")
+    match p.kind(node) {
+        .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression
+        | .TrueKeyword | .FalseKeyword | .NullKeyword | .Identifier | .UndefinedKeyword => true,
+        .PropertyAccessExpression | .ParenthesizedExpression => c.is_possibly_discriminant_value(p, p.expression(node)),
+        .JsxExpression => {
+            let expression = p.expression(node)
+            expression.id == 0 || c.is_possibly_discriminant_value(p, expression)
+        }
+        _ => false
+    }
 }
 
 // checker.go:31996
 pub fn Checker.instantiate_contextual_type(mut c: Checker, p: ast.Program, contextual_type: ast.Ty, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: instantiateContextualType")
+    if contextual_type.id != 0 && c.maybe_type_of_kind(p, contextual_type, ast.TF_INSTANTIABLE) {
+        let inference_context = c.get_inference_context(p, node)
+        // If no inferences have been made, and none of the type parameters for which we are inferring
+        // specify default types, nothing is gained from instantiating as type parameters would just be
+        // replaced with their constraints similar to the apparent type.
+        if inference_context.id != 0 {
+            if (context_flags & ast.CTX_SIGNATURE) != 0 {
+                let infos = c.inference_contexts[inference_context.id.to_u64()].inferences
+                let some = for i in 0..infos.len() {
+                    if c.has_inference_candidates_or_default(p, infos.at(c, i)) { break true }
+                } else { false }
+                if some {
+                    // For contextual signatures we incorporate all inferences made so far, e.g. from return
+                    // types as well as arguments to the left in a function call.
+                    let mapper = c.inference_contexts[inference_context.id.to_u64()].non_fixing_mapper
+                    let t = c.instantiate_instantiable_types(p, contextual_type, mapper)
+                    if (c.flags(t) & ast.TF_ANY_OR_UNKNOWN) == 0 {
+                        return t
+                    }
+                }
+            }
+            let return_mapper = c.inference_contexts[inference_context.id.to_u64()].return_mapper
+            if return_mapper.id != 0 {
+                // For other purposes (e.g. determining whether to produce literal types) we only
+                // incorporate inferences made from the return type in a function call. We remove
+                // the 'boolean' type from the contextual type such that contextually typed boolean
+                // literals actually end up widening to 'boolean' (see #48363).
+                let t = c.instantiate_instantiable_types(p, contextual_type, return_mapper)
+                if (c.flags(t) & (ast.TF_ANY_OR_UNKNOWN | ast.TF_NEVER)) == 0 {
+                    let types = c.types_of(t)
+                    if (c.flags(t) & ast.TF_UNION) != 0 && types.contains(c, c.regular_false_type) && types.contains(c, c.regular_true_type) {
+                        let regular_false = c.regular_false_type
+                        let regular_true = c.regular_true_type
+                        return c.filter_type(p, t, { _c, _p, u => u != regular_false && u != regular_true })
+                    }
+                    return t
+                }
+            }
+        }
+    }
+    contextual_type
 }
 
 // checker.go:32034
 pub fn Checker.instantiate_instantiable_types(mut c: Checker, p: ast.Program, t: ast.Ty, mapper: ast.Mapper) -> ast.Ty {
-    base.todo("check: instantiateInstantiableTypes")
+    if (c.flags(t) & ast.TF_INSTANTIABLE) != 0 {
+        return c.instantiate_type(p, t, mapper)
+    }
+    if (c.flags(t) & ast.TF_UNION) != 0 {
+        let types = c.types_of(t)
+        let mapped: Vec<ast.Ty> = Vec.with_capacity(types.len().to_u64())
+        for i in 0..types.len() { mapped.push(c.instantiate_instantiable_types(p, types.at(c, i), mapper)) }
+        return c.get_union_type_ex(p, mapped, .None, TypeAlias {}, ast.Ty {})
+    }
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        let mapped: Vec<ast.Ty> = Vec.with_capacity(types.len().to_u64())
+        for i in 0..types.len() { mapped.push(c.instantiate_instantiable_types(p, types.at(c, i), mapper)) }
+        return c.get_intersection_type(p, mapped)
+    }
+    t
 }
 
 // checker.go:32051
 pub fn Checker.push_cached_contextual_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: pushCachedContextualType")
+    let t = c.get_contextual_type(p, node, ast.CTX_NONE)
+    c.push_contextual_type(p, node, t, true)
 }
 
 // checker.go:32055
 pub fn Checker.push_contextual_type(mut c: Checker, p: ast.Program, node: ast.Node, t: ast.Ty, is_cache: bool) {
-    base.todo("check: pushContextualType")
+    c.contextual_infos.push(ContextualInfo { node, t, is_cache })
 }
 
 // checker.go:32059
 pub fn Checker.pop_contextual_type(mut c: Checker, p: ast.Program) {
-    base.todo("check: popContextualType")
+    let last_index = c.contextual_infos.len() - 1
+    c.contextual_infos[last_index] = ContextualInfo { node: ast.Node {}, t: ast.Ty {}, is_cache: false }
+    c.contextual_infos.truncate(last_index)
 }
 
 // checker.go:32065
 pub fn Checker.find_contextual_node(c: Checker, p: ast.Program, node: ast.Node, include_caches: bool) -> i32 {
-    base.todo("check: findContextualNode")
+    for i in 0..c.contextual_infos.len() {
+        let info = c.contextual_infos[i]
+        if node == info.node && (include_caches || !info.is_cache) {
+            return i.to_i32()
+        }
+    }
+    -1
 }
 
 // checker.go:32076
 pub fn Checker.is_context_sensitive(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isContextSensitive")
+    match p.kind(node) {
+        .FunctionExpression | .ArrowFunction | .MethodDeclaration | .FunctionDeclaration =>
+            c.is_context_sensitive_function_like_declaration(p, node),
+        .ObjectLiteralExpression => {
+            let properties = p.properties(node)
+            for i in 0..p.list_len(properties) {
+                if c.is_context_sensitive(p, p.list_at(properties, i)) { return true }
+            }
+            false
+        }
+        .ArrayLiteralExpression => {
+            let elements = p.elements(node)
+            for i in 0..p.list_len(elements) {
+                if c.is_context_sensitive(p, p.list_at(elements, i)) { return true }
+            }
+            false
+        }
+        .ConditionalExpression => c.is_context_sensitive(p, p.conditional_expression_when_true(node))
+            || c.is_context_sensitive(p, p.conditional_expression_when_false(node)),
+        .BinaryExpression => {
+            let binary = node
+            let operator = p.binary_expression_operator_token(binary)
+            if p.kind(operator) == .BarBarToken || p.kind(operator) == .QuestionQuestionToken {
+                c.is_context_sensitive(p, p.binary_expression_left(binary)) || c.is_context_sensitive(p, p.binary_expression_right(binary))
+            } else {
+                false
+            }
+        }
+        .PropertyAssignment => c.is_context_sensitive(p, p.initializer(node)),
+        .ParenthesizedExpression => c.is_context_sensitive(p, p.expression(node)),
+        .JsxAttributes => {
+            let properties = p.properties(node)
+            let any_property = for i in 0..p.list_len(properties) {
+                if c.is_context_sensitive(p, p.list_at(properties, i)) { break true }
+            } else { false }
+            if any_property {
+                return true
+            }
+            let parent = p.parent(node)
+            if p.tree.is_jsx_opening_element(parent) {
+                let grandparent = p.parent(parent)
+                let children = p.jsx_element_children(grandparent)
+                return for i in 0..p.list_len(children) {
+                    if c.is_context_sensitive(p, p.list_at(children, i)) { break true }
+                } else { false }
+            }
+            false
+        }
+        .JsxAttribute => {
+            // If there is no initializer, JSX attribute has a boolean value of true which is not context sensitive.
+            let initializer = p.initializer(node)
+            initializer.id != 0 && c.is_context_sensitive(p, initializer)
+        }
+        .JsxExpression => {
+            // It is possible to that node.expression is undefined (e.g <div x={} />)
+            let expression = p.expression(node)
+            expression.id != 0 && c.is_context_sensitive(p, expression)
+        }
+        .YieldExpression => {
+            let expression = p.expression(node)
+            expression.id != 0 && c.is_context_sensitive(p, expression)
+        }
+        _ => false
+    }
 }
 
 // checker.go:32110
 pub fn Checker.is_context_sensitive_function_like_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isContextSensitiveFunctionLikeDeclaration")
+    p.tree.has_context_sensitive_parameters(node)
+        || c.has_context_sensitive_return_expression(p, node)
+        || c.has_context_sensitive_yield_expression(p, node)
 }
 
 // checker.go:32114
 pub fn Checker.has_context_sensitive_return_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: hasContextSensitiveReturnExpression")
+    if p.type_parameters(node).id != 0 || p.type_node(node).id != 0 {
+        return false
+    }
+    let body = p.body(node)
+    if body.id == 0 {
+        return false
+    }
+    if !p.tree.is_block(body) {
+        return c.is_context_sensitive(p, body)
+    }
+    p.tree.for_each_return_statement(body, { statement =>
+        let expression = p.return_statement_expression(statement)
+        expression.id != 0 && c.is_context_sensitive(p, expression)
+    })
 }
 
 // checker.go:32130
 pub fn Checker.has_context_sensitive_yield_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: hasContextSensitiveYieldExpression")
+    (p.tree.get_function_flags(node) & ast.FUNC_GENERATOR) != 0 && p.body(node).id != 0
+        && c.for_each_yield_expression(p, p.body(node), { c, p, n => c.is_context_sensitive(p, n) })
 }
 
 // checker.go:32134
 pub fn Checker.push_inference_context(mut c: Checker, p: ast.Program, node: ast.Node, context: InferenceContext) {
-    base.todo("check: pushInferenceContext")
+    c.inference_context_infos.push(InferenceContextInfo { node, context })
 }
 
 // checker.go:32138
 pub fn Checker.pop_inference_context(mut c: Checker, p: ast.Program) {
-    base.todo("check: popInferenceContext")
+    let last_index = c.inference_context_infos.len() - 1
+    c.inference_context_infos[last_index] = InferenceContextInfo { node: ast.Node {}, context: InferenceContext {} }
+    c.inference_context_infos.truncate(last_index)
 }
 
 // checker.go:32144
 pub fn Checker.get_inference_context(c: Checker, p: ast.Program, node: ast.Node) -> InferenceContext {
-    base.todo("check: getInferenceContext")
+    let i = c.inference_context_infos.len()
+    while i > 0 {
+        i -= 1
+        let v = c.inference_context_infos[i]
+        if is_node_descendant_of(p, node, v.node) {
+            return v.context
+        }
+    }
+    InferenceContext {}
 }
