@@ -567,172 +567,150 @@ pub fn GlobMatcher.matches_directory_parts(m: GlobMatcher, prefix: view str, suf
     false
 }
 
-struct PrefetchedDirectory {
-    real_path: str
-    entries: Entries
-}
-
-struct PrefetchItem {
-    path: str
-    real_path: str
-    depth: i64
-}
-
-struct GlobVisitor {
+struct GlobSearch {
     file_matcher: GlobMatcher
     directory_matcher: GlobMatcher
     extensions: Vec<str>
     case_sensitivity: base.path.CaseSensitivity
-    visited: Map<base.path.PathKey, bool>
+}
+
+struct PrefetchItem {
+    path: str
+    // Empty if the ordered walk must resolve this spelling.
+    real_path: str
+}
+
+struct PrefetchedDirectory {
+    real_path: str
+    files: Vec<(u64, str)> = []
+    children: Vec<PrefetchItem> = []
+}
+
+struct GlobVisitor {
+    visited: Set<base.path.PathKey> = Set.new()
     results: Vec<Vec<str>>
-    prefetched: Map<base.path.PathKey, PrefetchedDirectory>
+    prefetched: Map<str, PrefetchedDirectory> = Map.new()
 }
 
-priv fn glob_visit(mut v: GlobVisitor, absolute_path: str, depth_in: i64, resolved_real_path: str) needs { Files } {
-    let pre_key: base.path.PathKey = base.path.path_key_from_raw(absolute_path)
-    let prefetched_opt: Option<PrefetchedDirectory> = v.prefetched.lookup(pre_key)
-    let has_prefetched: bool = prefetched_opt is .Some(_)
-    let prefetched: PrefetchedDirectory = match prefetched_opt {
-        .Some(p) => p,
-        .None => PrefetchedDirectory { real_path: "", entries: Entries.new() },
-    }
-    let real_path: str = if resolved_real_path != "" {
-        resolved_real_path
-    } else if has_prefetched {
-        prefetched.real_path.clone()
-    } else {
-        Files.realpath(absolute_path)
-    }
-    let canonical_path: base.path.PathKey = v.case_sensitivity.path_key(real_path)
-    if v.visited.contains(canonical_path) { return }
-    v.visited.insert(move canonical_path, true)
-
-    let entries: Entries = if has_prefetched {
-        prefetched.entries.clone()
-    } else {
-        Files.get_accessible_entries(absolute_path)
-    }
-    let abs_prefix: str = base.path.ensure_trailing_directory_separator(absolute_path)
+// Do the matching while the worker owns the listing. Keep the bucket and child
+// order, but leave cycle detection and the choice between aliases to glob_visit.
+priv fn GlobSearch.read_matches(s: GlobSearch, path: str, move real_path: str, depth: i64, prefetch: bool) -> PrefetchedDirectory needs { Files } {
+    let entries = Files.get_accessible_entries(path)
+    let prefix = base.path.ensure_trailing_directory_separator(path)
+    let result = PrefetchedDirectory { real_path }
     for file in entries.files {
-        if v.extensions.len() > 0 && !base.path.file_extension_is_one_of(file, v.extensions) { continue }
-        let hit: (u64, bool) = v.file_matcher.matches_file_parts(abs_prefix, file)
-        if hit.1 {
-            let full: str = base.path.rooted_directory_path_resolve_file(absolute_path, file)
-            v.results[hit.0].push(full)
-        }
+        if !s.extensions.is_empty() && !base.path.file_extension_is_one_of(file, s.extensions) { continue }
+        let (bucket, matched) = s.file_matcher.matches_file_parts(prefix, file)
+        if matched { result.files.push((bucket, base.path.rooted_directory_path_resolve_file(path, file))) }
     }
-    let depth: i64 = depth_in
-    if depth != UNLIMITED_DEPTH {
-        depth -= 1i64
-        if depth == 0i64 { return }
-    }
-    for dir in entries.directories {
-        if !v.directory_matcher.matches_directory_parts(abs_prefix, dir) { continue }
-        let abs_dir: str = base.path.rooted_directory_path_resolve_directory(absolute_path, dir)
-        let child_real: str = ""
-        match entries.symlinks {
-            .Some(links) => {
-                if !string_in_views(links, dir) {
-                    child_real = base.path.rooted_directory_path_resolve_directory(real_path, dir)
-                }
-            },
-            .None => {},
+    if depth == 1 { return result }
+    for name in entries.directories {
+        if !s.directory_matcher.matches_directory_parts(prefix, name) { continue }
+        let child = base.path.rooted_directory_path_resolve_directory(path, name)
+        let real = ""
+        if entries.symlinks.is_some() {
+            if !entries.contains_symlink(name) {
+                real = base.path.rooted_directory_path_resolve_directory(result.real_path, name)
+            }
+        } else if prefetch {
+            let expected = base.path.rooted_directory_path_resolve_directory(result.real_path, name)
+            let resolved = Files.realpath(child)
+            if s.case_sensitivity.path_key(resolved) == s.case_sensitivity.path_key(expected) { real = move resolved }
         }
-        glob_visit(mut v, abs_dir, depth, child_real)
+        result.children.push(PrefetchItem { path: child, real_path: real })
+    }
+    result
+}
+
+priv fn next_depth(depth: i64) -> i64 {
+    if depth == UNLIMITED_DEPTH { depth } else { depth - 1 }
+}
+
+priv fn glob_visit(mut v: GlobVisitor, s: GlobSearch, path: str, depth: i64, resolved: str) needs { Files } {
+    let dir = match v.prefetched.remove(path) {
+        .Some(d) => {
+            let real: view str = if resolved != "" { resolved } else { d.real_path }
+            if !v.visited.insert(s.case_sensitivity.path_key(real)) { return }
+            d
+        },
+        .None => {
+            let real = if resolved != "" { resolved.clone() } else { Files.realpath(path) }
+            if !v.visited.insert(s.case_sensitivity.path_key(real)) { return }
+            s.read_matches(path, move real, depth, false)
+        },
+    }
+    for (bucket, file) in move dir.files { v.results[bucket].push(file) }
+    if depth == 1 { return }
+    for child in dir.children {
+        glob_visit(mut v, s, child.path, next_depth(depth), child.real_path)
     }
 }
 
-priv fn string_in_views(names: Vec<str>, needle: view str) -> bool {
-    for n in names { if n == needle { return true } }
-    false
+pub layer Files.Parallel: Files needs { Files, std.tasks.Tasks } {
+    fn match_directories(search: GlobSearch, items: [PrefetchItem], depth: i64, workers: u64) -> Option<Vec<PrefetchedDirectory>> {
+        if items.len() < 2 || workers < 2 { return .None }
+        let chunk = if workers < std.tasks.Tasks.width() { 1 + (items.len() - 1) / workers } else { 1u64 }
+        .Some(std.tasks.par_map_dynamic(items, chunk) { item =>
+            search.read_matches(item.path, item.real_path.clone(), depth, true)
+        })
+    }
+    ..
 }
 
-priv fn prefetch_directories(directory_matcher: GlobMatcher, case_sensitivity: base.path.CaseSensitivity, base_paths: Vec<str>, depth: i64) -> Map<base.path.PathKey, PrefetchedDirectory> needs { Files } {
-    let scheduled: Map<base.path.PathKey, bool> = Map.new<base.path.PathKey, bool>()
-    let results: Map<base.path.PathKey, PrefetchedDirectory> = Map.new<base.path.PathKey, PrefetchedDirectory>()
-    let queue: Vec<PrefetchItem> = Vec.new<PrefetchItem>()
-    for base_path in base_paths {
-        let key: base.path.PathKey = base.path.path_key_from_raw(base_path.clone())
-        if !scheduled.contains(key) {
-            scheduled.insert(move key, true)
-            queue.push(PrefetchItem { path: base_path.clone(), real_path: "", depth })
+// Like Go's prefetchDirectories, schedule each spelling once and never follow
+// a link speculatively. Reading a level at a time keeps the maps single-writer.
+priv fn prefetch_directories(s: GlobSearch, base_paths: Vec<str>, initial_depth: i64, workers: u64) -> Map<str, PrefetchedDirectory> needs { Files } {
+    let scheduled = Set.new<str>()
+    let results = Map.new<str, PrefetchedDirectory>()
+    let queue = Vec.new<PrefetchItem>()
+    for path in base_paths {
+        if scheduled.insert(path.clone()) {
+            queue.push(PrefetchItem { path: path.clone(), real_path: Files.realpath(path) })
         }
     }
-    let qi: u64 = 0
-    while qi < queue.len() {
-        let item: PrefetchItem = queue[qi].clone()
-        qi += 1
-        let real_path: str = if item.real_path != "" { item.real_path.clone() } else { Files.realpath(item.path) }
-        let entries: Entries = Files.get_accessible_entries(item.path)
-        let path_key: base.path.PathKey = base.path.path_key_from_raw(item.path)
-        results.insert(move path_key, PrefetchedDirectory { real_path: real_path.clone(), entries: entries.clone() })
-        let depth_val: i64 = item.depth
-        let next_depth: i64 = depth_val
-        if depth_val != UNLIMITED_DEPTH {
-            next_depth = depth_val - 1i64
-            if next_depth == 0i64 { continue }
+    let depth = initial_depth
+    while !queue.is_empty() {
+        let parallel = Files.match_directories(s, queue, depth, workers)
+        let dirs = parallel ?? [s.read_matches(item.path, item.real_path.clone(), depth, true) for item in queue]
+        let next = Vec.new<PrefetchItem>()
+        let i = 0u64
+        for dir in move dirs {
+            for child in dir.children {
+                if child.real_path != "" && scheduled.insert(child.path.clone()) { next.push(child.clone()) }
+            }
+            results.insert(queue[i].path.clone(), move dir)
+            i += 1
         }
-        let abs_prefix: str = base.path.ensure_trailing_directory_separator(item.path)
-        for name in entries.directories {
-            if !directory_matcher.matches_directory_parts(abs_prefix, name) { continue }
-            let child_path: str = base.path.rooted_directory_path_resolve_directory(item.path, name)
-            let child_real: str = base.path.rooted_directory_path_resolve_directory(real_path, name)
-            let is_symlink: bool = match entries.symlinks {
-                .Some(links) => string_in_views(links, name),
-                .None => false,
-            }
-            if is_symlink { continue }
-            let canonical_child: str = if entries.symlinks is .None {
-                let resolved: str = Files.realpath(child_path)
-                if case_sensitivity.path_key(resolved) != case_sensitivity.path_key(child_real) { continue }
-                resolved
-            } else {
-                child_real
-            }
-            let child_key: base.path.PathKey = base.path.path_key_from_raw(child_path)
-            if !scheduled.contains(child_key) {
-                scheduled.insert(move child_key, true)
-                queue.push(PrefetchItem { path: child_path, real_path: canonical_child, depth: next_depth })
-            }
-        }
+        queue = move next
+        if !queue.is_empty() { depth = next_depth(depth) }
     }
     results
 }
 
 pub fn match_file_names(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64) -> Vec<str> needs { Files } {
-    match_file_names_with_prefetch(path, extensions, excludes, includes, depth, 1u64)
+    // More than four concurrent directory opens cost much more system time
+    // on macOS with little further improvement in wall time.
+    match_file_names_with_prefetch(path, extensions, excludes, includes, depth, 4u64)
 }
 
-pub fn match_file_names_with_prefetch(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64, _prefetch_workers: u64) -> Vec<str> needs { Files } {
-    let case_sensitivity: base.path.CaseSensitivity = Files.case_sensitivity()
-    let file_matcher: GlobMatcher = new_glob_matcher(includes, excludes, path, case_sensitivity, .Files)
-    let directory_matcher: GlobMatcher = new_glob_matcher(includes, excludes, path, case_sensitivity, .Directories)
-    let buckets: u64 = if file_matcher.includes.len() > 1 { file_matcher.includes.len() } else { 1 }
-    let results: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(buckets)
-    for _ in 0..buckets { results.push(Vec.new<str>()) }
-    let base_paths: Vec<str> = get_base_paths(path, includes, case_sensitivity)
-    let prefetched: Map<base.path.PathKey, PrefetchedDirectory> = if _prefetch_workers > 0u64 {
-        prefetch_directories(directory_matcher, case_sensitivity, base_paths, depth)
-    } else {
-        Map.new<base.path.PathKey, PrefetchedDirectory>()
-    }
-    let v2: GlobVisitor = GlobVisitor {
-        file_matcher,
-        directory_matcher,
+pub fn match_file_names_with_prefetch(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64, prefetch_workers: u64) -> Vec<str> needs { Files } {
+    let cs = Files.case_sensitivity()
+    let search = GlobSearch {
+        file_matcher: new_glob_matcher(includes, excludes, path, cs, .Files),
+        directory_matcher: new_glob_matcher(includes, excludes, path, cs, .Directories),
         extensions: extensions.to_vec(),
-        case_sensitivity,
-        visited: Map.new<base.path.PathKey, bool>(),
-        results,
-        prefetched,
+        case_sensitivity: cs,
     }
-    for base_path in base_paths {
-        glob_visit(mut v2, base_path, depth, "")
+    let buckets = std.num.max(1u64, search.file_matcher.includes.len())
+    let visitor = GlobVisitor { results: [Vec.new<str>() for _ in 0..buckets] }
+    let base_paths = get_base_paths(path, includes, cs)
+    if prefetch_workers > 0 {
+        visitor.prefetched = prefetch_directories(search, base_paths, depth, prefetch_workers)
     }
-    if v2.results.len() == 1 { return v2.results[0].clone() }
-    let out: Vec<str> = Vec.new<str>()
-    for bucket in move v2.results {
-        for item in move bucket { out.push(item) }
-    }
+    for base_path in base_paths { glob_visit(mut visitor, search, base_path, depth, "") }
+    if buckets == 1 { return visitor.results.pop() ?? [] }
+    let out = Vec.new<str>()
+    for bucket in move visitor.results { out.append_move(move bucket) }
     out
 }
 
