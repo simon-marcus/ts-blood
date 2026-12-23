@@ -9,6 +9,7 @@ files = {
     go / "internal/checker/zz_dump.go": here / "go_types.go",
     go / "internal/checker/zz_globals.go": here / "go_globals.go",
     go / "internal/checker/zz_reads.go": here / "reads.go",
+    go / "internal/checker/zz_deep.go": here / "go_deep.go",
     go / "internal/binder/zz_symbol_ids.go": here / "go_symbol_ids.go",
     go / "zz_checkbench/main.go": here / "go_main.go",
 }
