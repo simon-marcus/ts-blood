@@ -673,8 +673,8 @@ pub struct TypeRefCacheKey {
     pub from_inferred_types_containing_file: bool
 }
 
-// Only the module cache is unordered and private to resolution. Keep the
-// insertion order of the package.json cache for snapshots.
+// Module entries are only looked up by key. Package snapshots still need
+// insertion order, so keep the package.json cache separate.
 priv const MODULE_SHARDS: u64 = 64
 
 priv fn module_shard(key: ModuleCacheKey) -> u64 {
@@ -961,7 +961,9 @@ pub fn get_redirect_config_name(redirect: Option<view ProjectReference>) -> str 
 }
 
 pub struct ResolutionState {
-    priv use_root_patterns: bool = false
+    // Only the root resolver owns the options and package entries. Callers
+    // creating a state directly may supply different metadata for the same path.
+    priv root_lookup: bool = false
     pub resolver: view Resolver,
     pub name: str,
     pub containing_directory: str,
@@ -1236,7 +1238,7 @@ pub fn Resolver.resolve_module_name_worker(r: Resolver, module_name: view str, c
     let result: ResolvedModule = match module_resolution {
         .Node16 | .NodeNext | .Bundler => {
             let state = new_resolution_state(module_name, containing_directory, false, resolution_mode, compiler_options, redirect, r)
-            state.use_root_patterns = redirect.is_none()
+            state.root_lookup = redirect.is_none()
             let res: ResolvedModule = state.resolve_node_like(mut tracer)
             if !res.is_resolved() {
                 let res2: ResolvedModule = res
@@ -2348,7 +2350,7 @@ pub fn ResolutionState.try_load_module_using_paths_if_eligible(mut r: Resolution
     }
     // Reject misses without serializing the same path map and cloning its
     // patterns on every non-relative import. Redirects have their own options.
-    if r.use_root_patterns && !match_pattern_or_exact(r.resolver.root_patterns, r.name).is_valid() {
+    if r.root_lookup && !match_pattern_or_exact(r.resolver.root_patterns, r.name).is_valid() {
         return continue_searching()
     }
     let base_directory: str = r.compiler_options.get_paths_base_path(r.resolver.base_directory)
@@ -3017,7 +3019,7 @@ pub fn ResolutionState.validate_expected_str_map(mut r: ResolutionState, mut tra
 // realpath and the relative submodule name depend on the lookup directory.
 // Release the lock before resolving peer packages. Traces replay every probe.
 priv fn ResolutionState.package_id_for_file(mut r: ResolutionState, file: view str, directory: view str, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
-    if !tracer.enabled {
+    if r.root_lookup && !tracer.enabled {
         let cached = r.resolver.package_ids.with_mutex { mut ids => ids.lookup_str(directory) }
         if cached is .Some(id) { return with_submodule(move id, file, directory) }
     }
@@ -3043,13 +3045,13 @@ priv fn ResolutionState.package_id_from_entry(mut r: ResolutionState, file: view
     let .Some(name) = pkg.fields.name.get_value() else { return PackageId {} }
     let .Some(version) = pkg.fields.version.get_value() else { return PackageId {} }
     let directory: view str = info.package_directory.name
-    if !tracer.enabled {
+    if r.root_lookup && !tracer.enabled {
         let cached = r.resolver.package_ids.with_mutex { mut ids => ids.lookup_str(directory) }
         if cached is .Some(id) { return with_submodule(move id, file, directory) }
     }
     let peer = r.read_package_json_peer_dependencies(mut tracer, info)
     let id = PackageId { name: name.to_owned(), version: version.to_owned(), peer_dependencies: move peer }
-    if !tracer.enabled {
+    if r.root_lookup && !tracer.enabled {
         r.resolver.package_ids.with_mutex { mut ids => ids.insert(directory.to_owned(), id.clone()) }
     }
     with_submodule(move id, file, directory)
