@@ -39,3 +39,43 @@ Read the element with `v[i]` first.
 Workers have 8 MiB, and the manifest refuses linker flags for the main thread's stack. `docs/experiments/stack` shows the way around:
 a C definition of `pthread_attr_setstacksize` for the workers, and a thread of our own for the program. A `@c_fn` that only C calls
 must be mentioned in reachable Blood (`if false { let _ = program() }`), or it isn't in the executable.
+
+## No `\f` or `\v` escapes in literals
+
+`'\f'` and `'\v'` are refused with `[load] rejected syntax_error: unknown literal escape`.
+Write `0x0C` (`0x0Cu8`) and `0x0B` (`0x0Bu8`) instead.
+
+## `Vec.append_copy` takes `Vec<T>`, not `[T]`
+
+Passing a `[u8]` slice to `std.Vec.append_copy` fails with `expected std.Vec<u8>, found [u8]`.
+To copy `[u8]` into an owned `Vec<u8>`, use `std.bytes.Bytes.with_capacity(n)`, `b.push_bytes(slice)`,
+and `std.bytes.Bytes.into_vec(move b)`.
+
+## Returning `Option<view T>` from an enum `match`
+
+Calling a helper method with an explicit `from { o }` on an enum payload bound by `match v { .Object(o) => o.get_view(key), ... }`
+can fail with `[access] rejected view_escapes` (treating `o` as a local). Omit the redundant `from` clause on single-lender
+view accessors or borrow directly from the underlying field (`o.map.get_view(key)`).
+
+## Float method calls need a typed literal
+
+Writing `(1e-6).to_bits()` fails with `untyped_literal` because no slot fixes `f32` vs `f64`.
+Suffix the literal: `1e-6f64.to_bits()`.
+
+## Stdlib float formatting, `pow`, `BigInt`, and `OrderedMap`
+
+- `std.json.put_f64` uses `zmij` to write exact shortest round-trip decimal digits into a stack `[u8; 32]`
+  buffer with zero heap allocation (using `serde_json` thresholds `16`/`-4` and `.0`); re-laying those digits
+  with ECMAScript thresholds (`21`/`-6`, no `.0`) matches Go's `jsnum.Number.String` on 5,010,110/5,010,110
+  doubles with 0 mismatches.
+- `std.f64.pow` is more accurate than Go's `math.Pow` on extreme non-integer exponents (matches system libm
+  to 0 ULP on cases where Go's `math.Pow` drifts >100 ULP), and `std.bigint.BigInt.to_f64` performs exact
+  IEEE-754 round-to-nearest-even conversion.
+- `std.OrderedMap.insert` keeps an existing key's original position and overwrites its value in place, matching
+  Go's `collections.OrderedMap.Set`.
+
+## Workspace members cannot be symlinks or cross-workspace `.Path` deps
+
+`blood` rejects symlinked package directories (`is a symbolic link, and a package path is a real directory inside
+the checkout`) and rejects a standalone package referencing a workspace member via `.Path` unless both share a
+`workspace.blood`. Standalone oracle drivers can stage a real copy of `base/` under gitignored `out/`.
