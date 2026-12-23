@@ -87,3 +87,16 @@ single-checker setting as the oracle. Set `-j N` to change process count,
 compare a different build. A filter is a substring of the suite/name.
 A single selected case prints a unified diff. Exit codes are 0 for all
 passed, 1 for any difference, trap or timeout, and 2 for usage or input errors.
+
+Each worker keeps at most one frozen prefix of bundled libraries. It still
+discovers the graph for each case and compares the exact ordered file names
+and path keys before reusing a prefix. Project files, extra atoms and pages
+are replaced between requests. A partial library hit reloads the whole
+program. Projects using replacement libraries or content mappers take the
+ordinary loader path.
+
+The checker stages compare pre-emit diagnostics and query the same checkers
+for types and symbols. The extra checks that compare pre- and post-emit
+diagnostics and recompile generated declarations depend on completed
+transformers. To look for a symbol-only failure behind an earlier type
+trap, run the `symbols` stage separately.
