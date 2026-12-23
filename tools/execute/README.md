@@ -53,13 +53,15 @@ and `--cases verbatim dynamic` to select runs. The concurrent mapper
 withholds its first response until it receives a second request, then
 answers in reverse order. The timeout scenario takes five seconds on each
 compiler. The early-exit case can race between Go reporting an exit code
-and a closed connection. The comparison reports either difference.
+and a closed connection. For a wrong JSON field type, Go can also write
+either “cannot unmarshal” or “unable to unmarshal”. The comparison reports
+all such differences. Watch edits use separate project roots so events
+from setup and unrelated temporary files are less likely to interfere.
 
 The watch test times 32 live edits, checks diagnostics and current outputs
 against a fresh Go compile after each edit, then compares all retained files
 across the two live runs. A watcher can leave older outputs after a rename
 or deletion. Idle CPU is sampled with `ps` at the available resolution.
-
 
 The interrupt test sends SIGINT and SIGTERM with one compiler worker and
 a child blocked during initialization. It checks signal status, both
