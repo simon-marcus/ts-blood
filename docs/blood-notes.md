@@ -205,3 +205,18 @@ See `base/vfs/cached.blood`.
   `std.mem.take(mut p.items)`, work on it, and put it back.
 - `provide` works only in `main` and `test`. A test helper that freezes a program says `needs { std.tasks.Tasks }`.
 - `blood check | head` returns the exit code of `head`. Say `set -o pipefail` before you check and push.
+
+## Notes from the checker's skeleton
+
+- `f(mut c, g(mut c))` is refused, also with `c.f(g(mut c))`; a receiver is borrowed late, so `c.f(c.g(x))` works to any depth. Hence methods everywhere.
+- Beside a closure even a `Copy` field of the receiver is refused (`aliased_call_arguments`): `c.map(c.a, { c, t => t })`. Put it in a `let` first.
+- A closure can't be the value of a `let`, but a parameter of closure type can be handed on, also in recursion, and it may capture views and a `mut` local.
+- `defer` runs at the end of its **block**, and its arguments are evaluated then, both unlike Go. It may call a method of a `mut` parameter that the
+  function goes on using. The value of the function is computed before.
+- In the head of `if`, `while` or `for` give a closure in parentheses, `if v.all({ x => x > 0 }) {`: braces after the call are taken for the block.
+- A function that never returns has no type of its own. `fn todo<T>(text: str) -> T` that traps works; in a unit arm or a `catch` say `todo<()>("...")`.
+- An `impl` of a trait from another package for our own type is fine, and `r.resolve(mut c, p, q)` is then compiled for it without a table.
+- `x is .A | .B` in expressions, `.A | .B =>` in `match`; a comma between patterns is a syntax error.
+- In a struct literal a field that is moved must come after the fields that still read it.
+- `std.os.args()` doesn't have the name of the program: `args[0]` is the first argument.
+- Checking 17,000 lines of signatures and core takes 1.2 s, after one edit as long as from nothing.

@@ -95,15 +95,21 @@ program's table first and keeps new names in its own. The order of atoms means n
 
 ## Checker (package `check`)
 
+- One package: `check/core/` owns the state, `check/*` are the functions. How to write one is in `check/README.md`, who writes what in `check/PLAN.md`.
 - `TypeRec`: 24 bytes: flags, object flags, symbol, alias, data, kind. Data is an index into the array for that kind.
+- Every function is a method, `c.get_type_of_symbol(p, s)`: `c` is all that changes, `p` the frozen program. What Go does with pointers to a relater, an
+  inference context, a flow state or a node builder is done with an id into an array of `c`, because stored callbacks must find them, and because
+  `f(mut c, g(mut c))` isn't allowed in Blood but `c.f(p, c.g(p))` is.
+- Lists are runs, 8 bytes, in append-only arrays of `c`: a list stays valid while types are made. A function that Go stores is an enum.
 - Links of nodes and symbols: a paged column per field that is common, a small map for rare ones.
-- Relations: one packed table per relation, `source 26 bits | target 26 bits | flags | result`, with a map for what doesn't fit. Counts and limits are Go's.
+- Relations: one packed table per relation, `source 26 bits | target 26 bits | state | result`, with a map for what doesn't fit. Counts and limits are Go's.
+- Keys of caches have the same parts in the same order as Go's, hashed to 128 bits by us: only equality can be seen.
 - Mappers are a `Copy` enum in an array. Active mapper caches live as long as in Go, not longer: a longer life changes what is reported.
 - Everything recurses as Go does. The program runs on threads with 1 GB of reserved stack (`cli/stack.c`, the only C code). Go's own limits decide
   when TypeScript gives up, never ours.
 - `--fast` (last): more checkers, a frozen base of types that all share, and a shared table of relations between them.
 
-## Emit (package `emit`)
+## Emit (packages `emit` and `transform`)
 
 First Go's passes in Go's order, over the overlay, until every baseline matches. Then a shortcut: a file whose facts say that only types have to go is printed
 straight from the program without making a node.
@@ -119,8 +125,9 @@ straight from the program without making a node.
 | `bind` | binder | binder |
 | `options` | command line, tsconfig | tsoptions, core/compileroptions |
 | `resolve` | module resolution, package.json, module specifiers | module, packagejson, modulespecifiers |
-| `check` | checker, node builder | checker, nodebuilder, evaluator, pseudochecker |
-| `emit` | overlay, transformers, printer, source maps, declarations | printer, transformers, sourcemap |
+| `emit` | `EmitContext`, factory, printer, source maps | printer, sourcemap |
+| `check` | checker, node builder; uses `bind` for names and `emit` for nodes and texts of types | checker, nodebuilder, evaluator, pseudochecker |
+| `transform` | transformers and declaration emit: they ask the checker | transformers |
 | `program` | files, checkers, diagnostics, emit of a program | compiler |
 | `cli` | `tsc`, `--build`, `--watch`, incremental | execute, cmd/tsc |
 | `harness` | runs the oracle's packs against each stage | testrunner, testutil |

@@ -103,6 +103,7 @@ evaluated then. If you change a variable that it uses, keep the old value in a `
 | `"length"`, `name == "x"` | `c.atom(p, "length")`; fixed names are `ast.ATOM_*`; compare atoms with `==`, sort with `c.compare_atoms` |
 | `""` against nil | `ast.Atom {}` is no name. The empty text is a name: ask `c.atom_text(p, a).len() == 0` |
 | `c.error(n, diagnostics.X, name, c.typeToString(t))` | `let s = c.type_to_string(p, t, ast.Node {})`, then `let _ = c.error(p, n, diag.X, [.Atom(name), .Text(s)])` |
+| `c.resolveName(n, name, meaning, nil, ...)` | `c.resolve_name(p, n, name, meaning, diag.Message.none(), ...)` |
 | `keyBuilder` | `let b = KeyBuilder {}`, the same writes in the same order, `b.hash()` |
 | `r.isRelatedTo(s, t)`, `r.maybeCount` | `c.relater_is_related_to(p, r, s, t, ...)`, `c.relaters[r.id.to_u64()].maybe_count` |
 | `n.inferFromTypes(s, t)`, `b.typeToTypeNode(t)` | `c.infer_from_types(p, n, s, t)`, `c.nb_type_to_type_node(p, b, mut o, t)`, by the same rule |
@@ -115,7 +116,6 @@ evaluated then. If you change a variable that it uses, keep the old value in a `
 - A view (`ts.view_of(c)`, `c.atom_text(p, a)`) can't live across a call that changes `c`. Read by index, or `.to_vec(c)`.
 - Don't hold a copy of a record over a call that may change it: Go's `links := ...Get(s)` is a pointer. After the call, read again.
 - Closures can't be put in a `let`. Give them to a call, or pass on one that you were given.
-- A closure in the head of an `if` or `while` needs parentheses: `if (c.some_type(p, t, { ... })) {`.
 - `base.todo("...")` in a `match` arm of a unit function or in a `catch` needs its type: `base.todo<()>("...")`.
 - `v.pop()` can fail: `v.pop() ?? x`, or `v.truncate(n)`. `remove_at(mut v, i)` and `insert_at(mut v, i, x)` are Go's `slices.Delete` and `Insert`.
 - `use`, `type`, `match`, `in`, `is`, `str`, ... are keywords: `use_`, `t`. A local called `ast`, `diag`, `base` or `syntax` hides the package.
@@ -130,7 +130,8 @@ the arguments of calls (`get_effective_call_arguments` and what takes its result
 templates, JSX) and `check_expression` for `SyntheticExpression`; `access_node` in indexed access; the `reference` of flow analysis (`this.x` for
 properties that are set in a constructor, and the access that stands for a binding element) with its keys and matching; the declaration of the
 signatures of decorators; `children` in JSX; the entity of the JSX factory. Where Go has a chain of nodes, ask `c.is_made(n)` only to be faster.
-The node builder is different: it writes to the overlay `mut o` of its caller and reads with `ast.Reader.new(p, o)`.
+The node builder is different: it writes to the `mut o: emit.EmitContext` of its caller, Go's `b.f` and `b.e` in one: `o.overlay.new_union_type(l)`,
+`o.add_emit_flags(n, flags)`. It reads with `o.reader(p).kind(n)`.
 
 ## Tests
 
