@@ -1,0 +1,199 @@
+/// Port of internal/module/resolver_internal_test.go and remaining resolver regressions.
+namespace resolve
+
+priv layer CaseInsensitiveViewFiles: base.vfs.Files needs { base.vfs.Files } {
+    fn case_sensitivity() -> base.path.CaseSensitivity { .CaseInsensitive }
+    ..
+}
+
+fn assert_cjs_candidate(containing_directory: view str, module_name: view str, expected_path: view str, expected_text: view str, expected_directory_only: bool) {
+    let candidate: ResolutionCandidate = normalize_path_for_cjs_resolution(containing_directory, module_name)
+    assert candidate.path == expected_path
+    assert candidate.directory_only == expected_directory_only
+    assert candidate.as_string() == expected_text
+    assert candidate.has_trailing_directory_separator() == expected_directory_only
+}
+
+test "normalize path for cjs resolution preserves directory intent" {
+    assert_cjs_candidate("/project", "file", "/project/file", "/project/file", false)
+    assert_cjs_candidate("/project", "directory/", "/project/directory", "/project/directory/", true)
+    assert_cjs_candidate("/project", ".", "/project", "/project/", true)
+    assert_cjs_candidate("/project", ".\\", "/project", "/project/", true)
+    assert_cjs_candidate("/project/src", "../lib/", "/project/lib", "/project/lib/", true)
+    assert_cjs_candidate("/project/src", "..\\lib\\", "/project/lib", "/project/lib/", true)
+    assert_cjs_candidate("/project", "..", "/", "/", true)
+    assert_cjs_candidate("c:/project", "..", "c:/", "c:/", true)
+    assert_cjs_candidate("/project", "c:", "c:/", "c:/", true)
+    assert_cjs_candidate("/project", "//server", "//server/", "//server/", true)
+    assert_cjs_candidate("file:///project", "..", "file:///", "file:///", true)
+    assert_cjs_candidate("/project", "file://server", "file://server/", "file://server/", true)
+    assert_cjs_candidate(
+        "^/~ts-uri~/custom/ts-nul-authority/folder",
+        "./~ts-uri-escape~file",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e66696c65~",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e66696c65~",
+        false,
+    )
+    assert_cjs_candidate(
+        "^/~ts-uri~/custom/ts-nul-authority/folder",
+        "./~ts-uri-escape~file.ts",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e66696c65~.ts",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e66696c65~.ts",
+        false,
+    )
+    assert_cjs_candidate(
+        "^/~ts-uri~/custom/ts-nul-authority/folder",
+        "./~ts-uri-escape~dir/file",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e646972~/file",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e646972~/file",
+        false,
+    )
+    assert_cjs_candidate(
+        "^/~ts-uri~/custom/ts-nul-authority/folder",
+        "./~ts-uri-escape~dir.js/",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e6469722e6a73~",
+        "^/~ts-uri~/custom/ts-nul-authority/folder/~ts-uri-escape~7e74732d7572692d6573636170657e6469722e6a73~/",
+        true,
+    )
+}
+
+test "package json path with trailing separator does not resolve as file" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/project/index.d.ts", b"export {};")
+    provide { base.vfs.Files.Memory(move st) } {
+        let opts = ResolveOptions {}
+        let r = new_resolver(ResolverOptions { base_directory: "/project", compiler_options: opts.clone() })
+        let state = new_resolution_state("", "/project", false, .ESNext, opts, .None, r)
+        let tracer: Tracer = new_tracer(false)
+        let candidate: ResolutionCandidate = resolution_candidate_from_directory_path("/project", "index.d.ts/")
+        let result: Option<Resolved> = state.load_file_name_from_package_json_field(mut tracer, EXTENSIONS_DECLARATION, candidate, "./index.d.ts/")
+        assert result.is_none()
+        r.close()
+    }
+}
+
+test "extension replacement preserves empty and dot stems" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/project/.native.ts", b"export {};")
+    base.vfs.memory_add_file(st, "/project/..native.ts", b"export {};")
+    base.vfs.memory_add_file(st, "/project/...native.ts", b"export {};")
+    base.vfs.memory_add_file(st, "/project/.native.d.ts", b"export {};")
+    provide { base.vfs.Files.Memory(move st) } {
+        let suffixes: Vec<str> = Vec.new<str>()
+        suffixes.push(".native".clone())
+        suffixes.push("".clone())
+        let opts = ResolveOptions { module_suffixes: suffixes }
+        let r = new_resolver(ResolverOptions { base_directory: "/project", compiler_options: opts.clone() })
+        for case_i in 0..4u64 {
+            let state = new_resolution_state("", "/project", false, .ESNext, opts, .None, r)
+            let tracer: Tracer = new_tracer(false)
+            let import_name: str = if case_i == 0u64 { ".js" } else if case_i == 1u64 { "..js" } else if case_i == 2u64 { "...js" } else { ".js" }
+            let expected: str = if case_i == 3u64 { "/project/.native.d.ts" } else if case_i == 0u64 { "/project/.native.ts" } else if case_i == 1u64 { "/project/..native.ts" } else { "/project/...native.ts" }
+            let extensions: u8 = if case_i == 3u64 { EXTENSIONS_DECLARATION } else { EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION }
+            let candidate: ResolutionCandidate = resolution_candidate_from_directory_path("/project", import_name)
+            let result: Option<Resolved> = state.load_module_from_file_no_implicit_extensions(mut tracer, extensions, candidate)
+            match result {
+                .Some(res) => assert res.path == expected,
+                .None => assert false,
+            }
+        }
+        r.close()
+    }
+}
+
+test "output directories remove trailing separators" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    provide { base.vfs.Files.Memory(move st) } {
+        let opts = ResolveOptions {
+            declaration_dir: base.path.rooted_directory_path_from_absolute("/project/types/"),
+            out_dir: base.path.rooted_directory_path_from_absolute("/project/dist/"),
+        }
+        let r = new_resolver(ResolverOptions { base_directory: "/project", compiler_options: opts.clone() })
+        let state = new_resolution_state("", "/project", false, .ESNext, opts, .None, r)
+        let dirs: Vec<str> = state.get_output_directories()
+        assert dirs.len() == 2u64
+        assert dirs[0] == "/project/types"
+        assert dirs[1] == "/project/dist"
+        r.close()
+    }
+}
+
+test "dynamic entrypoints preserve case distinct files" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let source = "^/~ts-uri~/custom/ts-nul-authority/src/main.ts"
+    let pkg_dir = "^/~ts-uri~/custom/ts-nul-authority/node_modules/Pkg"
+    base.vfs.memory_add_file(st, source, b"")
+    base.vfs.memory_add_file(st, "${pkg_dir}/package.json", b"{\"name\":\"Pkg\",\"types\":\"Foo.d.ts\"}")
+    base.vfs.memory_add_file(st, "${pkg_dir}/Foo.d.ts", b"export const upper: number;")
+    base.vfs.memory_add_file(st, "${pkg_dir}/foo.d.ts", b"export const lower: number;")
+    provide { base.vfs.Files.Memory(move st) } {
+        provide { CaseInsensitiveViewFiles } {
+            let r = new_resolver(ResolverOptions {
+                base_directory: "^/~ts-uri~/custom/ts-nul-authority/",
+                compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+            })
+            let _ = r.resolve_module_name("Pkg", source, .ESNext, .None)
+            let entries = r.package_json_cache_entries()
+            let found: bool = false
+            for i in 0..entries.len() {
+                if entries[i].1.exists() {
+                    let eps = r.get_entrypoints_from_package_json_info(entries[i].1.clone(), "Pkg", true)
+                    assert eps.len() == 2u64
+                    found = true
+                    break
+                }
+            }
+            assert found
+            r.close()
+        }
+    }
+}
+
+fn snapshot_with_nil_contents(dir: view str, cs: base.path.CaseSensitivity) -> InfoCacheSnapshot {
+    let pd = new_package_directory(dir, cs)
+    let entries: Vec<(base.path.PathKey, InfoCacheEntry)> = Vec.new<(base.path.PathKey, InfoCacheEntry)>()
+    entries.push((pd.key.clone(), InfoCacheEntry { package_directory: pd.clone(), directory_exists: true, contents: .None }))
+    InfoCacheSnapshot { case_sensitivity: cs, entries }
+}
+
+test "subpath resolution skips nil contents package json entry" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"version\":\"1.0.0\"}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/sub/index.d.ts", b"export declare const sub: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/sub/index.js", b"exports.sub = 1;")
+    base.vfs.memory_add_file(st, "/repo/src/a/file.ts", b"")
+    base.vfs.memory_add_file(st, "/repo/src/b/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+            package_json_cache: .Some(snapshot_with_nil_contents("/repo/node_modules/pkg", .CaseSensitive)),
+        })
+        let (a, _) = r.resolve_module_name("pkg/sub", "/repo/src/a/file.ts", .ESNext, .None)
+        let (b, _) = r.resolve_module_name("pkg/sub", "/repo/src/b/file.ts", .ESNext, .None)
+        assert a.is_resolved() && a.resolved_file_name == "/repo/node_modules/pkg/sub/index.d.ts"
+        assert b.is_resolved() && b.resolved_file_name == "/repo/node_modules/pkg/sub/index.d.ts"
+        r.close()
+    }
+}
+
+test "peer dependency lookup skips nil contents package json entry" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\",\"peerDependencies\":{\"peer\":\"*\"}}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/index.d.ts", b"export declare const x: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/peer/package.json", b"{\"name\":\"peer\",\"version\":\"2.0.0\"}")
+    base.vfs.memory_add_file(st, "/repo/src/a/file.ts", b"")
+    base.vfs.memory_add_file(st, "/repo/src/b/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+            package_json_cache: .Some(snapshot_with_nil_contents("/repo/node_modules/peer", .CaseSensitive)),
+        })
+        let (a, _) = r.resolve_module_name("pkg", "/repo/src/a/file.ts", .ESNext, .None)
+        let (b, _) = r.resolve_module_name("pkg", "/repo/src/b/file.ts", .ESNext, .None)
+        assert a.is_resolved() && a.resolved_file_name == "/repo/node_modules/pkg/index.d.ts"
+        assert b.is_resolved() && b.resolved_file_name == "/repo/node_modules/pkg/index.d.ts"
+        r.close()
+    }
+}

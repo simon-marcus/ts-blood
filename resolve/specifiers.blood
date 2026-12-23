@@ -1,0 +1,1539 @@
+/// Port of internal/modulespecifiers: module specifiers for declaration emit and messages.
+namespace resolve
+
+pub fn count_path_components(path: view str) -> u64 {
+    let initial: u64 = if path.starts_with("./") { 2u64 } else { 0u64 }
+    let count: u64 = 0
+    let rest: view str = path[initial..]
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' { count += 1u64 }
+    }
+    count
+}
+
+pub fn path_is_bare_specifier(path: view str) -> bool {
+    !base.path.path_is_absolute(path) && !base.path.path_is_relative(path)
+}
+
+fn regex_placeholder(pattern: view str) -> bool {
+    // Unsupported regex syntax is reported rather than silently mismatching.
+    base.todo("resolve: AutoImportSpecifierExcludeRegexes")
+}
+
+pub fn is_excluded_by_regex(module_specifier: view str, excludes: Vec<str>) -> bool {
+    for i in 0..excludes.len() {
+        if excludes[i] != "" {
+            let _ = regex_placeholder(excludes[i])
+        }
+    }
+    false
+}
+
+pub fn get_js_extension_for_declaration_file_extension(ext: view str) -> str {
+    if ext == ".d.ts" { return ".js" }
+    if ext == ".d.mts" { return ".mjs" }
+    if ext == ".d.cts" { return ".cjs" }
+    if ext.len() >= 5 {
+        let inner: view str = ext[2..ext.len() - 3u64]
+        return inner.to_owned()
+    }
+    "".clone()
+}
+
+pub fn try_get_real_file_name_for_non_js_declaration_file_name(file_name: view str) -> str {
+    let base_name: str = base.path.get_base_file_name(file_name)
+    if !file_name.ends_with(".ts") || !base_name.contains(".d.") || base_name.ends_with(".d.ts") {
+        return "".clone()
+    }
+    let no_extension: view str = base.path.remove_extension(file_name, ".ts")
+    let last_dot: u64 = last_dot_index(no_extension)
+    if last_dot >= no_extension.len() { return "".clone() }
+    let ext: view str = no_extension[last_dot..]
+    let before: view str = match std.text.find_sub_in(no_extension, 0, no_extension.len(), ".d.") {
+        .Some(idx) => no_extension[0..idx],
+        .None => no_extension,
+    }
+    "${before}${ext}"
+}
+
+fn last_dot_index(s: view str) -> u64 {
+    let i: u64 = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' { return i }
+    }
+    s.len()
+}
+
+fn get_js_extension_for_file(file_name: view str, options: ResolveOptions) -> str {
+    let result: str = try_get_js_extension_for_file(file_name, options)
+    if result == "" {
+        assert false
+    }
+    result
+}
+
+fn get_js_extension_for_file_name(file_name: view str, options: ResolveOptions) -> str {
+    let result: str = try_get_js_extension_for_file(file_name, options)
+    if result == "" {
+        assert false
+    }
+    result
+}
+
+fn try_get_any_file_from_path(path: view str) -> bool needs { SpecifierHost } {
+    let groups: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for g in base.path.all_supported_extensions() { groups.push(g.clone()) }
+    let node_group: Vec<str> = Vec.new<str>()
+    node_group.push(".node".clone())
+    groups.push(node_group)
+    let json_group: Vec<str> = Vec.new<str>()
+    json_group.push(".json".clone())
+    groups.push(json_group)
+    for gi in 0..groups.len() {
+        for ei in 0..groups[gi].len() {
+            let candidate: str = base.path.rooted_file_path_append_suffix(path, groups[gi][ei])
+            if SpecifierHost.file_exists(candidate) { return true }
+        }
+    }
+    false
+}
+
+pub fn get_paths_relative_to_root_dirs(path: view str, root_dirs: Vec<str>, case_sensitivity: base.path.CaseSensitivity) -> Vec<str> {
+    let results: Vec<str> = Vec.new<str>()
+    for i in 0..root_dirs.len() {
+        let rel: str = match case_sensitivity.relative_path_from_directory(root_dirs[i], path) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        if !base.path.relative_path_is_parent_relative(rel) {
+            results.push(rel)
+        }
+    }
+    results
+}
+
+pub fn is_path_relative_to_parent(path: view str) -> bool {
+    base.path.relative_path_is_parent_relative(path)
+}
+
+fn get_relative_path_if_in_same_volume(path: view str, directory_path: view str, cs: base.path.CaseSensitivity) -> str {
+    match cs.relative_path_from_directory(directory_path, path) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn relative_or_empty(cs: base.path.CaseSensitivity, directory_path: view str, path: view str) -> str {
+    match cs.relative_path_from_directory(directory_path, path) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn resolve_path_pattern_if_in_same_volume(path: view str, directory_path: view str, cs: base.path.CaseSensitivity) -> str {
+    let relative_path: str = base.path.resolve_relative_path_to_directory_or_url(directory_path, path, false, directory_path, cs)
+    if base.path.is_rooted_disk_path(relative_path) { return "".clone() }
+    relative_path
+}
+
+fn package_json_paths_are_equal(a: view str, b: view str, cs: base.path.CaseSensitivity) -> bool {
+    if a == b { return true }
+    if a == "" || b == "" { return false }
+    cs.compare_paths(a, b) == 0
+}
+
+fn prefers_ts_extension(allowed_endings: Vec<ModuleSpecifierEnding>) -> bool {
+    let js_priority: i64 = -1i64
+    let ts_priority: i64 = -1i64
+    for i in 0..allowed_endings.len() {
+        if allowed_endings[i] is .JsExtension && js_priority == -1 { js_priority = i.to_i64() }
+        if allowed_endings[i] is .TsExtension && ts_priority == -1 { ts_priority = i.to_i64() }
+    }
+    if ts_priority > -1 { ts_priority < js_priority } else { false }
+}
+
+fn replace_first_star_spec(s: view str, replacement: view str) -> str {
+    match std.text.find_sub_in(s, 0, s.len(), "*") {
+        .Some(idx) => "${s[0..idx]}${replacement}${s[idx + 1u64..]}",
+        .None => s.to_owned(),
+    }
+}
+
+fn cut_star(s: view str) -> (str, str, bool) {
+    match std.text.find_sub_in(s, 0, s.len(), "*") {
+        .Some(idx) => (s[0..idx].clone(), s[idx + 1u64..].clone(), true),
+        .None => (s.to_owned(), "".clone(), false),
+    }
+}
+
+fn split_slashes(s: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if s.len() == 0 {
+        out.push("".clone())
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+fn contains_ignored_path_spec(file_name: view str) -> bool {
+    file_name.contains("/node_modules/.") || file_name.contains("/.git") || file_name.contains(".#")
+}
+
+fn module_specifier_contains_node_modules(specifier: view str) -> bool {
+    specifier.contains("/node_modules/")
+}
+
+fn all_keys_start_with_dot(obj: base.json.Object) -> bool {
+    for i in 0..obj.len() {
+        let .Some(k) = obj.key_view_at(i) else { continue }
+        if !k.starts_with(".") { return false }
+    }
+    true
+}
+
+fn conditions_contains(conditions: Vec<str>, value: view str) -> bool {
+    for i in 0..conditions.len() {
+        if conditions[i] == value { return true }
+    }
+    false
+}
+
+pub fn get_package_name_from_directory(path: view str) -> str {
+    match base.path.last_index_sub(path, "/node_modules/") {
+        .None => return "".clone(),
+        .Some(idx) => {
+            let basename: view str = path[idx + 14u64..]
+            if basename.len() == 0 || basename.byte(0) == '.' { return "".clone() }
+            let next_slash: u64 = match std.text.find_sub_in(basename, 0, basename.len(), "/") {
+                .Some(v) => v,
+                .None => return basename.to_owned(),
+            }
+            if basename.byte(0) != '@' || next_slash == basename.len() - 1u64 {
+                return basename[0..next_slash].clone()
+            }
+            let rest: view str = basename[next_slash + 1u64..]
+            let second_slash: u64 = match std.text.find_sub_in(rest, 0, rest.len(), "/") {
+                .Some(v) => v,
+                .None => return basename.to_owned(),
+            }
+            basename[0..next_slash + 1u64 + second_slash].clone()
+        },
+    }
+}
+
+// --- Preferences ---
+
+fn should_allow_importing_ts_extension(options: ResolveOptions, from_file_name: view str) -> bool {
+    options.get_allow_importing_ts_extensions() || base.path.is_declaration_file_name(from_file_name)
+}
+
+fn uses_extensions_on_imports(file: SpecifierSourceFile) -> bool {
+    for i in 0..file.imports.len() {
+        let text: str = file.imports[i].clone()
+        if base.path.path_is_relative(text) && !base.path.file_extension_is_one_of(text, base.path.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) {
+            return base.path.has_ts_file_extension(text) || base.path.has_js_file_extension(text)
+        }
+    }
+    false
+}
+
+fn infer_preference(resolution_mode: ModuleKind, source_file: SpecifierSourceFile, module_resolution_is_node_next: bool) -> ModuleSpecifierEnding {
+    let uses_js_extensions: bool = false
+    for i in 0..source_file.imports.len() {
+        let path: str = source_file.imports[i].clone()
+        if base.path.path_is_relative(path) {
+            if module_resolution_is_node_next && resolution_mode == .CommonJS {
+                continue
+            }
+            if base.path.file_extension_is_one_of(path, base.path.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) {
+                continue
+            }
+            if base.path.has_ts_file_extension(path) {
+                return .TsExtension
+            }
+            if base.path.has_js_file_extension(path) {
+                uses_js_extensions = true
+            }
+        }
+    }
+    if uses_js_extensions { return .JsExtension }
+    .Minimal
+}
+
+fn get_module_specifier_ending_preference(pref: ImportModuleSpecifierEndingPreference, resolution_mode: ModuleKind, options: ResolveOptions, source_file: SpecifierSourceFile) -> ModuleSpecifierEnding {
+    let module_resolution: ModuleResolutionKind = options.get_module_resolution_kind()
+    let node_next: bool = module_resolution == .Node16 || module_resolution == .NodeNext
+    if pref is .Js || (resolution_mode == .ESNext && node_next) {
+        if !should_allow_importing_ts_extension(options, "") { return .JsExtension }
+        if infer_preference(resolution_mode, source_file.clone(), node_next) != .JsExtension {
+            return .TsExtension
+        }
+        return .JsExtension
+    }
+    if pref is .Minimal { return .Minimal }
+    if pref is .Index { return .Index }
+    if !should_allow_importing_ts_extension(options, "") {
+        if source_file.file_name != "" && uses_extensions_on_imports(source_file) {
+            return .JsExtension
+        }
+        return .Minimal
+    }
+    infer_preference(resolution_mode, source_file, node_next)
+}
+
+fn get_preferred_ending(prefs: UserPreferences, options: ResolveOptions, importing_source_file: SpecifierSourceFile, old_import_specifier: view str, resolution_mode: ModuleKind) -> ModuleSpecifierEnding needs { SpecifierHost } {
+    if old_import_specifier.len() > 0 {
+        if base.path.has_js_file_extension(old_import_specifier) { return .JsExtension }
+        if old_import_specifier.ends_with("/index") { return .Index }
+    }
+    let mode: ModuleKind = if resolution_mode == .None {
+        SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+    } else {
+        resolution_mode
+    }
+    get_module_specifier_ending_preference(prefs.import_module_specifier_ending, mode, options, importing_source_file)
+}
+
+pub fn get_allowed_endings_in_preferred_order(prefs: UserPreferences, options: ResolveOptions, importing_source_file: SpecifierSourceFile, old_import_specifier: view str, syntax_implied_node_format: ModuleKind) -> Vec<ModuleSpecifierEnding> needs { SpecifierHost } {
+    let preferred_ending0: ModuleSpecifierEnding = get_preferred_ending(prefs.clone(), options.clone(), importing_source_file.clone(), old_import_specifier, .None)
+    let resolution_mode: ModuleKind = SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+    let preferred_ending: ModuleSpecifierEnding = if resolution_mode != syntax_implied_node_format {
+        get_preferred_ending(prefs.clone(), options.clone(), importing_source_file.clone(), old_import_specifier, syntax_implied_node_format)
+    } else {
+        preferred_ending0
+    }
+    let module_resolution: ModuleResolutionKind = options.get_module_resolution_kind()
+    let node_next: bool = module_resolution == .Node16 || module_resolution == .NodeNext
+    let allow_ts: bool = should_allow_importing_ts_extension(options.clone(), importing_source_file.file_name)
+    let effective_syntax: ModuleKind = if syntax_implied_node_format == .None { resolution_mode } else { syntax_implied_node_format }
+    let out: Vec<ModuleSpecifierEnding> = Vec.new<ModuleSpecifierEnding>()
+    if effective_syntax == .ESNext && node_next {
+        if allow_ts {
+            out.push(.TsExtension)
+            out.push(.JsExtension)
+        } else {
+            out.push(.JsExtension)
+        }
+        return out
+    }
+    if preferred_ending is .JsExtension {
+        out.push(.JsExtension)
+        if allow_ts { out.push(.TsExtension) }
+        out.push(.Minimal)
+        out.push(.Index)
+        return out
+    }
+    if preferred_ending is .TsExtension {
+        out.push(.TsExtension)
+        out.push(.Minimal)
+        out.push(.JsExtension)
+        out.push(.Index)
+        return out
+    }
+    if preferred_ending is .Index {
+        out.push(.Index)
+        out.push(.Minimal)
+        if allow_ts { out.push(.TsExtension) }
+        out.push(.JsExtension)
+        return out
+    }
+    if preferred_ending is .Minimal {
+        out.push(.Minimal)
+        out.push(.Index)
+        if allow_ts { out.push(.TsExtension) }
+        out.push(.JsExtension)
+        return out
+    }
+    out.push(.Minimal)
+    out
+}
+
+fn get_module_specifier_preferences(prefs: UserPreferences, old_import_specifier: view str) -> ModuleSpecifierPreferences {
+    let relative_preference: RelativePreferenceKind = .Shortest
+    if old_import_specifier.len() > 0 {
+        if base.path.is_external_module_name_relative(old_import_specifier) {
+            relative_preference = .Relative
+        } else {
+            relative_preference = .NonRelative
+        }
+    } else {
+        match prefs.import_module_specifier_preference {
+            .Relative => relative_preference = .Relative,
+            .NonRelative => relative_preference = .NonRelative,
+            .ProjectRelative => relative_preference = .ExternalNonRelative,
+            _ => {},
+        }
+    }
+    ModuleSpecifierPreferences { relative_preference, exclude_regexes: prefs.auto_import_specifier_exclude_regexes.clone() }
+}
+
+// --- Node module path parts ---
+
+pub fn get_node_module_path_parts(file_name: view str) -> Option<NodeModulePathParts> {
+    let full_path: str = file_name.to_owned()
+    let top_level_node_modules_index: i64 = -1i64
+    let package_name_start: i64 = -1i64
+    let package_root_index: i64 = -1i64
+    let has_nested_node_modules: bool = false
+    let part_end: i64 = 0i64
+    let state: u8 = 0u8 // 0 before, 1 node_modules, 2 scope, 3 package content
+    while part_end >= 0 {
+        let part_start: i64 = part_end
+        part_end = index_after_slash(full_path, part_start.to_u64() + 1u64)
+        let start_u: u64 = part_start.to_u64()
+        if state == 0u8 {
+            if full_path[start_u..].starts_with("/node_modules/") {
+                top_level_node_modules_index = part_start
+                state = 1u8
+            }
+        } else if state == 1u8 {
+            package_name_start = part_start + 1i64
+            if package_name_start.to_u64() >= full_path.len() { return .None }
+            if full_path.byte(package_name_start.to_u64()) == '@' {
+                state = 2u8
+            } else {
+                package_root_index = part_end
+                state = 3u8
+            }
+        } else if state == 2u8 {
+            package_root_index = part_end
+            state = 3u8
+        } else if state == 3u8 {
+            if full_path[start_u..].starts_with("/node_modules/") {
+                has_nested_node_modules = true
+                state = 1u8
+            }
+        }
+    }
+    if top_level_node_modules_index == -1i64 || package_name_start == -1i64 { return .None }
+    let root_length: u64 = base.path.get_root_length(full_path)
+    let top_index_u: u64 = top_level_node_modules_index.to_u64()
+    let search_root_end: u64 = if top_index_u > root_length { top_index_u } else { root_length }
+    let top_level_search_root: str = base.path.rooted_directory_path_from_normalized(full_path[0..search_root_end])
+    let top_level_node_modules_dir: str = base.path.rooted_directory_path_from_normalized(full_path[0..top_index_u + 13u64])
+    if package_root_index == -1i64 {
+        let direct_package_name: str = full_path[package_name_start.to_u64()..].clone()
+        return .Some(NodeModulePathParts {
+            top_level_node_modules_search_root: top_level_search_root,
+            top_level_node_modules_directory: top_level_node_modules_dir,
+            package_root_directory: "".clone(),
+            package_name: direct_package_name,
+            package_relative_path: "".clone(),
+            has_nested_node_modules,
+            is_direct_node_modules_file: true,
+        })
+    }
+    let package_root_dir: str = base.path.rooted_directory_path_from_normalized(full_path[0..package_root_index.to_u64()])
+    let scoped_package_name: str = full_path[package_name_start.to_u64()..package_root_index.to_u64()].clone()
+    let package_relative_path: str = base.path.relative_path_from_normalized(full_path[package_root_index.to_u64() + 1u64..])
+    .Some(NodeModulePathParts {
+        top_level_node_modules_search_root: top_level_search_root,
+        top_level_node_modules_directory: top_level_node_modules_dir,
+        package_root_directory: package_root_dir,
+        package_name: scoped_package_name,
+        package_relative_path,
+        has_nested_node_modules,
+        is_direct_node_modules_file: false,
+    })
+}
+
+fn index_after_slash(path: view str, from: u64) -> i64 {
+    if from > path.len() { return -1i64 }
+    match std.text.find_sub_in(path, from, path.len(), "/") {
+        .Some(idx) => idx.to_i64(),
+        .None => -1i64,
+    }
+}
+
+pub fn get_node_modules_package_name(options: ResolveOptions, importing_source_file: SpecifierSourceFile, node_modules_file_name: view str, preferences: UserPreferences, spec_options: ModuleSpecifierOptions) -> str needs { SpecifierHost } {
+    let info: SourceFileInfo = get_info(importing_source_file.file_name.clone())
+    let module_paths: Vec<ModulePath> = get_all_module_paths(info, node_modules_file_name, options, preferences.clone(), spec_options.clone())
+    for i in 0..module_paths.len() {
+        let result: str = try_get_module_name_as_node_module(module_paths[i].clone(), info.clone(), importing_source_file.clone(), options.clone(), preferences.clone(), true, spec_options.override_import_mode)
+        if result.len() > 0 { return result }
+    }
+    "".clone()
+}
+
+// --- Each file name of a module ---
+
+pub fn get_each_file_name_of_module(importing_file_name: view str, imported_file_name: view str, prefer_symlinks: bool) -> Vec<ModulePath> needs { SpecifierHost } {
+    let cs: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+    let imported_path: base.path.PathKey = cs.path_key(imported_file_name)
+    let reference_redirect: str = SpecifierHost.project_reference_output_dts(imported_path.clone())
+    let redirects: Vec<str> = SpecifierHost.redirect_targets(imported_path)
+    let imported_file_names: Vec<str> = Vec.new<str>()
+    if reference_redirect != "" { imported_file_names.push(reference_redirect.clone()) }
+    imported_file_names.push(imported_file_name.to_owned())
+    for i in 0..redirects.len() { imported_file_names.push(redirects[i].clone()) }
+    let targets: Vec<str> = imported_file_names.clone()
+    let mut_filter: bool = true
+    for i in 0..targets.len() {
+        if contains_ignored_path_spec(targets[i]) { mut_filter = false; break }
+    }
+    let should_filter_ignored_paths: bool = mut_filter
+    let results: Vec<ModulePath> = Vec.new<ModulePath>()
+    if !prefer_symlinks {
+        for i in 0..targets.len() {
+            let p: str = targets[i].clone()
+            if !(should_filter_ignored_paths && contains_ignored_path_spec(p)) {
+                results.push(ModulePath {
+                    file_name: p.clone(),
+                    is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(p, "/node_modules/"),
+                    is_redirect: reference_redirect == p,
+                })
+            }
+        }
+    }
+    let imported_dir: str = base.path.rooted_file_path_directory(imported_file_name)
+    let global_cache: str = SpecifierHost.global_typings_cache_location()
+    let current: str = imported_dir.clone()
+    let mut_stop: bool = false
+    while !mut_stop {
+        let real_dir_key: base.path.PathKey = cs.path_key(current)
+        let symlink_dirs: Vec<str> = SpecifierHost.symlink_directories_for_realpath(real_dir_key)
+        if symlink_dirs.len() > 0 {
+            if cs.contains_file_path(current, importing_file_name) {
+                break
+            }
+            for ti in 0..targets.len() {
+                let target: str = targets[ti].clone()
+                match cs.relative_file_path_from_directory(current, target) {
+                    .Some(relative) => {
+                        for si in 0..symlink_dirs.len() {
+                            let option: str = base.path.rooted_directory_path_resolve_relative_file(symlink_dirs[si], relative)
+                            results.push(ModulePath {
+                                file_name: option.clone(),
+                                is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(option, "/node_modules/"),
+                                is_redirect: target == reference_redirect,
+                            })
+                            mut_filter = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if current == global_cache { break }
+        let parent: view str = base.path.get_directory_path_from_normalized(current)
+        if parent == current { break }
+        current = parent.to_owned()
+    }
+    let should_filter2: bool = mut_filter
+    if prefer_symlinks {
+        for i in 0..targets.len() {
+            let p: str = targets[i].clone()
+            if !(should_filter2 && contains_ignored_path_spec(p)) {
+                results.push(ModulePath {
+                    file_name: p.clone(),
+                    is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(p, "/node_modules/"),
+                    is_redirect: reference_redirect == p,
+                })
+            }
+        }
+    }
+    results
+}
+
+fn get_info(importing_source_file_name: view str) -> SourceFileInfo needs { SpecifierHost } {
+    SourceFileInfo {
+        case_sensitivity: SpecifierHost.case_sensitivity(),
+        importing_source_file_name: importing_source_file_name.to_owned(),
+        source_directory: base.path.rooted_file_path_directory(importing_source_file_name),
+    }
+}
+
+fn compare_paths_by_redirect(a: ModulePath, b: ModulePath, cs: base.path.CaseSensitivity) -> i64 {
+    if a.is_redirect != b.is_redirect {
+        return if b.is_redirect { 1 } else { -1 }
+    }
+    let sa: u64 = base.path.rooted_file_path_directory_separator_count(a.file_name)
+    let sb: u64 = base.path.rooted_file_path_directory_separator_count(b.file_name)
+    if sa != sb { return if sa < sb { -1 } else { 1 } }
+    cs.compare_file_paths(a.file_name, b.file_name)
+}
+
+// --- Module paths and specifier computation ---
+
+fn get_all_module_paths(info: SourceFileInfo, imported_file_name: view str, options: ResolveOptions, preferences: UserPreferences, spec_options: ModuleSpecifierOptions) -> Vec<ModulePath> needs { SpecifierHost } {
+    get_all_module_paths_worker(info, imported_file_name, options, spec_options)
+}
+
+fn get_all_module_paths_worker(info: SourceFileInfo, imported_file_name: view str, options: ResolveOptions, spec_options: ModuleSpecifierOptions) -> Vec<ModulePath> needs { SpecifierHost } {
+    let remaining: Vec<ModulePath> = Vec.new<ModulePath>()
+    let paths: Vec<ModulePath> = get_each_file_name_of_module(info.importing_source_file_name, imported_file_name, true)
+    for i in 0..paths.len() {
+        let p: ModulePath = paths[i].clone()
+        let found_index: i64 = -1i64
+        for j in 0..remaining.len() {
+            if remaining[j].file_name == p.file_name { found_index = j.to_i64(); break }
+        }
+        if found_index == -1i64 {
+            remaining.push(p)
+        } else {
+            remaining[found_index.to_u64()] = p
+        }
+    }
+    let cs: base.path.CaseSensitivity = info.case_sensitivity
+    let sorted_paths: Vec<ModulePath> = Vec.new<ModulePath>()
+    let current: str = info.source_directory.clone()
+    while remaining.len() != 0 {
+        let in_dir: Vec<ModulePath> = Vec.new<ModulePath>()
+        let rest: Vec<ModulePath> = Vec.new<ModulePath>()
+        for i in 0..remaining.len() {
+            let p: ModulePath = remaining[i].clone()
+            if cs.starts_with_directory(p.file_name, current) {
+                in_dir.push(p)
+            } else {
+                rest.push(p)
+            }
+        }
+        remaining = rest
+        if in_dir.len() > 0 {
+            in_dir.sort_by { a: ModulePath, b: ModulePath => ordering_i64(compare_paths_by_redirect(a, b, cs)) }
+            for i in 0..in_dir.len() { sorted_paths.push(in_dir[i].clone()) }
+        }
+        let parent: view str = base.path.get_directory_path_from_normalized(current)
+        if parent == current { break }
+        current = parent.to_owned()
+    }
+    if remaining.len() > 0 {
+        remaining.sort_by { a: ModulePath, b: ModulePath => ordering_i64(compare_paths_by_redirect(a, b, cs)) }
+        for i in 0..remaining.len() { sorted_paths.push(remaining[i].clone()) }
+    }
+    sorted_paths
+}
+
+fn index_of_ending(allowed: Vec<ModuleSpecifierEnding>, want: ModuleSpecifierEnding) -> i64 {
+    for i in 0..allowed.len() {
+        if allowed[i] == want { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn trim_suffix(s: view str, suffix: view str) -> str {
+    if s.ends_with(suffix) {
+        return s[0..s.len() - suffix.len()].clone()
+    }
+    s.to_owned()
+}
+
+fn process_ending(specifier: str, source_file_name: view str, allowed_endings: Vec<ModuleSpecifierEnding>, options: ResolveOptions) -> str needs { SpecifierHost } {
+    let file_name: str = specifier.clone()
+    if base.path.file_extension_is_one_of(file_name, [".json", ".mjs", ".cjs"]) { return specifier.clone() }
+    let no_extension: str = base.path.remove_file_extension(file_name).to_owned()
+    if file_name == no_extension { return specifier.clone() }
+    let js_priority: i64 = index_of_ending(allowed_endings.clone(), .JsExtension)
+    let ts_priority: i64 = index_of_ending(allowed_endings.clone(), .TsExtension)
+    if base.path.file_extension_is_one_of(file_name, [".mts", ".cts"]) && ts_priority != -1 && ts_priority < js_priority {
+        return specifier.clone()
+    }
+    if base.path.file_extension_is_one_of(file_name, [".d.mts", ".d.cts"]) {
+        let input_ext: str = base.path.get_declaration_file_extension(file_name)
+        let ext: str = get_js_extension_for_declaration_file_extension(input_ext)
+        return base.path.to_module_specifier("${base.path.remove_extension(file_name, input_ext)}${ext}")
+    }
+    if base.path.file_extension_is_one_of(file_name, [".mts", ".cts"]) {
+        return base.path.to_module_specifier("${no_extension}${get_js_extension_for_file(file_name, options)}")
+    }
+    if !base.path.file_extension_is_one_of(file_name, [".d.ts"]) && base.path.file_extension_is_one_of(file_name, [".ts"]) && file_name.contains(".d.") {
+        let result: str = try_get_real_file_name_for_non_js_declaration_file_name(file_name)
+        if result != "" { return base.path.to_module_specifier(result) }
+    }
+    let first_ending: ModuleSpecifierEnding = allowed_endings[0]
+    match first_ending {
+        .Minimal => {
+            let without_index: str = trim_suffix(no_extension, "/index")
+            if without_index != no_extension && try_get_any_file_from_path(base.path.rooted_file_path_directory(source_file_name)) {
+                return base.path.to_module_specifier(no_extension)
+            }
+            return base.path.to_module_specifier(without_index)
+        },
+        .Index => base.path.to_module_specifier(no_extension),
+        .JsExtension => base.path.to_module_specifier("${no_extension}${get_js_extension_for_file(file_name, options)}"),
+        .TsExtension => {
+            if base.path.is_declaration_file_name(file_name) {
+                let extensionless_priority: i64 = -1i64
+                for i in 0..allowed_endings.len() {
+                    if (allowed_endings[i] is .Minimal || allowed_endings[i] is .Index) && extensionless_priority == -1 {
+                        extensionless_priority = i.to_i64()
+                    }
+                }
+                if extensionless_priority != -1 && extensionless_priority < js_priority {
+                    return base.path.to_module_specifier(no_extension)
+                }
+                return base.path.to_module_specifier("${no_extension}${get_js_extension_for_file(file_name, options)}")
+            }
+            specifier.clone()
+        },
+    }
+}
+
+fn try_get_module_name_from_root_dirs(root_dirs: Vec<str>, module_file_name: view str, source_directory: view str, allowed_endings: Vec<ModuleSpecifierEnding>, options: ResolveOptions) -> str needs { SpecifierHost } {
+    let cs: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+    let normalized_target_paths: Vec<str> = get_paths_relative_to_root_dirs(module_file_name, root_dirs.clone(), cs)
+    if normalized_target_paths.len() == 0 { return "".clone() }
+    let normalized_source_paths: Vec<str> = get_paths_relative_to_root_dirs(base.path.rooted_file_path_from_path(source_directory), root_dirs, cs)
+    let shortest: str = "".clone()
+    let shortest_sep_count: i64 = 0i64
+    for i in 0..normalized_source_paths.len() {
+        for j in 0..normalized_target_paths.len() {
+            let candidate0: str = cs.relative_path_from_relative_directory(normalized_source_paths[i], normalized_target_paths[j])
+            let candidate: str = base.path.relative_path_as_module_specifier(candidate0)
+            let sep_count: i64 = base.path.rooted_file_path_directory_separator_count(candidate).to_i64()
+            if shortest == "" || sep_count < shortest_sep_count {
+                shortest = candidate
+                shortest_sep_count = sep_count
+            }
+        }
+    }
+    if shortest == "" { return "".clone() }
+    process_ending(base.path.to_module_specifier(shortest), module_file_name, allowed_endings, options)
+}
+
+fn get_local_module_specifier(module_file_name: view str, info: SourceFileInfo, options: ResolveOptions, import_mode: ModuleKind, user_prefs: UserPreferences, importing_source_file: SpecifierSourceFile, old_import_specifier: view str, preferences: ModuleSpecifierPreferences, paths_only: bool) -> str needs { SpecifierHost } {
+    let paths_opt: Option<std.OrderedMap<str, Vec<str>>> = options.paths.clone()
+    let root_dirs: Vec<str> = options.get_effective_root_dirs()
+    if paths_only && paths_opt.is_none() { return "".clone() }
+    let source_directory: str = info.source_directory.clone()
+    let cs: base.path.CaseSensitivity = info.case_sensitivity
+    let allowed_endings: Vec<ModuleSpecifierEnding> = get_allowed_endings_in_preferred_order(user_prefs.clone(), options.clone(), importing_source_file.clone(), old_import_specifier, import_mode)
+    let relative_path: str = ""
+    if root_dirs.len() > 0 {
+        relative_path = try_get_module_name_from_root_dirs(root_dirs, module_file_name, source_directory, allowed_endings.clone(), options.clone())
+    }
+    let mut_relative: str = relative_path
+    if mut_relative == "" {
+        let path: str = match cs.relative_path_from_directory(source_directory, module_file_name) {
+            .Some(rel) => base.path.relative_path_as_module_specifier(rel),
+            .None => module_file_name.to_owned(),
+        }
+        mut_relative = process_ending(base.path.to_module_specifier(path), module_file_name, allowed_endings.clone(), options.clone())
+    }
+    let relative_path_final: str = mut_relative
+    if (paths_opt.is_none() && !options.get_resolve_package_json_imports()) || preferences.relative_preference is .Relative {
+        if paths_only { return "".clone() }
+        return relative_path_final
+    }
+    let base_directory0: str = SpecifierHost.base_directory()
+    let base_directory: str = if options.get_paths_base_path(base_directory0.clone()) != "" {
+        options.get_paths_base_path(base_directory0)
+    } else {
+        base_directory0
+    }
+    let relative_to_base_url: str = get_relative_path_if_in_same_volume(module_file_name, base_directory, cs)
+    if relative_to_base_url == "" {
+        if paths_only { return "".clone() }
+        return relative_path_final
+    }
+    let from_package_json_imports: str = if !paths_only {
+        try_get_module_name_from_package_json_imports(module_file_name, source_directory, options.clone(), import_mode, prefers_ts_extension(allowed_endings.clone()))
+    } else {
+        "".clone()
+    }
+    let from_paths: str = if (paths_only || from_package_json_imports == "") && paths_opt.is_some() {
+        let paths = match paths_opt { .Some(p) => p, .None => return relative_path_final }
+        try_get_module_name_from_paths(relative_to_base_url, module_file_name, paths, allowed_endings.clone(), base_directory, options.clone())
+    } else {
+        "".clone()
+    }
+    if paths_only {
+        return base.path.to_module_specifier(from_paths)
+    }
+    let maybe_non_relative: str = if from_package_json_imports != "" { from_package_json_imports } else { from_paths }
+    if maybe_non_relative == "" { return relative_path_final }
+    let relative_is_excluded: bool = is_excluded_by_regex(relative_path_final, preferences.exclude_regexes.clone())
+    let non_relative_is_excluded: bool = is_excluded_by_regex(maybe_non_relative, preferences.exclude_regexes.clone())
+    if !relative_is_excluded && non_relative_is_excluded { return relative_path_final }
+    if relative_is_excluded && !non_relative_is_excluded { return base.path.to_module_specifier(maybe_non_relative) }
+    if preferences.relative_preference is .NonRelative && !base.path.path_is_relative(maybe_non_relative) {
+        return base.path.to_module_specifier(maybe_non_relative)
+    }
+    if preferences.relative_preference is .ExternalNonRelative && !base.path.path_is_relative(maybe_non_relative) {
+        let project_directory: base.path.PathKey = if options.config_file_path != "" {
+            cs.path_key(base.path.rooted_file_path_directory(options.config_file_path))
+        } else {
+            cs.path_key(SpecifierHost.base_directory())
+        }
+        let canonical_source_directory: base.path.PathKey = cs.path_key(source_directory)
+        let module_path_key: base.path.PathKey = cs.path_key(module_file_name)
+        let source_is_internal: bool = project_directory.contains_path(canonical_source_directory)
+        let target_is_internal: bool = project_directory.contains_path(module_path_key)
+        if source_is_internal != target_is_internal {
+            return base.path.to_module_specifier(maybe_non_relative)
+        }
+        let nearest_target_package_json: str = SpecifierHost.nearest_ancestor_directory_with_package_json(base.path.rooted_file_path_directory(module_file_name))
+        let nearest_source_package_json: str = SpecifierHost.nearest_ancestor_directory_with_package_json(source_directory)
+        if !package_json_paths_are_equal(nearest_target_package_json, nearest_source_package_json, cs) {
+            return base.path.to_module_specifier(maybe_non_relative)
+        }
+        return relative_path_final
+    }
+    if maybe_non_relative.starts_with("..") || count_path_components(relative_path_final) < count_path_components(maybe_non_relative) {
+        return relative_path_final
+    }
+    base.path.to_module_specifier(maybe_non_relative)
+}
+
+// --- Output file names used for import/export specifiers ---
+
+fn spec_output_file_name_without_changing_extension(input_file_name: view str, output_directory: view str) -> str needs { SpecifierHost } {
+    if output_directory.len() > 0 {
+        let common_source_directory: str = SpecifierHost.common_source_directory()
+        match SpecifierHost.case_sensitivity().relative_path_from_directory(common_source_directory, input_file_name) {
+            .Some(relative) => return base.path.rooted_directory_path_resolve_relative_file(output_directory, relative),
+            .None => return input_file_name.to_owned(),
+        }
+    }
+    input_file_name.to_owned()
+}
+
+fn spec_get_output_extension(file_name: view str, jsx: JsxEmit) -> str {
+    if base.path.file_extension_is(file_name, ".json") { return ".json".clone() }
+    if jsx is .Preserve && (base.path.file_extension_is(file_name, ".jsx") || base.path.file_extension_is(file_name, ".tsx")) {
+        return ".jsx".clone()
+    }
+    if base.path.file_extension_is(file_name, ".mts") || base.path.file_extension_is(file_name, ".mjs") {
+        return ".mjs".clone()
+    }
+    if base.path.file_extension_is(file_name, ".cts") || base.path.file_extension_is(file_name, ".cjs") {
+        return ".cjs".clone()
+    }
+    ".js".clone()
+}
+
+fn spec_get_output_js_file_name_worker(input_file_name: view str, options: ResolveOptions) -> str needs { SpecifierHost } {
+    let base_out: str = spec_output_file_name_without_changing_extension(input_file_name, options.out_dir)
+    base.path.rooted_file_path_change_extension(base_out, spec_get_output_extension(input_file_name, options.jsx))
+}
+
+fn spec_filter_extension_rewrites(rewrites: Vec<base.path.ExtensionRewrite>, extension: view str, cs: base.path.CaseSensitivity) -> Vec<base.path.ExtensionRewrite> {
+    let out: Vec<base.path.ExtensionRewrite> = Vec.new<base.path.ExtensionRewrite>()
+    if extension.len() > 0 {
+        let canonical_extension: str = cs.canonicalize(extension)
+        for i in 0..rewrites.len() {
+            if cs.canonicalize(rewrites[i].source) == canonical_extension {
+                out.push(rewrites[i].clone())
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn spec_rewrite_content_mapper_extension(path: view str, extension: view str) -> Option<str> needs { SpecifierHost } {
+    let rewrites: Vec<base.path.ExtensionRewrite> = SpecifierHost.content_mapper_extension_rewrites()
+    let cs: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+    let filtered: Vec<base.path.ExtensionRewrite> = spec_filter_extension_rewrites(rewrites, extension, cs)
+    base.path.rooted_file_path_rewrite_extension(path, filtered.view_of(), cs)
+}
+
+fn spec_change_to_declaration_extension_plain(path: view str) -> str {
+    let path_without_extension: str = base.path.rooted_file_path_remove_file_extension(path).to_owned()
+    if path_without_extension == path {
+        let empty: [str] = []
+        let extension: str = base.path.rooted_file_path_any_extension(path, empty, .CaseSensitive)
+        if extension != "" {
+            path_without_extension = base.path.rooted_file_path_remove_extension(path, extension).to_owned()
+        }
+    }
+    base.path.file_name_stem_append_suffix(path_without_extension, base.path.rooted_file_path_declaration_emit_extension(path))
+}
+
+fn spec_change_to_declaration_extension_for_source(path: view str, source: view str) -> str needs { SpecifierHost } {
+    let extension: str = SpecifierHost.content_mapper_extension_for_file_name(source)
+    if extension == "" {
+        return spec_change_to_declaration_extension_plain(path)
+    }
+    match spec_rewrite_content_mapper_extension(path, extension) {
+        .Some(rewritten) => return spec_change_to_declaration_extension_plain(rewritten),
+        .None => {},
+    }
+    let stem: str = base.path.rooted_file_path_remove_extension(path, extension).to_owned()
+    let suffix: str = ".d${extension}.ts"
+    base.path.file_name_stem_append_suffix(stem, suffix)
+}
+
+fn spec_get_output_declaration_file_name_worker(input_file_name: view str, options: ResolveOptions) -> str needs { SpecifierHost } {
+    let directory: str = if options.declaration_dir != "" { options.declaration_dir.clone() } else { options.out_dir.clone() }
+    let path: str = spec_output_file_name_without_changing_extension(input_file_name, directory)
+    spec_change_to_declaration_extension_for_source(path, input_file_name)
+}
+
+// --- Node module specifier computation ---
+
+struct PkgJsonDirAttemptResult {
+    pub module_file_to_try: str = ""
+    pub package_root_directory: str = ""
+    pub blocked_by_exports: bool = false
+    pub verbatim_from_exports: str = ""
+}
+
+struct SpecPair {
+    pub ending: ModuleSpecifierEnding = .Minimal
+    pub value: str = ""
+}
+
+fn is_package_main_file(module_file_name: view str, package_root_directory: view str, main_file_relative: view str, package_type: view str, cs: base.path.CaseSensitivity) -> bool {
+    let main_is_directory: bool = base.path.has_trailing_directory_separator(main_file_relative)
+    let main_export_file: str = base.path.rooted_directory_path_resolve_file(package_root_directory, main_file_relative)
+    if !main_is_directory && cs.compare_file_name_stems(base.path.rooted_file_path_remove_file_extension(main_export_file), base.path.rooted_file_path_remove_file_extension(module_file_name)) == 0 {
+        return true
+    }
+    let main_export_directory: str = base.path.rooted_directory_path_from_path(main_export_file)
+    package_type != "module"
+        && !base.path.file_extension_is_one_of(module_file_name, base.path.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION)
+        && cs.compare_paths(base.path.rooted_file_path_directory(module_file_name), main_export_directory) == 0
+        && base.path.remove_file_extension(base.path.rooted_file_path_base_name(module_file_name)) == "index"
+}
+
+fn validate_ending(c: SpecPair, relative_to_base_url: view str, file_name: view str, options: ResolveOptions) -> bool needs { SpecifierHost } {
+    if !(c.ending is .Minimal) { return true }
+    let recomputed: str = process_ending(base.path.to_module_specifier(relative_to_base_url), file_name, [c.ending], options)
+    c.value == recomputed
+}
+
+fn try_get_module_name_from_exports_or_imports(options: ResolveOptions, target_file_name: view str, package_directory: view str, package_name: view str, exports: ExportsOrImports, conditions: Vec<str>, mode: MatchingMode, is_imports: bool, prefer_ts_extension: bool) -> str needs { SpecifierHost } {
+    let package_specifier: str = base.path.to_module_specifier(package_name)
+    let exports_type: JSONValueType = exports.value_type()
+    if exports_type is .NotPresent { return "".clone() }
+    if exports_type is .String {
+        let str_value: str = match exports.as_str_view() { .Some(v) => v.to_owned(), .None => return "".clone() }
+        let output_file: str = ""
+        let declaration_file: str = ""
+        if is_imports {
+            output_file = spec_get_output_js_file_name_worker(target_file_name, options.clone())
+            declaration_file = spec_get_output_declaration_file_name_worker(target_file_name, options.clone())
+        }
+        let extension_swapped_target: str = ""
+        if base.path.has_ts_file_extension(target_file_name) {
+            let stem: view str = base.path.rooted_file_path_remove_file_extension(target_file_name)
+            let js_ext: str = try_get_js_extension_for_file(target_file_name, options.clone())
+            extension_swapped_target = base.path.rooted_file_path_append_suffix(stem, js_ext)
+        }
+        let can_try_ts_extension: bool = prefer_ts_extension && base.path.has_implementation_ts_file_extension(target_file_name)
+        let cs: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+        if mode is .Exact {
+            if base.path.has_trailing_directory_separator(str_value) { return "".clone() }
+            let resolved_target: str = base.path.rooted_directory_path_resolve_file(package_directory, str_value)
+            if (extension_swapped_target.len() > 0 && cs.compare_file_paths(extension_swapped_target, resolved_target) == 0)
+                || cs.compare_file_paths(target_file_name, resolved_target) == 0
+                || (output_file.len() > 0 && cs.compare_file_paths(output_file, resolved_target) == 0)
+                || (declaration_file.len() > 0 && cs.compare_file_paths(declaration_file, resolved_target) == 0)
+            {
+                return package_name.to_owned()
+            }
+        } else if mode is .Directory {
+            let resolved_target: str = base.path.rooted_directory_path_resolve_directory(package_directory, base.path.remove_trailing_directory_separator(str_value))
+            if can_try_ts_extension && cs.contains_path(base.path.rooted_directory_path_from_path(target_file_name), resolved_target) {
+                let fragment: str = relative_or_empty(cs, resolved_target, target_file_name)
+                return base.path.module_specifier_resolve(package_specifier, [fragment])
+            }
+            if extension_swapped_target.len() > 0 && cs.contains_path(resolved_target, extension_swapped_target) {
+                let fragment: str = relative_or_empty(cs, resolved_target, extension_swapped_target)
+                return base.path.module_specifier_resolve(package_specifier, [fragment])
+            }
+            if !can_try_ts_extension && cs.contains_path(resolved_target, target_file_name) {
+                let fragment: str = relative_or_empty(cs, resolved_target, target_file_name)
+                return base.path.module_specifier_resolve(package_specifier, [fragment])
+            }
+            if output_file.len() > 0 && cs.contains_path(resolved_target, output_file) {
+                let fragment: str = relative_or_empty(cs, resolved_target, output_file)
+                return base.path.module_specifier_combine_relative(package_specifier, fragment)
+            }
+            if declaration_file.len() > 0 && cs.contains_path(resolved_target, declaration_file) {
+                let fragment: str = relative_or_empty(cs, resolved_target, declaration_file)
+                let js_extension: str = get_js_extension_for_file_name(declaration_file, options)
+                let fragment_with_js_extension: str = base.path.relative_path_change_extension(fragment, js_extension)
+                return base.path.module_specifier_combine_relative(package_specifier, fragment_with_js_extension)
+            }
+        } else if mode is .Pattern {
+            let path_or_pattern: str = base.path.resolve_path(package_directory, [str_value.clone()])
+            let (leading_slice, trailing_slice, _has_star) = cut_star(path_or_pattern)
+            let cs2: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+            let target_file_path: str = target_file_name.to_owned()
+            let is_case_sensitive: bool = cs2.is_case_sensitive()
+            if can_try_ts_extension && base.text.has_prefix_and_suffix_without_overlap(target_file_path, leading_slice, trailing_slice, is_case_sensitive) {
+                let star_replacement: str = target_file_path[leading_slice.len()..target_file_path.len() - trailing_slice.len()].clone()
+                return replace_first_star_spec(package_name, star_replacement)
+            }
+            if extension_swapped_target.len() > 0 && base.text.has_prefix_and_suffix_without_overlap(extension_swapped_target, leading_slice, trailing_slice, is_case_sensitive) {
+                let star_replacement: str = extension_swapped_target[leading_slice.len()..extension_swapped_target.len() - trailing_slice.len()].clone()
+                return replace_first_star_spec(package_name, star_replacement)
+            }
+            if !can_try_ts_extension && base.text.has_prefix_and_suffix_without_overlap(target_file_path, leading_slice, trailing_slice, is_case_sensitive) {
+                let star_replacement: str = target_file_path[leading_slice.len()..target_file_path.len() - trailing_slice.len()].clone()
+                return replace_first_star_spec(package_name, star_replacement)
+            }
+            if output_file.len() > 0 && base.text.has_prefix_and_suffix_without_overlap(output_file, leading_slice, trailing_slice, is_case_sensitive) {
+                let star_replacement: str = output_file[leading_slice.len()..output_file.len() - trailing_slice.len()].clone()
+                return replace_first_star_spec(package_name, star_replacement)
+            }
+            if declaration_file.len() > 0 && base.text.has_prefix_and_suffix_without_overlap(declaration_file, leading_slice, trailing_slice, is_case_sensitive) {
+                let star_replacement: str = declaration_file[leading_slice.len()..declaration_file.len() - trailing_slice.len()].clone()
+                let substituted: str = replace_first_star_spec(package_name, star_replacement)
+                let js_extension: str = try_get_js_extension_for_file(declaration_file, options.clone())
+                if js_extension.len() > 0 {
+                    return base.path.change_full_extension(substituted, js_extension)
+                }
+            }
+        }
+        return "".clone()
+    }
+    if exports_type is .Array {
+        let .Some(arr) = exports.as_array_view() else { return "".clone() }
+        for i in 0..arr.len() {
+            let .Some(el) = arr.get_view(i) else { continue }
+            let elem: ExportsOrImports = ExportsOrImports.of(el.to_owned())
+            let result: str = try_get_module_name_from_exports_or_imports(options.clone(), target_file_name, package_directory, package_name, elem, conditions.clone(), mode, is_imports, prefer_ts_extension)
+            if result.len() > 0 { return result }
+        }
+        return "".clone()
+    }
+    if exports_type is .Object {
+        let .Some(obj) = exports.as_object_view() else { return "".clone() }
+        let has_types_condition: bool = conditions_contains(conditions.clone(), "types")
+        for i in 0..obj.len() {
+            let .Some(key) = obj.key_view_at(i) else { continue }
+            let .Some(raw_val) = obj.value_view_at(i) else { continue }
+            let applicable_versioned: bool = has_types_condition && is_applicable_versioned_types_key(key)
+            if key == "default" || conditions_contains(conditions.clone(), key) || applicable_versioned {
+                let value: ExportsOrImports = ExportsOrImports.of(raw_val.to_owned())
+                let result: str = try_get_module_name_from_exports_or_imports(options.clone(), target_file_name, package_directory, package_name, value, conditions.clone(), mode, is_imports, prefer_ts_extension)
+                if result.len() > 0 { return result }
+            }
+        }
+        return "".clone()
+    }
+    if exports_type is .Null { return "".clone() }
+    "".clone()
+}
+
+fn try_get_module_name_from_exports(options: ResolveOptions, target_file_name: view str, package_directory: view str, package_name: view str, exports: ExportsOrImports, conditions: Vec<str>) -> str needs { SpecifierHost } {
+    if exports.is_subpaths() {
+        let .Some(obj) = exports.as_object_view() else { return "".clone() }
+        for i in 0..obj.len() {
+            let .Some(k) = obj.key_view_at(i) else { continue }
+            let .Some(raw_sub) = obj.value_view_at(i) else { continue }
+            let sub_package_name: str = base.path.resolve_path_without_trailing_directory_separator(package_name, [k.to_owned()])
+            let mode: MatchingMode = if k.ends_with("/") {
+                .Directory
+            } else if k.contains("*") {
+                .Pattern
+            } else {
+                .Exact
+            }
+            let sub_exports: ExportsOrImports = ExportsOrImports.of(raw_sub.to_owned())
+            let result: str = try_get_module_name_from_exports_or_imports(options.clone(), target_file_name, package_directory, sub_package_name, sub_exports, conditions.clone(), mode, false, false)
+            if result.len() > 0 { return base.path.to_module_specifier(result) }
+        }
+    }
+    base.path.to_module_specifier(try_get_module_name_from_exports_or_imports(options, target_file_name, package_directory, package_name, exports, conditions, .Exact, false, false))
+}
+
+fn try_get_module_name_from_package_json_imports(module_file_name: view str, source_directory: view str, options: ResolveOptions, import_mode: ModuleKind, prefer_ts_extension: bool) -> str needs { SpecifierHost } {
+    if !options.get_resolve_package_json_imports() { return "".clone() }
+    let ancestor_directory: str = SpecifierHost.nearest_ancestor_directory_with_package_json(source_directory)
+    if ancestor_directory.len() == 0 { return "".clone() }
+    let package_json_path: str = base.path.rooted_directory_path_resolve_file(ancestor_directory, "package.json")
+    let info_opt: Option<InfoCacheEntry> = SpecifierHost.package_json_info(package_json_path)
+    let .Some(info_entry) = info_opt else { return "".clone() }
+    let .Some(contents) = info_entry.get_contents() else { return "".clone() }
+    let imports: ExportsOrImports = contents.fields.imports.clone()
+    let imports_type: JSONValueType = imports.value_type()
+    if imports_type is .NotPresent || imports_type is .Array || imports_type is .String { return "".clone() }
+    if imports_type is .Object {
+        let conditions: Vec<str> = get_conditions(options.clone(), import_mode)
+        let .Some(top) = imports.as_object_view() else { return "".clone() }
+        let mr: ModuleResolutionKind = options.get_module_resolution_kind()
+        for i in 0..top.len() {
+            let .Some(k) = top.key_view_at(i) else { continue }
+            let .Some(raw_value) = top.value_view_at(i) else { continue }
+            if k == "#" || k == "#/" || !k.starts_with("#") { continue }
+            if k.starts_with("#/") && mr != .NodeNext && mr != .Bundler { continue }
+            let mode: MatchingMode = if k.ends_with("/") {
+                .Directory
+            } else if k.contains("*") {
+                .Pattern
+            } else {
+                .Exact
+            }
+            let key: str = k.to_owned()
+            let value: ExportsOrImports = ExportsOrImports.of(raw_value.to_owned())
+            let result: str = try_get_module_name_from_exports_or_imports(options.clone(), module_file_name, ancestor_directory, key, value, conditions.clone(), mode, true, prefer_ts_extension)
+            if result.len() > 0 { return base.path.to_module_specifier(result) }
+        }
+    }
+    "".clone()
+}
+
+fn try_get_module_name_from_paths(relative_to_base_url: view str, file_name: view str, paths: std.OrderedMap<str, Vec<str>>, allowed_endings: Vec<ModuleSpecifierEnding>, base_directory: view str, options: ResolveOptions) -> str needs { SpecifierHost } {
+    let cs: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+    let entries: Vec<(str, Vec<str>)> = paths.entries()
+    for ei in 0..entries.len() {
+        let key: str = entries[ei].0.clone()
+        let values: Vec<str> = entries[ei].1.clone()
+        for vi in 0..values.len() {
+            let pattern_text: str = values[vi].clone()
+            let normalized: str = base.path.normalize_path(pattern_text)
+            let resolved_pattern: str = resolve_path_pattern_if_in_same_volume(normalized.clone(), base_directory, cs)
+            let pattern: str = if resolved_pattern.len() == 0 { normalized } else { resolved_pattern }
+            let (prefix, suffix, has_star) = cut_star(pattern)
+            let candidates: Vec<SpecPair> = Vec.new<SpecPair>()
+            for ai in 0..allowed_endings.len() {
+                let ending: ModuleSpecifierEnding = allowed_endings[ai]
+                let result: str = process_ending(base.path.to_module_specifier(relative_to_base_url), file_name, [ending], options.clone())
+                candidates.push(SpecPair { ending, value: result })
+            }
+            if base.path.try_get_extension_from_path(pattern).len() > 0 {
+                candidates.push(SpecPair { ending: .JsExtension, value: base.path.to_module_specifier(relative_to_base_url) })
+            }
+            if has_star {
+                for ci in 0..candidates.len() {
+                    let c: SpecPair = candidates[ci].clone()
+                    let value: str = c.value.clone()
+                    if value.len() >= prefix.len() + suffix.len()
+                        && base.text.has_prefix(value, prefix, cs.is_case_sensitive())
+                        && base.text.has_suffix(value, suffix, cs.is_case_sensitive())
+                        && validate_ending(c.clone(), relative_to_base_url, file_name, options.clone())
+                    {
+                        let matched_star: str = value[prefix.len()..value.len() - suffix.len()].clone()
+                        if !base.path.path_is_relative(matched_star) {
+                            return replace_first_star_spec(key, matched_star)
+                        }
+                    }
+                }
+            } else {
+                let matched: bool = false
+                for ci in 0..candidates.len() {
+                    let c: SpecPair = candidates[ci].clone()
+                    if !(c.ending is .Minimal) && pattern == c.value {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    for ci in 0..candidates.len() {
+                        let c: SpecPair = candidates[ci].clone()
+                        if c.ending is .Minimal && pattern == c.value && validate_ending(c.clone(), relative_to_base_url, file_name, options.clone()) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if matched { return key }
+            }
+        }
+    }
+    "".clone()
+}
+
+fn try_directory_with_package_json(package_root_directory: view str, package_base_directory: view str, package_name: view str, path_obj: ModulePath, importing_source_file: SpecifierSourceFile, override_mode: ModuleKind, options: ResolveOptions, allowed_endings: Vec<ModuleSpecifierEnding>) -> PkgJsonDirAttemptResult needs { SpecifierHost } {
+    let package_json_path: str = base.path.rooted_directory_path_resolve_file(package_root_directory, "package.json")
+    let module_file_to_try: str = path_obj.file_name.clone()
+    let maybe_blocked_by_types_versions: bool = false
+    let package_json_opt: Option<InfoCacheEntry> = SpecifierHost.package_json_info(package_json_path)
+    let .Some(package_json_entry) = package_json_opt else {
+        let relative_opt: Option<view str> = base.path.rooted_file_path_relative_to(module_file_to_try, package_base_directory)
+        let .Some(relative) = relative_opt else {
+            assert false
+            return PkgJsonDirAttemptResult { module_file_to_try }
+        }
+        let file_name: str = relative.to_owned()
+        if file_name == "index.d.ts" || file_name == "index.js" || file_name == "index.ts" || file_name == "index.tsx" {
+            return PkgJsonDirAttemptResult { module_file_to_try, package_root_directory: package_root_directory.to_owned() }
+        }
+        return PkgJsonDirAttemptResult { module_file_to_try }
+    }
+    let import_mode0: ModuleKind = override_mode
+    let import_mode: ModuleKind = if import_mode0 == .None {
+        SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+    } else {
+        import_mode0
+    }
+    let package_json_content_opt: Option<PackageJson> = package_json_entry.get_contents()
+    if options.get_resolve_package_json_exports() {
+        let actual_package_name: str = get_package_name_from_types_package_name(package_name)
+        let adjusted_import_mode: ModuleKind = import_mode
+        if base.path.file_extension_is_one_of(path_obj.file_name, [".cjs", ".cts", ".d.cts"]) {
+            adjusted_import_mode = .CommonJS
+        } else if base.path.file_extension_is_one_of(path_obj.file_name, [".mjs", ".mts", ".d.mts"]) {
+            adjusted_import_mode = .ESNext
+        }
+        let conditions: Vec<str> = get_conditions(options.clone(), adjusted_import_mode)
+        let exports_present: bool = false
+        let exports_value: ExportsOrImports = ExportsOrImports {}
+        match package_json_content_opt.clone() {
+            .Some(content) => {
+                exports_value = content.fields.exports.clone()
+                exports_present = exports_value.value_type() != .NotPresent
+            },
+            .None => {},
+        }
+        if exports_present {
+            let from_exports: str = try_get_module_name_from_exports(options.clone(), path_obj.file_name, package_root_directory, actual_package_name, exports_value, conditions)
+            if from_exports.len() > 0 {
+                return PkgJsonDirAttemptResult { verbatim_from_exports: from_exports }
+            }
+            return PkgJsonDirAttemptResult { module_file_to_try, blocked_by_exports: true }
+        }
+    }
+    let version_paths_exists: bool = false
+    let version_paths_map: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+    match package_json_content_opt.clone() {
+        .Some(content) => {
+            if content.fields.types_versions.value_type() is .Object {
+                let vp_result: VersionPathsResult = content.get_version_paths()
+                if vp_result.version_paths.exists {
+                    version_paths_exists = true
+                    version_paths_map = vp_result.version_paths.paths.clone()
+                }
+            }
+        },
+        .None => {},
+    }
+    let mut_module_file_to_try: str = module_file_to_try.clone()
+    if version_paths_exists {
+        let relative_opt: Option<view str> = base.path.rooted_file_path_relative_to(mut_module_file_to_try, package_root_directory)
+        let .Some(relative) = relative_opt else {
+            assert false
+            return PkgJsonDirAttemptResult { module_file_to_try: mut_module_file_to_try }
+        }
+        let sub_module_name: str = relative.to_owned()
+        let from_paths: str = try_get_module_name_from_paths(sub_module_name, mut_module_file_to_try, version_paths_map.clone(), allowed_endings.clone(), package_root_directory, options.clone())
+        if from_paths.len() == 0 {
+            maybe_blocked_by_types_versions = true
+        } else {
+            mut_module_file_to_try = base.path.rooted_directory_path_resolve_file(package_root_directory, from_paths)
+        }
+    }
+    let main_file_relative: str = "index.js".clone()
+    match package_json_content_opt.clone() {
+        .Some(content) => {
+            if content.fields.typings.valid {
+                main_file_relative = content.fields.typings.value.clone()
+            } else if content.fields.types.valid {
+                main_file_relative = content.fields.types.value.clone()
+            } else if content.fields.main.valid {
+                main_file_relative = content.fields.main.value.clone()
+            }
+        },
+        .None => {},
+    }
+    let mut_main_file_relative: str = main_file_relative.clone()
+    if mut_main_file_relative.len() > 0 {
+        let blocked_by_types_versions_match: bool = false
+        if maybe_blocked_by_types_versions {
+            let parsed: ParsedPatterns = if version_paths_exists {
+                try_parse_patterns(version_paths_map.clone())
+            } else {
+                let empty_paths: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+                try_parse_patterns(empty_paths)
+            }
+            let matched: Pattern = match_pattern_or_exact(parsed, mut_main_file_relative)
+            if matched.is_valid() {
+                blocked_by_types_versions_match = true
+            }
+        }
+        if !blocked_by_types_versions_match {
+            let package_type: str = "".clone()
+            match package_json_content_opt.clone() {
+                .Some(content) => {
+                    package_type = content.fields.type_field.value.clone()
+                },
+                .None => {},
+            }
+            if is_package_main_file(mut_module_file_to_try, package_root_directory, mut_main_file_relative, package_type, SpecifierHost.case_sensitivity()) {
+                return PkgJsonDirAttemptResult { module_file_to_try: mut_module_file_to_try, package_root_directory: package_root_directory.to_owned() }
+            }
+        }
+    }
+    PkgJsonDirAttemptResult { module_file_to_try: mut_module_file_to_try }
+}
+
+fn try_get_module_name_as_node_module(path_obj: ModulePath, info: SourceFileInfo, importing_source_file: SpecifierSourceFile, options: ResolveOptions, user_preferences: UserPreferences, package_name_only: bool, override_mode: ModuleKind) -> str needs { SpecifierHost } {
+    let parts_opt: Option<NodeModulePathParts> = get_node_module_path_parts(path_obj.file_name)
+    let .Some(parts) = parts_opt else { return "".clone() }
+    let case_sensitivity: base.path.CaseSensitivity = SpecifierHost.case_sensitivity()
+    let global_typings_cache_location: str = SpecifierHost.global_typings_cache_location()
+    let top_level_search_root: str = parts.top_level_node_modules_search_root.clone()
+    let top_level_node_modules_directory: str = parts.top_level_node_modules_directory.clone()
+    let package_root_parts: str = parts.package_root_directory.clone()
+    let package_relative_parts: str = parts.package_relative_path.clone()
+    let is_direct_parts: bool = parts.is_direct_node_modules_file
+    if !case_sensitivity.contains_path(top_level_search_root, info.source_directory) || (global_typings_cache_location != "" && case_sensitivity.contains_path(top_level_search_root, global_typings_cache_location)) {
+        return "".clone()
+    }
+    let allowed_endings: Vec<ModuleSpecifierEnding> = get_allowed_endings_in_preferred_order(user_preferences.clone(), options.clone(), importing_source_file.clone(), "", .None)
+    let module_specifier: str = path_obj.file_name.clone()
+    let is_package_root_path: bool = false
+    let mut_module_specifier: str = module_specifier.clone()
+    if !package_name_only {
+        if is_direct_parts {
+            mut_module_specifier = process_ending(base.path.to_module_specifier(path_obj.file_name), path_obj.file_name, allowed_endings.clone(), options.clone())
+        } else {
+            let module_file_name: str = "".clone()
+            let mut_package_root_directory: str = package_root_parts.clone()
+            let relative_components: Vec<str> = split_slashes(package_relative_parts)
+            let i: u64 = 0u64
+            while true {
+                let package_path_opt: Option<view str> = base.path.rooted_path_relative_to(mut_package_root_directory, top_level_node_modules_directory)
+                let package_path: str = match package_path_opt {
+                    .Some(v) => v.to_owned(),
+                    .None => return "".clone(),
+                }
+                let pkg_json_results: PkgJsonDirAttemptResult = try_directory_with_package_json(mut_package_root_directory.clone(), package_root_parts.clone(), package_path, path_obj.clone(), importing_source_file.clone(), override_mode, options.clone(), allowed_endings.clone())
+                if pkg_json_results.blocked_by_exports { return "".clone() }
+                if pkg_json_results.verbatim_from_exports != "" { return pkg_json_results.verbatim_from_exports }
+                if pkg_json_results.package_root_directory != "" {
+                    mut_module_specifier = pkg_json_results.package_root_directory
+                    is_package_root_path = true
+                    break
+                }
+                if module_file_name.len() == 0 {
+                    module_file_name = pkg_json_results.module_file_to_try
+                }
+                if i >= relative_components.len() - 1u64 {
+                    mut_module_specifier = process_ending(base.path.to_module_specifier(module_file_name), module_file_name, allowed_endings.clone(), options.clone())
+                    break
+                }
+                mut_package_root_directory = base.path.rooted_directory_path_resolve_directory(mut_package_root_directory, relative_components[i])
+                i += 1u64
+            }
+        }
+    }
+    if path_obj.is_redirect && !is_package_root_path { return "".clone() }
+    let node_modules_prefix: str = base.path.ensure_trailing_directory_separator(top_level_node_modules_directory)
+    if !mut_module_specifier.starts_with(node_modules_prefix) { return "".clone() }
+    let node_modules_directory_name: view str = mut_module_specifier[node_modules_prefix.len()..]
+    base.path.to_module_specifier(get_package_name_from_types_package_name(node_modules_directory_name))
+}
+
+pub fn process_entrypoint_ending(entrypoint: ResolvedEntrypoint, prefs: UserPreferences, options: ResolveOptions, importing_source_file: SpecifierSourceFile, allowed_endings_in: Vec<ModuleSpecifierEnding>) -> str needs { SpecifierHost } {
+    let specifier: str = entrypoint.module_specifier.clone()
+    if entrypoint.ending is .Fixed { return specifier }
+    let allowed_endings: Vec<ModuleSpecifierEnding> = if allowed_endings_in.len() == 0 {
+        get_allowed_endings_in_preferred_order(prefs, options.clone(), importing_source_file.clone(), "", SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name))
+    } else {
+        allowed_endings_in
+    }
+    let preferred_ending: ModuleSpecifierEnding = allowed_endings[0]
+    let mut_specifier: str = specifier.clone()
+    let dts_extension: str = base.path.get_declaration_file_extension(mut_specifier)
+    if dts_extension != "" {
+        if preferred_ending is .TsExtension || preferred_ending is .JsExtension {
+            let js_extension: str = get_js_extension_for_declaration_file_extension(dts_extension)
+            return base.path.to_module_specifier(base.path.change_any_extension(mut_specifier, js_extension, [dts_extension.clone()], .CaseSensitive))
+        }
+        if preferred_ending is .Minimal || preferred_ending is .Index {
+            if entrypoint.ending is .Changeable {
+                if dts_extension == ".d.ts" {
+                    mut_specifier = base.path.remove_extension(mut_specifier, dts_extension).to_owned()
+                    if preferred_ending is .Minimal {
+                        mut_specifier = trim_suffix(mut_specifier, "/index")
+                    }
+                    return base.path.to_module_specifier(mut_specifier)
+                }
+                let js_extension: str = get_js_extension_for_declaration_file_extension(dts_extension)
+                return base.path.to_module_specifier(base.path.change_any_extension(mut_specifier, js_extension, [dts_extension.clone()], .CaseSensitive))
+            }
+            let js_extension: str = get_js_extension_for_declaration_file_extension(dts_extension)
+            return base.path.to_module_specifier(base.path.change_any_extension(mut_specifier, js_extension, [dts_extension.clone()], .CaseSensitive))
+        }
+        return base.path.to_module_specifier(mut_specifier)
+    }
+    if base.path.file_extension_is_one_of(mut_specifier, [".ts", ".tsx", ".mts", ".cts"]) {
+        if preferred_ending is .TsExtension {
+            return base.path.to_module_specifier(mut_specifier)
+        }
+        if preferred_ending is .JsExtension {
+            let js_extension: str = try_get_js_extension_for_file(mut_specifier, options.clone())
+            if js_extension != "" {
+                return base.path.to_module_specifier("${base.path.remove_file_extension(mut_specifier)}${js_extension}")
+            }
+            return base.path.to_module_specifier(mut_specifier)
+        }
+        if preferred_ending is .Minimal || preferred_ending is .Index {
+            if entrypoint.ending is .Changeable {
+                mut_specifier = base.path.remove_file_extension(mut_specifier).to_owned()
+                if preferred_ending is .Minimal {
+                    mut_specifier = trim_suffix(mut_specifier, "/index")
+                }
+                return base.path.to_module_specifier(mut_specifier)
+            }
+            let js_extension: str = try_get_js_extension_for_file(mut_specifier, options.clone())
+            if js_extension != "" {
+                return base.path.to_module_specifier("${base.path.remove_file_extension(mut_specifier)}${js_extension}")
+            }
+            return base.path.to_module_specifier(mut_specifier)
+        }
+        return base.path.to_module_specifier(mut_specifier)
+    }
+    if base.path.file_extension_is_one_of(mut_specifier, [".js", ".jsx", ".mjs", ".cjs"]) {
+        if preferred_ending is .TsExtension || preferred_ending is .JsExtension {
+            return base.path.to_module_specifier(mut_specifier)
+        }
+        if preferred_ending is .Minimal || preferred_ending is .Index {
+            if entrypoint.ending is .Changeable {
+                mut_specifier = base.path.remove_file_extension(mut_specifier).to_owned()
+                if preferred_ending is .Minimal {
+                    mut_specifier = trim_suffix(mut_specifier, "/index")
+                }
+                return base.path.to_module_specifier(mut_specifier)
+            }
+            return base.path.to_module_specifier(mut_specifier)
+        }
+        return base.path.to_module_specifier(mut_specifier)
+    }
+    base.path.to_module_specifier(mut_specifier)
+}
+
+// --- Top-level specifier computation ---
+
+fn compute_module_specifiers(module_paths: Vec<ModulePath>, options: ResolveOptions, importing_source_file: SpecifierSourceFile, user_preferences: UserPreferences, spec_options: ModuleSpecifierOptions, for_auto_import: bool) -> (Vec<str>, ResultKind) needs { SpecifierHost } {
+    let info: SourceFileInfo = get_info(importing_source_file.file_name.clone())
+    let preferences: ModuleSpecifierPreferences = get_module_specifier_preferences(user_preferences.clone(), "")
+    let cs: base.path.CaseSensitivity = info.case_sensitivity
+    let existing_specifier: str = "".clone()
+    for mi in 0..module_paths.len() {
+        let target_path: base.path.PathKey = cs.path_key(module_paths[mi].file_name)
+        let existing_import: i64 = -1i64
+        for ii in 0..importing_source_file.imports.len() {
+            match SpecifierHost.resolved_module_from_module_specifier(importing_source_file.file_name, ii) {
+                .Some(res) => {
+                    if res.is_resolved() && res.resolved_path == target_path {
+                        existing_import = ii.to_i64()
+                        break
+                    }
+                },
+                .None => {},
+            }
+        }
+        if existing_import != -1 {
+            let ii: u64 = existing_import.to_u64()
+            let text: str = importing_source_file.imports[ii].clone()
+            if preferences.relative_preference is .NonRelative && base.path.path_is_relative(text) {
+                continue
+            }
+            let existing_mode: ModuleKind = SpecifierHost.mode_for_usage_location(importing_source_file.file_name, ii)
+            let target_mode0: ModuleKind = spec_options.override_import_mode
+            let target_mode: ModuleKind = if target_mode0 == .None {
+                SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+            } else {
+                target_mode0
+            }
+            if existing_mode != target_mode && existing_mode != .None && target_mode != .None {
+                continue
+            }
+            existing_specifier = base.path.to_module_specifier(text)
+            break
+        }
+    }
+    if existing_specifier != "" {
+        let single: Vec<str> = Vec.new<str>()
+        single.push(existing_specifier)
+        return (single, .None)
+    }
+    let imported_file_is_in_node_modules: bool = false
+    for i in 0..module_paths.len() {
+        if module_paths[i].is_in_node_modules { imported_file_is_in_node_modules = true; break }
+    }
+    let paths_specifiers: Vec<str> = Vec.new<str>()
+    let redirect_paths_specifiers: Vec<str> = Vec.new<str>()
+    let node_modules_specifiers: Vec<str> = Vec.new<str>()
+    let relative_specifiers: Vec<str> = Vec.new<str>()
+    for mi in 0..module_paths.len() {
+        let module_path: ModulePath = module_paths[mi].clone()
+        let specifier: str = if module_path.is_in_node_modules {
+            try_get_module_name_as_node_module(module_path.clone(), info.clone(), importing_source_file.clone(), options.clone(), user_preferences.clone(), false, spec_options.override_import_mode)
+        } else {
+            "".clone()
+        }
+        if specifier != "" && !(for_auto_import && is_excluded_by_regex(specifier, preferences.exclude_regexes.clone())) {
+            node_modules_specifiers.push(specifier.clone())
+            if module_path.is_redirect {
+                return (node_modules_specifiers, .NodeModules)
+            }
+        }
+        let import_mode0: ModuleKind = spec_options.override_import_mode
+        let import_mode: ModuleKind = if import_mode0 == .None {
+            SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+        } else {
+            import_mode0
+        }
+        let local: str = get_local_module_specifier(module_path.file_name, info.clone(), options.clone(), import_mode, user_preferences.clone(), importing_source_file.clone(), "", preferences.clone(), module_path.is_redirect || specifier != "")
+        if local == "" || (for_auto_import && is_excluded_by_regex(local, preferences.exclude_regexes.clone())) {
+            continue
+        }
+        if module_path.is_redirect {
+            redirect_paths_specifiers.push(local)
+        } else if path_is_bare_specifier(local) {
+            if module_specifier_contains_node_modules(local) {
+                relative_specifiers.push(local)
+            } else {
+                paths_specifiers.push(local)
+            }
+        } else if for_auto_import || !imported_file_is_in_node_modules || module_path.is_in_node_modules {
+            relative_specifiers.push(local)
+        }
+    }
+    if paths_specifiers.len() > 0 { return (paths_specifiers, .Paths) }
+    if redirect_paths_specifiers.len() > 0 { return (redirect_paths_specifiers, .Redirect) }
+    if node_modules_specifiers.len() > 0 { return (node_modules_specifiers, .NodeModules) }
+    (relative_specifiers, .Relative)
+}
+
+pub fn get_module_specifiers_for_file_with_info(importing_source_file: SpecifierSourceFile, module_file_name: view str, options: ResolveOptions, user_preferences: UserPreferences, spec_options: ModuleSpecifierOptions, for_auto_imports: bool) -> (Vec<str>, ResultKind) needs { SpecifierHost } {
+    let source_name: str = SpecifierHost.source_of_project_reference_if_output_included(importing_source_file.file_name)
+    let module_paths: Vec<ModulePath> = get_all_module_paths(get_info(source_name), module_file_name, options.clone(), user_preferences.clone(), spec_options.clone())
+    compute_module_specifiers(module_paths, options, importing_source_file, user_preferences, spec_options, for_auto_imports)
+}
+
+pub fn get_module_specifiers_with_info(ambient: AmbientModuleInfo, module_file_name: view str, options: ResolveOptions, importing_source_file: SpecifierSourceFile, user_preferences: UserPreferences, spec_options: ModuleSpecifierOptions, for_auto_imports: bool) -> ModuleSpecifiersResult needs { SpecifierHost } {
+    if ambient.name.len() > 0 {
+        if for_auto_imports && is_excluded_by_regex(ambient.name, user_preferences.auto_import_specifier_exclude_regexes.clone()) {
+            return ModuleSpecifiersResult { specifiers: [], kind: .Ambient, ambient_module_symbol: ambient.symbol }
+        }
+        let single: Vec<str> = Vec.new<str>()
+        single.push(ambient.name.clone())
+        return ModuleSpecifiersResult { specifiers: single, kind: .Ambient, ambient_module_symbol: ambient.symbol }
+    }
+    if module_file_name == "" { return ModuleSpecifiersResult {} }
+    let mapped_module_file_name: str = SpecifierHost.source_of_project_reference_if_output_included(module_file_name)
+    let (specifiers, kind) = get_module_specifiers_for_file_with_info(importing_source_file, mapped_module_file_name, options, user_preferences, spec_options, for_auto_imports)
+    ModuleSpecifiersResult { specifiers, kind, ambient_module_symbol: ast.Sym {} }
+}
+
+fn get_module_specifier_with_preferences(options: ResolveOptions, importing_source_file: SpecifierSourceFile, importing_source_file_name: view str, old_import_specifier: view str, to_file_name: view str, user_preferences: UserPreferences, spec_options: ModuleSpecifierOptions) -> str needs { SpecifierHost } {
+    let info: SourceFileInfo = get_info(importing_source_file_name)
+    let module_paths: Vec<ModulePath> = get_all_module_paths(info.clone(), to_file_name, options.clone(), user_preferences.clone(), spec_options.clone())
+    let preferences: ModuleSpecifierPreferences = get_module_specifier_preferences(user_preferences.clone(), old_import_specifier)
+    let resolution_mode0: ModuleKind = spec_options.override_import_mode
+    let resolution_mode: ModuleKind = if resolution_mode0 == .None {
+        SpecifierHost.default_resolution_mode_for_file(importing_source_file.file_name)
+    } else {
+        resolution_mode0
+    }
+    for i in 0..module_paths.len() {
+        let first_defined: str = try_get_module_name_as_node_module(module_paths[i].clone(), info.clone(), importing_source_file.clone(), options.clone(), user_preferences.clone(), false, spec_options.override_import_mode)
+        if first_defined.len() > 0 { return first_defined }
+    }
+    get_local_module_specifier(to_file_name, info, options, resolution_mode, user_preferences, importing_source_file, old_import_specifier, preferences, false)
+}
+
+pub fn get_module_specifier(options: ResolveOptions, importing_source_file: SpecifierSourceFile, importing_source_file_name: view str, old_import_specifier: view str, to_file_name: view str, spec_options: ModuleSpecifierOptions) -> str needs { SpecifierHost } {
+    get_module_specifier_with_preferences(options, importing_source_file, importing_source_file_name, old_import_specifier, to_file_name, UserPreferences {}, spec_options)
+}
+
+pub fn update_module_specifier(options: ResolveOptions, importing_source_file: SpecifierSourceFile, importing_source_file_name: view str, old_import_specifier: view str, to_file_name: view str, user_preferences: UserPreferences, spec_options: ModuleSpecifierOptions) -> str needs { SpecifierHost } {
+    get_module_specifier_with_preferences(options, importing_source_file, importing_source_file_name, old_import_specifier, to_file_name, user_preferences, spec_options)
+}

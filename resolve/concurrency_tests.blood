@@ -1,0 +1,149 @@
+/// Concurrent cache and resolution tests (ported from the race regressions and cache tests).
+namespace resolve
+
+fn resolve_probe_line(r: Resolver, line: str) -> str needs { base.vfs.Files } {
+    let parts: Vec<str> = line.split("\t")
+    let mode: ModuleKind = if parts[2] == "cjs" { .CommonJS } else { .ESNext }
+    let (res, _) = r.resolve_module_name(parts[0].clone(), parts[1].clone(), mode, .None)
+    if res.is_resolved() {
+        return "${res.resolved_file_name}|${res.extension}|${res.package_id.to_string()}"
+    }
+    "UNRESOLVED"
+}
+
+test "resolver parallel results match sequential order" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\",\"exports\":{\".\":{\"types\":\"./index.d.ts\",\"import\":\"./index.d.ts\",\"default\":\"./index.d.ts\"},\"./sub\":\"./sub.d.ts\"}}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/index.d.ts", b"export const x: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/sub.d.ts", b"export const y: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/@types/other/package.json", b"{\"name\":\"@types/other\",\"types\":\"index.d.ts\"}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/@types/other/index.d.ts", b"export const z: number;")
+    base.vfs.memory_add_file(st, "/repo/src/a.ts", b"")
+    base.vfs.memory_add_file(st, "/repo/src/b.ts", b"")
+    let lines: Vec<str> = Vec.new<str>()
+    for i in 0..200u64 {
+        lines.push("pkg\t/repo/src/a.ts\tesm")
+        lines.push("pkg/\t/repo/src/b.ts\tesm")
+        lines.push("pkg/sub\t/repo/src/a.ts\tcjs")
+        lines.push("other\t/repo/src/b.ts\tcjs")
+        lines.push("missing${i % 7u64}\t/repo/src/a.ts\tesm")
+    }
+    provide { base.vfs.Files.Memory(move st) } {
+        let r1 = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .NodeNext, module: .ESNext, target: .ESNext },
+        })
+        let expected: Vec<str> = Vec.with_capacity<str>(lines.len())
+        for i in 0..lines.len() {
+            expected.push(resolve_probe_line(r1, lines[i].clone()))
+        }
+        r1.close()
+        let r2 = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .NodeNext, module: .ESNext, target: .ESNext },
+        })
+        let indices: Vec<u64> = [i for i in 0..lines.len()]
+        provide { std.tasks.PoolTasks } {
+            let got: Vec<str> = std.tasks.par_map(indices, |i: u64| -> str { resolve_probe_line(r2, lines[i].clone()) })
+            for i in 0..expected.len() {
+                assert got[i] == expected[i]
+            }
+        }
+        r2.close()
+    }
+}
+
+fn info_cache_worker(cache: InfoCache, worker: u64) -> Vec<(u64, bool, bool)> {
+    let out: Vec<(u64, bool, bool)> = Vec.new<(u64, bool, bool)>()
+    for i in 0..200u64 {
+        let name: str = "k${i % 100u64}"
+        let exists: bool = (worker % 2u64) == 0u64
+        let pd = cache.package_directory("/${name}")
+        let contents: Option<PackageJson> = if exists { .Some(PackageJson {}) } else { .None }
+        let entry = InfoCacheEntry { package_directory: pd.clone(), directory_exists: exists, contents }
+        let winner = cache.set(pd, entry)
+        let got = cache.get(cache.package_directory("/${name}"))
+        let got_ok: bool = match got {
+            .Some(g) => g.exists() == winner.exists() && g.directory_exists == winner.directory_exists,
+            .None => false,
+        }
+        out.push((i % 100u64, winner.exists(), got_ok))
+    }
+    out
+}
+
+test "package json info cache concurrent first writer wins" {
+    let base_cache = new_info_cache(.CaseSensitive)
+    for i in 0..50u64 {
+        let pd = base_cache.package_directory("/k${i}")
+        let entry = InfoCacheEntry { package_directory: pd.clone(), directory_exists: true, contents: .Some(PackageJson {}) }
+        let _ = base_cache.set(pd, entry)
+    }
+    let cache = base_cache.clone_snapshot()
+    base_cache.close()
+    let workers: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let results: Vec<Vec<(u64, bool, bool)>> = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map(workers, |w: u64| -> Vec<(u64, bool, bool)> { info_cache_worker(cache, w) })
+    }
+    // Every lookup observed a winner consistent with later lookups.
+    for w in 0..results.len() {
+        for j in 0..results[w].len() {
+            assert results[w][j].2
+        }
+    }
+    // First 50 keys were pre-populated and must stay present; all others are first-writer winners.
+    for i in 0..100u64 {
+        let pd = cache.package_directory("/k${i}")
+        let final_entry = cache.get(pd)
+        assert final_entry.is_some()
+        let .Some(fe) = final_entry else { continue }
+        if i < 50u64 {
+            assert fe.exists() && fe.directory_exists
+        }
+        for w in 0..results.len() {
+            // Find the result for this key in worker w.
+            for j in 0..results[w].len() {
+                if results[w][j].0 == i {
+                    assert results[w][j].1 == fe.exists()
+                    break
+                }
+            }
+        }
+    }
+    cache.close()
+}
+
+test "resolver concurrent package race lookups all resolve" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/package.json", b"{\"name\":\"pkg\",\"version\":\"1.0.0\",\"types\":\"./typings/index.d.ts\",\"peerDependencies\":{\"peer\":\"*\"}}")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/typings/index.d.ts", b"export const x: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/pkg/sub/index.d.ts", b"export declare const sub: number;")
+    base.vfs.memory_add_file(st, "/repo/node_modules/peer/package.json", b"{\"name\":\"peer\",\"version\":\"2.0.0\"}")
+    base.vfs.memory_add_file(st, "/repo/src/a/file.ts", b"")
+    base.vfs.memory_add_file(st, "/repo/src/b/file.ts", b"")
+    let lines: Vec<str> = Vec.new<str>()
+    for i in 0..40u64 {
+        if i % 2u64 == 0 {
+            lines.push("pkg\t/repo/src/a/file.ts\tesm")
+            lines.push("pkg/\t/repo/src/b/file.ts\tesm")
+        } else {
+            lines.push("pkg/sub\t/repo/src/a/file.ts\tesm")
+            lines.push("pkg/sub\t/repo/src/b/file.ts\tesm")
+        }
+    }
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+        })
+        let indices: Vec<u64> = [i for i in 0..lines.len()]
+        let got: Vec<str> = provide { std.tasks.PoolTasks } {
+            std.tasks.par_map(indices, |i: u64| -> str { resolve_probe_line(r, lines[i].clone()) })
+        }
+        for i in 0..got.len() {
+            assert got[i] != "UNRESOLVED"
+        }
+        assert got[0] == got[1]
+        r.close()
+    }
+}

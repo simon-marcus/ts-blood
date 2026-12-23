@@ -196,7 +196,7 @@ fn run_batch(cwd: str, list_path: str, options_path: str) -> u8 needs { std.sys.
     provide { base.vfs.Files.System } {
         let r = resolve.new_resolver(resolve.ResolverOptions {
             base_directory: cwd.clone(),
-            compiler_options: options,
+            compiler_options: options.clone(),
         })
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lines.len() * 96)
         for i in 0..lines.len() {
@@ -216,7 +216,7 @@ fn run_batch(cwd: str, list_path: str, options_path: str) -> u8 needs { std.sys.
                 out.push_byte('\t')
                 out.push_str(res.extension)
                 out.push_byte('\t')
-                out.push_str(res.package_id.to_string())
+                if res.package_id.name != "" { out.push_str(res.package_id.to_string()) }
                 out.push_byte('\n')
             } else {
                 out.push_str("U\n")
@@ -228,10 +228,56 @@ fn run_batch(cwd: str, list_path: str, options_path: str) -> u8 needs { std.sys.
     0u8
 }
 
+
+fn resolve_one(r: resolve.Resolver, line: str) -> u64 needs { base.vfs.Files } {
+    let parts: Vec<str> = line.split("\t")
+    if parts.len() < 3 { return 0u64 }
+    let (res, _traces) = r.resolve_module_name(parts[0].clone(), parts[1].clone(), parse_mode(parts[2]), .None)
+    if res.is_resolved() { res.resolved_file_name.len() + 1u64 } else { 1u64 }
+}
+
+fn bench_body(cwd: str, lines: Vec<str>, options: resolve.ResolveOptions) -> u64 needs { base.vfs.Files, std.tasks.Tasks, std.sys.Stdio } {
+    let r = resolve.new_resolver(resolve.ResolverOptions {
+        base_directory: cwd.clone(),
+        compiler_options: options.clone(),
+    })
+    let indices: Vec<u64> = [i for i in 0..lines.len()]
+    let start: u64 = std.perf.now_ns()
+    let sums: Vec<u64> = std.tasks.par_map(indices, |i: u64| -> u64 { resolve_one(r, lines[i].clone()) })
+    let dt: u64 = std.perf.now_ns() - start
+    let total: u64 = 0u64
+    for v in sums { total += v }
+    std.sys.Stdio.write_out("lines=${lines.len()} ns=$dt total=$total\n") ?? ()
+    r.close()
+    0u64
+}
+
+fn run_bench(cwd: str, list_path: str, options_path: str, indexed: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let list_text: str = try { std.sys.Fs.read_text(list_path)? } catch { std.sys.IoError { .. } => return 2u8, std.Malformed { .. } => return 2u8 }
+    let options_text: str = try { std.sys.Fs.read_text(options_path)? } catch { std.sys.IoError { .. } => return 2u8, std.Malformed { .. } => return 2u8 }
+    let options_json: base.json.Value = base.json.parse(std.bytes.of_str(options_text)) ?? return 2u8
+    let options: resolve.ResolveOptions = options_from_json(options_json)
+    let lines: Vec<str> = list_text.lines()
+    provide { base.vfs.Files.System } {
+        if indexed {
+            provide { base.vfs.Files.Indexed } {
+                let _ = bench_body(cwd.clone(), lines, options)
+            }
+        } else {
+            let _ = bench_body(cwd.clone(), lines, options)
+        }
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
     if args.len() >= 4 && args[0] == "batch" {
         return run_batch(args[1].clone(), args[2].clone(), args[3].clone())
+    }
+    if args.len() >= 5 && args[0] == "bench" {
+        let indexed: bool = args[4] == "1"
+        return provide { std.tasks.PoolTasks } { run_bench(args[1].clone(), args[2].clone(), args[3].clone(), indexed) }
     }
     if args.len() < 5 {
         std.sys.Stdio.eprintln("usage: probe cwd module_resolution trace module_name containing_file mode")

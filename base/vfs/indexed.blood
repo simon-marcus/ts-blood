@@ -1,0 +1,236 @@
+/// A Files layer that answers existence probes from a cached directory index, like a read-mostly
+/// directory snapshot. Use when nothing watches the tree and no trace needs the exact probes.
+namespace base.vfs
+
+const INDEXED_SHARDS: u64 = 64
+const INDEXED_BUILD_AFTER: u64 = 32
+
+struct IndexedDir {
+    names: Set<str>
+    kinds: Map<str, u8>
+    indexed: bool
+    probes: u64
+}
+
+struct IndexState {
+    enabled: bool
+    dirs: Map<str, IndexedDir>
+    cs: base.path.CaseSensitivity
+    cs_set: bool
+}
+
+fn indexed_state_new() -> IndexState {
+    IndexState { enabled: true, dirs: Map.new<str, IndexedDir>(), cs: .CaseSensitive, cs_set: false }
+}
+
+fn indexed_new_shards() -> Vec<std.sync.CachePadded<std.sync.Mutex<IndexState>>> {
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<IndexState>>> = Vec.with_capacity(INDEXED_SHARDS)
+    for _ in 0..INDEXED_SHARDS {
+        shards.push(std.sync.CachePadded.new(std.sync.Mutex.new(indexed_state_new())))
+    }
+    shards
+}
+
+fn indexed_close_shards(move shards: Vec<std.sync.CachePadded<std.sync.Mutex<IndexState>>>) {
+    shards.drain_with(|move shard: std.sync.CachePadded<std.sync.Mutex<IndexState>>| {
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard))
+    })
+}
+
+fn indexed_shard_of(parent: view str) -> u64 {
+    std.hash.xxh64(parent, 0) % INDEXED_SHARDS
+}
+
+fn indexed_cs(mut s: IndexState) -> base.path.CaseSensitivity needs { base.vfs.Files } {
+    if !s.cs_set {
+        s.cs = Files.case_sensitivity()
+        s.cs_set = true
+    }
+    s.cs
+}
+
+fn indexed_clear(mut s: IndexState) {
+    s.dirs.clear()
+}
+
+fn indexed_name_needs_lower(name: view str) -> bool {
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        if c >= 128 || (c >= 'A' && c <= 'Z') { return true }
+    }
+    false
+}
+
+// 0 miss, 1 hit file, 2 hit dir, 3 needs stat, 4 exact probe, 5 build index
+fn indexed_probe(mut s: IndexState, cs: base.path.CaseSensitivity, parent: view str, lookup_name: view str, want_dir: bool) -> u8 {
+    match s.dirs.get_view_str(parent) {
+        .Some(d) => {
+            if d.indexed {
+                if !d.names.contains_str(lookup_name) { return 0u8 }
+                match d.kinds.get_view_str(lookup_name) {
+                    .Some(k) => {
+                        let kk: u8 = k.to_owned()
+                        return if want_dir { if kk == 2u8 { 2u8 } else { 0u8 } } else { if kk == 1u8 { 1u8 } else { 0u8 } }
+                    },
+                    .None => return 3u8,
+                }
+            }
+            let idx: Option<u64> = s.dirs.index_of_opt(parent.to_owned())
+            match idx {
+                .Some(i) => {
+                    let mut_build: bool = false
+                    s.dirs.with_value_mut(i, |mut d2: IndexedDir| {
+                        d2.probes += 1u64
+                        if d2.probes >= INDEXED_BUILD_AFTER { mut_build = true }
+                    })
+                    if mut_build { return 5u8 }
+                    return 4u8
+                },
+                .None => return 4u8,
+            }
+        },
+        .None => {
+            s.dirs.insert(parent.to_owned(), IndexedDir { names: Set.new<str>(), kinds: Map.new<str, u8>(), indexed: false, probes: 1u64 })
+            return 4u8
+        },
+    }
+}
+
+fn indexed_store_dir(mut s: IndexState, cs: base.path.CaseSensitivity, parent: view str, raw_names: Vec<str>) {
+    let insensitive: bool = cs.is_case_insensitive()
+    let names: Set<str> = Set.with_capacity<str>(raw_names.len())
+    for i in 0..raw_names.len() {
+        if insensitive { names.insert(cs.canonicalize(raw_names[i])) } else { names.insert(raw_names[i].clone()) }
+    }
+    if s.dirs.get_view_str(parent).is_none() {
+        s.dirs.insert(parent.to_owned(), IndexedDir { names, kinds: Map.new<str, u8>(), indexed: true, probes: 0u64 })
+    } else {
+        match s.dirs.index_of_opt(parent.to_owned()) {
+            .Some(idx) => {
+                s.dirs.with_value_mut(idx, |mut d: IndexedDir| {
+                    d.names = names.clone()
+                    d.indexed = true
+                    d.probes = 0u64
+                })
+            },
+            .None => {},
+        }
+    }
+}
+
+fn indexed_store_kind(mut s: IndexState, parent: view str, lookup_name: view str, k: u8) {
+    match s.dirs.index_of_opt(parent.to_owned()) {
+        .Some(idx) => {
+            let key: str = lookup_name.to_owned()
+            s.dirs.with_value_mut(idx, |mut d: IndexedDir| { d.kinds.insert(key.clone(), k) })
+        },
+        .None => {},
+    }
+}
+
+fn indexed_probe_path(m: view std.sync.Mutex<IndexState>, path: view str, want_dir: bool) -> bool needs { base.vfs.Files } {
+    let trimmed: view str = base.path.remove_trailing_directory_separator(path)
+    let parent: view str = base.path.get_directory_path_from_normalized(trimmed)
+    let name: view str = base.path.get_base_file_name_from_normalized(trimmed)
+    let cs0: base.path.CaseSensitivity = std.sync.Mutex.with<IndexState, base.path.CaseSensitivity>(m, |mut s: IndexState| -> base.path.CaseSensitivity {
+        indexed_cs(mut s)
+    })
+    let needs_lower: bool = cs0.is_case_insensitive() && indexed_name_needs_lower(name)
+    let lower_owned: str = if needs_lower { cs0.canonicalize(name) } else { "".clone() }
+    let lookup_view: view str = if needs_lower { lower_owned } else { name }
+    let action: u8 = std.sync.Mutex.with<IndexState, u8>(m, |mut s: IndexState| -> u8 {
+        if !s.enabled { return 4u8 }
+        indexed_probe(mut s, cs0, parent, lookup_view, want_dir)
+    })
+    if action == 1u8 || action == 2u8 { return true }
+    if action == 0u8 { return false }
+    if action == 3u8 {
+        let k: u8 = match Files.stat(trimmed) {
+            .Some(info) => if info.is_dir() { 2u8 } else { 1u8 },
+            .None => 0u8,
+        }
+        std.sync.Mutex.with<IndexState, ()>(m, |mut s: IndexState| {
+            indexed_store_kind(mut s, parent, lookup_view, k)
+        })
+        if want_dir { return k == 2u8 }
+        return k == 1u8
+    }
+    if action == 5u8 {
+        let raw_names: Vec<str> = Files.entry_names(parent)
+        std.sync.Mutex.with<IndexState, ()>(m, |mut s: IndexState| { indexed_store_dir(mut s, cs0, parent, raw_names) })
+        let present: bool = std.sync.Mutex.with<IndexState, bool>(m, |mut s: IndexState| -> bool {
+            match s.dirs.get_view_str(parent) {
+                .Some(d) => d.names.contains_str(lookup_view),
+                .None => false,
+            }
+        })
+        if !present { return false }
+        let k: u8 = match Files.stat(trimmed) {
+            .Some(info) => if info.is_dir() { 2u8 } else { 1u8 },
+            .None => 0u8,
+        }
+        std.sync.Mutex.with<IndexState, ()>(m, |mut s: IndexState| {
+            indexed_store_kind(mut s, parent, lookup_view, k)
+        })
+        if want_dir { return k == 2u8 }
+        return k == 1u8
+    }
+    if want_dir { Files.directory_exists(trimmed) } else { Files.file_exists(trimmed) }
+}
+
+pub layer Files.Indexed: Files needs { Files } {
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<IndexState>>> = indexed_new_shards()
+    defer indexed_close_shards(move shards)
+
+    fn case_sensitivity() -> base.path.CaseSensitivity {
+        std.sync.Mutex.with<IndexState, base.path.CaseSensitivity>(shards[0].value, |mut s: IndexState| -> base.path.CaseSensitivity {
+            indexed_cs(mut s)
+        })
+    }
+
+    fn file_exists(path: view str) -> bool {
+        if base.path.has_trailing_directory_separator(path) { return false }
+        let trimmed: view str = base.path.remove_trailing_directory_separator(path)
+        if trimmed.len() == base.path.get_root_length(trimmed) { return false }
+        let parent: view str = base.path.get_directory_path_from_normalized(trimmed)
+        indexed_probe_path(shards[indexed_shard_of(parent)].value, path, false)
+    }
+
+    fn directory_exists(path: view str) -> bool {
+        let trimmed: view str = base.path.remove_trailing_directory_separator(path)
+        if trimmed.len() == base.path.get_root_length(trimmed) { return Files.directory_exists(path) }
+        let parent: view str = base.path.get_directory_path_from_normalized(trimmed)
+        indexed_probe_path(shards[indexed_shard_of(parent)].value, path, true)
+    }
+
+    fn read_file(path: view str) -> Option<Vec<u8>> { Files.read_file(path) }
+    fn write_file(path: view str, data: [u8]) -> bool { Files.write_file(path, data) }
+    fn append_file(path: view str, data: [u8]) -> bool { Files.append_file(path, data) }
+    fn remove(path: view str) -> bool { Files.remove(path) }
+    fn chtimes(path: view str, atime_ns: i64, mtime_ns: i64) -> bool { Files.chtimes(path, atime_ns, mtime_ns) }
+    fn get_accessible_entries(path: view str) -> Entries { Files.get_accessible_entries(path) }
+    fn entry_names(path: view str) -> Vec<str> { Files.entry_names(path) }
+    fn stat(path: view str) -> Option<FileInfo> { Files.stat(path) }
+    fn realpath(path: view str) -> str { Files.realpath(path) }
+
+    fn clear_cache() {
+        for i in 0..INDEXED_SHARDS {
+            std.sync.Mutex.with<IndexState, ()>(shards[i].value, |mut s: IndexState| { indexed_clear(mut s) })
+        }
+    }
+    fn disable_and_clear_cache() {
+        for i in 0..INDEXED_SHARDS {
+            std.sync.Mutex.with<IndexState, ()>(shards[i].value, |mut s: IndexState| {
+                if s.enabled {
+                    s.enabled = false
+                    indexed_clear(mut s)
+                }
+            })
+        }
+    }
+    fn enable() {
+        for i in 0..INDEXED_SHARDS {
+            std.sync.Mutex.with<IndexState, ()>(shards[i].value, |mut s: IndexState| { s.enabled = true })
+        }
+    }
+}
