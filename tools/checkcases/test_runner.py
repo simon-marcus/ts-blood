@@ -10,6 +10,11 @@ runner = runpy.run_path(str(Path(__file__).with_name("harness")))
 
 
 class RunnerTests(unittest.TestCase):
+    def test_repeated_units(self):
+        source = b"// @target: esnext\r\n// @Filename: a.ts\n\nlet x;\n\n// @filename: a.ts\nlet y;"
+        result = runner["repeated_units"](source, "/.src", ["/.src/a.ts", "/.src/a.ts"])
+        self.assertEqual(result, b'["let x;\\n", "let y;"]')
+
     def test_stages_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "worker"

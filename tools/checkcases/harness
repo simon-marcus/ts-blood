@@ -7,6 +7,7 @@ import difflib
 import io
 import json
 import os
+import posixpath
 from pathlib import Path
 import re
 import sys
@@ -26,6 +27,27 @@ def field(key, value):
     return f"@field {key} {len(value)}\n".encode() + value + b"\n"
 
 
+def repeated_units(original, cwd, names):
+    # The packed VFS has one value per path. Go's displayed source has one
+    # value per @filename, even when two units refer to the same path.
+    units = collections.defaultdict(collections.deque)
+    path = None
+    for line in re.split(rb"\r?\n", original):
+        directive = re.match(rb"^//\s*@(\w+)\s*:\s*([^\r\n]*)", line)
+        if directive:
+            if directive[1].lower() == b"filename":
+                path = posixpath.normpath(posixpath.join(cwd, directive[2].decode().strip().replace("\\", "/")))
+                units[path].append([])
+        elif path is not None and (line or units[path][-1]):
+            units[path][-1].append(line)
+    texts = []
+    for name in names:
+        if not units[name]:
+            raise ValueError(f"missing source unit for {name}")
+        texts.append(b"\n".join(units[name].popleft()).decode())
+    return json.dumps(texts).encode()
+
+
 def cases(pack, selected, pattern):
     if pack.stage != b"cases":
         raise ValueError("expected a cases pack")
@@ -35,7 +57,14 @@ def cases(pack, selected, pattern):
         data = bytearray()
         want = {}
         files = {}
+        names = []
         for name, value in fields(io.BytesIO(pack.read(key))):
+            if name == "original":
+                original = "file " + value.decode()
+            elif name == "cwd":
+                cwd = value.decode()
+            elif name in ("inputs", "others"):
+                names.extend(json.loads(value))
             if name == "options":
                 opts = json.loads(value)
                 library_key = (opts.get("target", 0), str(opts.get("lib")), bool(opts.get("noLib")))
@@ -51,6 +80,9 @@ def cases(pack, selected, pattern):
         expected = {k: want[k] for k in selected if k in want}
         if not expected:
             continue
+        if len(names) != len(set(names)):
+            source = dict(fields(io.BytesIO(files[original])))["text"]
+            data.extend(field("unitTexts", repeated_units(source, cwd, names)))
         index = bytearray()
         for ref, record in files.items():
             index.extend(f"{ref}\t{len(data)}\t{len(record)}\n".encode())
