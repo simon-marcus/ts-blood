@@ -1,0 +1,117 @@
+namespace program
+
+// Config syntax is not part of the program's node or file numbering.
+pub const CONFIG_FILE: u32 = std.u32.MAX
+
+pub struct ConfigSyntax {
+    pub extends_path: str = ""
+    pub path: str = ""
+    pub text: Vec<u8> = []
+    pub lines: Vec<u32> = []
+    pub errors: Vec<ast.FileDiagnostic> = []
+    pub keys: Map<str, ast.Span> = Map.new<str, ast.Span>()
+    pub values: Map<str, ast.Span> = Map.new<str, ast.Span>()
+    pub paths: Map<str, Vec<ast.Span>> = Map.new<str, Vec<ast.Span>>()
+    pub files: Vec<ConfigElement> = []
+    pub include: Vec<ConfigElement> = []
+    pub mappers: Vec<ConfigElement> = []
+}
+
+pub struct ConfigElement { pub text: str, pub span: ast.Span }
+
+priv fn node_range(f: ast.File, n: ast.Node) -> ast.Span {
+    let r = f.tree.span(n)
+    ast.Span { pos: syntax.scan.skip_trivia(f.info.text, r.pos), end: r.end }
+}
+
+priv fn config_name(f: ast.File, n: ast.Node) -> str {
+    std.bytes.to_str(f.atoms.text(f.tree.text(n))) ?? ""
+}
+
+priv fn properties(f: ast.File, n: ast.Node) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    if n.id == 0 || !(f.tree.kind(n) is .ObjectLiteralExpression) { return result }
+    let list = f.tree.properties(n)
+    for i in 0..f.tree.list_len(list) {
+        let item = f.tree.list_at(list, i)
+        if f.tree.kind(item) is .PropertyAssignment { result.push(item) }
+    }
+    result
+}
+
+priv fn elements(f: ast.File, n: ast.Node) -> Vec<ConfigElement> {
+    let result: Vec<ConfigElement> = []
+    if n.id == 0 || !(f.tree.kind(n) is .ArrayLiteralExpression) { return result }
+    let list = f.tree.elements(n)
+    for i in 0..f.tree.list_len(list) {
+        let item = f.tree.list_at(list, i)
+        let text = if f.tree.kind(item) is .StringLiteral { config_name(f, item) } else { "" }
+        result.push(ConfigElement { text: move text, span: node_range(f, item) })
+    }
+    result
+}
+
+/// Index only nodes needed by program diagnostics. Compiler option values
+/// and validation of the config itself belong to the options parser.
+pub fn config_syntax(move f: ast.File) -> ConfigSyntax {
+    let result = ConfigSyntax {}
+    let t = f.tree
+    let stmts = t.statements(f.info.root)
+    if t.list_len(stmts) > 0 {
+        let expr = t.expression(t.list_at(stmts, 0))
+        for prop in properties(f, expr) {
+            let name = config_name(f, t.name(prop))
+            let value = t.initializer(prop)
+            if name == "files" { result.files = elements(f, value) }
+            if name == "include" { result.include = elements(f, value) }
+            if name == "contentMappers" {
+                result.keys.insert(name.clone(), node_range(f, t.name(prop)))
+                result.mappers = elements(f, value)
+            }
+            if name == "extends" && t.kind(value) is .StringLiteral { result.extends_path = config_name(f, value) }
+            if name != "compilerOptions" { continue }
+            result.keys.insert(name.clone(), node_range(f, t.name(prop)))
+            for field in properties(f, value) {
+                let key = config_name(f, t.name(field))
+                let init = t.initializer(field)
+                result.keys.insert(key.clone(), node_range(f, t.name(field)))
+                result.values.insert(key.clone(), node_range(f, init))
+                if key != "paths" { continue }
+                for entry in properties(f, init) {
+                    let pattern = config_name(f, t.name(entry))
+                    let spans: Vec<ast.Span> = []
+                    for e in elements(f, t.initializer(entry)) { spans.push(e.span) }
+                    result.paths.insert(move pattern, move spans)
+                }
+            }
+        }
+    }
+    result.path = move f.info.file_name
+    result.text = move f.info.text
+    result.lines = move f.info.line_starts
+    result.errors = move f.info.diagnostics
+    result
+}
+
+fn set_config_location(mut sink: diag.Diagnostics, d: diag.Diag, loc: Option<ast.Span>) {
+    if loc is .Some(span) {
+        sink.set_file(d, CONFIG_FILE)
+        sink.set_location(d, span.pos, span.end - span.pos)
+    }
+}
+
+fn locate_option_errors(mut ds: Diagnostics, syntax: ConfigSyntax) {
+    for d in ds.program_errors {
+        if ds.sink.file(d) != 0 { continue }
+        let code = ds.sink.code(d)
+        if code == 5095 || code == 5109 { set_config_location(mut ds.sink, d, syntax.values.lookup_str("moduleResolution")) }
+        else if code == 5110 { set_config_location(mut ds.sink, d, syntax.values.lookup_str("module")) }
+        else if code == 5096 { set_config_location(mut ds.sink, d, syntax.values.lookup_str("allowImportingTsExtensions")) }
+        else if code == 18068 { set_config_location(mut ds.sink, d, syntax.keys.lookup_str("contentMappers")) }
+        else if ds.sink.arg_count(d) > 0 && (code == 5052 || code == 5053 || code == 5069 || code == 5102 || code == 5089 || code == 5051) {
+            let key = std.bytes.to_str(ds.sink.arg_text(d, 0)) ?? ""
+            let loc = if code == 5102 && ds.sink.arg_count(d) == 2 { syntax.values.lookup_str(key) } else { syntax.keys.lookup_str(key) }
+            set_config_location(mut ds.sink, d, loc)
+        }
+    }
+}
