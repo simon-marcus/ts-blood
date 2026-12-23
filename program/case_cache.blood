@@ -1,0 +1,70 @@
+namespace program
+
+/// Keep a single prefix of bundled libraries. Each case still discovers its
+/// whole graph. Only the exact same ordered prefix can reuse the old arenas.
+pub struct CaseCache {
+    priv facts: LibraryCache = LibraryCache {}
+    priv prefix: Option<ast.FrozenPrefix> = .None
+    priv syntax: Option<ast.Program> = .None
+    priv warm: bool = false
+}
+
+pub fn CaseCache.new() -> CaseCache { CaseCache {} }
+
+pub fn CaseCache.load<H: MapperHost + std.Shareable>(mut cache: CaseCache, host: H, cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
+    // Don't pay to remember libraries if this process won't survive even one case.
+    if !cache.warm || cfg.no_lib || cfg.resolution.lib_replacement.is_true() || cfg.mappers.is_some() {
+        cache.warm = true
+        return load_with_mapper(host, cfg)
+    }
+    let r = resolve.new_resolver(resolve.ResolverOptions { base_directory: cfg.base_directory.clone(), compiler_options: cfg.resolution.clone() })
+    let (workers, roots, issues) = process_files(host, cache.facts, cfg, r)
+    let cs = r.case_sensitivity
+    r.close()
+    let (graph, files) = collect_files(move workers, roots, cfg, cs)
+    graph.root_issues = move issues
+    let omitted = graph.files.len() - files.len()
+    let count = 0u64
+    while count < graph.files.len() && graph.files[count].library && graph.files[count].name.starts_with(LIB_PATH) { count += 1 }
+    let assignment = assign_checkers(graph.vertices, cfg.single_threaded, cfg.checkers)
+    if omitted != 0 {
+        if omitted == count && cache.syntax is .Some(old) && cache.prefix is .Some(prefix) && prefix.file_count == count {
+            let same = for i in 0..count {
+                if old.files[i].file_name != graph.files[i].name || old.files[i].path_key != graph.files[i].key { break false }
+            } else { true }
+            if same {
+                let p = std.mem.replace(mut cache.syntax, .None) ?? base.todo("program: missing library program")
+                p.replace_tail(prefix, move files)
+                return Program { syntax: move p, graph: move graph, assignment: move assignment }
+            }
+        }
+        // Mixed hit: we need syntax for the old libraries as well as the new ones.
+        cache.facts = LibraryCache {}
+        cache.syntax = .None
+        cache.prefix = .None
+        return load_with_mapper(host, cfg)
+    }
+    if count == 0 {
+        return Program { syntax: ast.Program.freeze(move files), graph: move graph, assignment: move assignment }
+    }
+    let libs: Vec<ast.File> = []
+    let tail: Vec<ast.File> = []
+    cache.facts.entries = [LibraryFacts { nodes: 0, bytes: 0, refs: [] } for _ in 0..LIBRARIES.len()]
+    for f in move files {
+        if libs.len() >= count { tail.push(move f); continue }
+        let id = library_index(f.info.file_name[LIB_PATH.len()..]) ?? base.todo("program: unknown bundled library")
+        cache.facts.entries[id] = LibraryFacts { nodes: f.info.node_count.to_u64(), bytes: f.info.text.len(),
+            refs: [r.file_name.clone() for r in f.info.lib_reference_directives] }
+        libs.push(move f)
+    }
+    let p = ast.Program.freeze(move libs)
+    let prefix = p.prefix()
+    p.replace_tail(prefix, move tail)
+    cache.prefix = .Some(move prefix)
+    cache.syntax = .None
+    Program { syntax: move p, graph: move graph, assignment: move assignment }
+}
+
+pub fn CaseCache.recycle(mut cache: CaseCache, move p: Program) {
+    if cache.syntax.is_none() && cache.prefix.is_some() { cache.syntax = .Some(move p.syntax) }
+}
