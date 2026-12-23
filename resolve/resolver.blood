@@ -682,6 +682,7 @@ pub struct Resolver {
     pub all_content_mapper_extensions: Vec<str>,
     pub case_sensitivity: base.path.CaseSensitivity,
     pub package_json_cache: std.sync.Shared<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>,
+    priv package_ids: std.sync.Shared<std.sync.Mutex<Map<str, PackageId>>>,
     pub module_cache: std.sync.Shared<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>,
     pub type_ref_cache: std.sync.Shared<std.sync.Mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>>,
     pub patterns_cache: std.sync.Shared<std.sync.Mutex<Map<str, ParsedPatterns>>>,
@@ -771,6 +772,7 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
         all_content_mapper_extensions: all_ext,
         case_sensitivity: cs,
         package_json_cache: std.sync.Shared.new_mutex<Map<base.path.PathKey, InfoCacheEntry>>(move pkg_state),
+        package_ids: std.sync.Shared.new_mutex(Map.new<str, PackageId>()),
         module_cache: std.sync.Shared.new_mutex<Map<ModuleCacheKey, ResolvedModule>>(Map.new<ModuleCacheKey, ResolvedModule>()),
         type_ref_cache: std.sync.Shared.new_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>>(Map.new<TypeRefCacheKey, ResolvedTypeReferenceDirective>()),
         patterns_cache: std.sync.Shared.new_mutex<Map<str, ParsedPatterns>>(Map.new<str, ParsedPatterns>()),
@@ -779,6 +781,7 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
 
 pub fn Resolver.close(move r: Resolver) {
     std.sync.Shared.release_mutex(move r.package_json_cache)
+    std.sync.Shared.release_mutex(move r.package_ids)
     std.sync.Shared.release_mutex(move r.module_cache)
     std.sync.Shared.release_mutex(move r.type_ref_cache)
     std.sync.Shared.release_mutex(move r.patterns_cache)
@@ -835,14 +838,14 @@ pub fn Resolver.package_json_cache_entries(r: Resolver) -> Vec<(base.path.PathKe
 
 pub fn Resolver.get_package_json_cache(r: Resolver, package_directory: PackageDirectory) -> Option<InfoCacheEntry> {
     std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
-        s.lookup(package_directory.key.clone())
+        s.lookup(package_directory.key)
     })
 }
 
 pub fn Resolver.set_package_json_cache(r: Resolver, package_directory: PackageDirectory, entry: InfoCacheEntry) -> InfoCacheEntry {
     let winner: Option<InfoCacheEntry> = std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
-        match s.lookup(package_directory.key.clone()) {
-            .Some(existing) => .Some(existing.clone()),
+        match s.lookup(package_directory.key) {
+            .Some(existing) => .Some(existing),
             .None => {
                 let copy: InfoCacheEntry = entry.clone()
                 s.insert(package_directory.key.clone(), move copy)
@@ -858,13 +861,13 @@ pub fn Resolver.set_package_json_cache(r: Resolver, package_directory: PackageDi
 
 pub fn Resolver.get_module_cache(r: Resolver, key: ModuleCacheKey) -> Option<ResolvedModule> {
     std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, Option<ResolvedModule>>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| -> Option<ResolvedModule> {
-        s.lookup(key.clone())
+        s.lookup(key)
     })
 }
 
 pub fn Resolver.set_module_cache(r: Resolver, key: ModuleCacheKey, value: ResolvedModule) {
     std.sync.Shared.with_mutex<Map<ModuleCacheKey, ResolvedModule>, ()>(r.module_cache, |mut s: Map<ModuleCacheKey, ResolvedModule>| {
-        if !s.contains(key.clone()) {
+        if !s.contains(key) {
             s.insert(key.clone(), value.clone())
         }
     })
@@ -872,7 +875,7 @@ pub fn Resolver.set_module_cache(r: Resolver, key: ModuleCacheKey, value: Resolv
 
 pub fn Resolver.get_type_ref_cache(r: Resolver, key: TypeRefCacheKey) -> Option<ResolvedTypeReferenceDirective> {
     std.sync.Shared.with_mutex<Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>, Option<ResolvedTypeReferenceDirective>>(r.type_ref_cache, |mut s: Map<TypeRefCacheKey, ResolvedTypeReferenceDirective>| -> Option<ResolvedTypeReferenceDirective> {
-        s.lookup(key.clone())
+        s.lookup(key)
     })
 }
 
@@ -885,14 +888,14 @@ pub fn Resolver.set_type_ref_cache(r: Resolver, key: TypeRefCacheKey, value: Res
 pub fn Resolver.get_parsed_patterns_for_paths(r: Resolver, paths: std.OrderedMap<str, Vec<str>>) -> ParsedPatterns {
     let key: str = path_mappings_key(paths)
     let cached: Option<ParsedPatterns> = std.sync.Shared.with_mutex<Map<str, ParsedPatterns>, Option<ParsedPatterns>>(r.patterns_cache, |mut s: Map<str, ParsedPatterns>| -> Option<ParsedPatterns> {
-        s.lookup(key.clone())
+        s.lookup(key)
     })
     match cached {
         .Some(p) => p,
         .None => {
             let computed: ParsedPatterns = try_parse_patterns(paths)
             std.sync.Shared.with_mutex<Map<str, ParsedPatterns>, ()>(r.patterns_cache, |mut s: Map<str, ParsedPatterns>| {
-                if !s.contains(key.clone()) {
+                if !s.contains(key) {
                     s.insert(key.clone(), computed.clone())
                 }
             })
@@ -1045,13 +1048,14 @@ pub fn ResolutionState.containing_directory_path(r: ResolutionState) -> str {
 }
 
 pub fn get_package_json_info(r: Resolver, package_directory: PackageDirectory, mut tracer: Tracer) -> Option<InfoCacheEntry> needs { base.vfs.Files } {
-    match r.get_package_json_cache(package_directory.clone()) {
+    match r.get_package_json_cache(package_directory) {
         .Some(existing) => {
             if existing.exists() {
-                tracer.write(diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, [package_directory.resolve_file("package.json")])
-                return .Some(existing.with_package_directory(package_directory))
+                if tracer.enabled { tracer.write(diag.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, [package_directory.resolve_file("package.json")]) }
+                existing.package_directory = package_directory.clone()
+                return .Some(move existing)
             } else {
-                if existing.directory_exists {
+                if tracer.enabled && existing.directory_exists {
                     tracer.write(diag.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, [package_directory.resolve_file("package.json")])
                 }
                 return .None
@@ -1073,13 +1077,14 @@ pub fn get_package_json_info(r: Resolver, package_directory: PackageDirectory, m
             directory_exists: true,
             contents: .Some(PackageJson { fields, parseable: ok }),
         }
-        let winner: InfoCacheEntry = r.set_package_json_cache(package_directory.clone(), result)
-        return .Some(winner.with_package_directory(package_directory))
+        let winner: InfoCacheEntry = r.set_package_json_cache(package_directory, result)
+        winner.package_directory = package_directory.clone()
+        return .Some(move winner)
     } else {
         if directory_exists {
             tracer.write(diag.FILE_0_DOES_NOT_EXIST, [package_json_file_name])
         }
-        let _ = r.set_package_json_cache(package_directory.clone(), InfoCacheEntry {
+        let _ = r.set_package_json_cache(package_directory, InfoCacheEntry {
             package_directory: package_directory.clone(),
             directory_exists,
             contents: .None,
@@ -1131,7 +1136,7 @@ pub fn Resolver.get_package_scope_for_path(r: Resolver, directory: view str) -> 
 
 pub fn ResolutionState.real_path(r: ResolutionState, path: view str, mut tracer: Tracer) -> str needs { base.vfs.Files } {
     let rp: str = base.vfs.Files.realpath(path)
-    tracer.write(diag.RESOLVING_REAL_PATH_FOR_0_RESULT_1, [path.to_owned(), rp.clone()])
+    if tracer.enabled { tracer.write(diag.RESOLVING_REAL_PATH_FOR_0_RESULT_1, [path.to_owned(), rp.clone()]) }
     rp
 }
 
@@ -1164,7 +1169,7 @@ pub fn Resolver.resolve_module_name_worker(r: Resolver, module_name: view str, c
         redirect_config_name: get_redirect_config_name(redirect),
     }
     if !tracer.enabled {
-        match r.get_module_cache(key.clone()) {
+        match r.get_module_cache(key) {
             .Some(cached) => return (cached, Vec.new<DiagAndArgs>()),
             .None => {},
         }
@@ -1208,7 +1213,7 @@ pub fn Resolver.resolve_module_name_worker(r: Resolver, module_name: view str, c
         }
     }
     let final_result: ResolvedModule = r.try_resolve_from_typings_location(module_name, containing_directory, result, mut tracer)
-    r.set_module_cache(key, final_result.clone())
+    r.set_module_cache(key, final_result)
     (final_result, tracer.traces)
 }
 
@@ -1410,8 +1415,7 @@ pub fn ResolutionState.resolve_type_reference_directive(mut r: ResolutionState, 
                         let rf: Resolved = match resolved_from_file { .Some(v) => v, .None => Resolved {} }
                         let package_directory: str = node_module_package_root_for_file(rf.path)
                         if package_directory != "" {
-                            let pkg_info: Option<InfoCacheEntry> = get_package_json_info(r.resolver, r.package_directory(package_directory), mut tracer)
-                            rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                            rf.package_id = r.package_id_for_file(rf.path, package_directory, mut tracer)
                         }
                         return r.create_resolved_type_reference_directive(mut tracer, .Some(rf), true)
                     }
@@ -1480,8 +1484,7 @@ pub fn ResolutionState.resolve_from_type_root(mut r: ResolutionState, mut tracer
                 let rf: Resolved = match resolved_from_file { .Some(v) => v, .None => Resolved {} }
                 let package_directory: str = node_module_package_root_for_file(rf.path)
                 if package_directory != "" {
-                    let pkg_info: Option<InfoCacheEntry> = get_package_json_info(r.resolver, r.package_directory(package_directory), mut tracer)
-                    rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                    rf.package_id = r.package_id_for_file(rf.path, package_directory, mut tracer)
                 }
                 return .Some(rf)
             }
@@ -1663,7 +1666,7 @@ pub fn ResolutionState.load_module_from_self_name_reference(mut r: ResolutionSta
     }
     let priority_extensions: u8 = r.extensions & (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION)
     let secondary_extensions: u8 = r.extensions & (255u8 ^ (EXTENSIONS_TYPE_SCRIPT | EXTENSIONS_DECLARATION))
-    let first: Option<Resolved> = r.load_module_from_exports(mut tracer, scope.clone(), priority_extensions, subpath.clone())
+    let first: Option<Resolved> = r.load_module_from_exports(mut tracer, scope, priority_extensions, subpath.clone())
     if first.is_some() { return first }
     r.load_module_from_exports(mut tracer, scope, secondary_extensions, subpath)
 }
@@ -1693,7 +1696,7 @@ pub fn ResolutionState.load_module_from_imports(mut r: ResolutionState, mut trac
     let .Some(imports_obj) = pkg.fields.imports.as_object_view() else { return continue_searching() }
     let exts: u8 = r.extensions
     let name_copy: str = r.name.clone()
-    let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, exts, name_copy, imports_obj, scope.clone(), true)
+    let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, exts, name_copy, imports_obj, scope, true)
     if result.is_some() { return result }
     if tracer.enabled {
         tracer.write(diag.IMPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, [r.name.clone(), scope.package_directory.name.clone()])
@@ -1726,7 +1729,7 @@ pub fn ResolutionState.load_module_from_exports(mut r: ResolutionState, mut trac
         }
     } else if pkg.fields.exports.value_type() == .Object && pkg.fields.exports.is_subpaths() {
         let .Some(obj) = pkg.fields.exports.as_object_view() else { return continue_searching() }
-        let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, ext, subpath, obj, package_info.clone(), false)
+        let result: Option<Resolved> = r.load_module_from_exports_or_imports(mut tracer, ext, subpath, obj, package_info, false)
         if result.is_some() { return result }
     }
     if tracer.enabled {
@@ -1912,13 +1915,13 @@ pub fn ResolutionState.load_module_from_target_export_or_import(mut r: Resolutio
         let input_link: Option<Resolved> = r.try_load_input_file_for_path(mut tracer, final_path.clone(), subpath, scope.package_directory.resolve_file("package.json"), is_imports)
         if input_link.is_some() {
             let il: Resolved = match input_link { .Some(v) => v, .None => Resolved {} }
-            il.package_id = r.get_package_id(il.path, .Some(scope.clone()), mut tracer)
+            il.package_id = r.package_id_from_entry(il.path, scope, mut tracer)
             return .Some(il)
         }
         let result: Option<Resolved> = r.load_file_name_from_package_json_field(mut tracer, extensions, final_path, target_string)
         if result.is_some() {
             let res: Resolved = match result { .Some(v) => v, .None => Resolved {} }
-            res.package_id = r.get_package_id(res.path, .Some(scope.clone()), mut tracer)
+            res.package_id = r.package_id_from_entry(res.path, scope, mut tracer)
             return .Some(res)
         }
         return continue_searching()
@@ -1937,7 +1940,7 @@ pub fn ResolutionState.load_module_from_target_export_or_import(mut r: Resolutio
                 }
                 let .Some(sub_target_view) = obj.value_view_at(i) else { continue }
                 let sub_target: ExportsOrImports = ExportsOrImports.of(sub_target_view.to_owned())
-                let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope.clone(), is_imports, sub_target, subpath, is_pattern, key)
+                let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, sub_target, subpath, is_pattern, key)
                 if result.is_some() {
                     let resolved_ok: bool = match result { .Some(v) => v.path != "", .None => false }
                     if resolved_ok && tracer.enabled {
@@ -1970,7 +1973,7 @@ pub fn ResolutionState.load_module_from_target_export_or_import(mut r: Resolutio
         for i in 0..arr.len() {
             let .Some(elem_view) = arr.get_view(i) else { continue }
             let elem: ExportsOrImports = ExportsOrImports.of(elem_view.to_owned())
-            let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope.clone(), is_imports, elem, subpath, is_pattern, key)
+            let result: Option<Resolved> = r.load_module_from_target_export_or_import(mut tracer, extensions, module_name, scope, is_imports, elem, subpath, is_pattern, key)
             if result.is_some() { return result }
         }
     } else if target_type == .Null {
@@ -2151,10 +2154,10 @@ pub fn ResolutionState.load_specific_entry(mut r: ResolutionState, mut tracer: T
             return .Some(ff)
         }
     }
-    let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, extensions, candidate.as_directory_path(), package_info.clone())
+    let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, extensions, candidate.as_directory_path(), package_info)
     if from_directory.is_some() {
         let fd: Resolved = match from_directory { .Some(v) => v, .None => Resolved {} }
-        fd.package_id = r.get_package_id(fd.path, package_info.clone(), mut tracer)
+        fd.package_id = r.get_package_id(fd.path, package_info, mut tracer)
         return .Some(fd)
     }
     if rest == "" && entry_exists(package_info) && r.esm_mode {
@@ -2166,7 +2169,7 @@ pub fn ResolutionState.load_specific_entry(mut r: ResolutionState, mut tracer: T
             let index_result: Option<Resolved> = r.load_module_from_file(mut tracer, extensions, index_candidate)
             if index_result.is_some() {
                 let ir: Resolved = match index_result { .Some(v) => v, .None => Resolved {} }
-                ir.package_id = r.get_package_id(ir.path, .Some(info.clone()), mut tracer)
+                ir.package_id = r.package_id_from_entry(ir.path, info, mut tracer)
                 return .Some(ir)
             }
         }
@@ -2205,17 +2208,17 @@ pub fn ResolutionState.load_module_from_specific_node_modules_directory(mut r: R
         if !root_ok {
             let from_file: Option<Resolved> = r.load_module_from_file(mut tracer, ext, candidate.clone())
             if from_file.is_some() { return from_file }
-            let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, ext, candidate_directory.clone(), package_info.clone())
+            let from_directory: Option<Resolved> = r.load_node_module_from_directory_worker(mut tracer, ext, candidate_directory.clone(), package_info)
             if from_directory.is_some() {
                 let fd: Resolved = match from_directory { .Some(v) => v, .None => Resolved {} }
-                fd.package_id = r.get_package_id(fd.path, package_info.clone(), mut tracer)
+                fd.package_id = r.get_package_id(fd.path, package_info, mut tracer)
                 return .Some(fd)
             }
         }
     }
-    let current_package_info: Option<InfoCacheEntry> = package_info.clone()
+    let current_package_info: Option<InfoCacheEntry> = move package_info
     if rest != "" {
-        current_package_info = root_package_info.clone()
+        current_package_info = move root_package_info
         if current_package_info.is_none() {
             current_package_info = r.get_package_json_info(r.package_directory(package_directory), mut tracer)
         }
@@ -2229,7 +2232,7 @@ pub fn ResolutionState.load_module_from_specific_node_modules_directory(mut r: R
             let exports_type: JSONValueType = pkg.fields.exports.value_type()
             if (r.features & NODE_FEATURES_EXPORTS) != 0 && !pkg.fields.exports.is_falsy() {
                 let subpath: str = base.path.combine_paths(".", [rest.clone()])
-                return r.load_module_from_exports(mut tracer, info.clone(), ext, subpath)
+                return r.load_module_from_exports(mut tracer, info, ext, subpath)
             }
             if rest != "" {
                 let vp_result: VersionPathsResult = pkg.get_version_paths()
@@ -2244,14 +2247,14 @@ pub fn ResolutionState.load_module_from_specific_node_modules_directory(mut r: R
                     }
                     let path_patterns: ParsedPatterns = try_parse_patterns(vp_result.version_paths.paths)
                     let empty_file: ResolutionCandidate = ResolutionCandidate {}
-                    let from_paths: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, rest, package_directory.clone(), vp_result.version_paths.paths, path_patterns, .Specific, empty_file, current_package_info.clone(), rest)
+                    let from_paths: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, rest, package_directory.clone(), vp_result.version_paths.paths, path_patterns, .Specific, empty_file, current_package_info, rest)
                     if from_paths.is_some() { return from_paths }
                 }
             }
         }
     }
     let empty_file: ResolutionCandidate = ResolutionCandidate {}
-    let loader_result: Option<Resolved> = match r.load_specific_entry(mut tracer, ext, candidate, current_package_info.clone(), rest) {
+    let loader_result: Option<Resolved> = match r.load_specific_entry(mut tracer, ext, candidate, current_package_info, rest) {
         x => x,
     }
     loader_result
@@ -2331,8 +2334,8 @@ pub fn ResolutionState.try_load_module_using_paths(mut r: ResolutionState, mut t
             }
             let resolved: Option<Resolved> = match loader_kind {
                 .Relative => r.node_load_module_by_relative_name(mut tracer, extensions, candidate, true),
-                .PackageDirectory => r.load_directory_entry(mut tracer, extensions, candidate, package_file.clone(), package_info.clone()),
-                .Specific => r.load_specific_entry(mut tracer, extensions, candidate, package_info.clone(), rest),
+                .PackageDirectory => r.load_directory_entry(mut tracer, extensions, candidate, package_file.clone(), package_info),
+                .Specific => r.load_specific_entry(mut tracer, extensions, candidate, package_info, rest),
             }
             r.candidate_ending_is_from_config = save_candidate_ending
             if resolved.is_some() { return resolved }
@@ -2438,8 +2441,7 @@ pub fn ResolutionState.node_load_module_by_relative_name(mut r: ResolutionState,
             if consider_package_json {
                 let package_directory: str = node_module_package_root_for_file(rf.path)
                 if package_directory != "" {
-                    let pkg_info: Option<InfoCacheEntry> = r.get_package_json_info(r.package_directory(package_directory), mut tracer)
-                    rf.package_id = r.get_package_id(rf.path, pkg_info, mut tracer)
+                    rf.package_id = r.package_id_for_file(rf.path, package_directory, mut tracer)
                 }
             }
             return .Some(rf)
@@ -2799,7 +2801,7 @@ pub fn ResolutionState.load_node_module_from_directory_worker(mut r: ResolutionS
         mut_version_paths = vp_result.version_paths
         let cs: base.path.CaseSensitivity = r.resolver.case_sensitivity
         if cs.compare_paths(candidate, info.package_directory.name) == 0 {
-            let (file, ok) = r.get_package_file(mut tracer, ext, package_info.clone())
+            let (file, ok) = r.get_package_file(mut tracer, ext, package_info)
             if ok {
                 let pf: ResolutionCandidate = package_file
                 pf = file
@@ -2832,7 +2834,7 @@ pub fn ResolutionState.load_node_module_from_directory_worker_after(mut r: Resol
             tracer.write(diag.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, [version_paths.version.clone(), base.TS_VERSION.clone(), module_name.clone()])
         }
         let path_patterns: ParsedPatterns = try_parse_patterns(version_paths.paths)
-        let result: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, module_name, candidate, version_paths.paths, path_patterns, .PackageDirectory, package_file.clone(), package_info.clone(), "")
+        let result: Option<Resolved> = r.try_load_module_using_paths(mut tracer, ext, module_name, candidate, version_paths.paths, path_patterns, .PackageDirectory, package_file.clone(), package_info, "")
         if result.is_some() {
             let res_ok: bool = match result {
                 .Some(v) => v.package_id.name == "",
@@ -2843,7 +2845,7 @@ pub fn ResolutionState.load_node_module_from_directory_worker_after(mut r: Resol
         }
     }
     if package_file.path != "" {
-        let package_file_result: Option<Resolved> = r.load_directory_entry(mut tracer, ext, package_file.clone(), package_file.clone(), package_info.clone())
+        let package_file_result: Option<Resolved> = r.load_directory_entry(mut tracer, ext, package_file.clone(), package_file.clone(), package_info)
         if package_file_result.is_some() {
             let res_ok: bool = match package_file_result {
                 .Some(v) => v.package_id.name == "",
@@ -2952,34 +2954,53 @@ pub fn ResolutionState.validate_expected_str_map(mut r: ResolutionState, mut tra
     false
 }
 
-pub fn ResolutionState.get_package_id(mut r: ResolutionState, resolved_file_name: view str, package_info: Option<InfoCacheEntry>, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
-    if entry_exists(package_info) {
-        let .Some(info) = package_info else { return PackageId {} }
-        let .Some(pkg) = info.contents else { return PackageId {} }
-        let name_opt: Option<view str> = pkg.fields.name.get_value()
-        let .Some(name) = name_opt else { return PackageId {} }
-        let version_opt: Option<view str> = pkg.fields.version.get_value()
-        let .Some(version) = version_opt else { return PackageId {} }
-        let empty: str = ""
-        let sub_module_name: str = match base.path.rooted_file_path_relative_to(resolved_file_name, info.package_directory.name) {
-            .Some(relative) => own_str(relative),
-            .None => empty,
-        }
-        let peer: str = r.read_package_json_peer_dependencies(mut tracer, info)
-        return PackageId {
-            name: name.to_owned(),
-            sub_module_name,
-            version: version.to_owned(),
-            peer_dependencies: peer,
-        }
+// A relative import inside node_modules needs the package identity, not a
+// fresh copy of its exports and dependencies. Cache by exact spelling since
+// realpath and the relative submodule name depend on the lookup directory.
+// Release the lock before resolving peer packages. Traces replay every probe.
+priv fn ResolutionState.package_id_for_file(mut r: ResolutionState, file: view str, directory: view str, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
+    if !tracer.enabled {
+        let cached = r.resolver.package_ids.with_mutex { mut ids => ids.lookup_str(directory) }
+        if cached is .Some(id) { return with_submodule(move id, file, directory) }
     }
-    PackageId {}
+    let info = r.get_package_json_info(r.package_directory(directory), mut tracer)
+    let .Some(entry) = info else { return PackageId {} }
+    r.package_id_from_entry(file, entry, mut tracer)
+}
+
+priv fn with_submodule(move id: PackageId, file: view str, directory: view str) -> PackageId {
+    if base.path.rooted_file_path_relative_to(file, directory) is .Some(relative) {
+        id.sub_module_name = own_str(relative)
+    }
+    id
+}
+
+pub fn ResolutionState.get_package_id(mut r: ResolutionState, resolved_file_name: view str, package_info: Option<InfoCacheEntry>, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
+    let .Some(info) = package_info else { return PackageId {} }
+    r.package_id_from_entry(resolved_file_name, info, mut tracer)
+}
+
+priv fn ResolutionState.package_id_from_entry(mut r: ResolutionState, file: view str, info: InfoCacheEntry, mut tracer: Tracer) -> PackageId needs { base.vfs.Files } {
+    let .Some(pkg) = info.contents else { return PackageId {} }
+    let .Some(name) = pkg.fields.name.get_value() else { return PackageId {} }
+    let .Some(version) = pkg.fields.version.get_value() else { return PackageId {} }
+    let directory: view str = info.package_directory.name
+    if !tracer.enabled {
+        let cached = r.resolver.package_ids.with_mutex { mut ids => ids.lookup_str(directory) }
+        if cached is .Some(id) { return with_submodule(move id, file, directory) }
+    }
+    let peer = r.read_package_json_peer_dependencies(mut tracer, info)
+    let id = PackageId { name: name.to_owned(), version: version.to_owned(), peer_dependencies: move peer }
+    if !tracer.enabled {
+        r.resolver.package_ids.with_mutex { mut ids => ids.insert(directory.to_owned(), id.clone()) }
+    }
+    with_submodule(move id, file, directory)
 }
 
 pub fn ResolutionState.read_package_json_peer_dependencies(mut r: ResolutionState, mut tracer: Tracer, package_json_info: InfoCacheEntry) -> str needs { base.vfs.Files } {
     let .Some(pkg) = package_json_info.contents else { return "" }
-    let peer_deps: ExpectedStrMap = pkg.fields.peer_dependencies.clone()
-    let ok: bool = r.validate_expected_str_map(mut tracer, "peerDependencies", peer_deps.clone())
+    let peer_deps: view ExpectedStrMap = pkg.fields.peer_dependencies
+    let ok: bool = r.validate_expected_str_map(mut tracer, "peerDependencies", peer_deps)
     if !ok || peer_deps.len() == 0 { return "" }
     if tracer.enabled {
         tracer.write0(diag.X_PACKAGE_JSON_HAS_A_PEERDEPENDENCIES_FIELD)
