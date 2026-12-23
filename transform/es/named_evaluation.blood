@@ -1,0 +1,201 @@
+//! Names for anonymous functions and classes that a transformer moves away from the place that named them.
+//! Go: namedevaluation.go
+namespace transform.es
+
+const NONE: ast.Node = ast.Node {}
+const NO_LIST: ast.List = ast.List {}
+
+/// Is it a `static {}` block with nothing but a call of `__setFunctionName` with the assigned name that the context knows for the block?
+fn is_class_named_evaluation_helper_block(c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    let r = c.reader(p)
+    if !r.is_class_static_block_declaration(n) { return false }
+    let statements = r.statements(r.body(n))
+    if r.list_len(statements) != 1 { return false }
+    let statement = r.list_at(statements, 0)
+    if !r.is_expression_statement(statement) { return false }
+    let expression = r.expression(statement)
+    if !c.is_call_to_helper(p, expression, "__setFunctionName") { return false }
+    let arguments = r.arguments(expression)
+    r.list_len(arguments) >= 2 && r.list_at(arguments, 1) == c.assigned_name(n)
+}
+
+fn class_has_explicitly_assigned_name(c: emit.EmitContext, p: ast.Program, class: ast.Node) -> bool {
+    if c.assigned_name(class).id == 0 { return false }
+    let r = c.reader(p)
+    let members = r.members(class)
+    for i in 0..r.list_len(members) { if is_class_named_evaluation_helper_block(c, p, r.list_at(members, i)) { return true } }
+    false
+}
+
+fn class_has_declared_or_explicitly_assigned_name(c: emit.EmitContext, p: ast.Program, class: ast.Node) -> bool {
+    c.reader(p).name(class).id != 0 || class_has_explicitly_assigned_name(c, p, class)
+}
+
+/// The class or function without a name that the expression is, inside of parentheses and assertions; or NONE.
+/// Go: isAnonymousFunctionDefinition, which passes the node to a callback.
+fn anonymous_function_definition(c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let n = r.skip_outer_expressions(expression, ast.OEK_ALL)
+    match r.kind(n) {
+        .ClassExpression => if class_has_declared_or_explicitly_assigned_name(c, p, n) { NONE } else { n },
+        .FunctionExpression => if r.name(n).id != 0 { NONE } else { n },
+        .ArrowFunction => n,
+        _ => NONE
+    }
+}
+fn is_anonymous_function_definition(c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> bool { anonymous_function_definition(c, p, expression).id != 0 }
+
+/// The class or function that takes its name from node n, or NONE. Go: isNamedEvaluationAnd, which passes the node to a callback.
+fn named_evaluation_function(c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if !r.is_named_evaluation_source(n) { return NONE }
+    anonymous_function_definition(c, p, match r.kind(n) {
+        .ShorthandPropertyAssignment => r.shorthand_property_assignment_object_assignment_initializer(n),
+        .PropertyAssignment | .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration => r.initializer(n),
+        .BinaryExpression => r.binary_expression_right(n),
+        .ExportAssignment => r.expression(n),
+        _ => {
+            assert false
+            NONE
+        }
+    })
+}
+fn is_named_evaluation(c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool { named_evaluation_function(c, p, n).id != 0 }
+
+/// A string literal with the name for an anonymous class or function.
+fn get_assigned_name_of_identifier(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, expression: ast.Node) -> ast.Node {
+    let is_default = {
+        let r = c.reader(p)
+        let original = c.most_original(r.skip_outer_expressions(expression, ast.OEK_ALL))
+        (r.is_class_declaration(original) || r.is_function_declaration(original)) && r.name(original).id == 0 && r.has_syntactic_modifier(original, ast.MF_DEFAULT)
+    }
+    if is_default { c.new_string_literal(p, "default") } else { c.new_string_literal_from_node(p, name) }
+}
+
+/// The assigned name, and the property name in which it is evaluated.
+fn get_assigned_name_of_property_name(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, assigned_name_text: [u8]) -> (ast.Node, ast.Node) {
+    if assigned_name_text.len() > 0 { return (c.new_string_literal(p, assigned_name_text), name) }
+    let r = c.reader(p)
+    if r.is_property_name_literal(name) || r.is_private_identifier(name) { return (c.new_string_literal_from_node(p, name), name) }
+    let expression = r.expression(name)
+    if r.is_property_name_literal(expression) && !r.is_identifier(expression) { return (c.new_string_literal_from_node(p, expression), name) }
+    assert r.is_computed_property_name(name)
+    let assigned_name = c.new_generated_name_for_node(p, name)
+    c.add_variable_declaration(assigned_name)
+    let key = c.new_prop_key_helper(p, expression)
+    let assignment = c.new_assignment_expression(assigned_name, key)
+    (assigned_name, c.update(p, c.overlay.new_computed_property_name(assignment), name))
+}
+
+/// `static { __setFunctionName(this, "C"); }`. The assigned name must be free of side effects. `this_expression` can be NONE.
+fn create_class_named_evaluation_helper_block(mut c: emit.EmitContext, p: ast.Program, assigned_name: ast.Node, this_expression: ast.Node) -> ast.Node {
+    let this_arg = if this_expression.id == 0 { c.new_this_expression() } else { this_expression }
+    let expression = c.new_set_function_name_helper(p, this_arg, assigned_name, "")
+    let statement = c.overlay.new_expression_statement(expression)
+    let statements = c.overlay.new_node_list([statement])
+    let body = c.overlay.new_block(statements, false)
+    let block = c.overlay.new_class_static_block_declaration(NO_LIST, body)
+    c.set_assigned_name(block, assigned_name)
+    block
+}
+
+/// The class with a block that sets its name, if it has none yet. The block follows a `_classThis` assignment block.
+fn inject_class_named_evaluation_helper_block_if_missing(mut c: emit.EmitContext, p: ast.Program, class: ast.Node, assigned_name: ast.Node, this_expression: ast.Node) -> ast.Node {
+    if class_has_explicitly_assigned_name(c, p, class) { return class }
+    let block = create_class_named_evaluation_helper_block(mut c, p, assigned_name, this_expression)
+    let name = c.reader(p).name(class)
+    if name.id != 0 {
+        let (statement, span) = { let r = c.reader(p)
+            (r.list_at(r.statements(r.body(block)), 0), r.span(name)) }
+        c.set_source_map_range(statement, span)
+    }
+    let old_members = c.reader(p).members(class)
+    let old_items = c.reader(p).list_items(old_members)
+    let insertion_index = 0u64
+    for i in 0..old_items.len() { if is_class_this_assignment_block(c, p, old_items[i]) {
+        insertion_index = i + 1
+        break
+    } }
+    let members = concat([old_items[..insertion_index], [block], old_items[insertion_index..]])
+    let members_list = new_list_like(mut c, p, members, old_members)
+    let updated = update_class(mut c, p, class, c.reader(p).modifiers(class), name, c.reader(p).heritage_clauses(class), members_list)
+    c.set_assigned_name(updated, assigned_name)
+    let class_this = c.class_this(class)
+    if class_this.id != 0 { c.set_class_this(updated, class_this) }
+    updated
+}
+
+fn finish_transform_named_evaluation(mut c: emit.EmitContext, p: ast.Program, expression: ast.Node, assigned_name: ast.Node, ignore_empty_string_literal: bool) -> ast.Node {
+    let r = c.reader(p)
+    if ignore_empty_string_literal && r.is_string_literal(assigned_name) && r.text_bytes(assigned_name).len() == 0 { return expression }
+    let inner = r.skip_outer_expressions(expression, ast.OEK_ALL)
+    let updated = if r.is_class_expression(inner) { inject_class_named_evaluation_helper_block_if_missing(mut c, p, inner, assigned_name, NONE) }
+        else { c.new_set_function_name_helper(p, inner, assigned_name, "") }
+    c.restore_outer_expressions(p, expression, updated, ast.OEK_ALL)
+}
+
+priv fn assigned_name_of(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, expression: ast.Node, assigned_name_text: [u8]) -> ast.Node {
+    if assigned_name_text.len() > 0 { c.new_string_literal(p, assigned_name_text) } else { get_assigned_name_of_identifier(mut c, p, name, expression) }
+}
+
+/// A shallow transformation of a node that is_named_evaluation, such that a valid name will be assigned. An empty
+/// `assigned_name_text` takes the name from the node. Go: transformNamedEvaluation and its transformNamedEvaluationOf...
+fn transform_named_evaluation(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, ignore_empty_string_literal: bool, assigned_name_text: [u8]) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .PropertyAssignment => {
+            let (old_name, old) = (r.name(n), r.initializer(n))
+            let (assigned_name, name) = get_assigned_name_of_property_name(mut c, p, old_name, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, initializer), n)
+        },
+        .ShorthandPropertyAssignment => {
+            let (name, equals, old) = (r.name(n), r.shorthand_property_assignment_equals_token(n), r.shorthand_property_assignment_object_assignment_initializer(n))
+            let assigned_name = assigned_name_of(mut c, p, name, old, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_shorthand_property_assignment(NO_LIST, name, NONE, NONE, equals, initializer), n)
+        },
+        .VariableDeclaration => {
+            let (name, old) = (r.name(n), r.initializer(n))
+            let assigned_name = assigned_name_of(mut c, p, name, old, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_variable_declaration(name, NONE, NONE, initializer), n)
+        },
+        .Parameter => {
+            let (dots, name, old) = (r.dot_dot_dot_token(n), r.name(n), r.initializer(n))
+            let assigned_name = assigned_name_of(mut c, p, name, old, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_parameter(NO_LIST, dots, name, NONE, NONE, initializer), n)
+        },
+        .BindingElement => {
+            let (dots, property_name, name, old) = (r.dot_dot_dot_token(n), r.binding_element_property_name(n), r.name(n), r.initializer(n))
+            let assigned_name = assigned_name_of(mut c, p, name, old, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_binding_element(dots, property_name, name, initializer), n)
+        },
+        .PropertyDeclaration => {
+            let (modifiers, old_name, old) = (r.modifiers(n), r.name(n), r.initializer(n))
+            let (assigned_name, name) = get_assigned_name_of_property_name(mut c, p, old_name, assigned_name_text)
+            let initializer = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_property_declaration(modifiers, name, NONE, NONE, initializer), n)
+        },
+        .BinaryExpression => {
+            let (left, operator, old) = (r.binary_expression_left(n), r.binary_expression_operator_token(n), r.binary_expression_right(n))
+            let assigned_name = assigned_name_of(mut c, p, left, old, assigned_name_text)
+            let right = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_binary_expression(NO_LIST, left, NONE, operator, right), n)
+        },
+        .ExportAssignment => {
+            // `export =` becomes `module.exports = ...`, which gives the name "".
+            let (is_export_equals, old) = (r.export_assignment_is_export_equals(n), r.expression(n))
+            let assigned_name = if assigned_name_text.len() > 0 { c.new_string_literal(p, assigned_name_text) }
+                else if is_export_equals { c.new_string_literal(p, "") } else { c.new_string_literal(p, "default") }
+            let expression = finish_transform_named_evaluation(mut c, p, old, assigned_name, ignore_empty_string_literal)
+            c.update(p, c.overlay.new_export_assignment(NO_LIST, is_export_equals, NONE, expression), n)
+        },
+        _ => {
+            assert false
+            NONE
+        }
+    }
+}
