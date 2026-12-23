@@ -60,10 +60,11 @@ whether anything changed: where the old node should stay, compare the children f
 Go: HasGlobalName, which nothing in 7.1.2 sets, is `printer.names.globals`. The text is valid until the next call. All state is reset for each file: use one printer for many files, its buffers stay.
 `Printer.new_single_line(options)` is Go's single line writer, for types in messages.
 
+Set `Options.map_source_position` for declaration maps to compose virtual spans with the original source.
+
 Not there:
 
 - The hooks before and after a node, a token or a list. In 7.1.2 only the change tracker of the language service sets them.
-- `MapSourcePosition`: declaration maps of files with mapped content (Go: emitter.go, SpanMap) don't point to the original text.
 - Go panics for a `JSImportDeclaration` and for JSDoc nodes that it is asked to print. So do we. The type eraser removes the
   first; the second are only found in comments.
 
