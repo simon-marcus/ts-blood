@@ -1,0 +1,112 @@
+//! Replay only scalar answers of Go's checker. The operation and source range
+//! of every query must agree in order, in addition to text and map bytes.
+namespace declarationbench
+
+struct Replay {
+    calls: Vec<u8>
+    index: u64 = 0
+    bad: bool = false
+}
+fn word(bytes: [u8], pos: u64) -> u32 {
+    bytes[pos].to_u32() | bytes[pos+1].to_u32() << 8 | bytes[pos+2].to_u32() << 16 | bytes[pos+3].to_u32() << 24
+}
+fn Replay.query(mut r: Replay, p: ast.Program, n: ast.Node, op: u8) -> bool {
+    let i = r.index
+    if i+9 > r.calls.len() { r.bad = true; return false }
+    let span = p.tree.span(n)
+    if r.calls[i] & 127 != op || word(r.calls,i+1) != span.pos || word(r.calls,i+5) != span.end { r.bad = true }
+    r.index += 9
+    r.calls[i] >= 128
+}
+impl transform.declarations.Resolver for Replay {
+    fn referenced_value(mut rs: Replay, p: ast.Program, n: ast.Node) -> ast.Node {
+        let h = bind.Frozen {}
+        let r = bind.ReferenceResolver { names: bind.NameResolver { globals: p.tree.locals(p.file_of(n).root) } }
+        r.get_referenced_value_declaration(mut h,p,n)
+    }
+    fn expando_key(mut rs: Replay, p: ast.Program, n: ast.Node) -> ast.Atom {
+        let h = bind.Frozen {}
+        bind.ReferenceResolver {}.get_element_access_expression_name(mut h,p,n)
+    }
+    fn precalculate(mut rs: Replay, p: ast.Program, file: ast.Node) {}
+    fn name_resolvable(mut rs: Replay, p: ast.Program, location: ast.Node, name: ast.Atom) -> bool { rs.query(p,location,14) }
+    fn visible(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,1) }
+    fn effective_flags(mut rs: Replay, p: ast.Program, n: ast.Node, mask: u32) -> u32 { if rs.query(p,n,if mask == ast.MF_PRIVATE { 2 } else { 3 }) { mask } else { 0 } }
+    fn implementation(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,4) }
+    fn optional_parameter(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,5) }
+    fn implicit_undefined(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node) -> bool { rs.query(p,n,6) }
+    fn literal_const(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,7) }
+    fn expando_function(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { let _ = rs.query(p,n,8); false }
+    fn required_by_augmentation(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,9) }
+    fn late_bound(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,10) }
+    fn global_symbol_object(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,11) }
+    fn entity_visibility(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) { let _ = rs.query(p,n,12) }
+    fn serialize(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, kind: transform.declarations.Serialization, mut tracker: transform.declarations.Tracker) -> ast.Node { rs.bad = true; ast.Node {} }
+    fn late_indexes(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) -> Vec<ast.Node> { let _ = rs.query(p,n,13); [] }
+}
+struct Host {}
+impl transform.declarations.DeclarationEmitHost for Host {
+    fn case_sensitivity(h: Host) -> base.path.CaseSensitivity { .CaseSensitive }
+    fn source_file_from_reference(h: Host, file: u32, index: u64) -> Option<u32> { .None }
+    fn source_file_may_be_emitted(h: Host, file: u32, force_dts: bool) -> bool { true }
+    fn output_paths_for(h: Host, file: u32, force_dts: bool) -> emit.sourcemap.OutputPaths { emit.sourcemap.OutputPaths {} }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[0])?
+    let wanted = std.sys.Fs.read(args[1])?
+    let pack = harness.read_pack(data) ?? { return 2 }
+    let go = harness.read_pack(wanted) ?? { return 2 }
+    let at: u64 = 0
+    let equal: u64 = 0
+    let different: u64 = 0
+    let elapsed: u64 = 0
+    let skipped: Map<str,u64> = Map.new()
+    let binder = bind.Binder.new()
+    for item in pack.entries {
+        if !item.key.starts_with("file ") { continue }
+        assert go.entries[at].key == item.key
+        let pos = go.entries[at].record.at
+        at += 1
+        let field = harness.read_field(wanted,mut pos) ?? { return 2 }
+        if field.key.bytes(wanted).eq("skip") {
+            let reason = field.value.string(wanted)
+            let count = skipped.get(reason) ?? 0
+            skipped.insert(move reason,count+1)
+            continue
+        }
+        assert field.key.bytes(wanted).eq("calls")
+        let text = harness.read_value(wanted,mut pos,"text") ?? { return 2 }
+        let map = harness.read_value(wanted,mut pos,"map") ?? { return 2 }
+        let input = harness.input(data,item.record) ?? { return 2 }
+        if args.len() > 2 { std.sys.Stdio.write_out("$at ${input.path}\n")? }
+        let f = syntax.parse.parse_source_file(input.text.bytes(data),input.options,input.file_name,input.path_key)
+        binder.bind_file(mut f,bind.Options {})
+        let _ = f.tree.aggregate_subtree_facts(f.info.root)
+        let p = provide { std.tasks.PoolTasks } { ast.Program.freeze([move f]) }
+        let c = emit.EmitContext.new(p)
+        let rs = Replay { calls: wanted.slice(field.value.at,field.value.end) }
+        let start = std.perf.now_ns()
+        let (root,diags) = transform.declarations.transform_source_file(mut rs,mut c,p,0,transform.declarations.Options { isolated_declarations: true },transform.declarations.collect_file_references(Host {},p,0,"/out.d.ts"))
+        let printer = emit.printer.Printer.new(emit.printer.Options { only_print_jsdoc_style: true, omit_brace_source_map_positions: true, no_emit_helpers: true, target: .ESNext })
+        let gen = emit.sourcemap.Generator.new("out.d.ts","","/",.CaseSensitive)
+        let got = printer.emit_file_with_source_map(emit.printer.Source.new(p,c),root,mut gen)
+        let actual = gen.to_json_bytes()
+        elapsed += std.perf.now_ns()-start
+        let calls = !rs.bad && rs.index == rs.calls.len()
+        let dt = harness.compare(text.bytes(wanted),got)
+        let dm = harness.compare(map.bytes(wanted),actual)
+        if calls && diags.is_empty() && dt.is_none() && dm.is_none() { equal += 1 }
+        else {
+            different += 1
+            std.sys.Stdio.write_out("difference $at ${input.path} queries=$calls diagnostics=${diags.len()}\n")?
+            if dt is .Some(d) { std.sys.Stdio.write_out("text ${d.message}\n")? }
+            if dm is .Some(d) { std.sys.Stdio.write_out("map ${d.message}\n")? }
+        }
+    }
+    assert at == go.entries.len()
+    for reason in skipped.keys_view() { std.sys.Stdio.write_out("skipped ${skipped.get(reason) ?? 0} $reason\n")? }
+    std.sys.Stdio.write_out("files $at compared ${equal+different} equal $equal different $different skipped ${at-equal-different} ns $elapsed\n")?
+    if different == 0 { 0 } else { 1 }
+}

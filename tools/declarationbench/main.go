@@ -1,0 +1,296 @@
+// The Go checker supplies the scalar answers unavailable from a ReferenceResolver.
+// Refuse any file that needs a checker-built node. Never replay printed fragments.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/compiler"
+	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/evaluator"
+	"github.com/microsoft/TypeScript/tsc/internal/nodebuilder"
+	"github.com/microsoft/TypeScript/tsc/internal/outputpaths"
+	"github.com/microsoft/TypeScript/tsc/internal/parser"
+	"github.com/microsoft/TypeScript/tsc/internal/printer"
+	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/declarations"
+	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
+	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type host struct {
+	compiler.CompilerHost
+	file *ast.SourceFile
+}
+
+func (h host) GetSourceFile(o ast.SourceFileParseOptions) *ast.SourceFile {
+	if o.FileName == h.file.FileName() {
+		return h.file
+	}
+	return nil
+}
+
+type emitHost struct{ *compiler.Program }
+
+func (h emitHost) GetOutputPathsFor(f *ast.SourceFile, force bool) declarations.OutputPaths {
+	return outputpaths.GetOutputPathsFor(f, h.Options(), h, outputpaths.ForceEmitPaths{Dts: force})
+}
+
+type recorder struct {
+	printer.EmitResolver
+	calls []byte
+}
+
+func (r *recorder) record(op byte, n *ast.Node, v bool) bool {
+	if v {
+		op |= 128
+	}
+	r.calls = append(r.calls, op)
+	r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(n.Pos()))
+	r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(n.End()))
+	return v
+}
+func (r *recorder) IsDeclarationVisible(n *ast.Node) bool {
+	return r.record(1, n, r.EmitResolver.IsDeclarationVisible(n))
+}
+func (r *recorder) GetEffectiveDeclarationFlags(n *ast.Node, mask ast.ModifierFlags) ast.ModifierFlags {
+	v := r.EmitResolver.GetEffectiveDeclarationFlags(n, mask)
+	if mask == ast.ModifierFlagsPrivate {
+		r.record(2, n, v != 0)
+	} else if mask == ast.ModifierFlagsDefault {
+		r.record(3, n, v != 0)
+	} else {
+		panic("unexpected mask")
+	}
+	return v
+}
+func (r *recorder) IsImplementationOfOverload(n *ast.Node) bool {
+	return r.record(4, n, r.EmitResolver.IsImplementationOfOverload(n))
+}
+func (r *recorder) IsOptionalParameter(n *ast.Node) bool {
+	return r.record(5, n, r.EmitResolver.IsOptionalParameter(n))
+}
+func (r *recorder) RequiresAddingImplicitUndefined(n *ast.Node, s *ast.Symbol, e *ast.Node) bool {
+	return r.record(6, n, r.EmitResolver.RequiresAddingImplicitUndefined(n, s, e))
+}
+func (r *recorder) IsLiteralConstDeclaration(n *ast.Node) bool {
+	return r.record(7, n, r.EmitResolver.IsLiteralConstDeclaration(n))
+}
+func (r *recorder) IsExpandoFunctionDeclaration(n *ast.Node) bool {
+	if r.EmitResolver.IsExpandoFunctionDeclaration(n) {
+		panic("expando")
+	}
+	return r.record(8, n, false)
+}
+func (r *recorder) IsImportRequiredByAugmentation(n *ast.ImportDeclaration) bool {
+	return r.record(9, n.AsNode(), r.EmitResolver.IsImportRequiredByAugmentation(n))
+}
+func (r *recorder) IsLateBound(n *ast.Node) bool {
+	return r.record(10, n, r.EmitResolver.IsLateBound(n))
+}
+func (r *recorder) IsDefinitelyReferenceToGlobalSymbolObject(n *ast.Node) bool {
+	return r.record(11, n, r.EmitResolver.IsDefinitelyReferenceToGlobalSymbolObject(n))
+}
+func (r *recorder) IsEntityNameVisible(n, e *ast.Node) printer.SymbolAccessibilityResult {
+	v := r.EmitResolver.IsEntityNameVisible(n, e)
+	if len(v.AliasesToMakeVisible) != 0 {
+		panic("late aliases")
+	}
+	r.record(12, n, false)
+	return v
+}
+func (r *recorder) CreateLateBoundIndexSignatures(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) []*ast.Node {
+	v := r.EmitResolver.CreateLateBoundIndexSignatures(n, e, f, i, t)
+	if len(v) > 0 {
+		panic("late index signatures")
+	}
+	r.record(13, n, false)
+	return v
+}
+func (r *recorder) CreateTypeOfDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
+	panic("inferred declaration")
+}
+func (r *recorder) CreateReturnTypeOfSignatureDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
+	panic("inferred return")
+}
+func (r *recorder) CreateTypeParametersOfSignatureDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) []*ast.Node {
+	panic("inferred type parameters")
+}
+func (r *recorder) CreateLiteralConstValue(n *ast.Node, t nodebuilder.SymbolTracker) *ast.Node {
+	panic("literal const")
+}
+func (r *recorder) CreateTypeOfExpression(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
+	panic("inferred expression")
+}
+func (r *recorder) TryJSTypeNodeToTypeNode(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
+	panic("JS type")
+}
+func (r *recorder) GetEnumMemberValue(n *ast.Node) evaluator.Result { panic("enum value") }
+
+func (j *job) print() {
+	defer func() {
+		if err := recover(); err != nil {
+			j.out.Reset()
+			put(&j.out, "skip", fmt.Sprint(err))
+		}
+	}()
+	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
+	if file.IsDeclarationFile {
+		panic("declaration input")
+	}
+	if file.IsJS() {
+		panic("JavaScript input")
+	}
+	if ast.IsJsonSourceFile(file) {
+		panic("JSON input")
+	}
+	opts := &core.CompilerOptions{NoLib: core.TSTrue, NoResolve: core.TSTrue, SingleThreaded: core.TSTrue, Declaration: core.TSTrue, IsolatedDeclarations: core.TSTrue, Target: core.ScriptTargetESNext, Module: core.ModuleKindESNext}
+	fs := vfstest.FromMap(map[string]string{string(file.FileName()): j.text}, tspath.CaseSensitive)
+	h := host{compiler.NewCompilerHost(fs, "/", nil, nil, nil), file}
+	cfg := tsoptions.NewParsedCommandLine(opts, []tspath.RootedFilePath{file.FileName()}, nil, "/", tspath.CaseSensitive)
+	ctx := context.Background()
+	program, err := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: cfg, Host: h})
+	if err != nil {
+		panic(err)
+	}
+	program.BindSourceFiles()
+	if len(program.SourceFiles()) != 1 || program.SourceFiles()[0] != file {
+		panic("not loaded")
+	}
+	if file.CommonJSModuleIndicator != nil {
+		panic("CommonJS exports")
+	}
+	checker, done := program.GetTypeChecker(ctx)
+	defer done()
+	ec := printer.NewEmitContext()
+	r := &recorder{EmitResolver: checker.NewEmitResolver(ec)}
+	start := time.Now()
+	tx := declarations.NewDeclarationTransformer(emitHost{program}, r, opts, "/out.d.ts")
+	root := tx.TransformSourceFile(file)
+	if len(tx.GetDiagnostics()) > 0 {
+		panic("declaration diagnostics")
+	}
+	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF, NoEmitHelpers: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true, Target: core.ScriptTargetESNext}, printer.PrintHandlers{}, ec)
+	w := printer.NewTextWriter("\n", 0)
+	g := sourcemap.NewGenerator("out.d.ts", "", "/", tspath.CaseSensitive)
+	p.Write(root.AsNode(), root, w, g)
+	m := g.String()
+	j.elapsed = time.Since(start)
+	put(&j.out, "calls", string(r.calls))
+	put(&j.out, "text", w.String())
+	put(&j.out, "map", m)
+}
+func number(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+func field(record *[]byte, name string) []byte {
+	header, tail, found := bytes.Cut(*record, []byte{'\n'})
+	size, ok := strings.CutPrefix(string(header), "@field "+name+" ")
+	if !found || !ok {
+		panic(name)
+	}
+	n := number(size)
+	*record = tail[n+1:]
+	return tail[:n]
+}
+
+func put(out *bytes.Buffer, name string, value string) {
+	fmt.Fprintf(out, "@field %s %d\n%s\n", name, len(value), value)
+}
+
+type job struct {
+	elapsed time.Duration
+	key     string
+	opts    ast.SourceFileParseOptions
+	kind    core.ScriptKind
+	text    string
+	out     bytes.Buffer
+}
+
+func main() {
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	field(&data, "stage")
+	index := string(field(&data, "index"))
+	kinds := map[string]core.ScriptKind{}
+	for _, k := range []core.ScriptKind{core.ScriptKindTS, core.ScriptKindTSX, core.ScriptKindJS, core.ScriptKindJSX, core.ScriptKindJSON} {
+		kinds[k.String()] = k
+	}
+	var jobs []*job
+	for line := range strings.SplitSeq(index, "\n") {
+		if !strings.HasPrefix(line, "file ") {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		off := number(parts[1])
+		record := data[off : off+number(parts[2])]
+		j := &job{key: parts[0]}
+		field(&record, "path")
+		if err := json.Unmarshal(field(&record, "parseOptions"), &j.opts); err != nil {
+			panic(err)
+		}
+		kind, ok := kinds[string(field(&record, "scriptKind"))]
+		if !ok {
+			panic("unknown script kind")
+		}
+		j.kind = kind
+		j.text = string(field(&record, "text"))
+		jobs = append(jobs, j)
+	}
+
+	var wg sync.WaitGroup
+	next := make(chan *job)
+	for range runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for j := range next {
+				j.print()
+			}
+		})
+	}
+	for _, j := range jobs {
+		next <- j
+	}
+	close(next)
+	wg.Wait()
+	f, err := os.Create(os.Args[2])
+	if err != nil {
+		panic(err)
+	}
+	var table, body bytes.Buffer
+	var elapsed time.Duration
+	for _, j := range jobs {
+		fmt.Fprintf(&table, "%s\t%d\t%d\n", j.key, body.Len(), j.out.Len())
+		body.Write(j.out.Bytes())
+		elapsed += j.elapsed
+	}
+	fmt.Println("Go successful transforms, recorded queries, print and maps:", elapsed)
+	var head bytes.Buffer
+	put(&head, "stage", "emit")
+	put(&head, "index", table.String())
+	f.Write(head.Bytes())
+	f.Write(body.Bytes())
+	if err := f.Close(); err != nil {
+		panic(err)
+	}
+}
+func (r *recorder) IsNameResolvable(n *ast.Node, name string) bool {
+	return r.record(14, n, r.EmitResolver.IsNameResolvable(n, name))
+}

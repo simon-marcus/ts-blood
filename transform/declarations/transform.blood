@@ -3,7 +3,10 @@ namespace transform.declarations
 /// The subset of EmitResolver needed by declaration emit. The mutable checker
 /// stays separate from the overlay, which is also used by the script passes.
 pub trait Resolver {
+    fn referenced_value(mut rs: Self, p: ast.Program, n: ast.Node) -> ast.Node
+    fn expando_key(mut rs: Self, p: ast.Program, n: ast.Node) -> ast.Atom
     fn precalculate(mut rs: Self, p: ast.Program, file: ast.Node)
+    fn name_resolvable(mut rs: Self, p: ast.Program, location: ast.Node, name: ast.Atom) -> bool
     fn visible(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
     fn effective_flags(mut rs: Self, p: ast.Program, n: ast.Node, mask: u32) -> u32
     fn implementation(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
@@ -36,6 +39,7 @@ pub struct Tracker {
     pub fallback: Vec<ast.Node> = []
     pub context: ast.Node = ast.Node {}
     pub error_name: ast.Node = ast.Node {}
+    pub class_expression: bool = false
     pub isolated: bool = false
     pub file: u32
 }
@@ -49,6 +53,7 @@ struct Transformer {
     external: bool = false
     suppress: bool = false
     enclosing: ast.Node
+    deferred: Map<u32, Vec<ast.Node>> = Map.new<u32, Vec<ast.Node>>()
     replacements: Map<u32, ast.Node> = Map.new<u32,ast.Node>()
 }
 
@@ -59,6 +64,7 @@ pub fn transform_source_file<R: Resolver>(mut rs: R, mut c: emit.EmitContext, p:
     let tx = Transformer { enclosing: n, tracker: Tracker { file, isolated: options.isolated_declarations }, options: move options }
     rs.precalculate(p,n)
     if source.common_js_module_indicator.id != 0 { return base.todo("transform: collect CommonJS declaration exports") }
+    tx.visit_nested_expression(mut rs,mut c,p,n)
     let statements = tx.nodes(mut rs,mut c,p,p.source_file_statements(n))
     let combined = tx.replace_late(mut rs,mut c,p,statements)
     if source.is_external_or_common_js_module() && (!tx.external || (tx.needs_scope_fix_marker && !tx.result_has_scope_marker)) {
@@ -106,7 +112,7 @@ fn Transformer.visit<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.Em
             if t.is_source_file(t.parent(n)) { tx.external = true }
             tx.result_has_scope_marker = true
             let expr = t.expression(n)
-            if !t.is_identifier(expr) { return base.todo("transform: declaration of exported expression") }
+            if !t.is_identifier(expr) { return tx.transform_export_assignment(mut rs,mut c,p,n,expr,t.export_assignment_is_export_equals(n)) }
             let result = c.overlay.new_export_assignment(NO_LIST,t.export_assignment_is_export_equals(n),NONE,expr)
             c.assign_source_map_range(p,result,n)
             c.assign_comment_range(p,result,n)
@@ -168,6 +174,10 @@ fn Transformer.transform_top_level_declaration<R: Resolver>(mut tx: Transformer,
     if t.kind(n) is .ImportEqualsDeclaration | .ImportDeclaration | .JSImportDeclaration { return tx.transform_import(mut rs,mut c,p,n) }
     if !t.is_variable_statement(n) && !rs.visible(p,n) { return NONE }
     if t.is_function_like(n) && rs.implementation(p,n) { return NONE }
+    if tx.deferred.remove(n.id) is .Some(pending) {
+        for assignment in pending { tx.transform_expando_assignment(mut rs,mut c,p,assignment) }
+        return NONE
+    }
     let (previous, context, error_name, declare) = (tx.enclosing,tx.tracker.context,tx.tracker.error_name,tx.needs_declare)
     if is_enclosing_declaration(t,n) { tx.enclosing = n }
     if can_produce_diagnostics(t,n) { tx.tracker.context = n }
