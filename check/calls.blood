@@ -85,27 +85,174 @@ pub fn Checker.resolve_instanceof_expression(mut c: Checker, p: ast.Program, nod
 
 // checker.go:9099
 pub fn Checker.resolve_call(mut c: Checker, p: ast.Program, node: ast.Node, signatures: Sigs, check_mode: u32, call_chain_flags: u32, head_message: diag.Message) -> ast.Sig {
-    base.todo("check: resolveCall")
+    let kind = p.kind(node)
+    let report = !c.is_inference_partially_blocked
+    let s = CallState { node }
+    if kind != .Decorator && kind != .BinaryExpression && !is_super_call(p, node) && kind != .JsxOpeningFragment {
+        s.type_arguments = nodes_of(p, p.type_arguments(node))
+        if kind == .TaggedTemplateExpression || p.tree.is_jsx_opening_like_element(node) || p.kind(p.expression(node)) != .SuperKeyword {
+            c.check_source_elements(p, s.type_arguments)
+        }
+    }
+    s.candidates = c.reorder_candidates(p, signatures, call_chain_flags)
+    if s.candidates.len() == 0 { return c.unknown_signature }
+    s.args = c.get_effective_call_arguments(p, node)
+    s.is_single_non_generic_candidate = s.candidates.len() == 1 && c.sig_type_parameters(s.candidates[0]).len() == 0
+    if kind != .Decorator && !s.is_single_non_generic_candidate {
+        for i in 0..s.args.len() {
+            if c.is_context_sensitive(p, s.args.at(c, p, i)) {
+                s.arg_check_mode = ast.MODE_SKIP_CONTEXT_SENSITIVE
+                break
+            }
+        }
+    }
+    s.signature_help_trailing_comma = (check_mode & ast.MODE_IS_FOR_SIGNATURE_HELP) != 0 && kind == .CallExpression && p.has_trailing_comma(p.arguments(node))
+    s.recursive_resolution = c.call_resolution_stack.contains(node)
+    c.call_resolution_stack.push(node)
+    let result = ast.Sig {}
+    if s.candidates.len() > 1 { result = c.choose_overload(p, mut s, .Subtype) }
+    if result.id == 0 { result = c.choose_overload(p, mut s, .Assignable) }
+    c.call_resolution_stack.truncate(c.call_resolution_stack.len() - 1)
+    if result.id != 0 { return result }
+    result = c.get_candidate_for_overload_failure(p, node, c.sigs(s.candidates), s.args, false, check_mode)
+    // Reporting can resolve this very call. Publish the failed candidate first.
+    c.signature_links.rows[c.signature_links.place(node.id)].resolved_signature = result
+    if report {
+        let head = if head_message.is_none() && kind == .BinaryExpression {
+            diag.THE_LEFT_HAND_SIDE_OF_AN_INSTANCEOF_EXPRESSION_MUST_BE_ASSIGNABLE_TO_THE_FIRST_ARGUMENT_OF_THE_RIGHT_HAND_SIDE_S_SYMBO_4c10bec4d
+        } else { head_message }
+        c.report_call_resolution_errors(p, node, s, signatures, head)
+    }
+    result
 }
 
 // checker.go:9216
 pub fn Checker.reorder_candidates(mut c: Checker, p: ast.Program, signatures: Sigs, call_chain_flags: u32) -> Vec<ast.Sig> {
-    base.todo("check: reorderCandidates")
+    let last_parent = ast.Node {}
+    let last_symbol = ast.Sym {}
+    let index: u64 = 0
+    let cutoff: u64 = 0
+    let specialized: u64 = 0
+    let result: Vec<ast.Sig> = Vec.with_capacity<ast.Sig>(signatures.len().to_u64())
+    for i in 0..signatures.len() {
+        let sig = signatures.at(c, i)
+        let decl = c.signature(sig).declaration
+        let symbol = ast.Sym {}
+        let parent = ast.Node {}
+        if decl.id != 0 {
+            symbol = c.get_symbol_of_declaration(p, decl)
+            parent = c.read(p).parent(decl)
+        }
+        if last_symbol.id == 0 || symbol == last_symbol {
+            if last_parent.id != 0 && parent == last_parent { index += 1 }
+            else { last_parent = parent; index = cutoff }
+        } else {
+            index = result.len()
+            cutoff = index
+            last_parent = parent
+        }
+        last_symbol = symbol
+        let splice = index
+        if c.signature_has_literal_types(p, sig) {
+            splice = specialized
+            specialized += 1
+            cutoff += 1
+        }
+        if call_chain_flags != 0 { sig = c.get_optional_call_signature(p, sig, call_chain_flags) }
+        insert_at(mut result, splice, sig)
+    }
+    result
 }
 
 // checker.go:9266
 pub fn Checker.signature_has_literal_types(c: Checker, p: ast.Program, s: ast.Sig) -> bool {
-    base.todo("check: signatureHasLiteralTypes")
+    (c.signature(s).flags & ast.SIG_HAS_LITERAL_TYPES) != 0
 }
 
 // checker.go:9270
 pub fn Checker.get_optional_call_signature(mut c: Checker, p: ast.Program, signature: ast.Sig, call_chain_flags: u32) -> ast.Sig {
-    base.todo("check: getOptionalCallSignature")
+    if (c.signature(signature).flags & ast.SIG_CALL_CHAIN_FLAGS) == call_chain_flags { return signature }
+    let b = KeyBuilder {}
+    b.write_uint32(signature.id)
+    b.write_key(if call_chain_flags == ast.SIG_IS_INNER_CALL_CHAIN { SIGNATURE_KEY_INNER } else { SIGNATURE_KEY_OUTER })
+    let key = b.hash()
+    let cached = c.cached_signatures.get(key)
+    if cached.id != 0 { return cached }
+    let result = c.clone_signature(p, signature)
+    c.signatures[result.id.to_u64()].flags |= call_chain_flags
+    c.cached_signatures.set(key, result)
+    result
 }
 
 // checker.go:9284
 pub fn Checker.choose_overload(mut c: Checker, p: ast.Program, mut s: CallState, relation: RelationKind) -> ast.Sig {
-    base.todo("check: chooseOverload")
+    s.candidates_for_argument_error.clear()
+    s.candidate_for_argument_arity_error = ast.Sig {}
+    s.candidate_for_type_argument_error = ast.Sig {}
+    if s.is_single_non_generic_candidate {
+        let sig = s.candidates[0]
+        if s.type_arguments.len() != 0 || !c.has_correct_arity(p, s.node, s.args, sig, s.signature_help_trailing_comma) { return ast.Sig {} }
+        if !c.is_signature_applicable(p, s.node, s.args, sig, relation, ast.MODE_NORMAL, false, DiagnosticOutput {}) {
+            s.candidates_for_argument_error.push(sig)
+            return ast.Sig {}
+        }
+        return sig
+    }
+    for i in 0..s.candidates.len() {
+        let candidate = s.candidates[i]
+        if !c.has_correct_type_argument_arity(p, candidate, s.type_arguments) || !c.has_correct_arity(p, s.node, s.args, candidate, s.signature_help_trailing_comma) { continue }
+        let checked = candidate
+        let context = InferenceContext {}
+        let parameters = c.sig_type_parameters(candidate)
+        if parameters.len() != 0 {
+            let types = Tys {}
+            if s.type_arguments.len() != 0 {
+                types = c.check_type_arguments(p, candidate, s.type_arguments, false, diag.Message.none())
+                if types.is_nil() {
+                    s.candidate_for_type_argument_error = candidate
+                    continue
+                }
+            } else {
+                let flags = if s.recursive_resolution && s.candidates.len() == 1 { ast.INF_NO_CONSTRAINT_CHECKS } else { ast.INF_NONE }
+                if p.tree.is_in_js_file(s.node) { flags |= ast.INF_ANY_DEFAULT }
+                context = c.new_inference_context(p, parameters, candidate, flags, .Assignable)
+                types = c.infer_type_arguments(p, s.node, candidate, s.args, s.arg_check_mode | ast.MODE_SKIP_GENERIC_FUNCTIONS, context)
+                if (c.inference_contexts[context.id.to_u64()].flags & ast.INF_SKIPPED_GENERIC_FUNCTION) != 0 { s.arg_check_mode |= ast.MODE_SKIP_GENERIC_FUNCTIONS }
+            }
+            let inferred = if context.id != 0 { c.inference_contexts[context.id.to_u64()].inferred_type_parameters } else { Tys {} }
+            let js = c.read(p).is_in_js_file(c.signature(candidate).declaration)
+            checked = c.get_signature_instantiation(p, candidate, types, js, inferred)
+            if c.get_non_array_rest_type(p, candidate).id != 0 && !c.has_correct_arity(p, s.node, s.args, checked, s.signature_help_trailing_comma) {
+                s.candidate_for_argument_arity_error = checked
+                continue
+            }
+        }
+        if !c.is_signature_applicable(p, s.node, s.args, checked, relation, s.arg_check_mode, false, DiagnosticOutput {}) {
+            s.candidates_for_argument_error.push(checked)
+            continue
+        }
+        if s.arg_check_mode != 0 {
+            // Reintroduce context-sensitive arguments for this and subsequent candidates.
+            s.arg_check_mode = ast.MODE_NORMAL
+            if context.id != 0 {
+                let types = c.infer_type_arguments(p, s.node, candidate, s.args, s.arg_check_mode, context)
+                let js = c.read(p).is_in_js_file(c.signature(candidate).declaration)
+                let inferred = c.inference_contexts[context.id.to_u64()].inferred_type_parameters
+                checked = c.get_signature_instantiation(p, candidate, types, js, inferred)
+                if c.get_non_array_rest_type(p, candidate).id != 0 && !c.has_correct_arity(p, s.node, s.args, checked, s.signature_help_trailing_comma) {
+                    s.candidate_for_argument_arity_error = checked
+                    continue
+                }
+            }
+            if !c.is_signature_applicable(p, s.node, s.args, checked, relation, s.arg_check_mode, false, DiagnosticOutput {}) {
+                s.candidates_for_argument_error.push(checked)
+                continue
+            }
+        }
+        s.candidates[i] = checked
+        return checked
+    }
+    ast.Sig {}
 }
 
 // checker.go:9370
