@@ -2,13 +2,14 @@
 // or runs a transformer (or the script transformer chain) over it first.
 //
 //	go-emit print ast.pack VARIANT OUT   a pack of what was printed, in the order of the index
-//	go-emit bench ast.pack FILTER ROUNDS
+//	go-emit bench ast.pack FILTER ROUNDS [VARIANT]   the printer, or the transformers of a variant
 //
 // VARIANT is one of: plain, no-comments, newlines, jsdoc-style, synthetic, single-line, cloned, erased, stress,
 // or `transform:<name>[:key=value...]` for one transformer, or `chain[:key=value...]` for the script transformer
 // chain. Options are target=, module=, jsx=, jsxFactory=, jsxFragmentFactory=, jsxImportSource=,
 // reactNamespace=, useDefineForClassFields=, experimentalDecorators=, verbatimModuleSyntax=,
 // emitDecoratorMetadata=, importHelpers=, isolatedModules=, preserveConstEnums=, rewriteRelativeImportExtensions=.
+// `STEP+STEP@OPTION,OPTION` runs some transformers, see transformers.go.
 package main
 
 import (
@@ -418,6 +419,9 @@ func options(variant string) printer.PrinterOptions {
 	case "single-line":
 		return printer.PrinterOptions{RemoveComments: true, OmitTrailingSemicolon: true, NeverAsciiEscape: true}
 	}
+	if isTransformation(variant) {
+		return printer.PrinterOptions{NewLine: core.NewLineKindLF, Target: compilerOptions(variant).Target}
+	}
 	panic("unknown variant")
 }
 
@@ -442,6 +446,9 @@ func (j *job) print(variant string) {
 		file = j.checked(ec, file, variant)
 	} else if strings.HasPrefix(variant, "modules-") {
 		file = moduleFile(ec, file, variant)
+	} else if isTransformation(variant) {
+		binder.BindSourceFile(file)
+		file = transformFile(ec, file, variant)
 	}
 	switch spec.base {
 	case "cloned":
@@ -524,6 +531,10 @@ func main() {
 		jobs = append(jobs, j)
 	}
 	if os.Args[1] == "bench" {
+		if len(os.Args) > 5 {
+			benchTransformers(jobs, os.Args[3], number(os.Args[4]), os.Args[5])
+			return
+		}
 		bench(jobs, os.Args[3], number(os.Args[4]))
 		return
 	}

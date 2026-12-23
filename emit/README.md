@@ -80,9 +80,16 @@ Blood and compares the bytes of text and source map. Output is in `out/printer/`
 | `cloned` | the visitor makes a new node for each |
 | `erased` | the type eraser |
 | `stress` | a transformer without a meaning that uses factory, helpers, environments, flags and names wherever it can |
+| `STEP+STEP@OPTION,OPTION` | transformers in this order, like `erase+es-decorator+class-fields@es2015,set` |
+
+Steps are `erase`, `runtime`, `legacy-decorator`, `es-decorator`, `class-fields`, `use-strict` and `es`, the chain that the target
+gives. Options are a target, `set` (no define semantics for fields), `legacy` (decorators), `commonjs` and `preserve`. They run with
+the names that the binder knows and without a checker; `runtime` knows no values of enum members. Add a step in `transformers.go` and
+`transformers.blood`. `OUT=out/mine` keeps programs and output of a worktree apart.
 
 `stress.go` and `stress.blood` do the same step by step. If you change the context or the factory, run it.
 Go panics on 30 files with a `JSImportDeclaration`, in all but `erased`. They are counted as skipped.
 
 `out/printer/blood-emit bench out/ast.pack out/printer/go-plain.pack` and `out/printer/go-emit bench out/ast.pack "" 5` measure
-the printer alone, on one thread and on parsed files.
+the printer alone, on one thread and on parsed files. With a variant of transformers at the end they measure those:
+`go-emit bench out/ast.pack "" 5 VARIANT` and `blood-emit bench out/ast.pack GO.pack "" 5 VARIANT`.

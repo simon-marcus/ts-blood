@@ -1,0 +1,102 @@
+//! Variants that run transformers before they print: STEP+STEP@OPTION,OPTION, like erase+class-fields@es2015,set.
+namespace emitbench
+
+const TARGETS: [(str, syntax.scan.ScriptTarget); 10] = [
+    ("es2015", .ES2015), ("es2016", .ES2016), ("es2017", .ES2017), ("es2018", .ES2018), ("es2019", .ES2019),
+    ("es2020", .ES2020), ("es2021", .ES2021), ("es2022", .ES2022), ("es2026", .ES2026), ("esnext", .ESNext)
+]
+
+/// Knows no value of any enum member, and only what the binder knows of names.
+struct NoValues { resolver: bind.ReferenceResolver = bind.ReferenceResolver {} }
+impl transform.ts.RuntimeResolver for NoValues {
+    fn export_container(mut h: NoValues, p: ast.Program, location: ast.Node) -> ast.Node {
+        let hooks = bind.Frozen {}
+        h.resolver.get_referenced_export_container(mut hooks, p, location, false)
+    }
+    fn enum_member(mut _h: NoValues, mut _c: emit.EmitContext, _p: ast.Program, _member: ast.Node) -> (check.Value, bool) { (.None, false) }
+}
+
+fn is_transformation(variant: str) -> bool { variant.contains("@") }
+
+fn transform_options(variant: str, file: ast.FileRec) -> transform.Options {
+    let o = transform.Options {}
+    set_options(mut o, variant)
+    o.module_format = ast.get_emit_module_format_of_file_worker(file.file_name, o.module_kind, 0, "")
+    o
+}
+priv fn set_options(mut o: transform.Options, variant: str) {
+    let start = (variant.find("@") ?? 0) + 1
+    let names = variant[start..].clone()
+    for name in names.split(",") {
+        match name {
+            "set" => o.use_define_for_class_fields = false,
+            "legacy" => o.experimental_decorators = true,
+            "commonjs" => o.module_kind = transform.MODULE_COMMON_JS,
+            "preserve" => o.module_kind = transform.MODULE_PRESERVE,
+            _ => {
+                let found = false
+                for (known, target) in TARGETS { if known == name {
+                    o.target = target
+                    found = true
+                } }
+                assert found
+            }
+        }
+    }
+}
+
+fn transform_target(variant: str) -> syntax.scan.ScriptTarget {
+    let o = transform.Options {}
+    set_options(mut o, variant)
+    o.target
+}
+
+fn transform_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant: str) -> ast.Node {
+    let options = transform_options(variant, p.file_of(file))
+    let resolver = bind.ReferenceResolver {}
+    let hooks = bind.Frozen {}
+    let root = file
+    let steps = variant[..variant.find("@") ?? 0].clone()
+    for step in steps.split("+") {
+        root = match step {
+            "erase" => transform.ts.erase_types(mut c, p, root, options),
+            "runtime" => {
+                let values = NoValues {}
+                transform.ts.transform_runtime_syntax(mut c, p, root, mut values, options)
+            },
+            "legacy-decorator" => transform.ts.transform_legacy_decorators(mut c, p, root, mut hooks, options.target.rank()),
+            "use-strict" => transform.es.use_strict(mut c, p, root, options),
+            "es-decorator" => transform.es.es_decorator(mut c, p, root, options),
+            "class-fields" => transform.es.class_fields(mut c, p, root, options, resolver, mut hooks),
+            "es" => transform.es.transform_es(mut c, p, root, options, resolver, mut hooks),
+            _ => base.todo("emitbench: unknown transformer")
+        }
+    }
+    root
+}
+
+/// Time of the transformers only, on one thread and on files parsed and bound before, with a context for each file.
+fn bench_transformers(data: [u8], jobs: [Job], rounds: u64, variant: str) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let files: Vec<ast.File> = []
+    let size: u64 = 0
+    for job in jobs {
+        if job.panics { continue }
+        size += job.input.text.end - job.input.text.at
+        let f = parse(data, job.input)
+        bind.bind_file(mut f, bind.Options {})
+        let _ = f.tree.aggregate_subtree_facts(f.info.root)
+        files.push(move f)
+    }
+    let program = ast.Program.freeze(move files)
+    for _ in 0..rounds {
+        let changed: u64 = 0
+        let allocations = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        for f in program.files {
+            let c = emit.EmitContext.new(program)
+            if transform_file(mut c, program, f.root, variant) != f.root { changed += 1 }
+        }
+        let dt = std.perf.now_ns() - start
+        std.sys.Stdio.write_out("files=${program.files.len()} changed=$changed in=$size ns=$dt MB/s=${size * 1000 / dt} allocations=${std.perf.heap_allocs() - allocations}\n")?
+    }
+}
