@@ -273,7 +273,7 @@ func (r *benchEmitResolver) parseEntityName(name string) *ast.Node {
 	parts := strings.Split(name, ".")
 	result := f.NewIdentifier(parts[0])
 	for _, part := range parts[1:] {
-		result = f.NewPropertyAccessExpression(result, nil, f.NewIdentifier(part), ast.NodeFlagsNone)
+		result = f.NewQualifiedName(result, f.NewIdentifier(part))
 	}
 	return result
 }

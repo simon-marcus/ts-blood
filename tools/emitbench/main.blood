@@ -104,6 +104,7 @@ fn parse_variant(variant: str) -> Variant {
     }
     let mut_target = false
     let mut_module = false
+    let mut_use_define = false
     if result.base == "transform" || result.base == "chain" {
         for i in opt_start..parts.len() {
             let kv = parts[i].split("=")
@@ -127,7 +128,10 @@ fn parse_variant(variant: str) -> Variant {
                 "jsxFragmentFactory" => result.jsx_options.fragment_factory = value.clone(),
                 "jsxImportSource" => result.jsx_options.import_source = value.clone(),
                 "reactNamespace" => result.jsx_options.react_namespace = value.clone(),
-                "useDefineForClassFields" => result.options.use_define_for_class_fields = parse_bool(value),
+                "useDefineForClassFields" => {
+                    result.options.use_define_for_class_fields = parse_bool(value)
+                    mut_use_define = true
+                },
                 "experimentalDecorators" => result.options.experimental_decorators = parse_bool(value),
                 "verbatimModuleSyntax" => result.options.verbatim_module_syntax = parse_bool(value),
                 "emitDecoratorMetadata" => result.options.emit_decorator_metadata = parse_bool(value),
@@ -142,6 +146,9 @@ fn parse_variant(variant: str) -> Variant {
         if !mut_module {
             result.options.module_kind = module_from_target(result.options.target)
             result.options.module_format = result.options.module_kind
+        }
+        if !mut_use_define {
+            result.options.use_define_for_class_fields = result.options.target.rank() >= syntax.scan.ScriptTarget.ES2022.rank()
         }
     }
     result
@@ -181,7 +188,7 @@ fn Cloner.visit(mut tx: Cloner, mut c: emit.EmitContext, p: ast.Program, n: ast.
     if updated == n { c.clone_node(p, n) } else { updated }
 }
 
-fn apply_transform(name: str, mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
+fn apply_transform(name: str, mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options, jsx_options: transform.JsxOptions) -> ast.Node {
     match name {
         "" | "erased" | "typeeraser" => transform.ts.erase_types(mut c, p, file, options),
         "using" => transform.es.using_declaration(mut c, p, file, options),
@@ -195,6 +202,10 @@ fn apply_transform(name: str, mut c: emit.EmitContext, p: ast.Program, file: ast
         "async" => transform.es.async_transform(mut c, p, file, options),
         "exponentiation" => transform.es.exponentiation(mut c, p, file, options),
         "usestrict" => transform.es.use_strict(mut c, p, file, options),
+        "jsx" => {
+            let jr = JsxBench { names: bind.ReferenceResolver {}, options, jsx_options: jsx_options.clone() }
+            transform.jsx.transform_jsx(mut c, p, file, options, jsx_options, mut jr)
+        },
         _ => {
             base.todo<ast.Node>("emitbench: transform")
             file
@@ -234,9 +245,15 @@ fn print_batch(data: [u8], wanted: [u8], variant: str, mut jobs: [Job]) needs { 
         if spec.base == "cloned" { roots[i] = cloner.visit(mut context, program, roots[i]) }
         if spec.base == "stress" { roots[i] = stress.file(mut context, program, roots[i]) }
         if spec.base == "erased" { roots[i] = transform.ts.erase_types(mut context, program, roots[i], transform.Options {}) }
-        if spec.base == "transform" { roots[i] = apply_transform(spec.transform_name, mut context, program, roots[i], spec.options) }
+        if spec.base == "transform" { roots[i] = apply_transform(spec.transform_name, mut context, program, roots[i], spec.options, spec.jsx_options.clone()) }
         if spec.base == "chain" {
+            let is_jsx_file = program.file_of(roots[i]).options.language_variant == 1
             let root = transform.ts.erase_types(mut context, program, roots[i], spec.options)
+            let jsx_enabled = spec.options.jsx == transform.JSX_REACT || spec.options.jsx == transform.JSX_REACT_JSX || spec.options.jsx == transform.JSX_REACT_JSX_DEV
+            let root = if jsx_enabled && is_jsx_file {
+                let jr = JsxBench { names: resolver, options: spec.options, jsx_options: spec.jsx_options.clone() }
+                transform.jsx.transform_jsx(mut context, program, root, spec.options, spec.jsx_options.clone(), mut jr)
+            } else { root }
             let root = transform.es.transform_es(mut context, program, root, spec.options, resolver, mut hooks)
             roots[i] = transform.es.use_strict(mut context, program, root, spec.options)
         }
@@ -340,7 +357,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         else { provide { std.tasks.PoolTasks } { bench(data, jobs, rounds)? } }
         return 0
     }
-    let variant: view str = args[0]
+    let variant: str = args[0].clone()
     provide { std.tasks.PoolTasks } { std.tasks.par_for_chunks_mut(mut jobs, 32) { _, mut chunk => print_batch(data, wanted, variant, mut chunk) } }
     let equal: u64 = 0
     let skipped: u64 = 0
