@@ -3,27 +3,153 @@ namespace check
 
 // checker.go:11317
 pub fn Checker.check_identifier(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkIdentifier")
+    if p.tree.is_this_in_type_query(node) { return c.check_this_expression(p, node) }
+    let symbol = c.get_resolved_symbol(p, node)
+    if symbol == c.unknown_symbol { return c.error_type }
+    if symbol == c.arguments_symbol {
+        if c.is_in_property_initializer_or_class_static_block(p, node, true) {
+            let _ = c.error(p, node, diag.X_ARGUMENTS_CANNOT_BE_REFERENCED_IN_PROPERTY_INITIALIZERS_OR_CLASS_STATIC_INITIALIZATION_BLOCKS, [])
+            return c.error_type
+        }
+        return c.get_type_of_symbol(p, symbol)
+    }
+    if should_mark_identifier_alias_referenced(p, node) {
+        c.mark_linked_references(p, node, .Identifier, ast.Sym {}, ast.Ty {})
+    }
+    let local = c.get_export_symbol_of_value_symbol_if_exported(p, symbol)
+    let target = c.resolve_alias_with_deprecation_check(p, local, node)
+    if c.sym_declarations(p, target).len() != 0 && c.is_deprecated_symbol(p, target) && c.is_uncalled_function_reference(p, node, target) {
+        let _ = c.add_deprecated_suggestion(p, node, c.sym_declarations(p, target), p.tree.text(node))
+    }
+    let decl = c.sym_value_declaration(p, local)
+    let immediate = decl
+    // A default initializer can refer back into the pattern whose implied type is being computed.
+    if decl.id != 0 && p.kind(decl) == .BindingElement && c.contextual_binding_patterns.contains(p.parent(decl)) &&
+        p.tree.find_ancestor(node, { n => n == p.parent(decl) }).id != 0 { return c.non_inferrable_any_type }
+    let t = c.get_narrowed_type_of_symbol(p, local, node)
+    let assignment = get_assignment_target_kind(p, node)
+    let flags = c.sym_flags(p, local)
+    if assignment != .None {
+        if (flags & ast.SF_VARIABLE) == 0 && !(p.tree.is_in_js_file(node) && (flags & ast.SF_VALUE_MODULE) != 0) {
+            let message = if (flags & ast.SF_ENUM) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_AN_ENUM }
+                else if (flags & ast.SF_CLASS) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_CLASS }
+                else if (flags & ast.SF_MODULE) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_NAMESPACE }
+                else if (flags & ast.SF_FUNCTION) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_FUNCTION }
+                else if (flags & ast.SF_ALIAS) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_AN_IMPORT }
+                else { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_NOT_A_VARIABLE }
+            let _ = c.error(p, node, message, [.Text(c.symbol_to_string(p, symbol))])
+            return c.error_type
+        }
+        if c.is_readonly_symbol(p, local) {
+            let message = if (flags & ast.SF_VARIABLE) != 0 { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_CONSTANT } else { diag.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY }
+            let _ = c.error(p, node, message, [.Text(c.symbol_to_string(p, symbol))])
+            return c.error_type
+        }
+    }
+    let alias = (flags & ast.SF_ALIAS) != 0
+    if (flags & ast.SF_VARIABLE) != 0 {
+        if assignment == .Definite {
+            if is_in_compound_like_assignment(p, node) { return c.get_base_type_of_literal_type(p, t) }
+            return t
+        }
+    } else if alias { decl = c.get_declaration_of_alias_symbol(p, symbol) }
+    else { return t }
+    if decl.id == 0 { return t }
+    t = c.get_narrowable_type_for_reference(p, t, node, check_mode)
+    let parameter = p.kind(p.tree.get_root_declaration(decl)) == .Parameter
+    let container = c.get_control_flow_container(p, decl)
+    let flow = c.get_control_flow_container(p, node)
+    let outer = flow != container
+    let parent = p.parent(node)
+    let spread_target = parent.id != 0 && p.parent(parent).id != 0 && p.kind(parent) == .SpreadAssignment &&
+        c.is_destructuring_assignment_target(p, p.parent(parent))
+    let module_exports = (c.sym_flags(p, symbol) & ast.SF_MODULE_EXPORTS) != 0
+    let automatic = t == c.auto_type || t == c.auto_array_type
+    let automatic_non_null = automatic && p.kind(parent) == .NonNullExpression
+    // Extend analysis through closures over constants and locals past their last assignment.
+    while flow != container && (p.tree.is_function_expression_or_arrow_function(flow) ||
+        p.tree.is_object_literal_or_class_expression_method_or_accessor(flow)) &&
+        (c.is_constant_variable(p, local) && t != c.auto_array_type ||
+         c.is_parameter_or_mutable_local_variable(p, local) && c.is_past_last_assignment(p, local, node)) {
+        flow = c.get_control_flow_container(p, flow)
+    }
+    let never_initialized = immediate.id != 0 && p.kind(immediate) == .VariableDeclaration &&
+        !p.tree.is_for_in_or_of_statement(p.parent(p.parent(immediate))) && p.tree.initializer(immediate).id == 0 &&
+        p.variable_declaration_exclamation_token(immediate).id == 0 && c.is_mutable_local_variable_declaration(p, immediate) &&
+        !c.is_symbol_assigned_definitely(p, symbol)
+    let initialized = parameter || alias || (outer && !never_initialized) || spread_target || module_exports ||
+        c.is_same_scoped_binding_element(p, node, decl) ||
+        !automatic && (!c.strict_null_checks || (c.flags(t) & (ast.TF_ANY_OR_UNKNOWN | ast.TF_VOID)) != 0 ||
+            is_in_type_query(p, node) || c.is_in_ambient_or_type_node(p, node) || p.kind(parent) == .ExportSpecifier) ||
+        p.kind(parent) == .NonNullExpression ||
+        p.kind(decl) == .VariableDeclaration && p.variable_declaration_exclamation_token(decl).id != 0 ||
+        (p.flags(decl) & ast.NF_AMBIENT) != 0
+    let initial = if automatic_non_null { c.undefined_type }
+        else if initialized && parameter { c.remove_optionality_from_declared_type(p, t, decl) }
+        else if initialized { t }
+        else if automatic { c.undefined_type }
+        else { c.get_optional_type(p, t, false) }
+    let narrowed = c.get_flow_type_of_reference_ex(p, node, t, initial, flow, ast.Flow {})
+    if automatic_non_null { narrowed = c.get_non_nullable_type(p, narrowed) }
+    if !c.is_evolving_array_operation_target(p, node) && automatic {
+        if narrowed == c.auto_type || narrowed == c.auto_array_type {
+            if c.no_implicit_any {
+                let _ = c.error(p, p.tree.get_name_of_declaration(decl), diag.VARIABLE_0_IMPLICITLY_HAS_TYPE_1_IN_SOME_LOCATIONS_WHERE_ITS_TYPE_CANNOT_BE_DETERMINED,
+                    [.Text(c.symbol_to_string(p, symbol)), .Text(c.type_to_string(p, narrowed, ast.Node {}))])
+                let _ = c.error(p, node, diag.VARIABLE_0_IMPLICITLY_HAS_AN_1_TYPE,
+                    [.Text(c.symbol_to_string(p, symbol)), .Text(c.type_to_string(p, narrowed, ast.Node {}))])
+            }
+            return c.convert_auto_to_any(p, narrowed)
+        }
+    } else if !initialized && !c.contains_undefined_type(p, t) && c.contains_undefined_type(p, narrowed) {
+        let _ = c.error(p, node, diag.VARIABLE_0_IS_USED_BEFORE_BEING_ASSIGNED, [.Text(c.symbol_to_string(p, symbol))])
+        return t
+    }
+    if assignment != .None { return c.get_base_type_of_literal_type(p, narrowed) }
+    narrowed
 }
 
 // checker.go:11477
 pub fn Checker.is_same_scoped_binding_element(c: Checker, p: ast.Program, node: ast.Node, declaration: ast.Node) -> bool {
-    base.todo("check: isSameScopedBindingElement")
+    if p.kind(declaration) != .BindingElement { return false }
+    let binding = p.tree.find_ancestor_kind(node, .BindingElement)
+    binding.id != 0 && p.tree.get_root_declaration(binding) == p.tree.get_root_declaration(declaration)
 }
 
 // checker.go:11486
 pub fn Checker.remove_optionality_from_declared_type(mut c: Checker, p: ast.Program, declared_type: ast.Ty, declaration: ast.Node) -> ast.Ty {
-    base.todo("check: removeOptionalityFromDeclaredType")
+    if c.strict_null_checks && p.kind(declaration) == .Parameter && p.tree.initializer(declaration).id != 0 &&
+        c.has_type_facts(p, declared_type, ast.FACT_IS_UNDEFINED) && !c.parameter_initializer_contains_undefined(p, declaration) {
+        return c.get_type_with_facts(p, declared_type, ast.FACT_NE_UNDEFINED)
+    }
+    declared_type
 }
 
 // checker.go:11494
 pub fn Checker.parameter_initializer_contains_undefined(mut c: Checker, p: ast.Program, declaration: ast.Node) -> bool {
-    base.todo("check: parameterInitializerContainsUndefined")
+    if (c.node_links.get(declaration.id).flags & ast.NCF_INITIALIZER_IS_UNDEFINED_COMPUTED) == 0 {
+        if !c.push_type_resolution(.Node(declaration), .InitializerIsUndefined) {
+            let _ = c.report_circularity_error(p, p.symbol(declaration))
+            return true
+        }
+        let contains = c.has_type_facts(p, c.check_declaration_initializer(p, declaration, ast.MODE_NORMAL, ast.Ty {}), ast.FACT_IS_UNDEFINED)
+        if !c.pop_type_resolution() {
+            let _ = c.report_circularity_error(p, p.symbol(declaration))
+            return true
+        }
+        if (c.node_links.get(declaration.id).flags & ast.NCF_INITIALIZER_IS_UNDEFINED_COMPUTED) == 0 {
+            c.node_links.rows[c.node_links.place(declaration.id)].flags |= ast.NCF_INITIALIZER_IS_UNDEFINED_COMPUTED |
+                (if contains { ast.NCF_INITIALIZER_IS_UNDEFINED } else { 0 })
+        }
+    }
+    (c.node_links.get(declaration.id).flags & ast.NCF_INITIALIZER_IS_UNDEFINED) != 0
 }
 
 // checker.go:11513
 pub fn Checker.is_in_ambient_or_type_node(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isInAmbientOrTypeNode")
+    (p.flags(node) & ast.NF_AMBIENT) != 0 || p.tree.find_ancestor(node, { n =>
+        p.kind(n) is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .TypeLiteral
+    }).id != 0
 }
 
 // checker.go:11519
@@ -48,7 +174,10 @@ pub fn Checker.get_flow_type_of_access_expression(mut c: Checker, p: ast.Program
 
 // checker.go:11714
 pub fn Checker.get_control_flow_container(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getControlFlowContainer")
+    p.tree.find_ancestor(p.parent(node)) { n =>
+        p.tree.is_function_like(n) && p.tree.get_immediately_invoked_function_expression(n).id == 0 ||
+            (p.kind(n) is .ModuleBlock | .SourceFile | .PropertyDeclaration)
+    }
 }
 
 // checker.go:11720
@@ -238,12 +367,43 @@ pub fn Checker.try_get_this_type_at_ex(mut c: Checker, p: ast.Program, node: ast
 
 // checker.go:12466
 pub fn Checker.get_this_container(c: Checker, p: ast.Program, node: ast.Node, include_arrow_functions: bool, include_class_computed_property_name: bool) -> ast.Node {
-    base.todo("check: getThisContainer")
+    let n = node
+    loop {
+        n = c.read(p).parent(n)
+        assert n.id != 0
+        match c.read(p).kind(n) {
+            .ComputedPropertyName => {
+                let owner = c.read(p).parent(c.read(p).parent(n))
+                if include_class_computed_property_name && c.read(p).is_class_like(owner) { return n }
+                n = owner
+            },
+            .Decorator => {
+                let parent = c.read(p).parent(n)
+                if c.read(p).kind(parent) == .Parameter && c.read(p).is_class_element(c.read(p).parent(parent)) {
+                    n = c.read(p).parent(parent)
+                } else if c.read(p).is_class_element(parent) { n = parent }
+            },
+            .ArrowFunction => { if include_arrow_functions { return n } },
+            .FunctionDeclaration | .FunctionExpression | .ModuleDeclaration | .ClassStaticBlockDeclaration |
+            .PropertyDeclaration | .PropertySignature | .MethodDeclaration | .MethodSignature | .Constructor |
+            .GetAccessor | .SetAccessor | .CallSignature | .ConstructSignature | .IndexSignature |
+            .EnumDeclaration | .SourceFile => return n,
+            _ => {}
+        }
+    }
 }
 
 // checker.go:12513
 pub fn Checker.is_in_parameter_initializer_before_containing_function(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isInParameterInitializerBeforeContainingFunction")
+    let n = node
+    let in_binding = false
+    while p.parent(n).id != 0 && !p.tree.is_function_like(p.parent(n)) {
+        let parent = p.parent(n)
+        if p.kind(parent) == .Parameter && (in_binding || p.tree.initializer(parent) == n) { return true }
+        if p.kind(parent) == .BindingElement && p.tree.initializer(parent) == n { in_binding = true }
+        n = parent
+    }
+    false
 }
 
 // checker.go:12532

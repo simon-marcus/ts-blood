@@ -73,22 +73,85 @@ pub fn Checker.has_default_value(c: Checker, p: ast.Program, node: ast.Node) -> 
 
 // checker.go:13908
 pub fn Checker.is_const_context(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isConstContext")
+    let parent = p.parent(node)
+    p.tree.is_const_assertion(parent) || c.is_inline_import_attributes(p, node) ||
+        c.is_valid_const_assertion_argument(p, node) && c.is_const_type_variable(p, c.get_contextual_type(p, node, ast.CTX_NONE), 0) ||
+        (p.kind(parent) is .ParenthesizedExpression | .ArrayLiteralExpression | .SpreadElement) && c.is_const_context(p, parent) ||
+        (p.kind(parent) is .PropertyAssignment | .ShorthandPropertyAssignment | .TemplateSpan) && c.is_const_context(p, p.parent(parent))
 }
 
 // checker.go:13917
 pub fn Checker.is_inline_import_attributes(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isInlineImportAttributes")
+    if p.kind(node) != .ObjectLiteralExpression { return false }
+    let property = p.parent(node)
+    if p.kind(property) != .PropertyAssignment || p.tree.initializer(property) != node { return false }
+    let name = p.tree.name(property)
+    if (p.kind(name) != .Identifier && !p.tree.is_string_literal_like(name)) || p.tree.text(name) != ast.ATOM_WITH { return false }
+    let options = p.parent(property)
+    if p.kind(options) != .ObjectLiteralExpression { return false }
+    let call = p.tree.find_ancestor(options, { n => p.tree.is_import_call(n) })
+    if call.id == 0 { return false }
+    let args = p.call_expression_arguments(call)
+    p.list_len(args) > 1 && p.tree.skip_parentheses(p.list_at(args, 1)) == options
 }
 
 // checker.go:13933
 pub fn Checker.is_valid_const_assertion_argument(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isValidConstAssertionArgument")
+    match p.kind(node) {
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral | .TrueKeyword |
+        .FalseKeyword | .ArrayLiteralExpression | .ObjectLiteralExpression | .TemplateExpression => true,
+        .ParenthesizedExpression => c.is_valid_const_assertion_argument(p, p.tree.expression(node)),
+        .PrefixUnaryExpression => {
+            let op = p.prefix_unary_expression_operator(node)
+            let arg = p.kind(p.prefix_unary_expression_operand(node))
+            op == .MinusToken && (arg is .NumericLiteral | .BigIntLiteral) || op == .PlusToken && arg == .NumericLiteral
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            let expr = p.tree.skip_parentheses(p.tree.expression(node))
+            if !p.tree.is_entity_name_expression(expr) { return false }
+            let symbol = c.resolve_entity_name(p, expr, ast.SF_VALUE, true, false, ast.Node {})
+            symbol.id != 0 && (c.sym_flags(p, symbol) & ast.SF_ENUM) != 0
+        },
+        _ => false
+    }
 }
 
 // checker.go:13955
 pub fn Checker.is_const_type_variable(mut c: Checker, p: ast.Program, t: ast.Ty, depth: u32) -> bool {
-    base.todo("check: isConstTypeVariable")
+    if depth >= 5 || t.id == 0 { return false }
+    let flags = c.flags(t)
+    if (flags & ast.TF_TYPE_PARAMETER) != 0 {
+        let sym = c.type_symbol(t)
+        if sym.id == 0 { return false }
+        let decls = c.sym_declarations(p, sym)
+        for i in 0..decls.len() {
+            if p.tree.has_syntactic_modifier(decls.at(c, p, i), ast.MF_CONST) { return true }
+        }
+        return false
+    }
+    if (flags & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        for i in 0..types.len() {
+            if c.is_const_type_variable(p, types.at(c, i), depth) { return true }
+        }
+        return false
+    }
+    if (flags & ast.TF_INDEXED_ACCESS) != 0 { return c.is_const_type_variable(p, c.indexed_access(t).object_type, depth + 1) }
+    if (flags & ast.TF_CONDITIONAL) != 0 { return c.is_const_type_variable(p, c.get_constraint_of_conditional_type(p, t), depth + 1) }
+    if (flags & ast.TF_SUBSTITUTION) != 0 { return c.is_const_type_variable(p, c.substitution(t).base_type, depth) }
+    if (c.object_flags(t) & ast.OF_MAPPED) != 0 {
+        let variable = c.get_homomorphic_type_variable(p, t)
+        return variable.id != 0 && c.is_const_type_variable(p, variable, depth)
+    }
+    if c.is_generic_tuple_type(p, t) {
+        let elements = c.get_element_types(p, t)
+        let start = c.target_tuple(t).element_infos
+        for i in 0..elements.len() {
+            if (c.element_infos[(start + i).to_u64()].flags & ast.EF_VARIADIC) != 0 &&
+                c.is_const_type_variable(p, elements.at(c, i), depth) { return true }
+        }
+    }
+    false
 }
 
 // checker.go:13983
@@ -103,7 +166,18 @@ pub fn Checker.check_shorthand_property_assignment(mut c: Checker, p: ast.Progra
 
 // checker.go:14016
 pub fn Checker.is_in_property_initializer_or_class_static_block(c: Checker, p: ast.Program, node: ast.Node, ignore_arrow_functions: bool) -> bool {
-    base.todo("check: isInPropertyInitializerOrClassStaticBlock")
+    let n = node
+    while n.id != 0 {
+        match p.kind(n) {
+            .PropertyDeclaration | .ClassStaticBlockDeclaration => return true,
+            .TypeQuery | .JsxClosingElement => return false,
+            .ArrowFunction => { if !ignore_arrow_functions { return false } },
+            .Block => { if p.tree.is_function_like_declaration(p.parent(n)) && p.kind(p.parent(n)) != .ArrowFunction { return false } },
+            _ => {}
+        }
+        n = p.parent(n)
+    }
+    false
 }
 
 // checker.go:14033
@@ -113,27 +187,63 @@ pub fn Checker.get_narrowed_type_of_symbol(mut c: Checker, p: ast.Program, symbo
 
 // checker.go:14139
 pub fn Checker.is_readonly_assignment_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isReadonlyAssignmentDeclaration")
+    if p.kind(node) != .CallExpression { return false }
+    let descriptor = c.check_expression_cached(p, p.list_at(p.call_expression_arguments(node), 2))
+    if c.get_type_of_property_of_type(p, descriptor, ast.ATOM_VALUE).id != 0 {
+        let writable = c.get_property_of_type(p, descriptor, c.atom(p, "writable"))
+        if writable.id == 0 { return true }
+        let decl = c.sym_value_declaration(p, writable)
+        let t = if decl.id != 0 && p.kind(decl) == .PropertyAssignment {
+            c.check_expression(p, p.tree.initializer(decl))
+        } else { c.get_type_of_symbol(p, writable) }
+        return (c.flags(t) & ast.TF_BOOLEAN_LITERAL) != 0 && c.literal(t).value is .Bool(false)
+    }
+    c.get_type_of_property_of_type(p, descriptor, ast.ATOM_SET).id == 0
 }
 
 // checker.go:14159
 pub fn Checker.is_readonly_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isReadonlySymbol")
+    let flags = c.sym_flags(p, symbol)
+    if (c.sym_check_flags(symbol) & ast.CF_READONLY) != 0 ||
+        (flags & ast.SF_PROPERTY) != 0 && (c.get_declaration_modifier_flags_from_symbol(p, symbol) & ast.MF_READONLY) != 0 ||
+        (flags & ast.SF_VARIABLE) != 0 && (c.get_declaration_node_flags_from_symbol(p, symbol) & ast.NF_CONSTANT) != 0 ||
+        (flags & ast.SF_ACCESSOR) != 0 && (flags & ast.SF_SET_ACCESSOR) == 0 ||
+        (flags & ast.SF_ENUM_MEMBER) != 0 { return true }
+    let decls = c.sym_declarations(p, symbol)
+    for i in 0..decls.len() {
+        if c.is_readonly_assignment_declaration(p, decls.at(c, p, i)) { return true }
+    }
+    false
 }
 
 // checker.go:14175
 pub fn Checker.check_object_literal_method(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkObjectLiteralMethod")
+    let _ = c.check_grammar_method(p, node)
+    if p.kind(p.tree.name(node)) == .ComputedPropertyName { let _ = c.check_computed_property_name(p, p.tree.name(node)) }
+    let t = c.check_function_expression_or_object_literal_method(p, node, check_mode)
+    c.instantiate_type_with_single_generic_call_signature(p, node, t, check_mode)
 }
 
 // checker.go:14188
 pub fn Checker.check_expression_for_mutable_location(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkExpressionForMutableLocation")
+    let t = c.check_expression_ex(p, node, check_mode)
+    if c.is_const_context(p, node) { return c.get_regular_type_of_literal_type(p, t) }
+    if is_type_assertion(p, node) { return t }
+    c.get_widened_literal_like_type_for_contextual_type(p, t, c.instantiate_contextual_type(p, c.get_contextual_type(p, node, ast.CTX_NONE), node, ast.CTX_NONE))
 }
 
 // checker.go:14200
 pub fn Checker.get_resolved_symbol(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getResolvedSymbol")
+    let cached = c.symbol_node_links.get(node.id)
+    if cached.id != 0 { return cached }
+    let symbol = ast.Sym {}
+    if !c.read(p).node_is_missing(node) {
+        symbol = c.resolve_name(p, node, c.read(p).text(node), ast.SF_VALUE | ast.SF_EXPORT_VALUE,
+            c.get_cannot_find_name_diagnostic_for_name(p, node), !c.read(p).is_write_only_access(node), false)
+    }
+    if symbol.id == 0 { symbol = c.unknown_symbol }
+    c.symbol_node_links.set(node.id, symbol)
+    symbol
 }
 
 // checker.go:14213
@@ -143,10 +253,32 @@ pub fn Checker.get_resolved_symbol_or_nil(c: Checker, p: ast.Program, node: ast.
 
 // checker.go:14217
 pub fn Checker.get_referenced_value_or_alias_symbol(mut c: Checker, p: ast.Program, reference: ast.Node) -> ast.Sym {
-    base.todo("check: getReferencedValueOrAliasSymbol")
+    let resolved = c.symbol_node_links.get(reference.id)
+    if resolved.id != 0 && resolved != c.unknown_symbol { return resolved }
+    c.resolve_name(p, reference, c.read(p).text(reference), ast.SF_VALUE | ast.SF_EXPORT_VALUE | ast.SF_ALIAS, diag.Message.none(), false, false)
 }
 
 // checker.go:14225
 pub fn Checker.get_cannot_find_name_diagnostic_for_name(c: Checker, p: ast.Program, node: ast.Node) -> diag.Message {
-    base.todo("check: getCannotFindNameDiagnosticForName")
+    let name = c.atom_text(p, c.read(p).text(node))
+    let wildcard = c.options.uses_wildcard_types
+    if name.eq("document") || name.eq("console") { return diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_CHANGE_YOUR_TARGET_LIBRARY_TRY_CHANGING_THE_LIB_COMPILER_OPTION_TO_INCLUDE_DOM }
+    if name.eq("$$") { return if wildcard { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_JQUERY_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJQUERY } else { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_JQUERY_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJQUERY_AND_THEN_AD_5f08c5c39 } }
+    if name.eq("beforeEach") || name.eq("describe") || name.eq("suite") || name.eq("it") || name.eq("test") {
+        return if wildcard { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_A_TEST_RUNNER_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJEST_OR_NPM_ec5e49214 } else { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_A_TEST_RUNNER_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJEST_OR_NPM_fd0366df0 }
+    }
+    if name.eq("process") || name.eq("require") || name.eq("Buffer") || name.eq("module") || name.eq("NodeJS") {
+        return if wildcard { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE } else { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE_AND_THEN_ADD_NO_a00145058 }
+    }
+    if name.eq("Bun") { return if wildcard { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_BUN_TRY_NPM_I_SAVE_DEV_TYPES_SLASHBUN } else { diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_BUN_TRY_NPM_I_SAVE_DEV_TYPES_SLASHBUN_AND_THEN_ADD_BUN__edbf29a03 } }
+    if name.eq("Map") || name.eq("Set") || name.eq("Promise") || name.eq("Symbol") || name.eq("WeakMap") ||
+        name.eq("WeakSet") || name.eq("Iterator") || name.eq("AsyncIterator") || name.eq("SharedArrayBuffer") ||
+        name.eq("Atomics") || name.eq("AsyncIterable") || name.eq("AsyncIterableIterator") || name.eq("AsyncGenerator") ||
+        name.eq("AsyncGeneratorFunction") || name.eq("BigInt") || name.eq("Reflect") || name.eq("BigInt64Array") || name.eq("BigUint64Array") {
+        return diag.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_CHANGE_YOUR_TARGET_LIBRARY_TRY_CHANGING_THE_LIB_COMPILER_OPTION_TO_1_OR_LATER
+    }
+    let parent = c.read(p).kind(c.read(p).parent(node))
+    if name.eq("await") && parent == .CallExpression { return diag.CANNOT_FIND_NAME_0_DID_YOU_MEAN_TO_WRITE_THIS_IN_AN_ASYNC_FUNCTION }
+    if parent == .ShorthandPropertyAssignment { return diag.NO_VALUE_EXISTS_IN_SCOPE_FOR_THE_SHORTHAND_PROPERTY_0_EITHER_DECLARE_ONE_OR_PROVIDE_AN_INITIALIZER }
+    diag.CANNOT_FIND_NAME_0
 }
