@@ -59,3 +59,11 @@ That mode does not retain library trees and cannot feed a checker.
 
 See [the oracle instructions](../tools/program_oracle/README.md) for the
 snapshot schema, test stages, installed-project comparison and timing boundary.
+
+`Program.check_program` creates checkers for command-line checking and
+returns checker diagnostics for `Diagnostics.collect`. For independent
+queries, use `Program.create_checkers`, `check_files` and `globals` with
+the same worker vector. After checking, the worker for a file is at
+`assignment.checker[file]`. The test harness keeps it for type and symbol
+queries. Worker diagnostics are copied into the program sink, including
+nested chains, related file handles, categories and no-emit flags.

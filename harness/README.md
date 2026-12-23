@@ -53,3 +53,38 @@ fixture per logical CPU per pass. The latter uses repeated index entries pointin
 to the same immutable bytes so a parallel run has enough work. Neither parser
 reuses a parsed file. Times vary with system load. Profiling disables the output
 checksum because the runner prints elapsed nanoseconds.
+
+## Compiler cases
+
+Build the native worker with trap text enabled. Put the supervisor on PATH
+or call it directly from the workspace root.
+
+```sh
+mkdir -p out/checkcases
+blood build --dev checkcases.main -o out/checkcases/worker
+export PATH="$PWD/tools/checkcases:$PATH"
+harness check out/cases.pack
+harness errors out/cases.pack compiler/2dArrays.ts
+harness types out/cases.pack
+harness symbols out/cases.pack
+harness check out/cases.pack --status >docs/STATUS.md
+python3 -B tools/checkcases/test_runner.py
+```
+
+`check` runs errors, types and symbols in order. `emit` selects js, map
+and sourcemap, and `all` selects both groups. The script and declaration
+passes trap until the transformer pipelines are connected. Declaration
+diagnostics also require the declaration pipeline. Editor-first cases
+require the language service. A trap applies to all pending stages of a
+case. Earlier completed stages keep their own results.
+
+The parent reads the pack once, strips expected data, and sends the case
+and referenced input records to a persistent worker. Each request is
+length-prefixed. Each reply contains the stage name and byte count followed
+by the raw baseline. A crash or timeout retires the worker. The next case
+starts in a new process. Each process runs on a 1 GiB stack with the same
+single-checker setting as the oracle. Set `-j N` to change process count,
+`--timeout SECONDS` to change the per-case limit or `--worker PATH` to
+compare a different build. A filter is a substring of the suite/name.
+A single selected case prints a unified diff. Exit codes are 0 for all
+passed, 1 for any difference, trap or timeout, and 2 for usage or input errors.
