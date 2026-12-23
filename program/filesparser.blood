@@ -3,15 +3,22 @@ namespace program
 // A task is counted from publication until all its children have been
 // published. The final decrement closes the queue, including for cycles.
 // A shard protects only path discovery, never reads, resolution or binding.
+priv struct Shard {
+    depths: Map<str, u32> = Map.new<str, u32>()
+    // Only external files can be rediscovered at a shallower depth.
+    // Cache their outgoing work, never their text or syntax.
+    outgoing: Map<str, Vec<Work>> = Map.new<str, Vec<Work>>()
+}
+
 priv struct Queue {
     jobs: std.sync.Channel<Work>
     pending: std.sync.Atomic<u64>
-    shards: Vec<std.sync.Mutex<Map<str, u32>>>
+    shards: Vec<std.sync.Mutex<Shard>>
 }
 
 priv fn Queue.new() -> Queue {
-    let shards: Vec<std.sync.Mutex<Map<str, u32>>> = Vec.with_capacity(64)
-    for _ in 0..64 { shards.push(std.sync.Mutex.new(Map.new<str, u32>())) }
+    let shards: Vec<std.sync.Mutex<Shard>> = Vec.with_capacity(64)
+    for _ in 0..64 { shards.push(std.sync.Mutex.new(Shard {})) }
     Queue { jobs: std.sync.Channel.unbounded<Work>(), pending: std.sync.Atomic.new(1u64), shards: move shards }
 }
 
@@ -24,24 +31,46 @@ priv fn Queue.finish(q: Queue) {
     if q.pending.fetch_sub(1, .AcqRel) == 1 { q.jobs.close() }
 }
 
-priv fn Queue.publish(q: Queue, edges: [Edge], depth: u32, max_depth: u32) {
-    for e in edges {
-        if e.reason.kind == 7 { continue }
-        let d = depth + e.work.depth
-        if e.work.elide && d > max_depth { continue }
-        let shard = std.hash.xxh64(e.work.name, 0) % q.shards.len()
-        let fresh = q.shards[shard].with { mut seen =>
-            if seen.lookup_str(e.work.name) is .Some(old) && old <= d { return false }
-            seen.insert(e.work.name.clone(), d)
-            true
+priv fn Queue.schedule(q: Queue, work: Work, depth: u32, limit: u32) {
+    // Depth above the last traversable JavaScript level is equivalent.
+    let d = std.num.min(depth.to_u64()+work.depth.to_u64(),std.num.min(limit.to_u64()+1,0xffffffffu64)).to_u32()
+    if work.elide && d > limit { return }
+    let shard = std.hash.xxh64(work.name,0) % q.shards.len()
+    let (fresh, replay) = q.shards[shard].with { mut state =>
+        let old = state.depths.lookup_str(work.name)
+        let children: Vec<Work> = []
+        if old is .Some(n) {
+            if n <= d { return (false, move children) }
+            children = state.outgoing.lookup_str(work.name) ?? []
         }
-        if fresh {
-            let _ = q.pending.fetch_add(1, .Relaxed)
-            let work = Work { depth: d, ..e.work.clone() }
-            let sent = q.jobs.send(move work)
-            assert sent.is_ok()
+        state.depths.insert(work.name.clone(),d)
+        (old.is_none(),move children)
+    }
+    if fresh {
+        let _ = q.pending.fetch_add(1,.Relaxed)
+        let job = Work { depth: d, ..work.clone() }
+        let sent = q.jobs.send(move job)
+        assert sent.is_ok()
+    }
+    // A decrease after the file was parsed is propagated without reopening
+    // it. A decrease during parsing is observed when publish takes the lock.
+    for child in replay { q.schedule(child,d,limit) }
+}
+
+priv fn Queue.publish(q: Queue, job: Work, edges: [Edge], max_depth: u32) {
+    let depth = if job.depth == 0 { 0u32 } else {
+        let shard = std.hash.xxh64(job.name,0) % q.shards.len()
+        q.shards[shard].with { mut state =>
+            let d = state.depths.lookup_str(job.name) ?? job.depth
+            if d > 0 && !edges.is_empty() {
+                let outgoing = state.outgoing.remove(job.name) ?? []
+                for e in edges { if e.reason.kind != 7 { outgoing.push(e.work.clone()) } }
+                state.outgoing.insert(job.name.clone(),move outgoing)
+            }
+            d
         }
     }
+    for e in edges { if e.reason.kind != 7 { q.schedule(e.work,depth,max_depth) } }
 }
 
 priv struct ResultFile { task: Loaded, depth: u32 }
@@ -50,7 +79,7 @@ priv struct Worker { files: Vec<ResultFile> = [] }
 priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver, roots: [Edge]) -> Vec<Worker> needs { base.vfs.Files, std.tasks.Tasks } {
     let q = Queue.new()
     defer q.close()
-    q.publish(roots, 0, cfg.max_js_depth)
+    q.publish(Work { name: "" },roots,cfg.max_js_depth)
     q.finish()
     let width = if cfg.single_threaded { 1u64 } else { std.tasks.Tasks.width() }
     let workers: Vec<Worker> = [Worker {} for _ in 0..width]
@@ -60,21 +89,30 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
             let job = q.jobs.recv() ?? { break }
             let extras: Vec<Loaded> = []
             let task = load_one(host, mut extras, cache, job, cfg, r)
+            q.publish(job,task.children,cfg.max_js_depth)
+            for extra in extras { q.publish(job,extra.children,cfg.max_js_depth) }
             for extra in move extras {
-                q.publish(extra.children, job.depth, cfg.max_js_depth)
                 if std.mem.replace(mut extra.file, .None) is .Some(f) {
                     binder.bind_file(mut f, bind.Options {})
                     extra.file = .Some(move f)
                 }
                 row[0].files.push(ResultFile { task: move extra, depth: job.depth })
             }
-            q.publish(task.children, job.depth, cfg.max_js_depth)
             if std.mem.replace(mut task.file, .None) is .Some(f) {
                 binder.bind_file(mut f, bind.Options {})
                 task.file = .Some(move f)
             }
             row[0].files.push(ResultFile { task: move task, depth: job.depth })
             q.finish()
+        }
+    }
+    for row in mut workers {
+        for file in mut row.files {
+            if file.depth == 0 { continue }
+            let name = file.task.meta.name
+            let shard = std.hash.xxh64(name,0) % q.shards.len()
+            let lowest = q.shards[shard].with { mut state => state.depths.lookup_str(name) }
+            file.depth = lowest ?? file.depth
         }
     }
     workers
@@ -233,7 +271,11 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
 }
 
 pub fn load(cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
-    let (graph, syntax) = inspect(cfg, LibraryCache {})
+    load_with_mapper(Unavailable {}, cfg)
+}
+
+pub fn load_with_mapper<H: MapperHost + std.Shareable>(host: H, cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
+    let (graph, syntax) = inspect_with_mapper(host,cfg, LibraryCache {})
     let assignment = assign_checkers(graph.vertices, cfg.single_threaded, cfg.checkers)
     Program { syntax: move syntax, graph: move graph, assignment: move assignment }
 }
@@ -257,4 +299,20 @@ pub fn inspect_with_mapper<H: MapperHost + std.Shareable>(host: H, cfg: Config, 
     let syntax = ast.Program.freeze(move files)
     graph.freeze_ns = std.perf.now_ns() - start
     (move graph, move syntax)
+}
+
+test "shallower path replays depth-limited imports without reparsing their parent" {
+    let q = Queue.new()
+    defer q.close()
+    q.schedule(Work { name: "/lib.ts", depth: 1 },0,1)
+    let job = q.jobs.recv() ?? { base.todo("missing library task") }
+    let edge = Edge { work: Work { name: "/child.js", depth: 1, elide: true }, reason: Reason { kind: 0 } }
+    q.publish(job,[edge],1)
+    q.finish()
+    q.schedule(Work { name: "/lib.ts" },0,1)
+    q.finish()
+    let child = q.jobs.recv() ?? { base.todo("missing lowered child") }
+    assert child.name == "/child.js" && child.depth == 1
+    q.finish()
+    assert q.pending.load(.Acquire) == 0
 }
