@@ -66,7 +66,7 @@ Measure it yourself with the [bench workflow](.github/workflows/bench.yml), desc
 
 ### Against other type checkers
 
-ts-blood is faster than Go's `tsc`, and slower than the others. ts-rust is about three times as fast as ts-blood.
+ts-blood is faster than Go's `tsc` everywhere. The others are faster than ts-blood, but for `bun check` on Sentry; ts-rust by about three times.
 Same kind of machine, at `e1be3f1`, median of 10 alternating rounds, in seconds:
 
 | Project | Go `tsc` 7.1.2 | ts-blood | `bun check` 1.5.0 | tsrs 7.1.0 | tsrs `--fast` | ts-rust 0.9.0 |
