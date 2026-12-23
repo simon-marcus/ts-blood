@@ -89,3 +89,31 @@ cmp out/program/explain.expected out/program/explain.actual
 
 Use `list` and omit `--explainFiles` for the plain listing. The benchmark
 also records freeze time separately inside the total program time.
+
+## Pending options integration
+
+Until the options package is on the same branch, the standalone harness reads
+the normalized options from cases.pack. It lacks the converter's diagnostics
+in six deprecatedCompilerOptions and two typingsLookup cases. Those records
+are compared and counted as differences. To run the complete comparison with
+a separate options checkout, use
+
+```sh
+python3 tools/program_oracle/with_options.py /path/to/checkout/options
+for n in 1 18; do
+    BLOOD_THREADS=$n out/program/with-options program out/cases.pack out/program/program.pack
+    BLOOD_THREADS=$n out/program/with-options mapper out/cases.pack out/program/mapper.pack
+done
+```
+
+The script builds a copy under out/program, and leaves both source trees
+untouched. The two patches contain the complete pending changes. The harness
+adapter converts the original JSONC tree before moving it into the program's
+syntax index. The options fix moves one diagnostic past array recovery to match
+Go's early return in convertConfigFileToObject. If a top-level array contains
+an object, Go returns the conversion of that object and drops the previously
+constructed root error. No case names or expected fields are used at runtime.
+The script reports patches already present and fails if a patch doesn't apply.
+Once options lands, apply the outstanding patches to the source tree and retire
+the temporary build helper. The same harness executable supports the disk
+comparison, list and explain commands above.
