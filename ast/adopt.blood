@@ -1,0 +1,88 @@
+/// Trees that something else has made, such as the parser, become part of an overlay.
+namespace ast
+
+/// Empties a tree for the next use. Ids start from 1 again.
+pub fn Tree.clear(mut t: Tree) {
+    t.nodes.truncate(1)
+    t.spans.truncate(1)
+    t.aux.truncate(1)
+    t.slots.truncate(1)
+    t.list_starts.clear()
+    t.atom_list_starts.clear()
+}
+
+/// Copies all nodes of `t` and gives the new id of its list `l`, whose elements get `parent`. Nodes keep their flags. No
+/// symbols, flow nodes or tables may be in it yet.
+///
+/// `names` are those of `t`. `known` has what has been translated before from the same `names` into the same overlay: begin
+/// with an empty one, and keep it for the next tree.
+pub fn Overlay.adopt(mut o: Overlay, p: Program, t: Tree, names: Atoms, mut known: Vec<Atom>, l: List, parent: Node) -> List {
+    let nodes = o.node_base + o.node_count()
+    // Slots contain ids of the whole program, but a node of the overlay counts its slots from the overlay's own first one.
+    let own_slots = o.tree.slots.len().to_u32() - 1
+    let slots = o.slot_base + own_slots
+    for i in 1..t.slots.len() { o.tree.slots.push(t.slots[i]) }
+    for start in t.list_starts {
+        o.tree.list_starts.push(start + own_slots)
+        let at = (start + own_slots).to_u64() + 3
+        for j in at..at + t.list_len(List { id: start }).to_u64() { o.tree.slots[j] = shifted(t.slots[j - own_slots.to_u64()], nodes) }
+    }
+    for start in t.atom_list_starts {
+        o.tree.atom_list_starts.push(start + own_slots)
+        for j in 0..t.atom_list_len(AtomList { id: start }) {
+            let name = o.translate(p, names, mut known, t.atom_list_at(AtomList { id: start }, j))
+            o.tree.slots[(start + own_slots + 1 + j).to_u64()] = name.id
+        }
+    }
+    for i in 1..t.nodes.len() {
+        let r = t.nodes[i]
+        r.parent.id = shifted(r.parent.id, nodes)
+        if r.kind is .Identifier {
+            r.data = o.translate(p, names, mut known, Atom { id: r.data }).id
+        } else if r.data != 0 {
+            let layout = r.kind.layout()
+            r.data += own_slots
+            for j in 0..layout.count {
+                let at = (r.data + j).to_u64()
+                let v = o.tree.slots[at]
+                if v == 0 { continue }
+                o.tree.slots[at] = match layout.slot(j).tag {
+                    .Node => v + nodes,
+                    .List | .AtomList => v + slots,
+                    .Atom => o.translate(p, names, mut known, Atom { id: v }).id,
+                    .Number => v,
+                    .Flow | .FlowList | .Table | .Sym => { assert false; v },
+                }
+            }
+        }
+        o.tree.nodes.push(r)
+        o.tree.spans.push(t.spans[i])
+        o.tree.aux.push(t.aux[i])
+    }
+    for i in 0..t.list_len(l) {
+        let n = Node { id: t.list_at(l, i).id + nodes }
+        o.set_parent(n, parent)
+    }
+    List { id: shifted(l.id, slots) }
+}
+
+priv fn Overlay.translate(mut o: Overlay, p: Program, names: Atoms, mut known: Vec<Atom>, name: Atom) -> Atom {
+    while known.len() <= name.id.to_u64() {
+        let id = known.len().to_u32()
+        known.push(if id <= WELL_KNOWN_COUNT { Atom { id } } else { Atom {} })
+    }
+    let i = name.id.to_u64()
+    if known[i].id == 0 && i != 0 { known[i] = o.intern(p, names.text(name)) }
+    known[i]
+}
+
+/// The name if the program or the overlay has it, else none.
+pub fn Overlay.lookup(o: Overlay, p: Program, bytes: [u8]) -> Atom {
+    let old = p.atoms.lookup(bytes)
+    if old.id != 0 { return old }
+    let own = o.atoms.lookup(bytes)
+    Atom { id: shifted(own.id, o.atom_base) }
+}
+pub fn Overlay.atom_text(o: Overlay, p: Program, name: Atom) -> [u8] from { o, p } {
+    if name.id <= o.atom_base { p.atoms.text(name) } else { o.atoms.text(Atom { id: name.id - o.atom_base }) }
+}
