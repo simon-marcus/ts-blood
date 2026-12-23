@@ -319,7 +319,93 @@ pub fn Checker.get_intersection_type(mut c: Checker, p: ast.Program, types: [ast
 
 // checker.go:27112
 pub fn Checker.get_intersection_type_ex(mut c: Checker, p: ast.Program, types: [ast.Ty], flags: u32, alias: TypeAlias) -> ast.Ty {
-    base.todo("check: getIntersectionTypeEx")
+    let set: Vec<ast.Ty> = Vec.with_capacity(types.len())
+    let includes = c.add_types_to_intersection(p, mut set, 0, types)
+    let object_flags = ast.OF_NONE
+    if (includes & ast.TF_NEVER) != 0 {
+        return if set.contains(c.silent_never_type) { c.silent_never_type } else { c.never_type }
+    }
+    if c.strict_null_checks && (includes & ast.TF_NULLABLE) != 0 && (includes & (ast.TF_OBJECT | ast.TF_NON_PRIMITIVE | ast.TF_INCLUDES_EMPTY_OBJECT)) != 0 {
+        return c.never_type
+    }
+    for domain in [ast.TF_NON_PRIMITIVE, ast.TF_STRING_LIKE, ast.TF_NUMBER_LIKE, ast.TF_BIG_INT_LIKE, ast.TF_ES_SYMBOL_LIKE, ast.TF_VOID_LIKE] {
+        if (includes & domain) != 0 && (includes & (ast.TF_DISJOINT_DOMAINS & ~domain)) != 0 { return c.never_type }
+    }
+    if (includes & (ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0 && (includes & ast.TF_STRING_LITERAL) != 0 &&
+        c.extract_redundant_template_literals(p, mut set) { return c.never_type }
+    if (includes & ast.TF_ANY) != 0 {
+        if (includes & ast.TF_INCLUDES_WILDCARD) != 0 { return c.wildcard_type }
+        if (includes & ast.TF_INCLUDES_ERROR) != 0 { return c.error_type }
+        return c.any_type
+    }
+    if !c.strict_null_checks && (includes & ast.TF_NULLABLE) != 0 {
+        if (includes & ast.TF_INCLUDES_EMPTY_OBJECT) != 0 { return c.never_type }
+        if (includes & ast.TF_UNDEFINED) != 0 { return c.undefined_type }
+        return c.null_type
+    }
+    if redundant_primitive(includes, includes) || (includes & ast.TF_INCLUDES_EMPTY_OBJECT) != 0 && (includes & ast.TF_DEFINITELY_NON_NULLABLE) != 0 {
+        if (flags & ast.INTER_NO_SUPERTYPE_REDUCTION) == 0 { c.remove_redundant_supertypes(p, mut set, includes) }
+    }
+    if (includes & ast.TF_INCLUDES_MISSING_TYPE) != 0 {
+        for i in 0..set.len() { if set[i] == c.undefined_type { set[i] = c.missing_type; break } }
+    }
+    if set.len() == 0 { return c.unknown_type }
+    if set.len() == 1 { return set[0] }
+    if set.len() == 2 && (flags & ast.INTER_NO_CONSTRAINT_REDUCTION) == 0 {
+        let index = if (c.flags(set[0]) & ast.TF_TYPE_VARIABLE) != 0 { 0u64 } else { 1u64 }
+        let variable = set[index]
+        let primitive = set[1 - index]
+        if (c.flags(variable) & ast.TF_TYPE_VARIABLE) != 0 &&
+            ((c.flags(primitive) & (ast.TF_PRIMITIVE | ast.TF_NON_PRIMITIVE)) != 0 && !c.is_generic_string_like_type(p, primitive) ||
+            (includes & ast.TF_INCLUDES_EMPTY_OBJECT) != 0) {
+            let constraint = c.get_base_constraint_of_type(p, variable)
+            if constraint.id != 0 && c.every_type(p, constraint, { c, p, t =>
+                (c.flags(t) & (ast.TF_PRIMITIVE | ast.TF_NON_PRIMITIVE)) != 0 || c.is_empty_anonymous_object_type(p, t)
+            }) {
+                if c.is_type_strict_subtype_of(p, constraint, primitive) { return variable }
+                if !((c.flags(constraint) & ast.TF_UNION) != 0 && c.some_type(p, constraint, { c, p, n => c.is_type_strict_subtype_of(p, n, primitive) })) {
+                    if !c.is_type_strict_subtype_of(p, primitive, constraint) { return c.never_type }
+                }
+                object_flags = ast.OF_IS_CONSTRAINED_TYPE_VARIABLE
+            }
+        }
+    }
+    let key = get_intersection_key(c, set, flags, alias)
+    let result = c.intersection_types.get(key)
+    if result.id != 0 { return result }
+    if (includes & ast.TF_UNION) != 0 {
+        if c.intersect_unions_of_primitive_types(p, mut set) {
+            result = c.get_intersection_type_ex(p, set, flags, alias)
+        } else if set.all({ t => c.is_union_with_undefined(p, t) }) {
+            let undef = if set.any({ t => c.contains_missing_type(p, t) }) { c.missing_type } else { c.undefined_type }
+            c.filter_types(p, mut set, { c, p, t => c.is_not_undefined_type(p, t) })
+            let rest = c.get_intersection_type_ex(p, set, flags, TypeAlias {})
+            result = c.get_union_type_ex(p, [rest, undef], .Literal, alias, ast.Ty {})
+        } else if set.all({ t => c.is_union_with_null(p, t) }) {
+            c.filter_types(p, mut set, { c, p, t => c.is_not_null_type(p, t) })
+            let rest = c.get_intersection_type_ex(p, set, flags, TypeAlias {})
+            result = c.get_union_type_ex(p, [rest, c.null_type], .Literal, alias, ast.Ty {})
+        } else if set.len() >= 3 && types.len() > 2 {
+            // Split large products before distributing. The input count prevents re-expanding a flattened pair.
+            let middle = set.len() / 2
+            let left = c.get_intersection_type_ex(p, set.view_of()[0..middle], flags, TypeAlias {})
+            let right = c.get_intersection_type_ex(p, set.view_of()[middle..set.len()], flags, TypeAlias {})
+            result = c.get_intersection_type_ex(p, [left, right], flags, alias)
+        } else {
+            if !c.check_cross_product_union(p, set) { return c.error_type }
+            let parts = c.get_cross_product_intersections(p, set, flags)
+            let origin = ast.Ty {}
+            if parts.any({ t => c.is_intersection_type(p, t) }) && c.get_constituent_count_of_types(p, parts) > c.get_constituent_count_of_types(p, set) {
+                origin = c.new_intersection_type(ast.OF_NONE, set)
+            }
+            result = c.get_union_type_ex(p, parts, .Literal, alias, origin)
+        }
+    } else {
+        result = c.new_intersection_type(object_flags | c.get_propagating_flags_of_types(types, ast.TF_NULLABLE), set)
+        c.set_type_alias(result, alias)
+    }
+    c.intersection_types.set(key, result)
+    result
 }
 
 // checker.go:27281
@@ -347,27 +433,130 @@ pub fn Checker.is_not_null_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
 
 // checker.go:27307
 pub fn Checker.add_types_to_intersection(mut c: Checker, p: ast.Program, mut type_set: Vec<ast.Ty>, includes: u32, types: [ast.Ty]) -> u32 {
-    base.todo("check: addTypesToIntersection")
+    let bits = includes
+    for t in types { bits = c.add_type_to_intersection(p, mut type_set, bits, c.get_regular_type_of_literal_type(p, t)) }
+    bits
 }
 
 // checker.go:27314
 pub fn Checker.add_type_to_intersection(mut c: Checker, p: ast.Program, mut type_set: Vec<ast.Ty>, includes: u32, t: ast.Ty) -> u32 {
-    base.todo("check: addTypeToIntersection")
+    let flags = c.flags(t)
+    let bits = includes
+    if (flags & ast.TF_INTERSECTION) != 0 {
+        let members = c.types_of(t)
+        for i in 0..members.len() {
+            let member = c.get_regular_type_of_literal_type(p, members.at(c, i))
+            bits = c.add_type_to_intersection(p, mut type_set, bits, member)
+        }
+        return bits
+    }
+    if c.is_empty_anonymous_object_type(p, t) {
+        if (bits & ast.TF_INCLUDES_EMPTY_OBJECT) == 0 {
+            bits |= ast.TF_INCLUDES_EMPTY_OBJECT
+            type_set.push(t)
+        }
+        return bits
+    }
+    if (flags & ast.TF_ANY_OR_UNKNOWN) != 0 {
+        if t == c.wildcard_type { bits |= ast.TF_INCLUDES_WILDCARD }
+        if c.is_error_type(p, t) { bits |= ast.TF_INCLUDES_ERROR }
+    } else if c.strict_null_checks || (flags & ast.TF_NULLABLE) == 0 {
+        let item = t
+        if item == c.missing_type {
+            bits |= ast.TF_INCLUDES_MISSING_TYPE
+            item = c.undefined_type
+        }
+        if !type_set.contains(item) {
+            if (c.flags(item) & ast.TF_UNIT) != 0 && (bits & ast.TF_UNIT) != 0 {
+                if (flags & ast.TF_ENUM_LITERAL) != 0 {
+                    let literal = c.get_matching_non_enum_literal(p, item)
+                    if literal.id != 0 {
+                        for i in 0..type_set.len() {
+                            if type_set[i] == literal {
+                                type_set[i] = item
+                                return bits | (flags & ast.TF_INCLUDES_MASK)
+                            }
+                        }
+                    }
+                } else if (flags & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 && (bits & ast.TF_ENUM_LITERAL) != 0 {
+                    for existing in type_set { if c.get_matching_non_enum_literal(p, existing) == item { return bits } }
+                }
+                bits |= ast.TF_NON_PRIMITIVE
+            }
+            type_set.push(item)
+        }
+    }
+    bits | (flags & ast.TF_INCLUDES_MASK)
 }
 
 // checker.go:27363
 pub fn Checker.remove_redundant_supertypes(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>, includes: u32) {
-    base.todo("check: removeRedundantSupertypes")
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        if redundant_primitive(c.flags(t), includes) || c.is_empty_anonymous_object_type(p, t) && (includes & ast.TF_DEFINITELY_NON_NULLABLE) != 0 {
+            remove_at(mut types, i)
+        }
+    }
+}
+
+priv fn redundant_primitive(flags: u32, includes: u32) -> bool {
+    (flags & ast.TF_STRING) != 0 && (includes & (ast.TF_STRING_LITERAL | ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) != 0 ||
+    (flags & ast.TF_NUMBER) != 0 && (includes & ast.TF_NUMBER_LITERAL) != 0 ||
+    (flags & ast.TF_BIG_INT) != 0 && (includes & ast.TF_BIG_INT_LITERAL) != 0 ||
+    (flags & ast.TF_ES_SYMBOL) != 0 && (includes & ast.TF_UNIQUE_ES_SYMBOL) != 0 ||
+    (flags & ast.TF_VOID) != 0 && (includes & ast.TF_UNDEFINED) != 0
 }
 
 // checker.go:27385
 pub fn Checker.extract_redundant_template_literals(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) -> bool {
-    base.todo("check: extractRedundantTemplateLiterals")
+    let literals: Vec<ast.Ty> = []
+    for t in types { if (c.flags(t) & ast.TF_STRING_LITERAL) != 0 { literals.push(t) } }
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        if (c.flags(t) & (ast.TF_TEMPLATE_LITERAL | ast.TF_STRING_MAPPING)) == 0 { continue }
+        for literal in literals {
+            if c.is_type_subtype_of(p, literal, t) { remove_at(mut types, i); break }
+            if c.is_pattern_literal_type(p, t) { return true }
+        }
+    }
+    false
 }
 
 // checker.go:27411
 pub fn Checker.intersect_unions_of_primitive_types(mut c: Checker, p: ast.Program, mut types: Vec<ast.Ty>) -> bool {
-    base.todo("check: intersectUnionsOfPrimitiveTypes")
+    let index = for i in 0..types.len() {
+        if c.is_primitive_union(p, types[i]) { break i }
+    } else { return false }
+    let i = index + 1
+    let unions: Vec<ast.Ty> = []
+    while i < types.len() {
+        if c.is_primitive_union(p, types[i]) {
+            if unions.len() == 0 { unions.push(types[index]) }
+            unions.push(types[i])
+            remove_at(mut types, i)
+        } else { i += 1 }
+    }
+    if unions.len() == 0 { return false }
+    let checked: Vec<ast.Ty> = []
+    let result: Vec<ast.Ty> = []
+    for u in unions {
+        for t in c.types_of(u).view_of(c) {
+            if c.insert_type(p, mut checked, t) && c.each_union_contains(p, unions, t) {
+                if t == c.undefined_type && result.len() != 0 && result[0] == c.missing_type { continue }
+                if t == c.missing_type && result.len() != 0 && result[0] == c.undefined_type {
+                    result[0] = c.missing_type
+                    continue
+                }
+                let _ = c.insert_type(p, mut result, t)
+            }
+        }
+    }
+    types[index] = c.get_union_type_from_sorted_list(p, result, ast.OF_PRIMITIVE_UNION, TypeAlias {}, ast.Ty {})
+    true
 }
 
 // checker.go:27464
