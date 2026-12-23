@@ -45,11 +45,11 @@ priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerO
 }
 
 fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Program, cfg: program.Config, ds: program.Diagnostics,
-    checks: program.CheckerDiagnostics, mut result: program.EmitResult) needs { base.vfs.Files } {
+    checks: program.CheckerDiagnostics, previous: PreviousOutputs, mut result: program.EmitResult) needs { base.vfs.Files } {
     let o = parsed.compiler_options()
     let path = parsed.get_build_info_file_name()
     if path == "" && !sys.testing { return }
-    let s = incremental.Snapshot { options: o.to_owned(), check_pending: o.no_check.is_true(), hash_with_text: sys.testing }
+    let s = incremental.Snapshot { latest_changed_dts_file: previous.latest.clone(), options: o.to_owned(), check_pending: o.no_check.is_true(), hash_with_text: sys.testing }
     let model = incremental.BuildInfoProgram { case_sensitivity: p.graph.cs, command_line_file_names: parsed.file_names() }
     let errors = !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty() ||
         !ds.include.is_empty() || !ds.options.is_empty() || !checks.globals.is_empty() || !checks.deferred_globals.is_empty()
@@ -70,7 +70,7 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
             if !issues.diagnostics.is_empty() && !o.is_incremental() && !s.has_errors.is_true() { s.has_semantic_errors = true }
             s.semantic_diagnostics_per_file.insert(meta.key.clone(),move issues)
         }
-        if !o.is_incremental() && !sys.watch.active { continue }
+        if !o.is_incremental() && (sys.building || !sys.watch.active) { continue }
         model.files.push(incremental.BuildInfoProgramFile {
             path_key: meta.key.clone(), default_lib_name: meta.default_lib_name.clone(), default_lib_replaced: meta.library_replaced,
             is_default_library: meta.library, is_json: f.is_json_source_file(), may_be_emitted: meta.emit
@@ -78,7 +78,7 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
         for r in meta.reasons {
             if r.kind == 4 && r.index >= 0 && r.index.to_u64() < model.command_line_file_names.len() {
                 model.root_files.push((meta.key.clone(),p.graph.cs.canonicalize(model.command_line_file_names[r.index.to_u64()])))
-            } else if r.kind < 4 && r.from != "" && r.from != meta.key {
+            } else if r.kind < 3 && r.from != "" && r.from != meta.key {
                 let set = refs.remove(r.from) ?? Set.new<str>()
                 let _ = set.insert(meta.key.clone())
                 refs.insert(r.from.clone(),move set)
@@ -86,6 +86,10 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
         }
         let version = incremental.compute_hash_of_bytes(f.text,sys.testing)
         let signature = version.clone()
+        if previous.declarations.get_view(i.to_u32()) is .Some(hash) {
+            signature = hash.to_owned()
+            s.emit_signatures.insert(meta.key.clone(),incremental.EmitSignature { signature: signature.clone() })
+        }
         if !written.is_empty() && meta.emit {
             let target = emit.sourcemap.get_output_paths_for(f.file_name,f.is_json_source_file(),f.content_mapper(),paths,p.graph,emit.sourcemap.ForceEmitPaths {})
             let dts = target.declaration_file_path
@@ -150,5 +154,53 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
         result.diagnostics.push(program.EmitDiagnostic { file: .None, diagnostic: ast.FileDiagnostic {
             span: ast.Span { pos: std.u32.MAX, end: std.u32.MAX }, message: diag.COULD_NOT_WRITE_FILE_0_COLON_1,
             args: [path.clone(),"write failed"] } })
+    }
+}
+
+/// Composite projects can leave a declaration untouched even when their JS
+/// changes. Compare against the signature of the last successful emit.
+struct PreviousOutputs {
+    declarations: Map<u32,str> = Map.new<u32,str>()
+    latest: str = ""
+    testing: bool = false
+}
+
+fn previous_outputs(sys: System, parsed: options.ParsedCommandLine, p: program.Program) -> PreviousOutputs needs { base.vfs.Files } {
+    let out = PreviousOutputs { testing: sys.testing }
+    let o = parsed.compiler_options()
+    if sys.force || !o.composite.is_true() { return out }
+    let path = parsed.get_build_info_file_name()
+    if path == "" { return out }
+    let bytes = base.vfs.Files.read_file(path) ?? { return out }
+    let info = incremental.parse_build_info(bytes) ?? { return out }
+    if !info.is_valid_version() || !info.is_incremental() { return out }
+    let dir = base.path.rooted_file_path_directory(path)
+    let old = info.get_compiler_options(dir)
+    if !old.composite.is_true() || options.compiler_options_affect_declaration_path(old,o) ||
+        old.declaration_map.is_true() != o.declaration_map.is_true() { return out }
+    if info.latest_changed_dts_file != "" {
+        out.latest = incremental.resolve_build_info_file_name(info.latest_changed_dts_file,dir,sys.default_library_path)
+    }
+    let ids = Set.new<u64>()
+    for entry in info.emit_signatures { let _ = ids.insert(entry.file_id) }
+    for i in 0..info.file_infos.len() {
+        if i >= info.file_names.len() || ids.contains(i+1) { continue }
+        let name = info.file_names[i]
+        if incremental.is_build_info_file_name_default_library(name) { continue }
+        let resolved = incremental.resolve_build_info_file_name(name,dir,sys.default_library_path)
+        let .Some(index) = p.graph.by_path.lookup_str(p.graph.cs.canonicalize(resolved)) else { continue }
+        let prev = incremental.build_info_file_info_get_file_info(info.file_infos[i])
+        if prev.signature != "" { out.declarations.insert(index,prev.signature.clone()) }
+    }
+    out
+}
+
+impl program.WriteFile for PreviousOutputs {
+    fn write_file(w: PreviousOutputs, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
+        if base.path.is_declaration_file_name(path) && w.declarations.get_view(data.source_file) is .Some(hash) {
+            let end = if data.source_map_url_pos < 0 { text.len() } else { data.source_map_url_pos.to_u64() }
+            if incremental.compute_hash_of_bytes(text[..end],w.testing) == hash { return .SkippedDts }
+        }
+        .Disk
     }
 }

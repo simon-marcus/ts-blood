@@ -2,6 +2,8 @@ namespace cli
 
 pub struct Watches {
     pub active: bool = false
+    config_path: str = ""
+    resuming: bool = false
     wildcards: Vec<options.ParsedCommandLine> = []
     pub files: Map<str,i64> = Map.new<str,i64>()
     pub dirs: Map<str,bool> = Map.new<str,bool>()
@@ -43,8 +45,51 @@ fn watch_config(mut w: Watches, parsed: options.ParsedCommandLine) needs { base.
     for name in parsed.file_names() { watch_file(mut w,name) }
 }
 
+priv fn watch_manifest(mut w: Watches, path: str) needs { base.vfs.Files } {
+    let dir = base.path.get_directory_path(path)
+    let in_modules = dir.contains("/node_modules/")
+    loop {
+        let parts = base.path.get_path_components(dir)
+        if parts.len() <= 2 { break }
+        let first = base.path.to_file_name_lower_case(parts[1])
+        let dos = parts[0].len() >= 2 && parts[0].contains(":")
+        let min = if dos && first != "users" { 2u64 } else if first == "workspaces" { 3u64 } else { 4u64 }
+        if parts.len() <= min { break }
+        let covered = for key in w.dirs.keys_view() {
+            if key == dir || ((w.dirs.lookup_str(key) ?? false) && dir.starts_with("$key/")) { break true }
+        } else { false }
+        if !covered { watch_dir(mut w,dir,false) }
+        if !in_modules { break }
+        if base.path.get_base_file_name(dir) == "node_modules" { in_modules = false }
+        dir = base.path.get_directory_path(dir)
+    }
+}
+
+fn register_build(mut w: Watches, parsed: options.ParsedCommandLine, lib: str) needs { base.vfs.Files } {
+    watch_config(mut w,parsed)
+    let path = parsed.get_build_info_file_name()
+    let raw = base.vfs.Files.read_file(path) ?? { return }
+    let info = incremental.parse_build_info(raw) ?? { return }
+    let dir = base.path.rooted_file_path_directory(path)
+    for file in info.file_names { watch_file(mut w,incremental.resolve_build_info_file_name(file,dir,lib)) }
+    for file in info.get_package_jsons(dir) { watch_manifest(mut w,file) }
+    for file in info.get_missing_package_jsons(dir) { watch_manifest(mut w,file) }
+}
+
 fn register(mut w: Watches, parsed: options.ParsedCommandLine, p: program.Program, result: program.EmitResult) needs { base.vfs.Files } {
     watch_config(mut w,parsed)
+    if parsed.compiler_options().build.is_true() {
+        if parsed.compiler_options().is_incremental() {
+            for f in p.graph.files { watch_file(mut w,f.name) }
+        }
+        for entry in p.graph.package_json_entries {
+            let path = base.path.rooted_directory_path_resolve_file(entry.directory,"package.json")
+            if entry.exists || entry.directory_exists { path = base.vfs.Files.realpath(path) }
+            watch_manifest(mut w,path)
+        }
+        for name in result.emitted_files { let _ = w.outputs.insert(name.clone()) }
+        return
+    }
     for f in p.graph.files { watch_file(mut w,f.name) }
     // Lookup locations in dependency stores include the package manifests
     // between the physical source and its node_modules directory.
@@ -75,7 +120,7 @@ pub fn Watches.describe(w: Watches) -> str {
 
 fn start_watch(mut sys: System, fmt: diag.FormattingOptions, o: options.CompilerOptions) needs { std.sys.Clock } {
     let first = !sys.watch.active
-    sys.watch = Watches { active: true }
+    sys.watch = Watches { active: true, resuming: !first }
     if !o.preserve_watch_output.is_true() && !o.diagnostics.is_true() && !o.extended_diagnostics.is_true() {
         sys.output.push_str("\x1B[2J\x1B[3J\x1B[H")
     }

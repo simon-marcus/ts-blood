@@ -130,7 +130,7 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
         return .ProjectReferenceCycle_OutputsSkipped
     }
     let status = ExitStatus.Success
-    let upstream = Map.new<str,i64>()
+    let upstream = Map.new<str,DependencyStatus>()
     let failures: Set<str> = Set.new()
     let skipped: Set<str> = Set.new()
     let deletes = ""
@@ -149,7 +149,7 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
             if r.code() > status.code() { status = r }
             continue
         }
-        if config.file_names().is_empty() {
+        if config.file_names().is_empty() && config.parsed_config.project_references.is_some() {
             if !config.errors.is_empty() {
                 report_diagnostics(mut sys,fmt,o,config.errors,config.errors.sink,config.errors.items)
                 if status is .Success { status = .DiagnosticsPresent_OutputsSkipped }
@@ -179,7 +179,7 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
         }
         let decision = if b.force.is_true() { BuildDecision { message: diag.PROJECT_0_IS_BEING_FORCIBLY_REBUILT } }
             else { decide_build(sys,config,upstream) }
-        upstream.insert(cs.canonicalize(task.path),decision.newest)
+        upstream.insert(cs.canonicalize(task.path),DependencyStatus { newest: decision.newest, info: config.get_build_info_file_name() })
         if b.verbose.is_true() {
             let args: Vec<str> = [name.clone()]
             for path in decision.paths { args.push(cs.relative_path_from_directory(sys.cwd,path) ?? path.clone()) }
@@ -190,14 +190,13 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
             status_message(mut sys,fmt,o,decision.message,args)
         }
         if decision.skip {
-            if sys.watch.active { watch_config(mut sys.watch,config) }
+            if sys.watch.active { register_build(mut sys.watch,config,sys.default_library_path) }
             if b.dry.is_true() {
                 let msg = if decision.touch { diag.A_NON_DRY_BUILD_WOULD_UPDATE_TIMESTAMPS_FOR_OUTPUT_OF_PROJECT_0 } else { diag.PROJECT_0_IS_UP_TO_DATE }
                 status_message(mut sys,fmt,o,msg,[task.path.clone()])
             } else if decision.touch {
                 if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.UPDATING_OUTPUT_TIMESTAMPS_OF_PROJECT_0,[name.clone()]) }
-                let path = config.get_build_info_file_name()
-                let _ = base.vfs.Files.chtimes(path,0,std.sys.Clock.wall().ns)
+                touch_files(pending_outputs(config,[]),sys.testing)
                 base.vfs.Files.clear_cache()
             }
             continue
@@ -212,11 +211,44 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
             continue
         }
         if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.BUILDING_PROJECT_0,[name.clone()]) }
+        sys.force = b.force.is_true()
         let r = compile(mut sys,fmt,o,config,0)
+        sys.force = false
+        if (!config.compiler_options().no_emit_on_error.is_true() || r is .Success) &&
+            (!sys.emitted.is_empty() || decision.message != diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_BUILDINFO_FILE_1_INDICATES_THAT_PROGRAM_NEEDS_TO_REPORT_ERRORS) {
+            let missing = pending_outputs(config,sys.emitted)
+            if !missing.is_empty() {
+                if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.UPDATING_UNCHANGED_OUTPUT_TIMESTAMPS_OF_PROJECT_0,[name.clone()]) }
+                touch_files(missing,sys.testing)
+            }
+        }
+        sys.emitted.clear()
         if !(r is .Success) { let _ = failures.insert(cs.canonicalize(task.path)) }
         if r.code() > status.code() { status = r }
         base.vfs.Files.clear_cache()
     }
     if deletes != "" { status_message(mut sys,fmt,o,diag.A_NON_DRY_BUILD_WOULD_DELETE_THE_FOLLOWING_FILES_COLON_0,[move deletes]) }
     status
+}
+
+
+priv fn pending_outputs(config: options.ParsedCommandLine, emitted: [str]) -> Vec<str> {
+    let opts = config.compiler_options()
+    let files: Vec<str> = []
+    let seen = Set.new<str>()
+    for path in emitted { let _ = seen.insert(path.clone()) }
+    if !opts.no_emit.is_true() && !opts.is_incremental() {
+        for file in config.get_output_file_names() {
+            if !seen.contains(file) { files.push(file.clone()) }
+        }
+    }
+    let info = config.get_build_info_file_name()
+    if info != "" && !seen.contains(info) { files.push(move info) }
+    files
+}
+
+priv fn touch_files(paths: [str], testing: bool) needs { base.vfs.Files, std.sys.Clock } {
+    // Replay uses the memory filesystem's logical clock for a new timestamp.
+    let now = if testing { -1i64 } else { std.sys.Clock.wall().ns }
+    for path in paths { let _ = base.vfs.Files.chtimes(path,0,now) }
 }

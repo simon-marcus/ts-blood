@@ -2,6 +2,11 @@ namespace cli
 
 /// The verbose report uses paths relative to cwd. Preserve the original names
 /// until reporting, including for files named relative to the build info.
+struct DependencyStatus {
+    newest: i64 = 0
+    info: str
+}
+
 struct BuildDecision {
     message: diag.Message
     paths: Vec<str> = []
@@ -30,7 +35,7 @@ priv fn unchanged(path: str, info: incremental.BuildInfoFileInfo, testing: bool)
     version == incremental.compute_hash_of_bytes(bytes,testing)
 }
 
-fn decide_build(sys: System, config: options.ParsedCommandLine, upstream: Map<str,i64>) -> BuildDecision needs { base.vfs.Files } {
+fn decide_build(sys: System, config: options.ParsedCommandLine, upstream: Map<str,DependencyStatus>) -> BuildDecision needs { base.vfs.Files } {
     let o = config.compiler_options()
     let cs = config.case_sensitivity
     let path = config.get_build_info_file_name()
@@ -106,10 +111,20 @@ fn decide_build(sys: System, config: options.ParsedCommandLine, upstream: Map<st
             if time < oldest { oldest = time; output = name.clone() }
         }
     }
+    let unchanged_types = false
     if config.parsed_config.project_references is .Some(refs) {
         for ref in refs {
             let dep = cs.canonicalize(options.resolve_project_reference_path(ref))
-            if upstream.get_view(dep) is .Some(time) && (time == 0 || time >= oldest) { return older(output,ref.path) }
+            let .Some(status) = upstream.get_view(dep) else { continue }
+            if status.newest != 0 && status.newest < oldest { continue }
+            if status.info != path && base.vfs.Files.read_file(status.info) is .Some(bytes) &&
+                incremental.parse_build_info(bytes) is .Some(record) && record.latest_changed_dts_file != "" {
+                let target = incremental.resolve_build_info_file_name(record.latest_changed_dts_file,
+                    base.path.rooted_file_path_directory(status.info),sys.default_library_path)
+                let stamp = host.get_m_time(target)
+                if stamp != 0 && stamp < oldest { unchanged_types = true; continue }
+            }
+            return older(output,ref.path)
         }
     }
     if host.get_m_time(o.config_file_path) > oldest { return older(output,o.config_file_path) }
@@ -123,6 +138,9 @@ fn decide_build(sys: System, config: options.ParsedCommandLine, upstream: Map<st
     }
     for file in info.get_missing_package_jsons(dir) {
         if host.get_m_time(file) != 0 { return older(output,file) }
+    }
+    if unchanged_types {
+        return BuildDecision { message: diag.PROJECT_0_IS_UP_TO_DATE_WITH_D_TS_FILES_FROM_ITS_DEPENDENCIES, skip: true, touch: true }
     }
     if touch {
         return BuildDecision { message: diag.PROJECT_0_IS_UP_TO_DATE_BUT_NEEDS_TO_UPDATE_TIMESTAMPS_OF_OUTPUT_FILES_THAT_ARE_OLDER_THAN_INPUT_FILES, skip: true, touch: true }
