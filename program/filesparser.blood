@@ -1,0 +1,220 @@
+namespace program
+
+// A task is counted from publication until all its children have been
+// published. The final decrement closes the queue, including for cycles.
+// A shard protects only path discovery, never reads, resolution or binding.
+priv struct Queue {
+    jobs: std.sync.Channel<Work>
+    pending: std.sync.Atomic<u64>
+    shards: Vec<std.sync.Mutex<Map<str, u32>>>
+}
+
+priv fn Queue.new() -> Queue {
+    let shards: Vec<std.sync.Mutex<Map<str, u32>>> = Vec.with_capacity(64)
+    for _ in 0..64 { shards.push(std.sync.Mutex.new(Map.new<str, u32>())) }
+    Queue { jobs: std.sync.Channel.unbounded<Work>(), pending: std.sync.Atomic.new(1u64), shards: move shards }
+}
+
+priv fn Queue.close(move q: Queue) {
+    q.jobs.release()
+    q.shards.drain_with { move m => let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+priv fn Queue.finish(q: Queue) {
+    if q.pending.fetch_sub(1, .AcqRel) == 1 { q.jobs.close() }
+}
+
+priv fn Queue.publish(q: Queue, edges: [Edge], depth: u32, max_depth: u32) {
+    for e in edges {
+        let d = depth + e.work.depth
+        if e.work.elide && d > max_depth { continue }
+        let shard = std.hash.xxh64(e.work.name, 0) % q.shards.len()
+        let fresh = q.shards[shard].with { mut seen =>
+            if seen.lookup_str(e.work.name) is .Some(old) && old <= d { return false }
+            seen.insert(e.work.name.clone(), d)
+            true
+        }
+        if fresh {
+            let _ = q.pending.fetch_add(1, .Relaxed)
+            let work = Work { depth: d, ..e.work.clone() }
+            let sent = q.jobs.send(move work)
+            assert sent.is_ok()
+        }
+    }
+}
+
+priv struct ResultFile { task: Loaded, depth: u32 }
+priv struct Worker { files: Vec<ResultFile> = [] }
+
+priv fn process_files(cache: LibraryCache, cfg: Config, r: resolve.Resolver, roots: [Edge]) -> Vec<Worker> needs { base.vfs.Files, std.tasks.Tasks } {
+    let q = Queue.new()
+    defer q.close()
+    q.publish(roots, 0, cfg.max_js_depth)
+    q.finish()
+    let width = if cfg.single_threaded { 1u64 } else { std.tasks.Tasks.width() }
+    let workers: Vec<Worker> = [Worker {} for _ in 0..width]
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut row =>
+        let binder = bind.Binder.new()
+        loop {
+            let job = q.jobs.recv() ?? { break }
+            let task = load_one(cache, job, cfg, r, mut binder)
+            q.publish(task.children, job.depth, cfg.max_js_depth)
+            row[0].files.push(ResultFile { task: move task, depth: job.depth })
+            q.finish()
+        }
+    }
+    workers
+}
+
+priv struct Visit {
+    key: str
+    index: u64
+    finish: bool = false
+    reason: Reason
+    package_id: str = ""
+}
+
+priv struct Collection {
+    lookup: Map<str, u64> = Map.new<str, u64>()
+    tasks: Vec<ResultFile> = []
+    stack: Vec<Visit> = []
+    seen: Map<str, u64> = Map.new<str, u64>()
+    package_ids: Map<str, str> = Map.new<str, str>()
+    replacements: Map<str, Replacement> = Map.new<str, Replacement>()
+    packages: Map<str, u64> = Map.new<str, u64>()
+    redirects: Map<str, u64> = Map.new<str, u64>()
+    libs: Vec<u64> = []
+    sources: Vec<u64> = []
+}
+
+priv fn enqueue(mut c: Collection, edges: [Edge]) {
+    let i = edges.len()
+    while i > 0 {
+        i -= 1
+        let e = edges[i]
+        if e.replacement is .Some(rep) && !c.replacements.contains(rep.meta.key) {
+            c.replacements.insert(rep.meta.key.clone(), rep.clone())
+        }
+        if c.lookup.lookup_str(e.work.name) is .Some(index) {
+            c.stack.push(Visit { key: c.tasks[index].task.meta.key.clone(), index, reason: e.reason.clone(), package_id: c.package_ids.lookup_str(e.work.name) ?? "" })
+        }
+    }
+}
+
+priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs: base.path.CaseSensitivity) -> (Graph, Vec<ast.File>) {
+    let c = Collection {}
+    for w in move workers {
+        for f in move w.files {
+            for edge in f.task.children {
+                if edge.package_id != "" { c.package_ids.insert(edge.work.name.clone(), edge.package_id.clone()) }
+            }
+            if c.lookup.lookup_str(f.task.meta.name) is .Some(previous) {
+                if c.tasks[previous].depth > f.depth { c.tasks[previous] = move f }
+            } else {
+                c.lookup.insert(f.task.meta.name.clone(), c.tasks.len())
+                c.tasks.push(move f)
+            }
+        }
+    }
+    let g = Graph { cs, automatic: Metadata { name: "", key: "" } }
+    enqueue(mut c, roots)
+    while !c.stack.is_empty() {
+        let v = c.stack.pop() ?? { break }
+        let j = v.index
+        if v.finish {
+            if c.tasks[j].task.meta.library { c.libs.push(j) } else { c.sources.push(j) }
+            continue
+        }
+        if c.seen.lookup_str(v.key) is .Some(first) {
+            c.tasks[first].task.meta.reasons.push(move v.reason)
+            continue
+        }
+        c.seen.insert(v.key.clone(), j)
+        let automatic = v.reason.kind == 6 && v.reason.from == ""
+        let children = std.mem.take(mut c.tasks[j].task.children)
+        g.trace.append_move(std.mem.take(mut c.tasks[j].task.trace))
+        if automatic {
+            g.automatic = std.mem.replace(mut c.tasks[j].task.meta, Metadata { name: "", key: "" })
+        } else {
+            if c.tasks[j].task.file.is_none() && c.tasks[j].task.vertex.nodes == 0 { continue }
+            if cfg.deduplicate_packages && v.package_id != "" {
+                if c.packages.lookup_str(v.package_id) is .Some(original) {
+                    c.redirects.insert(v.key.clone(), original)
+                    continue
+                }
+                c.packages.insert(v.package_id.clone(), j)
+            }
+            c.tasks[j].task.meta.reasons.push(move v.reason)
+            c.stack.push(Visit { key: "", index: j, finish: true, reason: Reason { kind: 0 } })
+        }
+        enqueue(mut c, children)
+    }
+    let keys = c.replacements.keys()
+    keys.sort()
+    for k in keys {
+        if c.replacements.remove(k) is .Some(rep) {
+            g.trace.append_move(move rep.trace)
+            g.replacements.push(move rep.meta)
+        }
+    }
+    let tasks = std.mem.take(mut c.tasks)
+    let libs = std.mem.take(mut c.libs)
+    libs.sort_by { a, b =>
+        let left = library_priority(base.path.get_base_file_name_from_normalized(tasks[a].task.meta.name))
+        let right = library_priority(base.path.get_base_file_name_from_normalized(tasks[b].task.meta.name))
+        if left < right { .Less } else if left > right { .Greater } else { .Equal }
+    }
+    libs.append_move(move c.sources)
+    let files: Vec<ast.File> = Vec.with_capacity(libs.len())
+    let emit_names: Vec<str> = []
+    for index in libs {
+        let meta = std.mem.replace(mut tasks[index].task.meta, Metadata { name: "", key: "" })
+        meta.external = tasks[index].depth > 0
+        if std.mem.replace(mut tasks[index].task.file, .None) is .Some(f) {
+            meta.emit = !meta.external && !f.info.is_declaration_file && !(cfg.no_emit_for_js && f.info.is_source_file_js()) &&
+            (!f.info.is_json_source_file() || cfg.resolution.out_dir != "")
+            if meta.emit { emit_names.push(meta.name.clone()) }
+            files.push(move f)
+        }
+        g.by_path.insert(meta.key.clone(), g.files.len().to_u32())
+        g.vertices.push(std.mem.replace(mut tasks[index].task.vertex, Vertex { nodes: 0, bytes: 0, imports: 0, declaration: false }))
+        g.files.push(move meta)
+    }
+    for key in c.redirects.keys_view() {
+        let original = c.redirects.lookup_str(key) ?? { continue }
+        if libs.find_index({ j => j == original }) is .Some(i) { g.by_path.insert(key.clone(), i.to_u32()) }
+    }
+    for i in 0..g.files.len() {
+        for entry in g.files[i].modules {
+            if !entry.result.is_resolved() { continue }
+            if g.by_path.lookup_str(entry.result.resolved_path.as_string()) is .Some(j) && j.to_u64() != i {
+                g.vertices[i].adjacent.push(j)
+                g.vertices[j.to_u64()].adjacent.push(i.to_u32())
+            }
+        }
+    }
+    g.common = if cfg.resolution.root_dir != "" { cfg.resolution.root_dir.clone() }
+        else if cfg.resolution.config_file_path != "" { base.path.get_directory_path(cfg.resolution.config_file_path) }
+        else if emit_names.is_empty() { cfg.base_directory.clone() }
+        else { cs.common_directory_of_files(emit_names) }
+    (move g, move files)
+}
+
+pub fn load(cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
+    let (graph, syntax) = inspect(cfg, LibraryCache {})
+    let assignment = assign_checkers(graph.vertices, cfg.single_threaded, cfg.checkers)
+    Program { syntax: move syntax, graph: move graph, assignment: move assignment }
+}
+
+/// With a nonempty cache, the graph is complete but syntax holds only
+/// non-library files. Do not use a summary to construct a checker.
+pub fn inspect(cfg: Config, cache: LibraryCache) -> (Graph, ast.Program) needs { base.vfs.Files, std.tasks.Tasks } {
+    let r = resolve.new_resolver(resolve.ResolverOptions { base_directory: cfg.base_directory.clone(), compiler_options: cfg.resolution.clone(), content_mappers: cfg.mappers.clone() })
+    let roots = root_tasks(cfg, r)
+    let workers = process_files(cache, cfg, r, roots)
+    let cs = r.case_sensitivity
+    r.close()
+    let (graph, files) = collect_files(move workers, roots, cfg, cs)
+    let syntax = ast.Program.freeze(move files)
+    (move graph, move syntax)
+}

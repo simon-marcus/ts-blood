@@ -1,0 +1,238 @@
+namespace program
+
+priv fn affects_resolution(o: resolve.ResolveOptions) -> bool {
+    let mr = o.get_module_resolution_kind()
+    (mr is .Node16 | .NodeNext) || o.get_resolve_package_json_exports() || o.get_resolve_package_json_imports()
+}
+
+priv fn parse_options(cfg: Config, resolver: resolve.Resolver, mut meta: Metadata) -> ast.ParseOptions needs { base.vfs.Files } {
+    let o = cfg.resolution
+    let kind = module_value(o.get_emit_module_kind())
+    let mr = o.get_module_resolution_kind()
+    if !meta.library {
+        let directory = base.path.get_directory_path(meta.name)
+        if resolver.get_package_scope_for_path(directory) is .Some(scope) {
+            if scope.contents is .Some(contents) && contents.fields.type_field.valid {
+                if ((mr is .Node16 | .NodeNext) && !base.path.file_extension_is_one_of(meta.name, [".mts",".cts",".mjs",".cjs"])) ||
+                    meta.name.contains("/node_modules/") {
+                    meta.package_type = contents.fields.type_field.value.clone()
+                }
+            }
+        }
+    }
+    meta.implied = if meta.library { 1 } else { ast.get_implied_node_format_for_file(meta.name, meta.package_type) }
+    meta.emit_format = ast.get_emit_module_format_of_file_worker(meta.name, kind, meta.implied, meta.package_type)
+    if affects_resolution(o) {
+        meta.default_mode = ast.get_implied_node_format_for_emit_worker(meta.name, kind, meta.implied, meta.package_type)
+    }
+    let detection = if cfg.detection != 0 { cfg.detection } else if kind >= 100 && kind <= 199 { 3u32 } else { 1u32 }
+    let indicator = ast.get_external_module_indicator_options(meta.name, detection, jsx_value(o.jsx), kind, meta.implied, meta.package_type)
+    ast.ParseOptions { script_kind: script_kind(meta.name), jsx: indicator.jsx, force: indicator.force, implied_node_format: meta.implied }
+}
+
+priv fn usage_mode(t: ast.Tree, usage: ast.Node, meta: Metadata, o: resolve.ResolveOptions) -> u32 {
+    if usage.id != 0 {
+        let parent = t.parent(usage)
+        let owner = if t.kind(parent) is .LiteralType && t.kind(t.parent(parent)) is .ImportType { t.parent(parent) } else { parent }
+        if t.kind(owner) is .ImportType || t.is_exclusively_type_only_import_or_export(owner) {
+            let mode = t.get_resolution_mode_override(t.attributes(owner)) { _, _ => false }
+            if mode != 0 { return mode }
+        }
+        if !affects_resolution(o) { return 0 }
+        if t.is_require_call(parent, false) || (t.is_external_module_reference(parent) && t.is_import_equals_declaration(t.parent(parent))) { return 1 }
+        let call = t.walk_up_parenthesized_expressions(parent)
+        if t.is_import_call(call) {
+            if !t.is_source_phase_import_call(call) && ast.should_transform_import_call(module_value(o.get_emit_module_kind()), meta.emit_format) { return 1 }
+            return 99
+        }
+    } else if !affects_resolution(o) { return 0 }
+    let m = meta.emit_format
+    if m == 1 { 1 } else if (m >= 5 && m <= 99) || m == 200 { 99 } else { 0 }
+}
+
+priv fn library_edge(r: resolve.Resolver, move name: str, move reason: Reason) -> Edge needs { base.vfs.Files } {
+    if r.compiler_options.lib_replacement.is_true() && name != "lib.d.ts" {
+        let components = name.split(".")
+        let module_name = "@typescript/lib-${components[1]}"
+        for i in 2..components.len() {
+            if components[i] == "d" || components[i] == "" { break }
+            module_name.push(if i == 2 { "/" } else { "-" })
+            module_name.push(components[i])
+        }
+        let from = base.path.rooted_directory_path_resolve_file(r.base_directory, "__lib_node_modules_lookup_${name}__.ts")
+        let (res, trace) = r.resolve_module_name(module_name, from, .CommonJS, .None)
+        let path = if res.is_resolved() { res.resolved_file_name.clone() } else { "$LIB_PATH$name" }
+        let meta = Metadata { key: r.case_sensitivity.canonicalize(from), name: move from, modules: [Module { name: move module_name, mode: 1, result: move res }] }
+        return Edge { work: Work { name: move path, library: true }, reason: move reason, replacement: .Some(Replacement { meta: move meta, trace: move trace }) }
+    }
+    Edge { work: Work { name: "$LIB_PATH$name", library: true }, reason: move reason }
+}
+
+priv fn reference_path(name: str, cfg: Config) -> str needs { base.vfs.Files } {
+    if base.path.has_extension(name) || cfg.allow_non_ts_extensions {
+        if !cfg.allow_non_ts_extensions && !base.path.has_ts_file_extension(name) &&
+            !(cfg.resolution.get_allow_js() && base.path.has_js_file_extension(name)) &&
+            !(cfg.resolution.get_resolve_json_module() && base.path.has_json_file_extension(name)) { return "" }
+        if base.vfs.Files.file_exists(name) { return name.clone() }
+        return ""
+    }
+    for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx"] {
+        if !cfg.resolution.get_allow_js() && (ext == ".js" || ext == ".jsx") { break }
+        let path = "$name$ext"
+        if base.vfs.Files.file_exists(path) { return path }
+    }
+    ""
+}
+
+priv fn root_tasks(cfg: Config, r: resolve.Resolver) -> Vec<Edge> needs { base.vfs.Files } {
+    let roots: Vec<Edge> = []
+    for i in 0..cfg.roots.len() {
+        let path = reference_path(cfg.roots[i], cfg)
+        if path != "" { roots.push(Edge { work: Work { name: move path }, reason: Reason { kind: 4, index: i.to_i64() } }) }
+    }
+    if !cfg.roots.is_empty() && !cfg.no_lib {
+        if cfg.libs is .Some(libs) {
+            for i in 0..libs.len() {
+                let name = library_file_name(libs[i])
+                if name != "" { roots.push(library_edge(r, move name, Reason { kind: 5, index: i.to_i64() })) }
+            }
+        } else {
+            roots.push(library_edge(r, default_library(cfg.resolution.get_emit_script_target()), Reason { kind: 5, default_lib: true }))
+        }
+    }
+    if !cfg.roots.is_empty() {
+        let path = base.path.rooted_directory_path_resolve_file(cfg.base_directory, resolve.INFERRED_TYPES_CONTAINING_FILE)
+        roots.push(Edge { work: Work { name: move path, automatic: true }, reason: Reason { kind: 6 } })
+    }
+    roots
+}
+
+priv fn resolve_type(mut task: Loaded, r: resolve.Resolver, name: str, mode: u32, index: i64) needs { base.vfs.Files } {
+    let (res, trace) = r.resolve_type_reference_directive(name, task.meta.name, mode_kind(mode), .None)
+    task.trace.append_move(move trace)
+    if res.is_resolved() {
+        let reason = if index < 0 {
+            Reason { kind: 6, from: name.clone(), package_id: res.package_id.to_string() }
+        } else { Reason { kind: 2, from: task.meta.key.clone(), index } }
+        let work = Work { name: res.resolved_file_name.clone(), depth: if res.is_external_library_import { 1 } else { 0 } }
+        task.children.push(Edge { work: move work, reason: move reason, package_id: package_key(res.package_id) })
+    }
+    let item = TypeReference { name: name.clone(), mode, result: move res }
+    for i in 0..task.meta.types.len() {
+        if task.meta.types[i].name == name && task.meta.types[i].mode == mode { task.meta.types[i] = move item; return }
+    }
+    task.meta.types.push(move item)
+}
+
+priv fn package_key(id: resolve.PackageId) -> str { if id.name == "" { "" } else { id.to_string() } }
+
+priv fn resolve_import(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: Config, name: str, node: ast.Node, index: i64, synthetic: u32) needs { base.vfs.Files } {
+    if name == "" || (node.id != 0 && f.tree.is_source_phase_import(f.tree.parent(node))) { return }
+    let mode = usage_mode(f.tree, node, task.meta, cfg.resolution)
+    let ambient = f.info.ambient_module_names.contains(f.atoms.lookup(name))
+    let res = resolve.ResolvedModule {}
+    if !ambient {
+        let (result, trace) = r.resolve_module_name(name, task.meta.name, mode_kind(mode), .None)
+        task.trace.append_move(move trace)
+        res = move result
+    } else if cfg.resolution.trace_resolution.is_true() {
+        task.trace.push(resolve.DiagAndArgs { message: diag.MODULE_0_WAS_RESOLVED_AS_LOCALLY_DECLARED_AMBIENT_MODULE_IN_FILE_1, args: [name.clone(), task.meta.name.clone()] })
+    }
+    if res.is_resolved() && !cfg.no_resolve && index < f.info.imports.len().to_i64() &&
+        (node.id == 0 || f.tree.is_in_js_file(node) || (f.tree.flags(node) & ast.NF_JSDOC) == 0) &&
+        resolve.get_resolution_diagnostic(cfg.resolution, res, f.info.is_declaration_file).is_none() {
+        let js = !res.resolved_using_extra_extensions && !base.path.has_ts_file_extension(res.resolved_file_name) &&
+            !base.path.has_json_file_extension(res.resolved_file_name)
+        if !js || cfg.resolution.get_allow_js() {
+            let work = Work { name: res.resolved_file_name.clone(), depth: if res.is_external_library_import { 1 } else { 0 },
+                elide: js && res.is_external_library_import && res.resolved_file_name.contains("/node_modules/") }
+            let reason = Reason { kind: 0, from: task.meta.key.clone(), index, synthetic }
+            task.children.push(Edge { work: move work, reason: move reason, package_id: package_key(res.package_id) })
+        }
+    }
+    let item = Module { name: name.clone(), mode, result: move res }
+    for i in 0..task.meta.modules.len() {
+        if task.meta.modules[i].name == name && task.meta.modules[i].mode == mode { task.meta.modules[i] = move item; return }
+    }
+    task.meta.modules.push(move item)
+}
+
+priv fn discover(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: Config) needs { base.vfs.Files } {
+    if !cfg.no_resolve {
+        for i in 0..f.info.referenced_files.len() {
+            let path = base.path.rooted_directory_path_resolve_file(base.path.get_directory_path(task.meta.name), f.info.referenced_files[i].file_name)
+            let name = reference_path(path, cfg)
+            if name != "" && r.case_sensitivity.canonicalize(name) != task.meta.key {
+                task.children.push(Edge { work: Work { name: move name }, reason: Reason { kind: 1, from: task.meta.key.clone(), index: i.to_i64() } })
+            }
+        }
+        for i in 0..f.info.type_reference_directives.len() {
+            let ref = f.info.type_reference_directives[i]
+            let mode = if ref.resolution_mode == 0 { task.meta.default_mode } else { ref.resolution_mode }
+            resolve_type(mut task, r, ref.file_name, mode, i.to_i64())
+        }
+    }
+    if !cfg.no_lib {
+        for i in 0..f.info.lib_reference_directives.len() {
+            let lib = library_file_name(f.info.lib_reference_directives[i].file_name)
+            if lib != "" { task.children.push(library_edge(r, move lib, Reason { kind: 3, from: task.meta.key.clone(), index: i.to_i64() })) }
+        }
+    }
+    let js = f.info.is_source_file_js()
+    let helpers = cfg.import_helpers && (js || (!f.info.is_declaration_file && (cfg.resolution.get_isolated_modules() || f.info.is_external_module())))
+    let jsx = jsx_value(cfg.resolution.jsx)
+    let runtime = if js || f.info.options.script_kind == syntax.parse.TSX { ast.get_jsx_runtime_import(f.info.get_jsx_implicit_import_base(jsx, cfg.jsx_import_source), jsx) } else { "" }
+    if helpers { resolve_import(mut task, r, f, cfg, "tslib", ast.Node {}, if runtime == "" { -1 } else { -2 }, 1) }
+    if runtime != "" {
+        resolve_import(mut task, r, f, cfg, runtime, ast.Node {}, -1, 2)
+        task.meta.jsx_runtime = move runtime
+    }
+    let index: i64 = 0
+    for n in f.info.imports {
+        let name = std.bytes.to_str(f.atoms.text(f.tree.text(n))) ?? ""
+        resolve_import(mut task, r, f, cfg, name, n, index, 0)
+        index += 1
+    }
+    for n in f.info.module_augmentations {
+        if f.tree.is_string_literal(n) {
+            let name = std.bytes.to_str(f.atoms.text(f.tree.text(n))) ?? ""
+            resolve_import(mut task, r, f, cfg, name, n, index, 0)
+            index += 1
+        }
+    }
+}
+
+priv fn load_one(cache: LibraryCache, work: Work, cfg: Config, r: resolve.Resolver, mut binder: bind.Binder) -> Loaded needs { base.vfs.Files } {
+    let key = r.case_sensitivity.canonicalize(work.name)
+    let task = Loaded { meta: Metadata { name: work.name.clone(), key: move key, library: work.library } }
+    if work.automatic {
+        for name in resolve.get_automatic_type_directive_names(cfg.resolution, cfg.base_directory) {
+            resolve_type(mut task, r, name, 0, -1)
+        }
+        return task
+    }
+    let opts = parse_options(cfg, r, mut task.meta)
+    let f = if work.name.starts_with(LIB_PATH) {
+        let .Some(id) = library_index(work.name[LIB_PATH.len()..]) else { return task }
+        if !cache.entries.is_empty() {
+            let facts = cache.entries[id]
+            task.vertex = Vertex { nodes: facts.nodes, bytes: facts.bytes, imports: 0, declaration: true }
+            task.meta.skip = cfg.no_check || cfg.skip_lib_check || cfg.skip_default_lib_check
+            for i in 0..facts.refs.len() {
+                let lib = library_file_name(facts.refs[i])
+                if lib != "" { task.children.push(library_edge(r, move lib, Reason { kind: 3, from: task.meta.key.clone(), index: i.to_i64() })) }
+            }
+            return task
+        }
+        parse_library(id, work.name.clone(), task.meta.key.clone())
+    } else {
+        let .Some(text) = base.vfs.Files.read_file(work.name) else { return task }
+        syntax.parse.parse_owned(move text, opts, work.name.clone(), task.meta.key.clone())
+    }
+    task.vertex = Vertex { nodes: f.info.node_count.to_u64(), bytes: f.info.text.len(), imports: f.info.imports.len(), declaration: f.info.is_declaration_file }
+    discover(mut task, r, f, cfg)
+    binder.bind_file(mut f, bind.Options {})
+    task.meta.skip = skip_type_checking(f.info, task.meta, cfg, false)
+    task.file = .Some(move f)
+    task
+}

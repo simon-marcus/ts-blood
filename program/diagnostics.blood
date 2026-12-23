@@ -1,0 +1,105 @@
+namespace program
+
+/// File zero is reserved for locationless diagnostics.
+@derive(Copy)
+pub struct Sources { pub p: view ast.Program }
+impl diag.Files for Sources {
+    fn file_name(f: Sources, file: u32) -> [u8] { f.p.files[file.to_u64() - 1].file_name }
+    fn file_text(f: Sources, file: u32) -> [u8] { f.p.files[file.to_u64() - 1].text.view_of() }
+    fn file_line_starts(f: Sources, file: u32) -> [u32] { f.p.files[file.to_u64() - 1].line_starts.view_of() }
+}
+
+pub struct Diagnostics {
+    pub sink: diag.Diagnostics = diag.Diagnostics.new()
+    pub config: Vec<diag.Diag> = []
+    pub syntactic: Vec<diag.Diag> = []
+    pub program_errors: Vec<diag.Diag> = []
+    pub options: Vec<diag.Diag> = []
+    pub bind_errors: Vec<diag.Diag> = []
+    pub include: Vec<diag.Diag> = []
+}
+
+priv fn add_file_diagnostic(mut s: diag.Diagnostics, file: u32, item: ast.FileDiagnostic) -> diag.Diag {
+    let d = s.new_diagnostic_args(file, item.span.pos, item.span.end - item.span.pos, item.message, item.args)
+    for rel in item.related {
+        let child = add_file_diagnostic(mut s, file, rel)
+        s.add_related(d, child)
+    }
+    d
+}
+
+priv fn add_decorators(mut ds: Diagnostics, t: ast.Tree, file: u32, n: ast.Node) {
+    if (t.subtree_facts(n) & ast.SUB_CONTAINS_DECORATORS) == 0 { return }
+    if t.kind(n) is .Parameter {
+        let list = t.modifiers(n)
+        for i in 0..t.list_len(list) {
+            let m = t.list_at(list, i)
+            if t.kind(m) is .Decorator {
+                let loc = t.span(m)
+                ds.syntactic.push(ds.sink.new_diagnostic(file, loc.pos, loc.end - loc.pos, diag.DECORATORS_ARE_NOT_VALID_HERE))
+                break
+            }
+        }
+    }
+    let cursor = t.children(n)
+    loop {
+        let child = t.next_child(mut cursor)
+        if child.id == 0 { break }
+        add_decorators(mut ds, t, file, child)
+    }
+}
+
+pub fn before_checking(p: ast.Program, cfg: Config) -> Diagnostics {
+    let ds = Diagnostics {}
+    for i in 0..p.files.len() {
+        let file = i.to_u32() + 1
+        let f = p.files[i]
+        for d in f.diagnostics { ds.syntactic.push(add_file_diagnostic(mut ds.sink, file, d)) }
+        for d in f.js_diagnostics { ds.syntactic.push(add_file_diagnostic(mut ds.sink, file, d)) }
+        if !cfg.experimental_decorators && f.is_source_file_js() && !f.is_check_js_enabled_for_file(if cfg.resolution.check_js.is_true() { 2 } else { 0 }) {
+            add_decorators(mut ds, p.tree, file, f.root)
+        }
+        for d in f.bind_diagnostics { ds.bind_errors.push(add_file_diagnostic(mut ds.sink, file, d)) }
+    }
+    let files = Sources { p }
+    ds.syntactic = ds.sink.sort_and_deduplicate(files, ds.syntactic)
+    ds.bind_errors = ds.sink.sort_and_deduplicate(files, ds.bind_errors)
+    ds
+}
+
+priv fn comment_or_blank(text: [u8], start: u32) -> bool {
+    let i = start.to_u64()
+    while i < text.len() && (text[i] == 32 || text[i] == 9) { i += 1 }
+    i == text.len() || text[i] == 13 || text[i] == 10 || (i + 1 < text.len() && text[i] == 47 && text[i+1] == 47)
+}
+
+pub fn preceding_directives(mut s: diag.Diagnostics, f: ast.FileRec, file: u32, items: [diag.Diag], report_unused: bool) -> Vec<diag.Diag> {
+    if f.comment_directives.is_empty() { return items.to_vec() }
+    let lines: Map<u32, u64> = Map.new()
+    let directives = f.comment_directives.clone()
+    for i in 0..directives.len() { lines.insert(syntax.scan.compute_line_of_position(f.line_starts, directives[i].span.pos), i) }
+    let result: Vec<diag.Diag> = []
+    for d in items {
+        let ignore = false
+        if s.file(d) == file {
+            let line = syntax.scan.compute_line_of_position(f.line_starts, s.pos(d))
+            while line != 0 {
+                line -= 1
+                if lines.lookup(line) is .Some(index) {
+                    directives[index].kind = .Ignore
+                    ignore = true
+                    break
+                }
+                if !comment_or_blank(f.text, f.line_starts[line.to_u64()]) { break }
+            }
+        }
+        if !ignore { result.push(d) }
+    }
+    if report_unused {
+        for i in lines.values_view() {
+            let d = directives[i]
+            if d.kind is .ExpectError { result.push(s.new_diagnostic(file, d.span.pos, d.span.end - d.span.pos, diag.UNUSED_TS_EXPECT_ERROR_DIRECTIVE)) }
+        }
+    }
+    result
+}

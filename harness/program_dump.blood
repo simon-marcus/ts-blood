@@ -1,0 +1,78 @@
+namespace harness
+
+priv fn dump_reason(r: program.Reason) -> str {
+    if r.kind <= 3 { return "${r.kind} false 0 ${r.index} ${r.synthetic}\n${r.from}" }
+    if r.kind == 6 { return "6 false 0\n${r.from}\n${r.package_id}" }
+    if r.kind == 7 { return "7 false 0\n${r.from}" }
+    "${r.kind} ${r.default_lib} ${r.index}"
+}
+
+priv fn resolution_errors(mut out: std.bytes.Bytes, errors: [resolve.DiagAndArgs]) {
+    for err in errors {
+        let d = std.bytes.Bytes.new()
+        field(mut d, "location", "${err.message.code()} 1 0 0\n")
+        field(mut d, "message", err.message.format(err.args))
+        field(mut out, "diagnostic", d.view_of())
+    }
+}
+
+priv fn dump_resolutions(mut modules: Vec<str>, mut refs: Vec<str>, file: program.Metadata) {
+    for entry in file.modules {
+        let v = std.bytes.Bytes.new()
+        let m = entry.result
+        field(mut v, "key", "${file.key}\n${entry.mode}\n${entry.name}")
+        field(mut v, "resolved", "${m.resolved_file_name}\n${m.resolved_path.as_string()}\n${m.original_path}\n${m.extension}\n${m.package_id.to_string()}\n${m.alternate_result}\n${m.unclaimed_content_mapper_file}\n${m.resolved_using_ts_extension} ${m.resolved_using_extra_extensions} ${m.is_external_library_import} ${m.is_custom_resolution}")
+        resolution_errors(mut v, m.resolution_diagnostics)
+        modules.push(v.to_str() ?? { base.todo("program dump: module utf8") })
+    }
+    for entry in file.types {
+        let v = std.bytes.Bytes.new()
+        let t = entry.result
+        field(mut v, "key", "${file.key}\n${entry.mode}\n${entry.name}")
+        field(mut v, "resolved", "${t.resolved_file_name}\n${t.resolved_path.as_string()}\n${t.original_path}\n${t.package_id.to_string()}\n${t.primary} ${t.is_external_library_import}")
+        resolution_errors(mut v, t.resolution_diagnostics)
+        refs.push(v.to_str() ?? { base.todo("program dump: type utf8") })
+    }
+}
+
+priv fn program_diag(mut out: std.bytes.Bytes, stage: str, p: ast.Program, s: diag.Diagnostics, d: diag.Diag) {
+    let v = std.bytes.Bytes.new()
+    let path = if s.file(d) == 0 { "" } else { p.files[s.file(d).to_u64() - 1].file_name.clone() }
+    let cat = match s.category(d) { .Warning => 0u32, .Error => 1u32, .Suggestion => 2u32, .Message => 3u32 }
+    field(mut v, "location", "${s.code(d)} $cat ${position(s.pos(d))} ${s.len(d)}\n$path")
+    let args: Vec<str> = []
+    for i in 0..s.arg_count(d) { args.push(std.bytes.to_str(s.arg_text(d, i.to_u64())) ?? "") }
+    field(mut v, "message", s.message(d).format(args))
+    if !s.source_bytes(d).is_empty() { field(mut v, "source", s.source_bytes(d)) }
+    for i in 0..s.chain_count(d) { program_diag(mut v, "chain", p, s, s.chain_at(d, i.to_u64())) }
+    for i in 0..s.related_count(d) { program_diag(mut v, "related", p, s, s.related_at(d, i.to_u64())) }
+    field(mut out, stage, v.view_of())
+}
+
+fn dump_program(mut out: std.bytes.Bytes, cfg: program.Config, graph: program.Graph, p: ast.Program) {
+    let assignment = program.assign_checkers(graph.vertices, cfg.single_threaded, cfg.checkers)
+    field(mut out, "checkers", "1 ${assignment.count}")
+    field(mut out, "common", graph.common)
+    let modules: Vec<str> = []
+    let refs: Vec<str> = []
+    for i in 0..graph.files.len() {
+        let f = graph.files[i]
+        field(mut out, "file", f.name)
+        field(mut out, "facts", "0 ${assignment.checker[i]} ${f.library} ${f.external} ${f.emit} ${f.skip}\n${f.key}")
+        for r in f.reasons { field(mut out, "reason", dump_reason(r)) }
+        dump_resolutions(mut modules, mut refs, f)
+    }
+    dump_resolutions(mut modules, mut refs, graph.automatic)
+    for lib in graph.replacements { dump_resolutions(mut modules, mut refs, lib) }
+    modules.sort()
+    refs.sort()
+    for m in modules { field(mut out, "module", m) }
+    for t in refs { field(mut out, "type", t) }
+    let ds = program.before_checking(p, cfg)
+    for d in ds.config { program_diag(mut out, "config", p, ds.sink, d) }
+    for d in ds.syntactic { program_diag(mut out, "syntactic", p, ds.sink, d) }
+    for d in ds.program_errors { program_diag(mut out, "program", p, ds.sink, d) }
+    for d in ds.options { program_diag(mut out, "options", p, ds.sink, d) }
+    for d in ds.bind_errors { program_diag(mut out, "bind", p, ds.sink, d) }
+    for d in ds.include { program_diag(mut out, "include", p, ds.sink, d) }
+}

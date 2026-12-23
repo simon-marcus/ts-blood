@@ -1,0 +1,93 @@
+namespace harness
+
+struct CaseInput {
+    cwd: str
+    cfg: program.Config
+    cs: base.path.CaseSensitivity
+    files: Vec<Range> = []
+    links: base.json.Value = .Null
+    trace: Option<Range> = .None
+    name: str
+    suite: str
+}
+
+fn case_input(data: [u8], record: Range, index: Map<str, Range>) -> CaseInput fails { std.Malformed } {
+    let i = record.at
+    let name = read_value(data, mut i, "name")?.string(data)
+    let suite = read_value(data, mut i, "suite")?.string(data)
+    let cwd = read_value(data, mut i, "cwd")?.string(data)
+    let directory = read_value(data, mut i, "base")?.string(data)
+    let cs = if read_value(data, mut i, "caseSensitive")?.bytes(data).eq("true") { base.path.CaseSensitivity.CaseSensitive } else { base.path.CaseSensitivity.CaseInsensitive }
+    let roots = base.json.parse(read_value(data, mut i, "roots")?.bytes(data)) ?? { fail std.Malformed { at: i } }
+    let opts = base.json.parse(read_value(data, mut i, "options")?.bytes(data)) ?? { fail std.Malformed { at: i } }
+    let cfg = program_options(opts)
+    cfg.base_directory = move directory
+    cfg.roots = strings(roots)
+    let c = CaseInput { cwd: move cwd, cfg: move cfg, name: move name, suite: move suite, cs }
+    while i < record.end {
+        let f = read_field(data, mut i)?
+        let key = f.key.bytes(data)
+        if key.eq("file") {
+            let hash = f.value.string(data)
+            c.files.push(index.lookup_str("file $hash") ?? { fail std.Malformed { at: i } })
+        } else if key.eq("config") {
+            let hash = f.value.string(data)
+            let rec = index.lookup_str("file $hash") ?? { fail std.Malformed { at: i } }
+            let pos = rec.at
+            let _path = read_value(data, mut pos, "path")?
+            let text = read_value(data, mut pos, "text")?
+            c.cfg.mappers = content_mappers_from_config(text.bytes(data), c.cfg.base_directory, cs)
+        } else if key.eq("symlinks") {
+            c.links = base.json.parse(f.value.bytes(data)) ?? { fail std.Malformed { at: i } }
+        } else if key.eq("trace") { c.trace = .Some(f.value) }
+    }
+    c
+}
+
+fn populate(state: std.sync.Shared<std.sync.Mutex<base.vfs.MemState>>, c: CaseInput, data: [u8]) fails { std.Malformed } {
+    for file in c.files {
+        let pos = file.at
+        let path = read_value(data, mut pos, "path")?.string(data)
+        let text = read_value(data, mut pos, "text")?
+        base.vfs.memory_add_file(state, path, text.bytes(data))
+    }
+    if c.links.as_object_view() is .Some(obj) {
+        for i in 0..obj.len() {
+            if obj.key_view_at(i) is .Some(name) && obj.value_view_at(i) is .Some(value) && value.as_str_view() is .Some(target) {
+                base.vfs.memory_add_symlink(state, name, target)
+            }
+        }
+    }
+}
+
+struct Stats { compared: u64 = 0, different: u64 = 0, skipped: u64 = 0 }
+fn Stats.report(s: Stats, stage: str) -> str {
+    "$stage compared=${s.compared} equal=${s.compared - s.different} different=${s.different} skipped=${s.skipped}\n"
+}
+
+fn compare_case(mut stats: Stats, mut traces: Stats, c: CaseInput, graph: program.Graph, syntax: ast.Program, expected: [u8], data: [u8]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    field(mut bytes, "name", c.name)
+    field(mut bytes, "suite", c.suite)
+    dump_program(mut bytes, c.cfg, graph, syntax)
+    stats.compared += 1
+    let details = ""
+    if compare(expected, bytes.view_of()) is .Some(diff) {
+        details.push("${c.suite}/${c.name} ${diff.category} ${diff.message}\n")
+        stats.different += 1
+    }
+    if c.trace is .Some(reference) {
+        let trace = std.bytes.Bytes.new()
+        let sanitizer = TraceSanitizer.new(c.cwd, c.cs)
+        for line in graph.trace { trace.push_str(sanitizer.sanitize(line.message.format(line.args))); trace.push_byte(10) }
+        traces.compared += 1
+        let want = reference.bytes(data)
+        if !want.eq(trace.view_of()) {
+            let i: u64 = 0
+            while i < want.len() && i < trace.len() && want[i] == trace.view_of()[i] { i += 1 }
+            details.push("${c.suite}/${c.name} trace byte $i expected [${preview(want[i..])}] got [${preview(trace.view_of()[i..])}]\n")
+            traces.different += 1
+        }
+    }
+    details
+}

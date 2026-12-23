@@ -26,3 +26,16 @@ Only unordered maps are sorted, by framed record bytes. Config, syntactic,
 program, options, bind and per-file include diagnostics contain location,
 message, optional source, chains and related information. Checker global
 and semantic diagnostics are outside this snapshot.
+
+Compare using the compiler's own loader and the test runner's trace formatting.
+
+```sh
+blood build harness.main -o out/program/harness
+out/program/harness program out/cases.pack out/program/program.pack
+```
+
+Append a substring to select a case. A difference exits 1 and reports the
+first differing field for each record. The graph comparison caches immutable
+library weights and reference edges after parsing and binding the bundled
+inputs once. It checks that those inputs have no diagnostics or other
+dependencies. Production program.load always freezes complete library trees.
