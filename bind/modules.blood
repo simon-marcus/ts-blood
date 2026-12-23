@@ -1,0 +1,118 @@
+namespace bind
+
+priv fn set_export_context_flag(mut t: ast.Tree, n: ast.Node) {
+    let flags = t.flags(n) & ~ast.NF_EXPORT_CONTEXT
+    if (flags & ast.NF_AMBIENT) != 0 {
+        let body = if t.is_source_file(n) { n } else { t.body(n) }
+        let stmts = t.statements(body)
+        let exported = for i in 0..t.list_len(stmts) {
+            if t.kind(t.list_at(stmts, i)) is .ExportDeclaration | .ExportAssignment { break true }
+        } else { false }
+        if !exported { flags |= ast.NF_EXPORT_CONTEXT }
+    }
+    t.set_flags(n, flags)
+}
+
+priv fn bind_source_file_as_external_module(mut b: Binder, mut f: ast.File) {
+    let root = f.info.root
+    let name = base.path.remove_file_extension(f.info.file_name)
+    let key = f.atoms.intern("\"$name\"")
+    bind_anonymous_declaration(mut b, mut f, root, ast.SF_VALUE_MODULE, key)
+}
+
+priv fn bind_source_file_if_external_module(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    set_export_context_flag(mut f.tree, n)
+    if f.info.is_external_module() || b.common_js {
+        bind_source_file_as_external_module(mut b, mut f)
+    } else if f.info.is_json_source_file() {
+        bind_source_file_as_external_module(mut b, mut f)
+        let owner = f.tree.symbol(n)
+        let _ = declare_export(mut b, mut f, owner, n, ast.SF_PROPERTY, ast.SF_ALL)
+        f.tree.set_symbol(n, owner)
+    }
+}
+
+priv fn is_module_augmentation_external(f: ast.File, n: ast.Node) -> bool {
+    let p = f.tree.parent(n)
+    if p == f.info.root { return f.info.is_external_module() }
+    let gp = f.tree.parent(p)
+    f.tree.is_module_block(p) && f.tree.is_ambient_module(gp) && f.tree.parent(gp) == f.info.root && !f.info.is_external_module()
+}
+
+priv fn bind_module_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    set_export_context_flag(mut f.tree, n)
+    let ambient = f.tree.is_ambient_module(n)
+    if ambient {
+        if f.tree.has_syntactic_modifier(n, ast.MF_EXPORT) {
+            error_on_first_token(mut f, n, diag.X_EXPORT_MODIFIER_CANNOT_BE_APPLIED_TO_AMBIENT_MODULES_AND_MODULE_AUGMENTATIONS_SINCE_THEY_ARE_ALWAYS_VISIBLE, [])
+        }
+        if !is_module_augmentation_external(f, n) {
+            let symbol = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_VALUE_MODULE, ast.SF_VALUE_MODULE_EXCLUDES)
+            let name = f.tree.name(n)
+            if f.tree.is_string_literal(name) {
+                let text = f.tree.text(name)
+                let star = pattern_star(f.atoms.text(text))
+                if star == -2 {
+                    let arg = atom_string(f, text)
+                    error_on_first_token(mut f, name, diag.PATTERN_0_CAN_HAVE_AT_MOST_ONE_ASTERISK_CHARACTER, [move arg])
+                } else if star >= 0 {
+                    f.info.pattern_ambient_modules.push(ast.PatternAmbientModule { text, star_index: star.to_u32(), symbol })
+                } else if f.tree.module_declaration_attributes(n).id != 0 {
+                    error_on_node(mut f, name, diag.AN_AMBIENT_MODULE_DECLARATION_WITH_IMPORT_ATTRIBUTES_MUST_USE_A_PATTERN_NAME_WITH_AN_ASTERISK_CHARACTER, [])
+                }
+            }
+            return
+        }
+    }
+    let state = f.tree.get_module_instance_state(n)
+    if state is .NonInstantiated {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_NAMESPACE_MODULE, ast.SF_NAMESPACE_MODULE_EXCLUDES)
+    } else {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_VALUE_MODULE, ast.SF_VALUE_MODULE_EXCLUDES)
+        if !ambient {
+            let sym = f.tree.symbol(n)
+            if (f.symbols.record(sym).flags & NON_CONST) == 0 && state is .ConstEnumOnly && !b.not_const.contains(sym) {
+                f.symbols.records[sym.id.to_u64()].flags |= ast.SF_CONST_ENUM_ONLY_MODULE
+            } else {
+                f.symbols.records[sym.id.to_u64()].flags &= ~ast.SF_CONST_ENUM_ONLY_MODULE
+                let _ = b.not_const.insert(sym)
+            }
+        }
+    }
+}
+
+priv fn bind_namespace_export_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    if f.tree.modifiers(n).id != 0 { error_on_node(mut f, n, diag.MODIFIERS_CANNOT_APPEAR_HERE, []) }
+    if f.tree.parent(n) != f.info.root {
+        error_on_node(mut f, n, diag.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_AT_TOP_LEVEL, [])
+    } else if !f.info.is_external_module() {
+        error_on_node(mut f, n, diag.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_MODULE_FILES, [])
+    } else if !f.info.is_declaration_file {
+        error_on_node(mut f, n, diag.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_DECLARATION_FILES, [])
+    } else {
+        let table = f.symbols.get_symbol_table(f.info.global_exports)
+        f.info.global_exports = table
+        let owner = f.tree.symbol(f.info.root)
+        let _ = declare_symbol(mut b, mut f, table, owner, n, ast.SF_ALIAS, ast.SF_ALIAS_EXCLUDES)
+    }
+}
+
+priv fn bind_export_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let owner = f.tree.symbol(b.container)
+    if owner.id == 0 {
+        let name = get_declaration_name(mut b, mut f, n)
+        bind_anonymous_declaration(mut b, mut f, n, if f.tree.is_export_assignment(n) { ast.SF_VALUE } else { ast.SF_EXPORT_STAR }, name)
+    } else if f.tree.is_export_assignment(n) {
+        let flags = if f.tree.expression_is_alias(f.tree.expression(n)) { ast.SF_ALIAS } else { ast.SF_PROPERTY }
+        let sym = declare_export(mut b, mut f, owner, n, flags, ast.SF_ALL)
+        if f.tree.export_assignment_is_export_equals(n) { set_value_declaration(f.tree, mut f.symbols, sym, n) }
+    } else {
+        let clause = f.tree.export_declaration_export_clause(n)
+        if clause.id == 0 {
+            let _ = declare_export(mut b, mut f, owner, n, ast.SF_EXPORT_STAR, 0)
+        } else if f.tree.is_namespace_export(clause) {
+            let _ = declare_export(mut b, mut f, owner, clause, ast.SF_ALIAS, ast.SF_ALIAS_EXCLUDES)
+        }
+    }
+}
+

@@ -1,0 +1,77 @@
+namespace bind
+
+priv fn branch(mut f: ast.File) -> ast.Flow { f.flows.add(ast.FlowRec { flags: ast.FF_BRANCH_LABEL }) }
+
+priv fn set_flow_node_referenced(mut f: ast.File, flow: ast.Flow) {
+    let flag = if (f.flows.record(flow).flags & ast.FF_REFERENCED) == 0 { ast.FF_REFERENCED } else { ast.FF_SHARED }
+    f.flows.records[flow.id.to_u64()].flags |= flag
+}
+
+priv fn add_antecedent(mut f: ast.File, label: ast.Flow, edge: ast.Flow) {
+    if (f.flows.record(edge).flags & ast.FF_UNREACHABLE) != 0 { return }
+    let list = f.flows.record(label).extra
+    for i in 0..f.flows.list_len(list) {
+        if f.flows.list_at(list, i) == edge { return }
+    }
+    f.flows.add_antecedent(label, edge)
+    set_flow_node_referenced(mut f, edge)
+}
+
+priv fn finish_flow_label(b: Binder, f: ast.File, label: ast.Flow) -> ast.Flow {
+    let list = f.flows.record(label).extra
+    match f.flows.list_len(list) {
+        0 => b.unreachable,
+        1 => f.flows.list_at(list, 0),
+        _ => label
+    }
+}
+
+priv fn create_flow_condition(b: Binder, mut f: ast.File, flags: u32, n: ast.Node) -> ast.Flow {
+    let antecedent = b.flow
+    if (f.flows.record(antecedent).flags & ast.FF_UNREACHABLE) != 0 { return antecedent }
+    if n.id == 0 { return if flags == ast.FF_TRUE_CONDITION { antecedent } else { b.unreachable } }
+    if ((f.tree.kind(n) is .TrueKeyword && flags == ast.FF_FALSE_CONDITION) ||
+        (f.tree.kind(n) is .FalseKeyword && flags == ast.FF_TRUE_CONDITION)) &&
+        !f.tree.is_expression_of_optional_chain_root(n) && !f.tree.is_nullish_coalesce(f.tree.parent(n)) { return b.unreachable }
+    if !is_narrowing_expression(f.tree, n) { return antecedent }
+    set_flow_node_referenced(mut f, antecedent)
+    f.flows.add(ast.FlowRec { flags, node: n, antecedent })
+}
+
+priv fn add_conditions(b: Binder, mut f: ast.File, n: ast.Node, yes: ast.Flow, no: ast.Flow) {
+    let a = create_flow_condition(b, mut f, ast.FF_TRUE_CONDITION, n)
+    add_antecedent(mut f, yes, a)
+    let c = create_flow_condition(b, mut f, ast.FF_FALSE_CONDITION, n)
+    add_antecedent(mut f, no, c)
+}
+
+priv fn create_flow_mutation(mut b: Binder, mut f: ast.File, flags: u32, n: ast.Node) {
+    set_flow_node_referenced(mut f, b.flow)
+    b.effects = true
+    b.flow = f.flows.add(ast.FlowRec { flags, node: n, antecedent: b.flow })
+    if b.exception_target.id != 0 { add_antecedent(mut f, b.exception_target, b.flow) }
+}
+
+priv fn create_flow_call(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    set_flow_node_referenced(mut f, b.flow)
+    b.effects = true
+    b.flow = f.flows.add(ast.FlowRec { flags: ast.FF_CALL, node: n, antecedent: b.flow })
+}
+
+priv fn maybe_bind_expression_flow_if_call(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    if f.tree.is_call_expression(n) && f.tree.kind(f.tree.expression(n)) != ast.Kind.SuperKeyword && f.tree.is_dotted_name(f.tree.expression(n)) {
+        create_flow_call(mut b, mut f, n)
+    }
+}
+
+priv fn create_flow_switch_clause(mut f: ast.File, antecedent: ast.Flow, stmt: ast.Node, start: u32, end: u32) -> ast.Flow {
+    set_flow_node_referenced(mut f, antecedent)
+    let node = f.tree.new_flow_switch_clause_data(stmt, start, end)
+    f.flows.add(ast.FlowRec { flags: ast.FF_SWITCH_CLAUSE, node, antecedent })
+}
+
+priv fn create_reduce_label(mut f: ast.File, target: ast.Flow, list: ast.FlowList, antecedent: ast.Flow) -> ast.Flow {
+    let node = f.tree.new_flow_reduce_label_data(target, list)
+    f.flows.add(ast.FlowRec { flags: ast.FF_REDUCE_LABEL, node, antecedent })
+}
+

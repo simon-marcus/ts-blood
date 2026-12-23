@@ -1,0 +1,98 @@
+namespace bind
+
+priv fn is_narrowable_reference(t: ast.Tree, n: ast.Node) -> bool {
+    match t.kind(n) {
+        .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => true,
+        .PropertyAccessExpression | .ParenthesizedExpression | .NonNullExpression => is_narrowable_reference(t, t.expression(n)),
+        .ElementAccessExpression => {
+            let arg = t.element_access_expression_argument_expression(n)
+            t.is_string_or_numeric_literal_like(arg) || (t.is_entity_name_expression(arg) && is_narrowable_reference(t, t.expression(n)))
+        },
+        .BinaryExpression => {
+            let op = t.get_operator(n)
+            (op is .CommaToken && is_narrowable_reference(t, t.binary_expression_right(n))) ||
+                (ast.is_assignment_operator(op) && t.is_left_hand_side_expression(t.binary_expression_left(n)))
+        },
+        _ => false
+    }
+}
+
+priv fn contains_narrowable_reference(t: ast.Tree, n: ast.Node) -> bool {
+    if is_narrowable_reference(t, n) { return true }
+    (t.flags(n) & ast.NF_OPTIONAL_CHAIN) != 0 &&
+        (t.kind(n) is .PropertyAccessExpression | .ElementAccessExpression | .CallExpression | .NonNullExpression) &&
+        contains_narrowable_reference(t, t.expression(n))
+}
+
+priv fn is_narrowable_operand(t: ast.Tree, n: ast.Node) -> bool {
+    if t.is_parenthesized_expression(n) { return is_narrowable_operand(t, t.expression(n)) }
+    if t.is_binary_expression(n) {
+        match t.get_operator(n) {
+            .EqualsToken => { return is_narrowable_operand(t, t.binary_expression_left(n)) },
+            .CommaToken => { return is_narrowable_operand(t, t.binary_expression_right(n)) },
+            _ => {}
+        }
+    }
+    contains_narrowable_reference(t, n)
+}
+
+priv fn is_narrowing_type_of_operands(t: ast.Tree, a: ast.Node, b: ast.Node) -> bool {
+    t.kind(a) is .TypeOfExpression && is_narrowable_operand(t, t.expression(a)) && t.is_string_literal_like(b)
+}
+
+priv fn is_narrowing_binary_expression(t: ast.Tree, n: ast.Node) -> bool {
+    let l = t.binary_expression_left(n)
+    let r = t.binary_expression_right(n)
+    match t.get_operator(n) {
+        .EqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken | .QuestionQuestionEqualsToken =>
+            contains_narrowable_reference(t, l),
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            let a = t.skip_parentheses(l)
+            let b = t.skip_parentheses(r)
+            is_narrowable_operand(t, a) || is_narrowable_operand(t, b) ||
+                is_narrowing_type_of_operands(t, a, b) || is_narrowing_type_of_operands(t, b, a) ||
+                (t.is_boolean_literal(b) && is_narrowing_expression(t, a)) ||
+                (t.is_boolean_literal(a) && is_narrowing_expression(t, b))
+        },
+        .InstanceOfKeyword => is_narrowable_operand(t, l),
+        .InKeyword | .CommaToken => is_narrowing_expression(t, r),
+        _ => false
+    }
+}
+
+priv fn is_narrowing_expression(t: ast.Tree, n: ast.Node) -> bool {
+    match t.kind(n) {
+        .Identifier | .ThisKeyword => true,
+        .PropertyAccessExpression | .ElementAccessExpression => contains_narrowable_reference(t, n),
+        .CallExpression => {
+            let args = t.arguments(n)
+            for i in 0..t.list_len(args) {
+                if contains_narrowable_reference(t, t.list_at(args, i)) { return true }
+            }
+            let expr = t.expression(n)
+            t.is_property_access_expression(expr) && contains_narrowable_reference(t, t.expression(expr))
+        },
+        .ParenthesizedExpression | .NonNullExpression | .TypeOfExpression => is_narrowing_expression(t, t.expression(n)),
+        .BinaryExpression => is_narrowing_binary_expression(t, n),
+        .PrefixUnaryExpression => t.prefix_unary_expression_operator(n) is .ExclamationToken &&
+            is_narrowing_expression(t, t.prefix_unary_expression_operand(n)),
+        _ => false
+    }
+}
+
+priv fn is_top_level_logical_expression(t: ast.Tree, initial: ast.Node) -> bool {
+    let n = initial
+    let p = t.parent(n)
+    while t.is_parenthesized_expression(p) || (t.is_prefix_unary_expression(p) && t.prefix_unary_expression_operator(p) is .ExclamationToken) {
+        n = p
+        p = t.parent(n)
+    }
+    let condition = match t.kind(p) {
+        .IfStatement | .WhileStatement | .DoStatement => t.expression(p) == n,
+        .ForStatement => t.for_statement_condition(p) == n,
+        .ConditionalExpression => t.conditional_expression_condition(p) == n,
+        _ => false
+    }
+    !condition && !t.is_logical_expression(p) && !(t.is_optional_chain(p) && t.expression(p) == n)
+}
+

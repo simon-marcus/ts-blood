@@ -1,0 +1,254 @@
+namespace bind
+
+priv fn bind_labeled_statement(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let exit = branch(mut f)
+    let label = f.tree.label(n)
+    let index = b.labels.len()
+    b.labels.push(Label { name: f.tree.text(label), break_target: exit })
+    bind_node(mut b, mut f, label)
+    bind_node(mut b, mut f, f.tree.statement(n))
+    if !b.labels[index].referenced { f.tree.nodes[label.id.to_u64()].flags |= ast.NF_UNREACHABLE }
+    b.labels.truncate(index)
+    add_antecedent(mut f, exit, b.flow)
+    b.flow = finish_flow_label(b, f, exit)
+}
+
+priv fn bind_break_or_continue_statement(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let label = f.tree.label(n)
+    let brk = f.tree.kind(n) is .BreakStatement
+    bind_node(mut b, mut f, label)
+    let target = if brk { b.break_target } else { b.continue_target }
+    if label.id != 0 {
+        target = ast.Flow {}
+        let i = b.labels.len()
+        while i > b.label_base {
+            i -= 1
+            if b.labels[i].name == f.tree.text(label) {
+                b.labels[i].referenced = true
+                target = if brk { b.labels[i].break_target } else { b.labels[i].continue_target }
+                break
+            }
+        }
+    }
+    if target.id != 0 {
+        add_antecedent(mut f, target, b.flow)
+        b.flow = b.unreachable
+        b.effects = true
+    }
+}
+
+priv fn set_continue_target(mut b: Binder, t: ast.Tree, n: ast.Node, target: ast.Flow) {
+    let i = b.labels.len()
+    let p = t.parent(n)
+    while i > b.label_base && t.is_labeled_statement(p) {
+        i -= 1
+        b.labels[i].continue_target = target
+        p = t.parent(p)
+    }
+}
+
+priv fn bind_iterative_statement(mut b: Binder, mut f: ast.File, stmt: ast.Node, exit: ast.Flow, cont: ast.Flow) {
+    let saved_break = b.break_target
+    let saved_continue = b.continue_target
+    b.break_target = exit
+    b.continue_target = cont
+    bind_node(mut b, mut f, stmt)
+    b.break_target = saved_break
+    b.continue_target = saved_continue
+}
+
+priv fn bind_loop(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let k = f.tree.kind(n)
+    let stmt = f.tree.statement(n)
+    let expr = f.tree.expression(n)
+    let init = f.tree.initializer(n)
+    let each = k is .ForInStatement | .ForOfStatement
+    if k is .ForStatement {
+        bind_node(mut b, mut f, init)
+        if b.flow == b.unreachable {
+            bind_node(mut b, mut f, f.tree.for_statement_condition(n))
+            bind_node(mut b, mut f, stmt)
+            bind_node(mut b, mut f, f.tree.for_statement_incrementor(n))
+            return
+        }
+    } else if each {
+        bind_node(mut b, mut f, expr)
+        if b.flow == b.unreachable {
+            bind_node(mut b, mut f, init)
+            bind_node(mut b, mut f, stmt)
+            return
+        }
+    }
+    let head = f.flows.add(ast.FlowRec { flags: ast.FF_LOOP_LABEL })
+    let exit = branch(mut f)
+    add_antecedent(mut f, head, b.flow)
+    b.flow = head
+    if k is .DoStatement {
+        let test_label = branch(mut f)
+        set_continue_target(mut b, f.tree, n, test_label)
+        bind_iterative_statement(mut b, mut f, stmt, exit, test_label)
+        add_antecedent(mut f, test_label, b.flow)
+        b.flow = finish_flow_label(b, f, test_label)
+        bind_condition(mut b, mut f, expr, head, exit)
+    } else {
+        set_continue_target(mut b, f.tree, n, head)
+        if each {
+            if k is .ForOfStatement { bind_node(mut b, mut f, f.tree.for_of_statement_await_modifier(n)) }
+            add_antecedent(mut f, exit, head)
+            bind_node(mut b, mut f, init)
+            if !f.tree.is_variable_declaration_list(init) { bind_assignment_target_flow(mut b, mut f, init) }
+            bind_iterative_statement(mut b, mut f, stmt, exit, head)
+        } else {
+            let body = branch(mut f)
+            let cont = if k is .ForStatement { branch(mut f) } else { head }
+            let condition = if k is .ForStatement { f.tree.for_statement_condition(n) } else { expr }
+            bind_condition(mut b, mut f, condition, body, exit)
+            b.flow = finish_flow_label(b, f, body)
+            bind_iterative_statement(mut b, mut f, stmt, exit, cont)
+            if k is .ForStatement {
+                add_antecedent(mut f, cont, b.flow)
+                b.flow = finish_flow_label(b, f, cont)
+                bind_node(mut b, mut f, f.tree.for_statement_incrementor(n))
+            }
+        }
+        add_antecedent(mut f, head, b.flow)
+    }
+    b.flow = finish_flow_label(b, f, exit)
+}
+
+priv fn bind_branches(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let yes = branch(mut f)
+    let no = branch(mut f)
+    let post = branch(mut f)
+    let entry = b.flow
+    let effects = b.effects
+    let expr = f.tree.is_conditional_expression(n)
+    if expr { b.effects = false }
+    let condition = if expr { f.tree.conditional_expression_condition(n) } else { f.tree.expression(n) }
+    bind_condition(mut b, mut f, condition, yes, no)
+    b.flow = finish_flow_label(b, f, yes)
+    if expr {
+        bind_node(mut b, mut f, f.tree.conditional_expression_question_token(n))
+        bind_node(mut b, mut f, f.tree.conditional_expression_when_true(n))
+    } else { bind_node(mut b, mut f, f.tree.if_statement_then_statement(n)) }
+    add_antecedent(mut f, post, b.flow)
+    b.flow = finish_flow_label(b, f, no)
+    if expr {
+        bind_node(mut b, mut f, f.tree.conditional_expression_colon_token(n))
+        bind_node(mut b, mut f, f.tree.conditional_expression_when_false(n))
+    } else { bind_node(mut b, mut f, f.tree.if_statement_else_statement(n)) }
+    add_antecedent(mut f, post, b.flow)
+    b.flow = if expr && !b.effects { entry } else { finish_flow_label(b, f, post) }
+    b.effects = b.effects || effects
+}
+
+priv fn bind_try_statement(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let ret = b.return_target
+    let exception = b.exception_target
+    let normal = branch(mut f)
+    let returns = branch(mut f)
+    let thrown = branch(mut f)
+    let cleanup = f.tree.try_statement_finally_block(n)
+    if cleanup.id != 0 { b.return_target = returns }
+    add_antecedent(mut f, thrown, b.flow)
+    b.exception_target = thrown
+    bind_node(mut b, mut f, f.tree.try_statement_try_block(n))
+    add_antecedent(mut f, normal, b.flow)
+    let handler = f.tree.try_statement_catch_clause(n)
+    if handler.id != 0 {
+        b.flow = finish_flow_label(b, f, thrown)
+        thrown = branch(mut f)
+        add_antecedent(mut f, thrown, b.flow)
+        b.exception_target = thrown
+        bind_node(mut b, mut f, handler)
+        add_antecedent(mut f, normal, b.flow)
+    }
+    b.return_target = ret
+    b.exception_target = exception
+    if cleanup.id == 0 {
+        b.flow = finish_flow_label(b, f, normal)
+        return
+    }
+    // The combined list preserves duplicates and does not count as a new reference.
+    let target = branch(mut f)
+    for label in [normal, thrown, returns] {
+        let list = f.flows.record(label).extra
+        for i in 0..f.flows.list_len(list) {
+            let edge = f.flows.list_at(list, i)
+            f.flows.add_antecedent(target, edge)
+        }
+    }
+    b.flow = target
+    bind_node(mut b, mut f, cleanup)
+    if (f.flows.record(b.flow).flags & ast.FF_UNREACHABLE) != 0 {
+        b.flow = b.unreachable
+        return
+    }
+    let return_list = f.flows.record(returns).extra
+    let exception_list = f.flows.record(thrown).extra
+    let normal_list = f.flows.record(normal).extra
+    if ret.id != 0 && return_list.id != 0 {
+        let edge = create_reduce_label(mut f, target, return_list, b.flow)
+        add_antecedent(mut f, ret, edge)
+    }
+    if exception.id != 0 && exception_list.id != 0 {
+        let edge = create_reduce_label(mut f, target, exception_list, b.flow)
+        add_antecedent(mut f, exception, edge)
+    }
+    b.flow = if normal_list.id == 0 { b.unreachable } else { create_reduce_label(mut f, target, normal_list, b.flow) }
+}
+
+priv fn bind_switch_statement(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let exit = branch(mut f)
+    bind_node(mut b, mut f, f.tree.expression(n))
+    let brk = b.break_target
+    let pre = b.pre_switch
+    b.break_target = exit
+    b.pre_switch = b.flow
+    let block = f.tree.switch_statement_case_block(n)
+    bind_node(mut b, mut f, block)
+    add_antecedent(mut f, exit, b.flow)
+    let list = f.tree.case_block_clauses(block)
+    let has_default = for i in 0..f.tree.list_len(list) {
+        if f.tree.is_default_clause(f.tree.list_at(list, i)) { break true }
+    } else { false }
+    if !has_default {
+        let edge = create_flow_switch_clause(mut f, b.pre_switch, n, 0, 0)
+        add_antecedent(mut f, exit, edge)
+    }
+    b.break_target = brk
+    b.pre_switch = pre
+    b.flow = finish_flow_label(b, f, exit)
+}
+
+priv fn bind_case_block(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let stmt = f.tree.parent(n)
+    let expr = f.tree.expression(stmt)
+    let list = f.tree.case_block_clauses(n)
+    let count = f.tree.list_len(list)
+    let narrow = f.tree.kind(expr) is .TrueKeyword || is_narrowing_expression(f.tree, expr)
+    let fall = b.unreachable
+    let i: u32 = 0
+    while i < count {
+        let start = i
+        while i + 1 < count && f.tree.list_len(f.tree.statements(f.tree.list_at(list, i))) == 0 {
+            if fall == b.unreachable { b.flow = b.pre_switch }
+            bind_node(mut b, mut f, f.tree.list_at(list, i))
+            i += 1
+        }
+        let label = branch(mut f)
+        let edge = if narrow { create_flow_switch_clause(mut f, b.pre_switch, stmt, start, i + 1) } else { b.pre_switch }
+        add_antecedent(mut f, label, edge)
+        add_antecedent(mut f, label, fall)
+        b.flow = finish_flow_label(b, f, label)
+        let clause = f.tree.list_at(list, i)
+        bind_node(mut b, mut f, clause)
+        fall = b.flow
+        if (f.flows.record(fall).flags & ast.FF_UNREACHABLE) == 0 && i + 1 < count {
+            if f.tree.is_case_clause(clause) { f.tree.set_case_clause_fallthrough_flow_node(clause, fall) }
+            else { f.tree.set_default_clause_fallthrough_flow_node(clause, fall) }
+        }
+        i += 1
+    }
+}
+

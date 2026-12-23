@@ -1,0 +1,196 @@
+namespace bind
+
+priv fn bind_assignment_target_flow(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    match f.tree.kind(n) {
+        .ArrayLiteralExpression => {
+            let list = f.tree.elements(n)
+            for i in 0..f.tree.list_len(list) {
+                let e = f.tree.list_at(list, i)
+                if f.tree.is_spread_element(e) { bind_assignment_target_flow(mut b, mut f, f.tree.expression(e)) }
+                else { bind_destructuring_target_flow(mut b, mut f, e) }
+            }
+        },
+        .ObjectLiteralExpression => {
+            let list = f.tree.properties(n)
+            for i in 0..f.tree.list_len(list) {
+                let p = f.tree.list_at(list, i)
+                match f.tree.kind(p) {
+                    .PropertyAssignment => bind_destructuring_target_flow(mut b, mut f, f.tree.initializer(p)),
+                    .ShorthandPropertyAssignment => bind_assignment_target_flow(mut b, mut f, f.tree.name(p)),
+                    .SpreadAssignment => bind_assignment_target_flow(mut b, mut f, f.tree.expression(p)),
+                    _ => {}
+                }
+            }
+        },
+        _ => {
+            if is_narrowable_reference(f.tree, n) { create_flow_mutation(mut b, mut f, ast.FF_ASSIGNMENT, n) }
+        }
+    }
+}
+
+priv fn bind_destructuring_target_flow(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let target = if f.tree.is_binary_expression(n) && f.tree.get_operator(n) is .EqualsToken { f.tree.binary_expression_left(n) } else { n }
+    bind_assignment_target_flow(mut b, mut f, target)
+}
+
+priv fn bind_initialized_variable_flow(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let name = f.tree.name(n)
+    if name.id != 0 && f.tree.is_binding_pattern(name) {
+        let list = f.tree.elements(name)
+        for i in 0..f.tree.list_len(list) { bind_initialized_variable_flow(mut b, mut f, f.tree.list_at(list, i)) }
+    } else { create_flow_mutation(mut b, mut f, ast.FF_ASSIGNMENT, n) }
+}
+
+priv fn bind_unary_expression_flow(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let op = f.tree.get_operator(n)
+    if op is .ExclamationToken {
+        let yes = b.true_target
+        b.true_target = b.false_target
+        b.false_target = yes
+        bind_each_child(mut b, mut f, n)
+        b.false_target = b.true_target
+        b.true_target = yes
+    } else {
+        bind_each_child(mut b, mut f, n)
+        if op is .PlusPlusToken | .MinusMinusToken {
+            let operand = if f.tree.is_prefix_unary_expression(n) { f.tree.prefix_unary_expression_operand(n) } else { f.tree.postfix_unary_expression_operand(n) }
+            bind_assignment_target_flow(mut b, mut f, operand)
+        }
+    }
+}
+
+priv fn bind_binary_expression_flow(mut b: Binder, mut f: ast.File, n: ast.Node, pattern: bool) {
+    let op = f.tree.get_operator(n)
+    let left = f.tree.binary_expression_left(n)
+    let right = f.tree.binary_expression_right(n)
+    if f.tree.is_destructuring_assignment(n) {
+        if pattern {
+            bind_node(mut b, mut f, f.tree.binary_expression_operator_token(n))
+            bind_node(mut b, mut f, right)
+        }
+        b.assignment_pattern = true
+        bind_node(mut b, mut f, left)
+        bind_node(mut b, mut f, f.tree.binary_expression_type(n))
+        if !pattern {
+            b.assignment_pattern = false
+            bind_node(mut b, mut f, f.tree.binary_expression_operator_token(n))
+            bind_node(mut b, mut f, right)
+        }
+        bind_assignment_target_flow(mut b, mut f, left)
+    } else if ast.is_logical_or_coalescing_binary_operator(op) || ast.is_logical_or_coalescing_assignment_operator(op) {
+        bind_logical_flow(mut b, mut f, n, false)
+    } else {
+        bind_node(mut b, mut f, left)
+        bind_node(mut b, mut f, f.tree.binary_expression_type(n))
+        if op is .CommaToken { maybe_bind_expression_flow_if_call(mut b, mut f, left) }
+        bind_node(mut b, mut f, f.tree.binary_expression_operator_token(n))
+        bind_node(mut b, mut f, right)
+        if op is .CommaToken { maybe_bind_expression_flow_if_call(mut b, mut f, right) }
+        if ast.is_assignment_operator(op) && !f.tree.is_assignment_target(n) {
+            bind_assignment_target_flow(mut b, mut f, left)
+            if op is .EqualsToken && f.tree.is_element_access_expression(left) && is_narrowable_operand(f.tree, f.tree.expression(left)) {
+                create_flow_mutation(mut b, mut f, ast.FF_ARRAY_MUTATION, n)
+            }
+        }
+    }
+}
+
+priv fn do_with_conditional_branches(mut b: Binder, mut f: ast.File, n: ast.Node, yes: ast.Flow, no: ast.Flow, rest: bool) {
+    let a = b.true_target
+    let c = b.false_target
+    b.true_target = yes
+    b.false_target = no
+    if rest {
+        match f.tree.kind(n) {
+            .PropertyAccessExpression => {
+                bind_node(mut b, mut f, f.tree.question_dot_token(n))
+                bind_node(mut b, mut f, f.tree.name(n))
+            },
+            .ElementAccessExpression => {
+                bind_node(mut b, mut f, f.tree.question_dot_token(n))
+                bind_node(mut b, mut f, f.tree.element_access_expression_argument_expression(n))
+            },
+            .CallExpression => {
+                bind_node(mut b, mut f, f.tree.question_dot_token(n))
+                bind_list(mut b, mut f, f.tree.type_arguments(n))
+                bind_list(mut b, mut f, f.tree.arguments(n))
+            },
+            _ => {}
+        }
+    } else { bind_node(mut b, mut f, n) }
+    b.true_target = a
+    b.false_target = c
+}
+
+priv fn bind_condition(mut b: Binder, mut f: ast.File, n: ast.Node, yes: ast.Flow, no: ast.Flow) {
+    do_with_conditional_branches(mut b, mut f, n, yes, no, false)
+    if n.id == 0 || (!f.tree.is_logical_or_coalescing_assignment_expression(f.tree.skip_parentheses(n)) &&
+        !f.tree.is_logical_expression(n) && !(f.tree.is_optional_chain(n) && f.tree.is_outermost_optional_chain(n))) {
+        add_conditions(b, mut f, n, yes, no)
+    }
+}
+
+priv fn bind_logical_flow(mut b: Binder, mut f: ast.File, n: ast.Node, optional: bool) {
+    let top = is_top_level_logical_expression(f.tree, n)
+    let entry = b.flow
+    let effects = b.effects
+    let yes = if top { branch(mut f) } else { b.true_target }
+    let no = if top { yes } else { b.false_target }
+    if optional {
+        bind_optional_chain(mut b, mut f, n, yes, no)
+    } else {
+        if top { b.effects = false }
+        bind_logical_like_expression(mut b, mut f, n, yes, no)
+    }
+    if top {
+        b.flow = if b.effects { finish_flow_label(b, f, yes) } else { entry }
+        b.effects = b.effects || effects
+    }
+}
+
+priv fn bind_logical_like_expression(mut b: Binder, mut f: ast.File, n: ast.Node, yes: ast.Flow, no: ast.Flow) {
+    let pre = branch(mut f)
+    let op = f.tree.get_operator(n)
+    let left = f.tree.binary_expression_left(n)
+    let right = f.tree.binary_expression_right(n)
+    if op is .AmpersandAmpersandToken | .AmpersandAmpersandEqualsToken { bind_condition(mut b, mut f, left, pre, no) }
+    else { bind_condition(mut b, mut f, left, yes, pre) }
+    b.flow = finish_flow_label(b, f, pre)
+    bind_node(mut b, mut f, f.tree.binary_expression_operator_token(n))
+    if ast.is_logical_or_coalescing_assignment_operator(op) {
+        do_with_conditional_branches(mut b, mut f, right, yes, no, false)
+        bind_assignment_target_flow(mut b, mut f, left)
+        add_conditions(b, mut f, n, yes, no)
+    } else { bind_condition(mut b, mut f, right, yes, no) }
+}
+
+priv fn bind_optional_chain(mut b: Binder, mut f: ast.File, n: ast.Node, yes: ast.Flow, no: ast.Flow) {
+    let root = f.tree.is_optional_chain_root(n)
+    let pre = if root { branch(mut f) } else { yes }
+    let expr = f.tree.expression(n)
+    do_with_conditional_branches(mut b, mut f, expr, pre, no, false)
+    if !f.tree.is_optional_chain(expr) || f.tree.is_outermost_optional_chain(expr) { add_conditions(b, mut f, expr, pre, no) }
+    if root { b.flow = finish_flow_label(b, f, pre) }
+    do_with_conditional_branches(mut b, mut f, n, yes, no, true)
+    if f.tree.is_outermost_optional_chain(n) { add_conditions(b, mut f, n, yes, no) }
+}
+
+priv fn bind_access_or_call_flow(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let call = f.tree.is_call_expression(n)
+    let expr = f.tree.expression(n)
+    if f.tree.is_optional_chain(n) {
+        bind_logical_flow(mut b, mut f, n, true)
+    } else if call && f.tree.kind(f.tree.skip_parentheses(expr)) is .FunctionExpression | .ArrowFunction {
+        bind_list(mut b, mut f, f.tree.type_arguments(n))
+        bind_list(mut b, mut f, f.tree.arguments(n))
+        bind_node(mut b, mut f, expr)
+    } else {
+        bind_each_child(mut b, mut f, n)
+        if call && f.tree.kind(expr) is .SuperKeyword { create_flow_call(mut b, mut f, n) }
+    }
+    if call && f.tree.is_property_access_expression(expr) && f.tree.is_identifier(f.tree.name(expr)) &&
+        is_narrowable_operand(f.tree, f.tree.expression(expr)) && f.tree.is_push_or_unshift_identifier(f.tree.name(expr)) {
+        create_flow_mutation(mut b, mut f, ast.FF_ARRAY_MUTATION, n)
+    }
+}
+

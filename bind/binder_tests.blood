@@ -1,0 +1,62 @@
+namespace bind
+
+priv fn parsed(text: [u8], js: bool) -> ast.File {
+    let kind = if js { syntax.parse.JS } else { syntax.parse.TS }
+    let path = if js { "a.js" } else { "a.ts" }
+    syntax.parse.parse_source_file(text, ast.ParseOptions { script_kind: kind }, path, path)
+}
+
+test "functions first, export pairs and binder reuse" {
+    let f = parsed("export let x = 1; export function g() { if (x) return x; x++; }", false)
+    let b = Binder.new()
+    b.bind_file(mut f, Options {})
+    let root = f.info.root
+    let locals = f.tree.locals(root)
+    let exports = f.symbols.record(f.tree.symbol(root)).exports
+    assert f.symbols.key_at(locals, 0) == f.atoms.lookup("g")
+    assert f.symbols.key_at(exports, 1) == f.atoms.lookup("x")
+    assert f.symbols.record(f.symbols.symbol_at(locals, 0)).export_symbol == f.symbols.symbol_at(exports, 0)
+    let g = f.tree.list_at(f.tree.statements(root), 1)
+    assert f.tree.next_container(root) == g
+    assert (f.tree.flags(g) & ast.NF_HAS_EXPLICIT_RETURN) != 0 && f.tree.end_flow_node(g).id != 0
+    assert f.info.symbol_count == 5
+    b.bind_file(mut f, Options {})
+    assert f.info.symbol_count == 5
+    let js = parsed("exports.x = 1; function h() {} h.y = 2;", true)
+    b.bind_file(mut js, Options {})
+    let table = js.tree.locals(js.info.root)
+    assert js.symbols.get(table, ast.ATOM_MODULE).id != 0
+    let h = js.symbols.get(table, js.atoms.lookup("h"))
+    assert js.symbols.get(js.symbols.record(h).exports, js.atoms.lookup("y")).id != 0
+}
+
+test "flow cycles, switch ranges, finally reductions, unused labels and unreachable statements" {
+    let f = parsed("function g(x) { unused: while (x) { try { switch (x) { case 1: x--; break; default: return; } } finally { x++; } } throw x; x++; }", false)
+    bind_file(mut f, Options {})
+    let g = f.tree.list_at(f.tree.statements(f.info.root), 0)
+    let stmts = f.tree.statements(f.tree.body(g))
+    assert (f.tree.flags(f.tree.label(f.tree.list_at(stmts, 0))) & ast.NF_UNREACHABLE) != 0
+    assert (f.tree.flags(f.tree.list_at(stmts, 2)) & ast.NF_UNREACHABLE) != 0
+    let flags: u32 = 0
+    for r in f.flows.records { flags |= r.flags }
+    assert (flags & ast.FF_SWITCH_CLAUSE) != 0 && (flags & ast.FF_REDUCE_LABEL) != 0 && (flags & ast.FF_LOOP_LABEL) != 0
+}
+
+test "numbered private and pattern names survive freeze" {
+    let files: Vec<ast.File> = []
+    for _ in 0..2 {
+        let f = parsed("class C { #p = 1; } declare module '*.x' { export const x: number; }", false)
+        bind_file(mut f, Options {})
+        assert f.info.numbered_names.len() == 1
+        assert f.info.pattern_ambient_modules.len() == 1
+        files.push(move f)
+    }
+    let p = provide { std.tasks.PoolTasks } { ast.Program.freeze(move files) }
+    assert p.files[0].numbered_names[0].atom != p.files[1].numbered_names[0].atom
+    for info in p.files {
+        let cls = p.symbol(p.list_at(p.statements(info.root), 0))
+        let members = p.symbols.record(cls).members
+        assert p.symbols.get(members, info.numbered_names[0].atom).id != 0
+    }
+}
+

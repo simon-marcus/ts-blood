@@ -1,0 +1,176 @@
+namespace bind
+
+priv fn bind_block_scoped_declaration(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32, excludes: u32) {
+    let c = b.block
+    if f.tree.is_module_declaration(c) || (f.tree.is_source_file(c) && (f.info.is_external_module() || b.common_js)) {
+        let _ = declare_module_member(mut b, mut f, n, flags, excludes)
+    } else {
+        let _ = declare_local(mut b, mut f, c, n, flags, excludes)
+    }
+}
+
+priv fn bind_type_parameter(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let p = f.tree.parent(n)
+    if f.tree.kind(p) is .InferType {
+        while p.id != 0 {
+            let c = f.tree.parent(p)
+            if f.tree.kind(c) is .ConditionalType && f.tree.conditional_type_extends_type(c) == p {
+                let _ = declare_local(mut b, mut f, c, n, ast.SF_TYPE_PARAMETER, ast.SF_TYPE_PARAMETER_EXCLUDES)
+                return
+            }
+            p = c
+        }
+        let name = get_declaration_name(mut b, mut f, n)
+        bind_anonymous_declaration(mut b, mut f, n, ast.SF_TYPE_PARAMETER, name)
+    } else {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_TYPE_PARAMETER, ast.SF_TYPE_PARAMETER_EXCLUDES)
+    }
+}
+
+priv fn bind_parameter(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    check_strict_mode(mut f, n)
+    let p = f.tree.parent(n)
+    if f.tree.is_binding_pattern(f.tree.name(n)) {
+        let params = f.tree.parameters(p)
+        let index = for i in 0..f.tree.list_len(params) {
+            if f.tree.list_at(params, i) == n { break i.to_i64() }
+        } else { -1 }
+        let key = f.atoms.intern("__$index")
+        bind_anonymous_declaration(mut b, mut f, n, ast.SF_FUNCTION_SCOPED_VARIABLE, key)
+    } else {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_FUNCTION_SCOPED_VARIABLE, ast.SF_PARAMETER_EXCLUDES)
+    }
+    if f.tree.is_parameter_property_declaration(n, p) {
+        let owner = f.tree.symbol(f.tree.parent(p))
+        let flags = ast.SF_PROPERTY | (if f.tree.parameter_question_token(n).id != 0 { ast.SF_OPTIONAL } else { 0 })
+        let members = f.symbols.get_members(owner)
+        let _ = declare_symbol(mut b, mut f, members, owner, n, flags, ast.SF_PROPERTY_EXCLUDES)
+    }
+}
+
+priv fn bind_variable_declaration_or_binding_element(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    check_strict_mode(mut f, n)
+    let name = f.tree.name(n)
+    if name.id == 0 || f.tree.is_binding_pattern(name) { return }
+    if f.tree.is_variable_declaration_initialized_to_require(n) {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_ALIAS, ast.SF_ALIAS_EXCLUDES)
+    } else if f.tree.is_block_or_catch_scoped(n) {
+        bind_block_scoped_declaration(mut b, mut f, n, ast.SF_BLOCK_SCOPED_VARIABLE, ast.SF_BLOCK_SCOPED_VARIABLE_EXCLUDES)
+    } else {
+        let excludes = if f.tree.is_part_of_parameter_declaration(n) { ast.SF_PARAMETER_EXCLUDES } else { ast.SF_FUNCTION_SCOPED_VARIABLE_EXCLUDES }
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_FUNCTION_SCOPED_VARIABLE, excludes)
+    }
+}
+
+priv fn bind_class_like_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    check_strict_mode(mut f, n)
+    if f.tree.is_class_declaration(n) {
+        bind_block_scoped_declaration(mut b, mut f, n, ast.SF_CLASS, ast.SF_CLASS_EXCLUDES)
+    } else {
+        let name = f.tree.name(n)
+        let key = if name.id == 0 { ast.ATOM_INTERNAL_CLASS } else { f.tree.text(name) }
+        bind_anonymous_declaration(mut b, mut f, n, ast.SF_CLASS, key)
+    }
+    let sym = f.tree.symbol(n)
+    let proto = f.symbols.new_symbol(ast.ATOM_PROTOTYPE, ast.SF_PROPERTY | ast.SF_PROTOTYPE)
+    let exports = f.symbols.get_exports(sym)
+    let old = f.symbols.get(exports, ast.ATOM_PROTOTYPE)
+    if old.id != 0 {
+        let d = f.symbols.declaration_at(old, 0)
+        error_on_node(mut f, d, diag.DUPLICATE_IDENTIFIER_0, ["prototype"])
+    }
+    f.symbols.set(exports, ast.ATOM_PROTOTYPE, proto)
+    f.symbols.records[proto.id.to_u64()].parent = sym
+}
+
+priv fn check_async(mut b: Binder, f: ast.File, n: ast.Node) {
+    if !f.info.is_declaration_file && (f.tree.flags(n) & ast.NF_AMBIENT) == 0 && f.tree.is_async_function(n) {
+        b.emit_flags |= ast.NF_HAS_ASYNC_FUNCTIONS
+    }
+}
+
+priv fn bind_property_or_method_or_accessor(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let optional = if f.tree.kind(f.tree.postfix_token(n)) is .QuestionToken { ast.SF_OPTIONAL } else { 0 }
+    let (flags, excludes) = match f.tree.kind(n) {
+        .PropertyDeclaration | .PropertySignature => {
+            if f.tree.is_auto_accessor_property_declaration(n) { (ast.SF_ACCESSOR | optional, ast.SF_ACCESSOR_EXCLUDES) }
+            else { (ast.SF_PROPERTY | optional, ast.SF_PROPERTY_EXCLUDES) }
+        },
+        .EnumMember => (ast.SF_ENUM_MEMBER, ast.SF_ENUM_MEMBER_EXCLUDES),
+        .MethodDeclaration | .MethodSignature => (ast.SF_METHOD | optional, if f.tree.is_object_literal_method(n) { ast.SF_VALUE } else { ast.SF_METHOD_EXCLUDES }),
+        .GetAccessor => (ast.SF_GET_ACCESSOR, ast.SF_GET_ACCESSOR_EXCLUDES),
+        .SetAccessor => (ast.SF_SET_ACCESSOR, ast.SF_SET_ACCESSOR_EXCLUDES),
+        _ => (ast.SF_PROPERTY, ast.SF_PROPERTY_EXCLUDES)
+    }
+    check_async(mut b, f, n)
+    if b.flow.id != 0 && f.tree.is_object_literal_or_class_expression_method_or_accessor(n) { f.tree.set_flow_node(n, b.flow) }
+    if f.tree.has_dynamic_name(n) {
+        bind_anonymous_declaration(mut b, mut f, n, flags, ast.ATOM_INTERNAL_COMPUTED)
+    } else {
+        let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, flags, excludes)
+    }
+}
+
+priv fn bind_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    match f.tree.kind(n) {
+        .TypeParameter => bind_type_parameter(mut b, mut f, n),
+        .Parameter => bind_parameter(mut b, mut f, n),
+        .BindingElement | .VariableDeclaration => {
+            if f.tree.is_binding_element(n) { f.tree.set_flow_node(n, b.flow) }
+            bind_variable_declaration_or_binding_element(mut b, mut f, n)
+        },
+        .PropertyDeclaration | .PropertySignature | .PropertyAssignment | .ShorthandPropertyAssignment |
+        .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor | .EnumMember => bind_property_or_method_or_accessor(mut b, mut f, n),
+        .CallSignature | .ConstructSignature | .IndexSignature | .Constructor => {
+            let flags = if f.tree.kind(n) is .Constructor { ast.SF_CONSTRUCTOR } else { ast.SF_SIGNATURE }
+            let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, flags, 0)
+        },
+        .FunctionDeclaration => {
+            check_async(mut b, f, n)
+            check_strict_mode(mut f, n)
+            bind_block_scoped_declaration(mut b, mut f, n, ast.SF_FUNCTION, ast.SF_FUNCTION_EXCLUDES)
+        },
+        .FunctionType | .ConstructorType => {
+            let name = get_declaration_name(mut b, mut f, n)
+            let sig = f.symbols.new_symbol(name, ast.SF_SIGNATURE)
+            add_declaration_to_symbol(mut b, mut f, sig, n, ast.SF_SIGNATURE)
+            let literal = f.symbols.new_symbol(ast.ATOM_INTERNAL_TYPE, ast.SF_TYPE_LITERAL)
+            add_declaration_to_symbol(mut b, mut f, literal, n, ast.SF_TYPE_LITERAL)
+            let members = f.symbols.get_members(literal)
+            f.symbols.set(members, name, sig)
+        },
+        .TypeLiteral | .MappedType => bind_anonymous_declaration(mut b, mut f, n, ast.SF_TYPE_LITERAL, ast.ATOM_INTERNAL_TYPE),
+        .ObjectLiteralExpression => bind_anonymous_declaration(mut b, mut f, n, ast.SF_OBJECT_LITERAL, ast.ATOM_INTERNAL_OBJECT),
+        .FunctionExpression | .ArrowFunction => {
+            check_async(mut b, f, n)
+            f.tree.set_flow_node(n, b.flow)
+            let key = ast.ATOM_INTERNAL_FUNCTION
+            if f.tree.is_function_expression(n) && f.tree.name(n).id != 0 {
+                check_strict_mode(mut f, n)
+                key = f.tree.text(f.tree.name(n))
+            }
+            bind_anonymous_declaration(mut b, mut f, n, ast.SF_FUNCTION, key)
+        },
+        .ClassExpression | .ClassDeclaration => bind_class_like_declaration(mut b, mut f, n),
+        .InterfaceDeclaration => bind_block_scoped_declaration(mut b, mut f, n, ast.SF_INTERFACE, ast.SF_INTERFACE_EXCLUDES),
+        .TypeAliasDeclaration => bind_block_scoped_declaration(mut b, mut f, n, ast.SF_TYPE_ALIAS, ast.SF_TYPE_ALIAS_EXCLUDES),
+        .JSTypeAliasDeclaration if !f.tree.is_source_file(b.block) => bind_block_scoped_declaration(mut b, mut f, n, ast.SF_TYPE_ALIAS, ast.SF_TYPE_ALIAS_EXCLUDES),
+        .EnumDeclaration => {
+            if f.tree.is_enum_const(n) { bind_block_scoped_declaration(mut b, mut f, n, ast.SF_CONST_ENUM, ast.SF_CONST_ENUM_EXCLUDES) }
+            else { bind_block_scoped_declaration(mut b, mut f, n, ast.SF_REGULAR_ENUM, ast.SF_REGULAR_ENUM_EXCLUDES) }
+        },
+        .ModuleDeclaration => bind_module_declaration(mut b, mut f, n),
+        .ImportEqualsDeclaration | .NamespaceImport | .ImportSpecifier | .ExportSpecifier | .ImportClause => {
+            if !f.tree.is_import_clause(n) || f.tree.name(n).id != 0 {
+                let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_ALIAS, ast.SF_ALIAS_EXCLUDES)
+            }
+        },
+        .NamespaceExportDeclaration => bind_namespace_export_declaration(mut b, mut f, n),
+        .ExportDeclaration | .ExportAssignment => bind_export_declaration(mut b, mut f, n),
+        .SourceFile => bind_source_file_if_external_module(mut b, mut f, n),
+        .JsxAttributes => bind_anonymous_declaration(mut b, mut f, n, ast.SF_OBJECT_LITERAL, ast.ATOM_INTERNAL_JSX_ATTRIBUTES),
+        .JsxAttribute => { let _ = declare_symbol_and_add_to_symbol_table(mut b, mut f, n, ast.SF_PROPERTY, ast.SF_PROPERTY_EXCLUDES) },
+        _ => {}
+    }
+}
+

@@ -1,0 +1,185 @@
+namespace bind
+
+pub fn bind_file(mut f: ast.File, options: Options) {
+    let b = Binder.new()
+    b.bind_file(mut f, options)
+}
+
+pub fn Binder.bind_file(mut b: Binder, mut f: ast.File, _options: Options) {
+    if f.info.is_bound { return }
+    b.labels.clear()
+    b.expandos.clear()
+    b.not_const.clear()
+    b.container = ast.Node {}
+    b.block = ast.Node {}
+    b.last = ast.Node {}
+    b.effects = false
+    b.parse_error = false
+    b.emit_flags = 0
+    b.common_js = false
+    b.unreachable = f.flows.add(ast.FlowRec { flags: ast.FF_UNREACHABLE })
+    let root = f.info.root
+    bind_node(mut b, mut f, root)
+    bind_deferred_expando_assignments(mut b, mut f)
+    f.info.symbol_count = f.symbols.records.len().to_u32() - 1
+    f.info.is_bound = true
+}
+
+priv fn bind_node(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    if n.id == 0 { return }
+    let k = f.tree.kind(n)
+    match k {
+        .Identifier => {
+            f.tree.set_flow_node(n, b.flow)
+            check_contextual_identifier(mut f, n)
+        },
+        .ThisKeyword | .SuperKeyword | .MetaProperty => {
+            if k is .ThisKeyword { b.seen_this = true }
+            f.tree.set_flow_node(n, b.flow)
+        },
+        .ThisType => { b.seen_this = true },
+        .QualifiedName => {
+            if b.flow.id != 0 && f.tree.is_part_of_type_query(n) { f.tree.set_flow_node(n, b.flow) }
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if b.flow.id != 0 && is_narrowable_reference(f.tree, n) { f.tree.set_flow_node(n, b.flow) }
+        },
+        .BinaryExpression | .CallExpression => {
+            bind_assignment_declaration(mut b, mut f, n)
+            if k is .BinaryExpression { check_strict_mode(mut f, n) }
+        },
+        .PrivateIdentifier | .CatchClause | .DeleteExpression | .PostfixUnaryExpression | .PrefixUnaryExpression |
+        .WithStatement | .LabeledStatement => check_strict_mode(mut f, n),
+        _ => bind_declaration(mut b, mut f, n)
+    }
+    let error = (f.tree.flags(n) & ast.NF_THIS_NODE_HAS_ERROR) != 0
+    if k.value() > ast.LAST_TOKEN.value() {
+        let saved = b.parse_error
+        b.parse_error = false
+        let flags = get_container_flags(f.tree, n)
+        if flags == 0 { bind_children(mut b, mut f, n) } else { bind_container(mut b, mut f, n, flags) }
+        error = error || b.parse_error
+        b.parse_error = saved
+    }
+    if error {
+        f.tree.nodes[n.id.to_u64()].flags |= ast.NF_THIS_NODE_OR_ANY_SUB_NODES_HAS_ERROR
+        b.parse_error = true
+    }
+}
+
+priv fn bind_each_child(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let cursor = f.tree.children(n)
+    loop {
+        let child = f.tree.next_child(mut cursor)
+        if child.id == 0 { break }
+        bind_node(mut b, mut f, child)
+    }
+}
+
+priv fn bind_list(mut b: Binder, mut f: ast.File, list: ast.List) {
+    for i in 0..f.tree.list_len(list) {
+        let child = f.tree.list_at(list, i)
+        bind_node(mut b, mut f, child)
+    }
+}
+
+priv fn bind_each_statement_functions_first(mut b: Binder, mut f: ast.File, list: ast.List) {
+    for pass in 0..2 {
+        for i in 0..f.tree.list_len(list) {
+            let child = f.tree.list_at(list, i)
+            if f.tree.is_function_declaration(child) == (pass == 0) { bind_node(mut b, mut f, child) }
+        }
+    }
+}
+
+priv fn bind_children(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let pattern = b.assignment_pattern
+    b.assignment_pattern = false
+    let k = f.tree.kind(n)
+    if b.flow == b.unreachable {
+        if f.tree.flow_node(n).id != 0 { f.tree.set_flow_node(n, ast.Flow {}) }
+        if f.tree.is_potentially_executable_node(n) { f.tree.nodes[n.id.to_u64()].flags |= ast.NF_UNREACHABLE }
+        bind_each_child(mut b, mut f, n)
+        b.assignment_pattern = pattern
+        return
+    }
+    if k.is_statement() { f.tree.set_flow_node(n, b.flow) }
+    match k {
+        .SourceFile | .Block | .ModuleBlock => {
+            let list = f.tree.statements(n)
+            bind_each_statement_functions_first(mut b, mut f, list)
+            if k is .SourceFile { bind_node(mut b, mut f, f.tree.source_file_end_of_file_token(n)) }
+        },
+        .WhileStatement | .DoStatement | .ForStatement | .ForInStatement | .ForOfStatement => bind_loop(mut b, mut f, n),
+        .IfStatement | .ConditionalExpression => bind_branches(mut b, mut f, n),
+        .ReturnStatement | .ThrowStatement => {
+            bind_node(mut b, mut f, f.tree.expression(n))
+            if k is .ReturnStatement {
+                if b.return_target.id != 0 { add_antecedent(mut f, b.return_target, b.flow) }
+                b.explicit_return = true
+            }
+            b.flow = b.unreachable
+            b.effects = true
+        },
+        .BreakStatement | .ContinueStatement => bind_break_or_continue_statement(mut b, mut f, n),
+        .TryStatement => bind_try_statement(mut b, mut f, n),
+        .SwitchStatement => bind_switch_statement(mut b, mut f, n),
+        .CaseBlock => bind_case_block(mut b, mut f, n),
+        .CaseClause | .DefaultClause => {
+            if k is .CaseClause {
+                let saved = b.flow
+                b.flow = b.pre_switch
+                bind_node(mut b, mut f, f.tree.expression(n))
+                b.flow = saved
+            }
+            bind_list(mut b, mut f, f.tree.statements(n))
+        },
+        .ExpressionStatement => {
+            let expr = f.tree.expression(n)
+            bind_node(mut b, mut f, expr)
+            maybe_bind_expression_flow_if_call(mut b, mut f, expr)
+        },
+        .LabeledStatement => bind_labeled_statement(mut b, mut f, n),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => bind_unary_expression_flow(mut b, mut f, n),
+        .BinaryExpression => bind_binary_expression_flow(mut b, mut f, n, pattern),
+        .DeleteExpression => {
+            bind_each_child(mut b, mut f, n)
+            let expr = f.tree.expression(n)
+            if f.tree.is_property_access_expression(expr) { bind_assignment_target_flow(mut b, mut f, expr) }
+        },
+        .VariableDeclaration => {
+            bind_each_child(mut b, mut f, n)
+            if f.tree.initializer(n).id != 0 || f.tree.kind(f.tree.parent(f.tree.parent(n))) is .ForInStatement | .ForOfStatement {
+                bind_initialized_variable_flow(mut b, mut f, n)
+            }
+        },
+        .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression | .CallExpression => bind_access_or_call_flow(mut b, mut f, n),
+        .BindingElement | .Parameter => {
+            if k is .Parameter { bind_list(mut b, mut f, f.tree.modifiers(n)) }
+            bind_node(mut b, mut f, f.tree.dot_dot_dot_token(n))
+            if k is .Parameter {
+                bind_node(mut b, mut f, f.tree.parameter_question_token(n))
+                bind_node(mut b, mut f, f.tree.type_node(n))
+            } else { bind_node(mut b, mut f, f.tree.binding_element_property_name(n)) }
+            let init = f.tree.initializer(n)
+            if init.id != 0 {
+                let entry = b.flow
+                bind_node(mut b, mut f, init)
+                if entry != b.unreachable && entry != b.flow {
+                    let exit = branch(mut f)
+                    add_antecedent(mut f, exit, entry)
+                    add_antecedent(mut f, exit, b.flow)
+                    b.flow = finish_flow_label(b, f, exit)
+                }
+            }
+            bind_node(mut b, mut f, f.tree.name(n))
+        },
+        .ObjectLiteralExpression | .ArrayLiteralExpression | .PropertyAssignment | .SpreadElement => {
+            b.assignment_pattern = pattern
+            bind_each_child(mut b, mut f, n)
+        },
+        _ => bind_each_child(mut b, mut f, n)
+    }
+    b.assignment_pattern = pattern
+}
+

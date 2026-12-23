@@ -1,0 +1,156 @@
+namespace bind
+
+priv fn set_common_js_module_indicator(mut b: Binder, mut f: ast.File) -> bool {
+    if f.info.common_js_module_indicator.id == 0 { return false }
+    if !b.common_js {
+        b.common_js = true
+        if !f.info.is_external_module() { bind_source_file_as_external_module(mut b, mut f) }
+    }
+    true
+}
+
+priv fn declare_common_js_variable(mut f: ast.File, name: ast.Atom) {
+    let root = f.info.root
+    let locals = f.get_locals(root)
+    if f.symbols.get(locals, name).id != 0 { return }
+    let sym = f.symbols.new_symbol(name, ast.SF_FUNCTION_SCOPED_VARIABLE | ast.SF_MODULE_EXPORTS)
+    f.symbols.add_declaration(sym, root)
+    f.symbols.records[sym.id.to_u64()].value_declaration = root
+    if name == ast.ATOM_MODULE {
+        let prop = f.symbols.new_symbol(ast.ATOM_EXPORTS, ast.SF_MODULE_EXPORTS | ast.SF_PROPERTY)
+        f.symbols.records[prop.id.to_u64()].declarations = f.symbols.record(sym).declarations
+        f.symbols.records[prop.id.to_u64()].value_declaration = root
+        f.symbols.records[prop.id.to_u64()].parent = sym
+        let members = f.symbols.get_members(sym)
+        f.symbols.set(members, ast.ATOM_EXPORTS, prop)
+    }
+    f.symbols.set(locals, name, sym)
+}
+
+priv fn bind_common_js_type_exports(mut s: ast.Symbols, owner: ast.Sym) {
+    let exports = s.record(owner).exports
+    let eq = s.get(exports, ast.ATOM_INTERNAL_EXPORT_EQUALS)
+    if eq.id == 0 { return }
+    for i in 0..s.table_len(exports) {
+        let sym = s.symbol_at(exports, i)
+        let r = s.record(sym)
+        if r.name != ast.ATOM_INTERNAL_EXPORT_EQUALS && (r.flags & (ast.SF_TYPE | ast.SF_NAMESPACE)) != 0 {
+            let table = s.get_exports(eq)
+            s.set(table, r.name, sym)
+            s.records[eq.id.to_u64()].flags |= ast.SF_NAMESPACE_MODULE
+        }
+    }
+}
+
+priv fn add_late_bound_assignment_declaration_to_symbol(mut s: ast.Symbols, n: ast.Node, owner: ast.Sym) {
+    let table = s.get_exports(owner)
+    let sym = s.get(table, ast.ATOM_INTERNAL_ASSIGNMENT_DECLARATION)
+    if sym.id == 0 {
+        sym = s.new_symbol(ast.ATOM_INTERNAL_ASSIGNMENT_DECLARATION, 0)
+        s.set(table, ast.ATOM_INTERNAL_ASSIGNMENT_DECLARATION, sym)
+    }
+    s.add_declaration(sym, n)
+}
+
+priv fn get_this_class_and_symbol_table(b: Binder, mut f: ast.File) -> (ast.Sym, ast.Table) {
+    let c = b.this_container
+    if c.id == 0 || f.tree.kind(c) is .FunctionDeclaration | .FunctionExpression { return (ast.Sym {}, ast.Table {}) }
+    let cls = f.tree.symbol(f.tree.parent(c))
+    (cls, if f.tree.is_static(c) { f.symbols.get_exports(cls) } else { f.symbols.get_members(cls) })
+}
+
+priv fn bind_this_property_assignment(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    let left = f.tree.binary_expression_left(n)
+    if b.this_container.id == 0 || (f.tree.is_property_access_expression(left) && f.tree.is_private_identifier(f.tree.name(left))) { return }
+    let (cls, table) = get_this_class_and_symbol_table(b, mut f)
+    if table.id == 0 { return }
+    let dynamic = f.tree.has_dynamic_name(n)
+    let flags = if dynamic { ast.SF_PROPERTY } else { ast.SF_PROPERTY | ast.SF_ASSIGNMENT }
+    let _ = declare_symbol_ex(mut b, mut f, table, cls, n, flags, 0, true, dynamic)
+    if dynamic { add_late_bound_assignment_declaration_to_symbol(mut f.symbols, n, cls) }
+}
+
+priv fn bind_assignment_declaration(mut b: Binder, mut f: ast.File, n: ast.Node) {
+    match f.tree.get_assignment_declaration_kind(n) {
+        .Property | .ObjectDefinePropertyValue => b.expandos.push(Expando { node: n, container: b.container, block: b.block }),
+        .ThisProperty => bind_this_property_assignment(mut b, mut f, n),
+        .ModuleExports => {
+            if set_common_js_module_indicator(mut b, mut f) {
+                let owner = f.tree.symbol(f.info.root)
+                let flags = if f.tree.expression_is_alias(f.tree.binary_expression_right(n)) { ast.SF_ALIAS } else { ast.SF_PROPERTY }
+                let sym = declare_export(mut b, mut f, owner, n, flags, 0)
+                set_value_declaration(f.tree, mut f.symbols, sym, n)
+            }
+        },
+        .ExportsProperty | .ObjectDefinePropertyExports => {
+            if set_common_js_module_indicator(mut b, mut f) {
+                let owner = f.tree.symbol(f.info.root)
+                let alias = f.tree.is_binary_expression(n) && f.tree.expression_is_alias(f.tree.binary_expression_right(n))
+                let flags = if alias { ast.SF_ALIAS } else { ast.SF_FUNCTION_SCOPED_VARIABLE }
+                let _ = declare_export(mut b, mut f, owner, n, flags, ast.SF_FUNCTION_SCOPED_VARIABLE_EXCLUDES)
+            }
+        },
+        .None => {}
+    }
+    if f.tree.is_call_expression(n) && f.tree.is_in_js_file(n) && !b.common_js && f.tree.is_require_call(n, false) {
+        let _ = set_common_js_module_indicator(mut b, mut f)
+    }
+}
+
+priv fn get_initializer_symbol(f: ast.File, sym: ast.Sym) -> ast.Sym {
+    let d = f.symbols.record(sym).value_declaration
+    if d.id == 0 { return ast.Sym {} }
+    let js = f.tree.is_in_js_file(d)
+    if f.tree.is_function_declaration(d) || (js && f.tree.is_class_declaration(d)) { return sym }
+    let init = if f.tree.is_variable_declaration(d) && (js || (f.tree.flags(f.tree.parent(d)) & ast.NF_CONST) != 0) {
+        f.tree.initializer(d)
+    } else if f.tree.is_binary_expression(d) && js { f.tree.binary_expression_right(d) } else { return ast.Sym {} }
+    if f.tree.is_expando_initializer(d, init) { f.tree.symbol(init) } else { ast.Sym {} }
+}
+
+priv fn lookup_entity(b: Binder, mut f: ast.File, n: ast.Node, c: ast.Node) -> ast.Sym {
+    if f.tree.is_identifier(n) {
+        let name = f.tree.text(n)
+        let local = f.symbols.get(f.tree.locals(c), name)
+        if local.id != 0 {
+            let exported = f.symbols.record(local).export_symbol
+            return if exported.id == 0 { local } else { exported }
+        }
+        return f.symbols.get(f.symbols.record(f.tree.symbol(c)).exports, name)
+    }
+    let expr = f.tree.expression(n)
+    let table = if f.tree.kind(expr) is .ThisKeyword {
+        get_this_class_and_symbol_table(b, mut f).1
+    } else {
+        let parent = lookup_entity(b, mut f, expr, c)
+        f.symbols.record(get_initializer_symbol(f, parent)).exports
+    }
+    let name = f.tree.get_element_or_property_access_name(n)
+    if name.id == 0 { ast.Sym {} } else { f.symbols.get(table, f.tree.text(name)) }
+}
+
+priv fn bind_deferred_expando_assignments(mut b: Binder, mut f: ast.File) {
+    for i in 0..b.expandos.len() {
+        let info = b.expandos[i]
+        b.container = info.container
+        b.block = info.block
+        let n = info.node
+        let parent = if f.tree.is_binary_expression(n) { f.tree.expression(f.tree.binary_expression_left(n)) } else { f.tree.list_at(f.tree.arguments(n), 0) }
+        let sym = lookup_entity(b, mut f, parent, info.block)
+        if sym.id == 0 { sym = lookup_entity(b, mut f, parent, info.container) }
+        sym = get_initializer_symbol(f, sym)
+        if sym.id == 0 { continue }
+        if f.tree.has_dynamic_name(n) {
+            bind_anonymous_declaration(mut b, mut f, n, ast.SF_PROPERTY | ast.SF_ASSIGNMENT, ast.ATOM_INTERNAL_COMPUTED)
+            add_late_bound_assignment_declaration_to_symbol(mut f.symbols, n, sym)
+        } else {
+            let exports = f.symbols.get_exports(sym)
+            let key = get_declaration_name(mut b, mut f, n)
+            let existing = f.symbols.get(exports, key)
+            if existing.id == 0 || (f.symbols.record(existing).flags & ast.SF_ASSIGNMENT) != 0 {
+                let _ = declare_symbol(mut b, mut f, exports, sym, n, ast.SF_PROPERTY | ast.SF_ASSIGNMENT, ast.SF_PROPERTY_EXCLUDES)
+            }
+        }
+    }
+}
+

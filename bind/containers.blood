@@ -1,0 +1,124 @@
+namespace bind
+
+pub const CONTAINER: u32 = 1
+pub const BLOCK_SCOPED_CONTAINER: u32 = 2
+pub const CONTROL_FLOW_CONTAINER: u32 = 4
+pub const FUNCTION_LIKE: u32 = 8
+pub const FUNCTION_EXPRESSION: u32 = 16
+pub const HAS_LOCALS: u32 = 32
+pub const INTERFACE: u32 = 64
+pub const EXPRESSION_METHOD: u32 = 128
+pub const THIS_CONTAINER: u32 = 256
+pub const PROPAGATES_THIS: u32 = 512
+priv const FUNCTION_FLAGS: u32 = CONTAINER | CONTROL_FLOW_CONTAINER | HAS_LOCALS | FUNCTION_LIKE
+
+pub fn get_container_flags(t: ast.Tree, n: ast.Node) -> u32 {
+    match t.kind(n) {
+        .ClassExpression | .ClassDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .JsxAttributes => CONTAINER,
+        .InterfaceDeclaration => CONTAINER | INTERFACE,
+        .ModuleDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .IndexSignature => CONTAINER | HAS_LOCALS,
+        .SourceFile => CONTAINER | CONTROL_FLOW_CONTAINER | HAS_LOCALS,
+        .GetAccessor | .SetAccessor | .MethodDeclaration => FUNCTION_FLAGS | THIS_CONTAINER |
+            (if t.is_object_literal_or_class_expression_method_or_accessor(n) { EXPRESSION_METHOD } else { 0 }),
+        .Constructor | .FunctionDeclaration | .ClassStaticBlockDeclaration => FUNCTION_FLAGS | THIS_CONTAINER,
+        .MethodSignature | .CallSignature | .FunctionType | .ConstructSignature | .ConstructorType => FUNCTION_FLAGS | PROPAGATES_THIS,
+        .FunctionExpression => FUNCTION_FLAGS | FUNCTION_EXPRESSION | THIS_CONTAINER,
+        .ArrowFunction => FUNCTION_FLAGS | FUNCTION_EXPRESSION | PROPAGATES_THIS,
+        .ModuleBlock => CONTROL_FLOW_CONTAINER,
+        .PropertyDeclaration if t.initializer(n).id != 0 => CONTROL_FLOW_CONTAINER | THIS_CONTAINER,
+        .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .CaseBlock => BLOCK_SCOPED_CONTAINER | HAS_LOCALS,
+        .Block if !t.is_function_like_or_class_static_block_declaration(t.parent(n)) => BLOCK_SCOPED_CONTAINER | HAS_LOCALS,
+        _ => 0
+    }
+}
+
+priv fn bind_container(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32) {
+    let container = b.container
+    let this_container = b.this_container
+    let block = b.block
+    if (flags & CONTAINER) != 0 { b.container = n }
+    if (flags & (CONTAINER | BLOCK_SCOPED_CONTAINER)) != 0 { b.block = n }
+    if (flags & HAS_LOCALS) != 0 {
+        if b.last.id != 0 { f.tree.set_next_container(b.last, n) }
+        b.last = n
+    }
+    if (flags & THIS_CONTAINER) != 0 { b.this_container = n }
+    if (flags & CONTROL_FLOW_CONTAINER) != 0 {
+        bind_control_flow_container(mut b, mut f, n, flags)
+    } else if (flags & INTERFACE) != 0 {
+        let seen = b.seen_this
+        b.seen_this = false
+        bind_children(mut b, mut f, n)
+        let nf = f.tree.flags(n) & ~ast.NF_CONTAINS_THIS
+        f.tree.set_flags(n, if b.seen_this { nf | ast.NF_CONTAINS_THIS } else { nf })
+        b.seen_this = seen
+    } else { bind_children(mut b, mut f, n) }
+    if f.tree.is_source_file(n) && f.tree.is_in_js_file(n) {
+        let list = f.tree.statements(n)
+        for i in 0..f.tree.list_len(list) {
+            let d = f.tree.list_at(list, i)
+            if f.tree.is_js_type_alias_declaration(d) { bind_block_scoped_declaration(mut b, mut f, d, ast.SF_TYPE_ALIAS, ast.SF_TYPE_ALIAS_EXCLUDES) }
+        }
+        if b.common_js {
+            declare_common_js_variable(mut f, ast.ATOM_MODULE)
+            declare_common_js_variable(mut f, ast.ATOM_EXPORTS)
+        }
+    }
+    if (f.tree.is_source_file(n) && (f.info.is_external_module() || b.common_js)) || f.tree.is_ambient_module(n) {
+        bind_common_js_type_exports(mut f.symbols, f.tree.symbol(n))
+    }
+    b.container = container
+    b.this_container = this_container
+    b.block = block
+}
+
+priv fn bind_control_flow_container(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32) {
+    let flow = b.flow
+    let brk = b.break_target
+    let cont = b.continue_target
+    let ret = b.return_target
+    let exception = b.exception_target
+    let base_index = b.label_base
+    let explicit = b.explicit_return
+    let seen = b.seen_this
+    let static_block = f.tree.kind(n) is .ClassStaticBlockDeclaration
+    let invoked = static_block || ((flags & FUNCTION_EXPRESSION) != 0 && !f.tree.has_syntactic_modifier(n, ast.MF_ASYNC) &&
+        !(f.tree.is_function_expression(n) && f.tree.function_expression_asterisk_token(n).id != 0) &&
+        f.tree.get_immediately_invoked_function_expression(n).id != 0)
+    if !invoked {
+        let node = if (flags & (FUNCTION_EXPRESSION | EXPRESSION_METHOD)) != 0 { n } else { ast.Node {} }
+        b.flow = f.flows.add(ast.FlowRec { flags: ast.FF_START, node })
+    }
+    b.return_target = if invoked || f.tree.kind(n) is .Constructor { branch(mut f) } else { ast.Flow {} }
+    b.exception_target = ast.Flow {}
+    b.break_target = ast.Flow {}
+    b.continue_target = ast.Flow {}
+    b.label_base = b.labels.len()
+    b.explicit_return = false
+    b.seen_this = false
+    bind_children(mut b, mut f, n)
+    let nf = f.tree.flags(n) & ~(ast.NF_REACHABILITY_AND_EMIT_FLAGS | ast.NF_CONTAINS_THIS)
+    if (f.flows.record(b.flow).flags & ast.FF_UNREACHABLE) == 0 && (flags & FUNCTION_LIKE) != 0 &&
+        !static_block && f.tree.node_is_present(f.tree.body(n)) {
+        nf |= ast.NF_HAS_IMPLICIT_RETURN
+        if b.explicit_return { nf |= ast.NF_HAS_EXPLICIT_RETURN }
+        f.tree.set_end_flow_node(n, b.flow)
+    }
+    if b.seen_this { nf |= ast.NF_CONTAINS_THIS }
+    if f.tree.is_source_file(n) { nf |= b.emit_flags }
+    f.tree.set_flags(n, nf)
+    if b.return_target.id != 0 {
+        add_antecedent(mut f, b.return_target, b.flow)
+        b.flow = finish_flow_label(b, f, b.return_target)
+        if static_block || f.tree.kind(n) is .Constructor { f.tree.set_return_flow_node(n, b.flow) }
+    }
+    if !invoked { b.flow = flow }
+    b.break_target = brk
+    b.continue_target = cont
+    b.return_target = ret
+    b.exception_target = exception
+    b.label_base = base_index
+    b.explicit_return = explicit
+    b.seen_this = seen || ((flags & PROPAGATES_THIS) != 0 && b.seen_this)
+}
+
