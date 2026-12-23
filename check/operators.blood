@@ -357,7 +357,165 @@ pub fn Checker.check_binary_expression(mut c: Checker, p: ast.Program, node: ast
 
 // checker.go:12614
 pub fn Checker.check_binary_like_expression(mut c: Checker, p: ast.Program, left: ast.Node, operator_token: ast.Node, right: ast.Node, check_mode: u32, error_node: ast.Node) -> ast.Ty {
-    base.todo("check: checkBinaryLikeExpression")
+    let op = p.kind(operator_token)
+    if op == .EqualsToken && (p.kind(left) is .ObjectLiteralExpression | .ArrayLiteralExpression) {
+        return c.check_destructuring_assignment(p, left, c.check_expression_ex(p, right, check_mode), check_mode, p.kind(right) == .ThisKeyword)
+    }
+    let l = c.check_expression_ex(p, left, check_mode)
+    let r = c.check_expression_ex(p, right, check_mode)
+    if ast.is_logical_or_coalescing_binary_operator(op) {
+        let parent = p.parent(p.parent(left))
+        while p.kind(parent) == .ParenthesizedExpression || p.tree.is_logical_or_coalescing_binary_expression(parent) { parent = p.parent(parent) }
+        if op == .AmpersandAmpersandToken || p.kind(parent) == .IfStatement {
+            let body = if p.kind(parent) == .IfStatement { p.if_statement_then_statement(parent) } else { ast.Node {} }
+            c.check_testing_known_truthy_callable_or_awaitable_or_enum_member_type(p, left, l, body)
+        }
+        if ast.is_logical_binary_operator(op) { let _ = c.check_truthiness_of_type(p, l, left) }
+    }
+    match op {
+        .AsteriskToken | .AsteriskAsteriskToken | .AsteriskEqualsToken | .AsteriskAsteriskEqualsToken |
+        .SlashToken | .SlashEqualsToken | .PercentToken | .PercentEqualsToken | .MinusToken | .MinusEqualsToken |
+        .LessThanLessThanToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanToken | .GreaterThanGreaterThanEqualsToken |
+        .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken |
+        .BarToken | .BarEqualsToken | .CaretToken | .CaretEqualsToken | .AmpersandToken | .AmpersandEqualsToken => {
+            if l == c.silent_never_type || r == c.silent_never_type { return c.silent_never_type }
+            l = c.check_non_null_type(p, l, left)
+            r = c.check_non_null_type(p, r, right)
+            if (c.flags(l) & ast.TF_BOOLEAN_LIKE) != 0 && (c.flags(r) & ast.TF_BOOLEAN_LIKE) != 0 {
+                let suggested = c.get_suggested_boolean_operator(p, op)
+                if suggested != .Unknown {
+                    let _ = c.error(p, operator_token, diag.THE_0_OPERATOR_IS_NOT_ALLOWED_FOR_BOOLEAN_TYPES_CONSIDER_USING_1_INSTEAD,
+                        [.Text(c.text(syntax.scan.token_to_string(op))), .Text(c.text(syntax.scan.token_to_string(suggested)))])
+                    return c.number_type
+                }
+            }
+            let left_ok = c.check_arithmetic_operand_type(p, left, l, diag.THE_LEFT_HAND_SIDE_OF_AN_ARITHMETIC_OPERATION_MUST_BE_OF_TYPE_ANY_NUMBER_BIGINT_OR_AN_ENUM_TYPE, true)
+            let right_ok = c.check_arithmetic_operand_type(p, right, r, diag.THE_RIGHT_HAND_SIDE_OF_AN_ARITHMETIC_OPERATION_MUST_BE_OF_TYPE_ANY_NUMBER_BIGINT_OR_AN_ENUM_TYPE, true)
+            let result = ast.Ty {}
+            if c.is_type_assignable_to_kind(p, l, ast.TF_ANY_OR_UNKNOWN) && c.is_type_assignable_to_kind(p, r, ast.TF_ANY_OR_UNKNOWN) ||
+                !c.maybe_type_of_kind(p, l, ast.TF_BIG_INT_LIKE) && !c.maybe_type_of_kind(p, r, ast.TF_BIG_INT_LIKE) {
+                result = c.number_type
+            } else if c.both_are_big_int_like(p, l, r) {
+                if op is .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken {
+                    c.operator_types_error(p, l, op, r, error_node, false)
+                } else if (op is .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken) && c.language_version < .ES2016 {
+                    let _ = c.error(p, error_node, diag.EXPONENTIATION_CANNOT_BE_PERFORMED_ON_BIGINT_VALUES_UNLESS_THE_TARGET_OPTION_IS_SET_TO_ES2016_OR_LATER, [])
+                }
+                result = c.bigint_type
+            } else {
+                c.report_operator_error(p, l, op, r, error_node, { c, p, a, b => c.both_are_big_int_like(p, a, b) })
+                result = c.error_type
+            }
+            if left_ok && right_ok {
+                c.check_assignment_operator(p, left, op, right, l, result)
+                if op is .LessThanLessThanToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanToken |
+                    .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken {
+                    c.check_shift_amount(p, left, op, right, error_node)
+                }
+            }
+            result
+        },
+        .PlusToken | .PlusEqualsToken => {
+            if l == c.silent_never_type || r == c.silent_never_type { return c.silent_never_type }
+            if !c.is_type_assignable_to_kind(p, l, ast.TF_STRING_LIKE) && !c.is_type_assignable_to_kind(p, r, ast.TF_STRING_LIKE) {
+                l = c.check_non_null_type(p, l, left)
+                r = c.check_non_null_type(p, r, right)
+            }
+            let result = ast.Ty {}
+            if c.is_type_assignable_to_kind_ex(p, l, ast.TF_NUMBER_LIKE, true) && c.is_type_assignable_to_kind_ex(p, r, ast.TF_NUMBER_LIKE, true) {
+                result = c.number_type
+            } else if c.is_type_assignable_to_kind_ex(p, l, ast.TF_BIG_INT_LIKE, true) && c.is_type_assignable_to_kind_ex(p, r, ast.TF_BIG_INT_LIKE, true) {
+                result = c.bigint_type
+            } else if c.is_type_assignable_to_kind_ex(p, l, ast.TF_STRING_LIKE, true) || c.is_type_assignable_to_kind_ex(p, r, ast.TF_STRING_LIKE, true) {
+                result = c.string_type
+            } else if c.is_type_any(p, l) || c.is_type_any(p, r) {
+                result = if c.is_error_type(p, l) || c.is_error_type(p, r) { c.error_type } else { c.any_type }
+            }
+            if result.id != 0 && !c.check_for_disallowed_es_symbol_operand(p, left, right, l, r, op) { return result }
+            if result.id == 0 {
+                let kinds = ast.TF_NUMBER_LIKE | ast.TF_BIG_INT_LIKE | ast.TF_STRING_LIKE | ast.TF_ANY_OR_UNKNOWN
+                c.report_operator_error(p, l, op, r, error_node, { c, p, a, b =>
+                    c.is_type_assignable_to_kind(p, a, kinds) && c.is_type_assignable_to_kind(p, b, kinds)
+                })
+                return c.any_type
+            }
+            if op == .PlusEqualsToken { c.check_assignment_operator(p, left, op, right, l, result) }
+            result
+        },
+        .LessThanToken | .GreaterThanToken | .LessThanEqualsToken | .GreaterThanEqualsToken => {
+            if c.check_for_disallowed_es_symbol_operand(p, left, right, l, r, op) {
+                l = c.get_base_type_of_literal_type_for_comparison(p, c.check_non_null_type(p, l, left))
+                r = c.get_base_type_of_literal_type_for_comparison(p, c.check_non_null_type(p, r, right))
+                c.report_operator_error_unless(p, l, op, r, error_node, { c, p, a, b =>
+                    if c.is_type_any(p, a) || c.is_type_any(p, b) { return true }
+                    let numeric = c.number_or_big_int_type
+                    let x = c.is_type_assignable_to(p, a, numeric)
+                    let y = c.is_type_assignable_to(p, b, numeric)
+                    x && y || !x && !y && c.are_types_comparable(p, a, b)
+                })
+            }
+            c.boolean_type
+        },
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            if (check_mode & ast.MODE_TYPE_ONLY) == 0 {
+                if (is_literal_expression_of_object(p, left) || is_literal_expression_of_object(p, right)) &&
+                    (!p.tree.is_in_js_file(left) || (op is .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken)) {
+                    let equal = op is .EqualsEqualsToken | .EqualsEqualsEqualsToken
+                    let _ = c.error(p, error_node, diag.THIS_CONDITION_WILL_ALWAYS_RETURN_0_SINCE_JAVASCRIPT_COMPARES_OBJECTS_BY_REFERENCE_NOT_VALUE, [.Text(c.text(if equal { "false" } else { "true" }))])
+                }
+                c.check_na_n_equality(p, error_node, op, left, right)
+                c.report_operator_error_unless(p, l, op, r, error_node, { c, p, a, b =>
+                    c.is_type_equality_comparable_to(p, a, b) || c.is_type_equality_comparable_to(p, b, a)
+                })
+            }
+            c.boolean_type
+        },
+        .InstanceOfKeyword => c.check_instance_of_expression(p, left, right, l, r, check_mode),
+        .InKeyword => c.check_in_expression(p, left, right, l, r),
+        .AmpersandAmpersandToken | .AmpersandAmpersandEqualsToken => {
+            let result = l
+            if c.has_type_facts(p, l, ast.FACT_TRUTHY) {
+                let t = if c.strict_null_checks { l } else { c.get_base_type_of_literal_type(p, r) }
+                result = c.get_union_type(p, [c.extract_definitely_falsy_types(p, t), r])
+            }
+            if op == .AmpersandAmpersandEqualsToken { c.check_assignment_operator(p, left, op, right, l, r) }
+            result
+        },
+        .BarBarToken | .BarBarEqualsToken => {
+            let result = l
+            if c.has_type_facts(p, l, ast.FACT_FALSY) {
+                let t = c.get_non_nullable_type(p, c.remove_definitely_falsy_types(p, l))
+                result = c.get_union_type_ex(p, [t, r], .Subtype, TypeAlias {}, ast.Ty {})
+            }
+            if op == .BarBarEqualsToken { c.check_assignment_operator(p, left, op, right, l, r) }
+            result
+        },
+        .QuestionQuestionToken | .QuestionQuestionEqualsToken => {
+            if op == .QuestionQuestionToken { c.check_nullish_coalesce_operands(p, left, right) }
+            let result = l
+            if c.has_type_facts(p, l, ast.FACT_EQ_UNDEFINED_OR_NULL) {
+                let t = c.get_non_nullable_type(p, l)
+                result = c.get_union_type_ex(p, [t, r], .Subtype, TypeAlias {}, ast.Ty {})
+            }
+            if op == .QuestionQuestionEqualsToken { c.check_assignment_operator(p, left, op, right, l, r) }
+            result
+        },
+        .EqualsToken => {
+            c.check_assignment_operator(p, left, op, right, l, r)
+            r
+        },
+        .CommaToken => {
+            if c.options.allow_unreachable_code != .True && c.is_side_effect_free(p, left) && !c.is_indirect_call(p, p.parent(left)) {
+                let file = p.file_of(left)
+                let start = syntax.scan.skip_trivia(file.text, p.span(left).pos)
+                if !file.diagnostics.any({ d => d.message.id == diag.JSX_EXPRESSIONS_MUST_HAVE_ONE_PARENT_ELEMENT.id && d.span.pos <= start && start < d.span.end }) {
+                    let _ = c.error(p, left, diag.LEFT_SIDE_OF_COMMA_OPERATOR_IS_UNUSED_AND_HAS_NO_SIDE_EFFECTS, [])
+                }
+            }
+            r
+        },
+        _ => { assert false; c.error_type }
+    }
 }
 
 // checker.go:12830
@@ -908,4 +1066,8 @@ priv fn Checker.operator_types_error(mut c: Checker, p: ast.Program, left: ast.T
     } else {
         let _ = c.error_and_maybe_suggest_await(p, node, suggest, diag.OPERATOR_0_CANNOT_BE_APPLIED_TO_TYPES_1_AND_2, [.Text(c.text(syntax.scan.token_to_string(operator))), .Text(a), .Text(b)])
     }
+}
+
+priv fn Checker.check_shift_amount(mut c: Checker, p: ast.Program, left: ast.Node, operator: ast.Kind, right: ast.Node, error_node: ast.Node) {
+    base.todo("check: checkShiftAmount")
 }
