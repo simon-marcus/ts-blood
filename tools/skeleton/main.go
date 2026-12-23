@@ -1,6 +1,6 @@
 // skeleton writes the Blood signatures of Go's checker, with bodies that trap, one file per topic.
 //
-//	cd tools/skeleton && go run . [-n] [-externals]
+//	cd tools/skeleton && go run . [-n] [-externals] [-review]
 //
 // It never touches a file that exists, and leaves out every function that is already written somewhere in check/. So
 // it can run again after topics.txt or overrides.txt changed: delete the file whose bodies nobody has written yet.
@@ -59,6 +59,7 @@ var (
 	overrides = map[string]map[string]string{}
 	coreTypes = map[string]bool{}
 	existing  = map[string]string{} // "Checker.x" or "x" -> file
+	bloodSig  = map[string]string{} // the same -> its line
 	keywords  = map[string]string{}
 )
 
@@ -98,6 +99,7 @@ func main() {
 	dry := flag.Bool("n", false, "only report")
 	externals := flag.Bool("externals", false, "list what the checker calls in other packages")
 	why := flag.String("why", "", "why a function needs `mut c`")
+	review := flag.Bool("review", false, "list the functions that core has, both signatures, and lists that Go changes in place")
 	flag.Parse()
 	root, err := filepath.Abs("../..")
 	check(err)
@@ -112,6 +114,10 @@ func main() {
 	}
 	if *externals {
 		listExternals(ps, root)
+		return
+	}
+	if *review {
+		listReview()
 		return
 	}
 	write(root, *dry)
@@ -133,7 +139,7 @@ func readTables(root string) {
 		keywords[k] = k + "_"
 	}
 	keywords["type"], keywords["from"], keywords["str"] = "t", "from_", "text"
-	def := regexp.MustCompile(`(?m)^(?:pub |priv )?fn ([A-Za-z_][\w.]*)`)
+	def := regexp.MustCompile(`(?m)^(?:pub |priv )?fn ([A-Za-z_][\w.]*).*`)
 	typ := regexp.MustCompile(`(?m)^pub (?:struct|enum) (\w+)`)
 	check(filepath.Walk(filepath.Join(root, "check"), func(path string, st os.FileInfo, err error) error {
 		if err != nil || !strings.HasSuffix(path, ".blood") {
@@ -143,6 +149,7 @@ func readTables(root string) {
 		rel, _ := filepath.Rel(root, path)
 		for _, m := range def.FindAllSubmatch(b, -1) {
 			existing[string(m[1])] = rel
+			bloodSig[string(m[1])] = string(m[0])
 		}
 		for _, m := range typ.FindAllSubmatch(b, -1) {
 			coreTypes[string(m[1])] = true
@@ -354,6 +361,9 @@ func reach(ps []*packages.Package) {
 // Go functions of other packages that we may call without changing anything of the checker.
 var harmless = regexp.MustCompile(`^(ast|core|scanner|binder|tspath|stringutil|strings|slices|maps|debug|jsnum|modulespecifiers|cmp|math|unicode|utf8|strconv|outputpaths|collections|diagnostics|module|sync/atomic|parser|printer|fmt|evaluator|pseudochecker|nodebuilder)$`)
 
+// Methods of other packages that change their receiver.
+var changing = regexp.MustCompile(`^(Set|Add|Append|Clear|Delete|Ensure|Insert|Push|Put|Remove|Store)($|[A-Z])`)
+
 // needs finds which functions write to the checker (or may append to its pools) and which make nodes. Everything that
 // isn't seen to be read-only counts as writing: a body can relax `mut c` to `c` later without touching a caller.
 func needs() {
@@ -364,6 +374,14 @@ func needs() {
 		}
 		if f.why = writesItself(f); f.why != "" {
 			f.writes = true
+		}
+		// What core has, with another way to write it.
+		n := f.home
+		if n == "" && f.recv == "Checker" {
+			n = "Checker." + snake(f.decl.Name.Name)
+		}
+		if strings.HasPrefix(existing[n], "check/core") && f.why == "" && strings.Contains(bloodSig[n], "mut c: Checker") {
+			f.why, f.writes = "core has it with `mut c`", true
 		}
 		f.overlay = f.recv == "NodeBuilder" || f.recv == "NodeBuilderImpl" && usesFactory(f)
 	}
@@ -524,6 +542,12 @@ func writesItself(f *fn) string {
 				if pkg == "checker" && types.IsInterface(g.Type().(*types.Signature).Recv().Type()) {
 					// The program, a type's data: these answer.
 					if r == "Program" || r == "Host" || r == "TypeData" {
+						return true
+					}
+				}
+				if s, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && r != "" && changing.MatchString(g.Name()) {
+					if id, ok := s.X.(*ast.Ident); !ok || !locals[f.info.ObjectOf(id)] || pkg == "ast" {
+						mark(x, "calls "+r+"."+g.Name())
 						return true
 					}
 				}

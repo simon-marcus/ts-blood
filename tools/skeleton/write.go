@@ -96,8 +96,8 @@ func paramName(s string) string {
 	switch s {
 	case "c", "p", "o": // the checker, the program, the overlay
 		return s + "_"
-	case "base": // the package
-		return "base_"
+	case "base", "diag", "ast", "syntax": // the packages
+		return s + "_"
 	}
 	return s
 }
@@ -612,5 +612,55 @@ func listExternals(ps []*packages.Package, root string) {
 			at = "-"
 		}
 		fmt.Printf("%s\t%s\t%d\t%s\n", r.pkg, r.name, r.n, at)
+	}
+}
+
+// listReview prints what a person should look at: a function of core that got the name of another one of Go, and lists
+// that Go changes in place, which a run of ours can't show to the caller.
+func listReview() {
+	findSigned()
+	for _, f := range fns {
+		if f.skip != "" {
+			continue
+		}
+		name, sig := f.signature()
+		if f.home == "" && strings.HasPrefix(existing[name], "check/core") {
+			fmt.Printf("%s:%d %s in %s\n    %s\n    %s\n", f.file, f.from, f.name, existing[name], sig, bloodSig[name])
+			continue
+		}
+		if f.home != "" || f.decl.Body == nil {
+			continue
+		}
+		lists := map[types.Object]bool{}
+		ps := f.obj.Type().(*types.Signature).Params()
+		for i := range ps.Len() {
+			if _, ok := ps.At(i).Type().Underlying().(*types.Slice); ok {
+				lists[ps.At(i)] = true
+			}
+		}
+		told := map[types.Object]bool{}
+		tell := func(e ast.Expr, how string) {
+			if id, ok := ast.Unparen(e).(*ast.Ident); ok && lists[f.info.ObjectOf(id)] && !told[f.info.ObjectOf(id)] {
+				told[f.info.ObjectOf(id)] = true
+				fmt.Printf("%s:%d %s %s the list %s\n    %s\n", f.file, f.from, f.name, how, id.Name, sig)
+			}
+		}
+		ast.Inspect(f.decl.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if ix, ok := l.(*ast.IndexExpr); ok {
+						tell(ix.X, "writes into")
+					}
+				}
+			case *ast.CallExpr:
+				if s, ok := x.Fun.(*ast.SelectorExpr); ok && len(x.Args) > 0 {
+					if strings.HasPrefix(s.Sel.Name, "Sort") || s.Sel.Name == "Delete" || s.Sel.Name == "Insert" || s.Sel.Name == "Reverse" {
+						tell(x.Args[0], "sorts or cuts")
+					}
+				}
+			}
+			return true
+		})
 	}
 }
