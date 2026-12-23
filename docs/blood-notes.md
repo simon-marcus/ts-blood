@@ -208,9 +208,9 @@ See `base/vfs/cached.blood`.
 
 ## Notes from the checker's skeleton
 
-- `f(mut c, g(mut c))` and `c.f(c.a, c.g(x))` are fine to any depth: `Copy` arguments are computed before `c` is lent.
-- But beside a closure, and in a call of a closure, a `Copy` field of the lent value is refused (`aliased_call_arguments`): `c.map(c.a, { c, t => t })`,
-  `h(mut c, c.a)`. A nested call is fine there. Put the field in a `let` first.
+- `f(mut c, g(mut c))` and `c.f(c.a, c.g(x))` are fine to any depth, also beside a closure, if the parameters of `f` that are `Copy` say `move`.
+  A plain parameter is a borrow: `c.f(c.a)` is refused (`aliased_call_arguments`) if `f`, or anything it calls, may write `c.a` and `f` reads its parameter
+  afterwards. A call of a closure that takes `mut c` counts as writing everything. `move` on a `Copy` parameter changes nothing for callers.
 - A closure can't be the value of a `let`, but a parameter of closure type can be handed on, also in recursion, and it may capture views and a `mut` local.
 - `defer` runs at the end of its **block**, and its arguments are evaluated then, both unlike Go. It may call a method of a `mut` parameter that the
   function goes on using. The value of the function is computed before.

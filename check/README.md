@@ -111,8 +111,10 @@ evaluated then. If you change a variable that it uses, keep the old value in a `
 
 ## Traps
 
-- `c.f(p, c.any_type, c.g(p))` works to any depth. But beside a closure, and in a call of a closure, no other argument may be a field of `c`:
-  `let never = c.never_type`, then `c.map_type(p, never, { ... })`.
+- `c.f(p, c.any_type, c.g(p))`, also beside a closure and in a call of a closure, works to any depth if the parameter of `f` says `move`:
+  `fn Checker.f(mut c: Checker, p: ast.Program, move t: ast.Ty)`. Handles are `Copy`, so callers write nothing and can go on using their value. Without
+  `move` it's refused (`aliased_call_arguments`) as soon as `f` reads `t` after something that may change `c.any_type`, and any call of a closure
+  may. That's found over the whole call graph, so it can appear when a body far away is written. Add `move` to the signature of `f`.
 - A view (`ts.view_of(c)`, `c.atom_text(p, a)`) can't live across a call that changes `c`. Read by index, or `.to_vec(c)`.
 - Don't hold a copy of a record over a call that may change it: Go's `links := ...Get(s)` is a pointer. After the call, read again.
 - Closures can't be put in a `let`. Give them to a call, or pass on one that you were given.
