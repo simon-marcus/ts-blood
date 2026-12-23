@@ -1,0 +1,241 @@
+/// Ending and relativity preferences of internal/modulespecifiers/preferences.go.
+namespace specifiers
+
+/// Go: ModuleSpecifierPreferences. Go stores a closure for the allowed endings; the same
+/// inputs are stored and recomputed where they are needed.
+pub struct ModuleSpecifierPreferences {
+    pub user_preferences: UserPreferences = UserPreferences {}
+    pub relative_preference: RelativePreferenceKind = .Shortest
+    pub old_import_specifier: str = ""
+}
+
+pub fn ModuleSpecifierPreferences.allowed_endings_in_preferred_order<H: ?Discard + ModuleSpecifierGenerationHost>(
+    pref: ModuleSpecifierPreferences,
+    host: view H,
+    options: resolve.ResolveOptions,
+    importing_source_file: SourceFileForSpecifierGeneration,
+    syntax_implied_node_format: resolve.ModuleKind,
+) -> Vec<ModuleSpecifierEnding> {
+    get_allowed_endings_in_preferred_order(
+        pref.user_preferences,
+        host,
+        options,
+        importing_source_file,
+        pref.old_import_specifier,
+        syntax_implied_node_format,
+    )
+}
+
+fn module_resolution_is_node_next(options: resolve.ResolveOptions) -> bool {
+    let mr: resolve.ModuleResolutionKind = options.get_module_resolution_kind()
+    mr >= .Node16 && mr <= .NodeNext
+}
+
+/// Program errors validate that `noEmit` or `emitDeclarationOnly` is also set,
+/// so this function doesn't check them to avoid propagating errors.
+priv fn should_allow_importing_ts_extension(options: resolve.ResolveOptions, from_file_name: view str) -> bool {
+    options.get_allow_importing_ts_extensions() || base.path.rooted_file_path_is_declaration_file(from_file_name)
+}
+
+priv fn uses_extensions_on_imports(file: SourceFileForSpecifierGeneration) -> bool {
+    for i in 0..file.import_count() {
+        let text: view str = file.import_text(i)
+        if base.path.path_is_relative(text)
+            && !base.path.file_extension_is_one_of(text, base.path.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION)
+        {
+            return base.path.has_ts_file_extension(text) || base.path.has_js_file_extension(text)
+        }
+    }
+    false
+}
+
+pub fn infer_preference(
+    resolution_mode: resolve.ModuleKind,
+    source_file: SourceFileForSpecifierGeneration,
+    module_resolution_is_node_next: bool,
+) -> ModuleSpecifierEnding {
+    let uses_js_extensions: bool = false
+    if source_file.import_count() > 0 {
+        for i in 0..source_file.import_count() {
+            let path: view str = source_file.import_text(i)
+            if base.path.path_is_relative(path) {
+                // !!! TODO: proper resolutionMode support (as in Go)
+                if module_resolution_is_node_next && resolution_mode == .CommonJS {
+                    continue
+                }
+                if base.path.file_extension_is_one_of(path, base.path.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) {
+                    continue
+                }
+                if base.path.has_ts_file_extension(path) { return .TsExtension }
+                if base.path.has_js_file_extension(path) { uses_js_extensions = true }
+            }
+        }
+    }
+    if uses_js_extensions { return .JsExtension }
+    .Minimal
+}
+
+pub fn get_module_specifier_ending_preference(
+    pref: ImportModuleSpecifierEndingPreference,
+    resolution_mode: resolve.ModuleKind,
+    options: resolve.ResolveOptions,
+    source_file: SourceFileForSpecifierGeneration,
+) -> ModuleSpecifierEnding {
+    let module_resolution_is_node_next: bool = module_resolution_is_node_next(options)
+    if pref == .Js || (resolution_mode == .ESNext && module_resolution_is_node_next) {
+        // Extensions are explicitly requested or required. Now choose between .js and .ts.
+        if !should_allow_importing_ts_extension(options, "") {
+            return .JsExtension
+        }
+        if infer_preference(resolution_mode, source_file, module_resolution_is_node_next) != .JsExtension {
+            return .TsExtension
+        }
+        return .JsExtension
+    }
+    if pref == .Minimal { return .Minimal }
+    if pref == .Index { return .Index }
+    // No preference was specified.
+    if !should_allow_importing_ts_extension(options, "") {
+        if uses_extensions_on_imports(source_file) {
+            return .JsExtension
+        }
+        return .Minimal
+    }
+    infer_preference(resolution_mode, source_file, module_resolution_is_node_next)
+}
+
+pub fn get_preferred_ending<H: ?Discard + ModuleSpecifierGenerationHost>(
+    prefs: UserPreferences,
+    host: view H,
+    options: resolve.ResolveOptions,
+    importing_source_file: SourceFileForSpecifierGeneration,
+    old_import_specifier: view str,
+    resolution_mode_in: resolve.ModuleKind,
+) -> ModuleSpecifierEnding {
+    let resolution_mode: resolve.ModuleKind = resolution_mode_in
+    if old_import_specifier.len() > 0 {
+        if base.path.has_js_file_extension(old_import_specifier) {
+            return .JsExtension
+        }
+        if old_import_specifier.ends_with("/index") {
+            return .Index
+        }
+    }
+    if resolution_mode == .None {
+        resolution_mode = host.get_default_resolution_mode_for_file(
+            importing_source_file.path_key,
+            importing_source_file.file_name,
+        )
+    }
+    get_module_specifier_ending_preference(
+        prefs.import_module_specifier_ending,
+        resolution_mode,
+        options,
+        importing_source_file,
+    )
+}
+
+pub fn get_allowed_endings_in_preferred_order<H: ?Discard + ModuleSpecifierGenerationHost>(
+    prefs: UserPreferences,
+    host: view H,
+    options: resolve.ResolveOptions,
+    importing_source_file: SourceFileForSpecifierGeneration,
+    old_import_specifier: view str,
+    syntax_implied_node_format: resolve.ModuleKind,
+) -> Vec<ModuleSpecifierEnding> {
+    let preferred_ending: ModuleSpecifierEnding = get_preferred_ending(
+        prefs,
+        host,
+        options,
+        importing_source_file,
+        old_import_specifier,
+        .None,
+    )
+    let resolution_mode: resolve.ModuleKind = host.get_default_resolution_mode_for_file(
+        importing_source_file.path_key,
+        importing_source_file.file_name,
+    )
+    if resolution_mode != syntax_implied_node_format {
+        preferred_ending = get_preferred_ending(
+            prefs,
+            host,
+            options,
+            importing_source_file,
+            old_import_specifier,
+            syntax_implied_node_format,
+        )
+    }
+    let module_resolution_is_node_next: bool = module_resolution_is_node_next(options)
+    let allow_importing_ts_extension: bool = should_allow_importing_ts_extension(
+        options,
+        importing_source_file.file_name,
+    )
+    let effective_syntax_mode: resolve.ModuleKind = syntax_implied_node_format
+    if effective_syntax_mode == .None {
+        effective_syntax_mode = resolution_mode
+    }
+    if effective_syntax_mode == .ESNext && module_resolution_is_node_next {
+        if allow_importing_ts_extension {
+            return [.TsExtension, .JsExtension]
+        }
+        return [.JsExtension]
+    }
+    match preferred_ending {
+        .JsExtension => {
+            if allow_importing_ts_extension {
+                return [.JsExtension, .TsExtension, .Minimal, .Index]
+            }
+            return [.JsExtension, .Minimal, .Index]
+        },
+        .TsExtension => return [.TsExtension, .Minimal, .JsExtension, .Index],
+        .Index => {
+            if allow_importing_ts_extension {
+                return [.Index, .Minimal, .TsExtension, .JsExtension]
+            }
+            return [.Index, .Minimal, .JsExtension]
+        },
+        .Minimal => {
+            if allow_importing_ts_extension {
+                return [.Minimal, .Index, .TsExtension, .JsExtension]
+            }
+            return [.Minimal, .Index, .JsExtension]
+        },
+    }
+}
+
+pub fn get_module_specifier_preferences<H: ?Discard + ModuleSpecifierGenerationHost>(
+    prefs: UserPreferences,
+    host: view H,
+    options: resolve.ResolveOptions,
+    importing_source_file: SourceFileForSpecifierGeneration,
+    old_import_specifier: view str,
+) -> ModuleSpecifierPreferences {
+    let excludes: Vec<str> = prefs.auto_import_specifier_exclude_regexes.clone()
+    let relative_preference: RelativePreferenceKind = .Shortest
+    if old_import_specifier.len() > 0 {
+        if base.path.is_external_module_name_relative(old_import_specifier) {
+            relative_preference = .Relative
+        } else {
+            relative_preference = .NonRelative
+        }
+    } else {
+        match prefs.import_module_specifier_preference {
+            .Relative => { relative_preference = .Relative },
+            .NonRelative => { relative_preference = .NonRelative },
+            .ProjectRelative => { relative_preference = .ExternalNonRelative },
+            .None | .Shortest => {},
+        }
+    }
+    let _ = host
+    let _ = options
+    let _ = importing_source_file
+    ModuleSpecifierPreferences {
+        user_preferences: UserPreferences {
+            import_module_specifier_preference: prefs.import_module_specifier_preference,
+            import_module_specifier_ending: prefs.import_module_specifier_ending,
+            auto_import_specifier_exclude_regexes: excludes,
+        },
+        relative_preference,
+        old_import_specifier: old_import_specifier.to_owned(),
+    }
+}

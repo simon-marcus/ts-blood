@@ -1,0 +1,329 @@
+/// Module specifier generation, ported from Go's internal/modulespecifiers/specifiers.go.
+namespace specifiers
+
+pub fn get_info<H: ?Discard + ModuleSpecifierGenerationHost>(
+    importing_source_file_name: view str,
+    host: view H,
+) -> Info {
+    Info {
+        case_sensitivity: ModuleSpecifierGenerationHost.case_sensitivity(host),
+        importing_source_file_name: importing_source_file_name.to_owned(),
+        source_directory: base.path.rooted_file_path_directory(importing_source_file_name),
+    }
+}
+
+fn contains_ignored_path(file_name: view str) -> bool {
+    file_name.contains("/node_modules/.") || file_name.contains("/.git") || file_name.contains(".#")
+}
+
+fn module_specifier_contains_node_modules(specifier: view str) -> bool {
+    specifier.contains("/node_modules/")
+}
+
+pub fn process_ending<H: ?Discard + ModuleSpecifierGenerationHost>(
+    specifier: str,
+    source_file_name: view str,
+    allowed_endings: Vec<ModuleSpecifierEnding>,
+    options: resolve.ResolveOptions,
+    host: view H,
+) -> str {
+    let file_name: str = specifier
+    if base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_JSON, base.path.EXTENSION_MJS, base.path.EXTENSION_CJS]) {
+        return specifier.clone()
+    }
+    let no_extension: view str = base.path.remove_file_extension(file_name)
+    if file_name == no_extension { return specifier.clone() }
+    let js_priority: i64 = index_of_ending(allowed_endings, .JsExtension)
+    let ts_priority: i64 = index_of_ending(allowed_endings, .TsExtension)
+    if base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_MTS, base.path.EXTENSION_CTS])
+        && ts_priority != -1 && ts_priority < js_priority
+    {
+        return specifier.clone()
+    }
+    if base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_DMTS, base.path.EXTENSION_DCTS]) {
+        let input_ext: str = base.path.get_declaration_file_extension(file_name)
+        let ext: str = get_js_extension_for_declaration_file_extension(input_ext)
+        let out: str = base.path.remove_extension(file_name, input_ext).to_owned()
+        out.push(ext)
+        return base.path.to_module_specifier(out)
+    }
+    if base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_MTS, base.path.EXTENSION_CTS]) {
+        let ext: str = get_js_extension_for_file(file_name, options)
+        let out: str = no_extension.to_owned()
+        out.push(ext)
+        return base.path.to_module_specifier(out)
+    }
+    if !base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_DTS])
+        && base.path.file_extension_is_one_of(file_name, [base.path.EXTENSION_TS])
+        && file_name.contains(".d.")
+    {
+        let result: str = try_get_real_file_name_for_non_js_declaration_file_name(file_name)
+        if result.len() > 0 { return base.path.to_module_specifier(result) }
+    }
+    let preferred: ModuleSpecifierEnding = allowed_endings[0]
+    if preferred == .Minimal {
+        let without_index: view str = if no_extension.ends_with("/index") {
+            no_extension[0..no_extension.len() - "/index".len()]
+        } else {
+            no_extension
+        }
+        if without_index != no_extension
+            && try_get_any_file_from_path(host, base.path.rooted_file_path_directory(source_file_name))
+        {
+            // Can't remove index if there's a file by the same name as the directory.
+            return base.path.to_module_specifier(no_extension.to_owned())
+        }
+        return base.path.to_module_specifier(without_index.to_owned())
+    }
+    if preferred == .Index {
+        return base.path.to_module_specifier(no_extension.to_owned())
+    }
+    if preferred == .JsExtension {
+        let ext: str = get_js_extension_for_file(file_name, options)
+        let out: str = no_extension.to_owned()
+        out.push(ext)
+        return base.path.to_module_specifier(out)
+    }
+    if preferred == .TsExtension {
+        if base.path.is_declaration_file_name(file_name) {
+            let extensionless_priority: i64 = -1
+            for i in 0..allowed_endings.len() {
+                if allowed_endings[i] == .Minimal || allowed_endings[i] == .Index {
+                    extensionless_priority = i.to_i64()
+                    break
+                }
+            }
+            if extensionless_priority != -1 && extensionless_priority < js_priority {
+                return base.path.to_module_specifier(no_extension.to_owned())
+            }
+            let ext: str = get_js_extension_for_file(file_name, options)
+            let out: str = no_extension.to_owned()
+            out.push(ext)
+            return base.path.to_module_specifier(out)
+        }
+        return specifier.clone()
+    }
+    assert false
+    ""
+}
+
+pub fn try_get_module_name_from_root_dirs<H: ?Discard + ModuleSpecifierGenerationHost>(
+    root_dirs: Vec<str>,
+    module_file_name: view str,
+    source_directory: view str,
+    allowed_endings: Vec<ModuleSpecifierEnding>,
+    options: resolve.ResolveOptions,
+    host: view H,
+) -> str {
+    let cs: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+    let normalized_target_paths: Vec<str> = get_paths_relative_to_root_dirs(module_file_name, root_dirs.view_of(), cs)
+    if normalized_target_paths.len() == 0 { return "" }
+    let normalized_source_paths: Vec<str> = get_paths_relative_to_root_dirs(source_directory, root_dirs.view_of(), cs)
+    let shortest: str = ""
+    let shortest_sep_count: u64 = 0
+    for si in 0..normalized_source_paths.len() {
+        for ti in 0..normalized_target_paths.len() {
+            let candidate: str = base.path.relative_path_as_module_specifier(
+                cs.relative_path_from_relative_directory(normalized_source_paths[si], normalized_target_paths[ti]),
+            )
+            let candidate_sep_count: u64 = std.text.count(candidate, "/")
+            if shortest.len() == 0 || candidate_sep_count < shortest_sep_count {
+                shortest = candidate
+                shortest_sep_count = candidate_sep_count
+            }
+        }
+    }
+    if shortest.len() == 0 { return "" }
+    process_ending(shortest, module_file_name, allowed_endings, options, host)
+}
+
+pub fn get_each_file_name_of_module<H: ?Discard + ModuleSpecifierGenerationHost>(
+    importing_file_name: view str,
+    imported_file_name: view str,
+    host: view H,
+    prefer_symlinks: bool,
+) -> Vec<ModulePath> {
+    let case_sensitivity: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+    let imported_path: base.path.PathKey = case_sensitivity.path_key(imported_file_name)
+    let reference_redirect: str = ""
+    match host.get_project_reference_from_source(imported_path.clone()) {
+        .Some(output_and_reference) => {
+            if output_and_reference.output_dts.len() > 0 {
+                reference_redirect = output_and_reference.output_dts
+            }
+        },
+        .None => {},
+    }
+    let redirects: Vec<str> = host.get_redirect_targets(imported_path.clone())
+    let targets: Vec<str> = Vec.new<str>()
+    if reference_redirect.len() > 0 { targets.push(reference_redirect.clone()) }
+    targets.push(imported_file_name.to_owned())
+    for i in 0..redirects.len() { targets.push(redirects[i].clone()) }
+    let should_filter_ignored_paths: bool = !all_ignored_paths(targets.view_of())
+
+    let results: Vec<ModulePath> = Vec.new<ModulePath>()
+    if !prefer_symlinks {
+        for i in 0..targets.len() {
+            let p: view str = targets[i]
+            if !(should_filter_ignored_paths && contains_ignored_path(p)) {
+                results.push(ModulePath {
+                    file_name: p.to_owned(),
+                    is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(p, "/node_modules/"),
+                    is_redirect: reference_redirect == p,
+                })
+            }
+        }
+    }
+
+    match ModuleSpecifierGenerationHost.get_symlink_cache(host) {
+        .Some(symlink_cache) => {
+            let global_typings_cache_location: str = host.get_global_typings_cache_location()
+            let imported_directory: str = base.path.rooted_file_path_directory(imported_file_name)
+            let _ = base.path.for_each_ancestor_directory_path_stopping_at_global_cache(
+                global_typings_cache_location,
+                imported_directory,
+                |real_path_directory: str| -> Option<()> {
+                    let real_key: base.path.PathKey = case_sensitivity.path_key(real_path_directory)
+                    let symlink_dirs: Vec<str> = symlink_cache.directories_for_realpath(real_key)
+                    if symlink_dirs.len() == 0 { return .None }
+                    // Don't want to a package to globally import from itself.
+                    if case_sensitivity.contains_path(real_path_directory, importing_file_name) {
+                        return .Some(())
+                    }
+                    for t in 0..targets.len() {
+                        let target: view str = targets[t]
+                        match case_sensitivity.relative_path_from_directory(real_path_directory, target) {
+                            .Some(relative) => {
+                                for s in 0..symlink_dirs.len() {
+                                    let option: str = base.path.rooted_directory_path_resolve_relative_file(
+                                        symlink_dirs[s],
+                                        relative,
+                                    )
+                                    results.push(ModulePath {
+                                        is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(option, "/node_modules/"),
+                                        is_redirect: target == reference_redirect,
+                                        file_name: option,
+                                    })
+                                    should_filter_ignored_paths = true
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    .None
+                },
+            )
+        },
+        .None => {},
+    }
+
+    if prefer_symlinks {
+        for i in 0..targets.len() {
+            let p: view str = targets[i]
+            if !(should_filter_ignored_paths && contains_ignored_path(p)) {
+                results.push(ModulePath {
+                    file_name: p.to_owned(),
+                    is_in_node_modules: base.path.rooted_file_path_contains_lowercase_directory_sequence(p, "/node_modules/"),
+                    is_redirect: reference_redirect == p,
+                })
+            }
+        }
+    }
+
+    results
+}
+
+priv fn all_ignored_paths(targets: [str]) -> bool {
+    for i in 0..targets.len() {
+        if !contains_ignored_path(targets[i]) { return false }
+    }
+    true
+}
+
+priv fn sort_module_paths<H: ?Discard + ModuleSpecifierGenerationHost>(
+    paths: Vec<ModulePath>,
+    host: view H,
+) -> Vec<ModulePath> {
+    let cs: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+    let order: Vec<u32> = Vec.with_capacity<u32>(paths.len())
+    for i in 0..paths.len() { order.push(i.to_u32()) }
+    let sorted: Vec<u32> = order
+    let _ = host
+    base.sort_func(mut sorted, |a: u32, b: u32| ordering_of(
+        compare_paths_by_redirect(paths[a.to_u64()], paths[b.to_u64()], cs),
+    ))
+    let out: Vec<ModulePath> = Vec.with_capacity<ModulePath>(paths.len())
+    for i in 0..sorted.len() {
+        out.push(paths[sorted[i].to_u64()].clone())
+    }
+    out
+}
+
+pub fn get_all_module_paths_worker<H: ?Discard + ModuleSpecifierGenerationHost>(
+    info: Info,
+    imported_file_name: view str,
+    host: view H,
+    options: resolve.ResolveOptions,
+    module_options: ModuleSpecifierOptions,
+) -> Vec<ModulePath> {
+    let _ = module_options
+    let all_file_names: Vec<ModulePath> = Vec.new<ModulePath>()
+    let paths: Vec<ModulePath> = get_each_file_name_of_module(
+        info.importing_source_file_name,
+        imported_file_name,
+        host,
+        true,
+    )
+    for i in 0..paths.len() {
+        let p: ModulePath = paths[i].clone()
+        let found: i64 = -1
+        for j in 0..all_file_names.len() {
+            if all_file_names[j].file_name == p.file_name { found = j.to_i64(); break }
+        }
+        if found >= 0 {
+            all_file_names[found.to_u64()] = p
+        } else {
+            all_file_names.push(p)
+        }
+    }
+    let sorted_paths: Vec<ModulePath> = Vec.new<ModulePath>()
+    let case_sensitivity: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+    let directory: str = info.source_directory.clone()
+    while all_file_names.len() > 0 {
+        let paths_in_directory: Vec<ModulePath> = Vec.new<ModulePath>()
+        let remaining: Vec<ModulePath> = Vec.new<ModulePath>()
+        for p in move all_file_names {
+            if case_sensitivity.starts_with_directory(p.file_name, directory) {
+                paths_in_directory.push(p)
+            } else {
+                remaining.push(p)
+            }
+        }
+        all_file_names = move remaining
+        if paths_in_directory.len() > 0 {
+            let sorted: Vec<ModulePath> = sort_module_paths(paths_in_directory, host)
+            for p in move sorted { sorted_paths.push(p) }
+        }
+        let new_directory: str = base.path.rooted_path_directory(directory)
+        if new_directory == directory { break }
+        directory = new_directory
+    }
+    if all_file_names.len() > 0 {
+        let sorted: Vec<ModulePath> = sort_module_paths(all_file_names, host)
+        for p in move sorted { sorted_paths.push(p) }
+    }
+    let _ = options
+    sorted_paths
+}
+
+pub fn get_all_module_paths<H: ?Discard + ModuleSpecifierGenerationHost>(
+    info: Info,
+    imported_file_name: view str,
+    host: view H,
+    options: resolve.ResolveOptions,
+    preferences: UserPreferences,
+    module_options: ModuleSpecifierOptions,
+) -> Vec<ModulePath> {
+    let _ = preferences
+    get_all_module_paths_worker(info, imported_file_name, host, options, module_options)
+}

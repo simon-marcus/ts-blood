@@ -235,3 +235,10 @@ See `base/vfs/cached.blood`.
 ## Notes from program
 
 - Blood omits files ending in `_spec.blood` from release builds. Public functions in such a file can appear unbound in a dependent package. Renaming `file_spec.blood` to `file_specs.blood` made both path converters visible.
+
+## Trait method names are global for dot calls
+
+Inside a generic bounded by one trait, `h.method()` is refused as ambiguous if any other trait in the
+workspace has an op of that name (`emit.sourcemap.OutputPathsHost.common_source_directory` vs
+`specifiers.ModuleSpecifierGenerationHost.common_source_directory`). Qualify `Trait.method(h)` at both
+the implementation and the call sites.

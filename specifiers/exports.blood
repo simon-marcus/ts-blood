@@ -1,0 +1,479 @@
+/// package.json exports/imports and tsconfig paths mappings for specifier generation.
+namespace specifiers
+
+fn contains_str(values: [str], needle: view str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle { return true }
+    }
+    false
+}
+
+fn resolve_specifier_parts(package_name: view str, first: view str, second: view str) -> str {
+    base.path.resolve_path_without_trailing_directory_separator(package_name, [first.to_owned(), second.to_owned()])
+}
+
+fn relative_or_empty(cs: base.path.CaseSensitivity, directory: view str, file_name: view str) -> str {
+    match cs.relative_path_from_directory(directory, file_name) {
+        .Some(relative) => relative,
+        .None => "",
+    }
+}
+
+/// Go: tryGetModuleNameFromExportsOrImports. `exports` is an ExportsOrImports wrapper.
+pub fn try_get_module_name_from_exports_or_imports<H: ?Discard + ModuleSpecifierGenerationHost>(
+    options: resolve.ResolveOptions,
+    host: view H,
+    target_file_name: view str,
+    package_directory: view str,
+    package_name: view str,
+    exports: resolve.ExportsOrImports,
+    conditions: Vec<str>,
+    mode: MatchingMode,
+    is_imports: bool,
+    prefer_ts_extension: bool,
+) -> str {
+    if !exports.present { return "" }
+    try_get_module_name_from_exports_or_imports_value(
+        options,
+        host,
+        target_file_name,
+        package_directory,
+        package_name,
+        exports.value,
+        conditions.view_of(),
+        mode,
+        is_imports,
+        prefer_ts_extension,
+    )
+}
+
+fn try_get_module_name_from_exports_or_imports_value<H: ?Discard + ModuleSpecifierGenerationHost>(
+    options: resolve.ResolveOptions,
+    host: view H,
+    target_file_name: view str,
+    package_directory: view str,
+    package_name: view str,
+    exports: view base.json.Value,
+    conditions: [str],
+    mode: MatchingMode,
+    is_imports: bool,
+    prefer_ts_extension: bool,
+) -> str {
+    match exports {
+        .Null => "",
+        .Bool(_) | .Number(_) => "",
+        .Str(str_value) => {
+            // Go: outputpaths.GetOutputJSFileNameWorker / GetOutputDeclarationFileNameWorker for imports.
+            let output_file: str = ""
+            let declaration_file: str = ""
+            if is_imports {
+                output_file = get_output_js_file_name_worker(target_file_name.to_owned(), options, host)
+                declaration_file = get_output_declaration_file_name_worker(target_file_name.to_owned(), options, host)
+            }
+
+            let extension_swapped_target: str = ""
+            if base.path.rooted_file_path_has_ts_file_extension(target_file_name) {
+                let js_ext: str = get_js_extension_for_file_name(target_file_name, options)
+                extension_swapped_target = base.path.file_name_stem_append_suffix(
+                    base.path.rooted_file_path_remove_file_extension(target_file_name),
+                    js_ext,
+                )
+            }
+            let can_try_ts_extension: bool = prefer_ts_extension
+                && base.path.rooted_file_path_has_implementation_ts_file_extension(target_file_name)
+            let case_sensitivity: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+
+            if mode is .Exact {
+                if base.path.has_trailing_directory_separator(str_value) { return "" }
+                let resolved_target: str = base.path.rooted_directory_path_resolve_file(package_directory, str_value)
+                if (extension_swapped_target.len() > 0
+                        && case_sensitivity.compare_file_paths(extension_swapped_target, resolved_target) == 0)
+                    || case_sensitivity.compare_file_paths(target_file_name, resolved_target) == 0
+                    || (output_file.len() > 0
+                        && case_sensitivity.compare_file_paths(output_file, resolved_target) == 0)
+                    || (declaration_file.len() > 0
+                        && case_sensitivity.compare_file_paths(declaration_file, resolved_target) == 0)
+                {
+                    return package_name.to_owned()
+                }
+            } else if mode is .Directory {
+                let resolved_target: str = base.path.rooted_directory_path_resolve_directory(
+                    package_directory,
+                    base.path.remove_trailing_directory_separator(str_value),
+                )
+                if can_try_ts_extension && case_sensitivity.contains_path(target_file_name, resolved_target) {
+                    let fragment: str = relative_or_empty(case_sensitivity, resolved_target, target_file_name)
+                    return resolve_specifier_parts(package_name, str_value, fragment)
+                }
+                if extension_swapped_target.len() > 0
+                    && case_sensitivity.contains_path(resolved_target, extension_swapped_target)
+                {
+                    let fragment: str = relative_or_empty(case_sensitivity, resolved_target, extension_swapped_target)
+                    return resolve_specifier_parts(package_name, str_value, fragment)
+                }
+                if !can_try_ts_extension && case_sensitivity.contains_path(resolved_target, target_file_name) {
+                    let fragment: str = relative_or_empty(case_sensitivity, resolved_target, target_file_name)
+                    return resolve_specifier_parts(package_name, str_value, fragment)
+                }
+                if output_file.len() > 0 && case_sensitivity.contains_path(resolved_target, output_file) {
+                    let fragment: str = relative_or_empty(case_sensitivity, resolved_target, output_file)
+                    return base.path.module_specifier_combine_relative(package_name, fragment)
+                }
+                if declaration_file.len() > 0
+                    && case_sensitivity.contains_path(resolved_target, declaration_file)
+                {
+                    let fragment: str = relative_or_empty(case_sensitivity, resolved_target, declaration_file)
+                    let js_extension: str = get_js_extension_for_file_name(declaration_file, options)
+                    let fragment_with_js: str = base.path.relative_path_change_extension(fragment, js_extension)
+                    return base.path.module_specifier_combine_relative(package_name, fragment_with_js)
+                }
+            } else if mode is .Pattern {
+                let path_or_pattern: str = base.path.resolve_path(package_directory, [str_value.clone()])
+                let star_index: i64 = match std.text.find_sub_in(path_or_pattern, 0, path_or_pattern.len(), "*") {
+                    .Some(v) => v.to_i64(),
+                    .None => -1i64,
+                }
+                let leading: StringViewPair = cut_star(path_or_pattern, star_index)
+                let leading_slice: view str = leading.first
+                let trailing_slice: view str = leading.second
+                let target_file_path: view str = target_file_name
+                if can_try_ts_extension
+                    && base.text.has_prefix_and_suffix_without_overlap(
+                        target_file_path,
+                        leading_slice,
+                        trailing_slice,
+                        case_sensitivity is .CaseSensitive,
+                    )
+                {
+                    let star_replacement: view str = target_file_path[leading_slice.len()..target_file_path.len() - trailing_slice.len()]
+                    return replace_first_star(package_name, star_replacement)
+                }
+                if extension_swapped_target.len() > 0
+                    && base.text.has_prefix_and_suffix_without_overlap(
+                        extension_swapped_target,
+                        leading_slice,
+                        trailing_slice,
+                        case_sensitivity is .CaseSensitive,
+                    )
+                {
+                    let star_replacement: view str = extension_swapped_target[leading_slice.len()..extension_swapped_target.len() - trailing_slice.len()]
+                    return replace_first_star(package_name, star_replacement)
+                }
+                if !can_try_ts_extension
+                    && base.text.has_prefix_and_suffix_without_overlap(
+                        target_file_path,
+                        leading_slice,
+                        trailing_slice,
+                        case_sensitivity is .CaseSensitive,
+                    )
+                {
+                    let star_replacement: view str = target_file_path[leading_slice.len()..target_file_path.len() - trailing_slice.len()]
+                    return replace_first_star(package_name, star_replacement)
+                }
+                if output_file.len() > 0
+                    && base.text.has_prefix_and_suffix_without_overlap(
+                        output_file,
+                        leading_slice,
+                        trailing_slice,
+                        case_sensitivity is .CaseSensitive,
+                    )
+                {
+                    let star_replacement: view str = output_file[leading_slice.len()..output_file.len() - trailing_slice.len()]
+                    return replace_first_star(package_name, star_replacement)
+                }
+                if declaration_file.len() > 0
+                    && base.text.has_prefix_and_suffix_without_overlap(
+                        declaration_file,
+                        leading_slice,
+                        trailing_slice,
+                        case_sensitivity is .CaseSensitive,
+                    )
+                {
+                    let star_replacement: view str = declaration_file[leading_slice.len()..declaration_file.len() - trailing_slice.len()]
+                    let substituted: str = replace_first_star(package_name, star_replacement)
+                    let js_extension: str = get_js_extension_for_file_name(declaration_file, options)
+                    if js_extension.len() > 0 {
+                        return base.path.change_full_extension(substituted, js_extension)
+                    }
+                }
+            }
+            ""
+        },
+        .Array(arr) => {
+            for i in 0..arr.len() {
+                let .Some(element) = arr.get_view(i) else { continue }
+                let result: str = try_get_module_name_from_exports_or_imports_value(
+                    options,
+                    host,
+                    target_file_name,
+                    package_directory,
+                    package_name,
+                    element,
+                    conditions,
+                    mode,
+                    is_imports,
+                    prefer_ts_extension,
+                )
+                if result.len() > 0 { return result }
+            }
+            ""
+        },
+        .Object(obj) => {
+            for i in 0..obj.len() {
+                let .Some(key) = obj.key_view_at(i) else { continue }
+                if key == "default" || contains_str(conditions, key)
+                    || (contains_str(conditions, "types") && resolve.is_applicable_versioned_types_key(key))
+                {
+                    let .Some(value) = obj.value_view_at(i) else { continue }
+                    let result: str = try_get_module_name_from_exports_or_imports_value(
+                        options,
+                        host,
+                        target_file_name,
+                        package_directory,
+                        package_name,
+                        value,
+                        conditions,
+                        mode,
+                        is_imports,
+                        prefer_ts_extension,
+                    )
+                    if result.len() > 0 { return result }
+                }
+            }
+            ""
+        },
+    }
+}
+
+pub struct StringViewPair {
+    pub first: view str
+    pub second: view str
+}
+
+fn cut_star(s: view str, star_index: i64) -> StringViewPair {
+    if star_index < 0 { return StringViewPair { first: s, second: "" } }
+    let at: u64 = star_index.to_u64()
+    StringViewPair { first: s[0..at], second: s[at + 1..] }
+}
+
+pub fn try_get_module_name_from_exports<H: ?Discard + ModuleSpecifierGenerationHost>(
+    options: resolve.ResolveOptions,
+    host: view H,
+    target_file_name: view str,
+    package_directory: view str,
+    package_name: view str,
+    exports: resolve.ExportsOrImports,
+    conditions: Vec<str>,
+) -> str {
+    if exports.is_subpaths() {
+        match exports.as_object_view() {
+            .Some(obj) => {
+                for i in 0..obj.len() {
+                    let .Some(k) = obj.key_view_at(i) else { continue }
+                    let .Some(subk) = obj.value_view_at(i) else { continue }
+                    let sub_package_name: str = base.path.resolve_path_without_trailing_directory_separator(
+                        package_name,
+                        [k.to_owned()],
+                    )
+                    let mode: MatchingMode = if k.ends_with("/") {
+                        .Directory
+                    } else if k.contains("*") {
+                        .Pattern
+                    } else {
+                        .Exact
+                    }
+                    let result: str = try_get_module_name_from_exports_or_imports_value(
+                        options,
+                        host,
+                        target_file_name,
+                        package_directory,
+                        sub_package_name,
+                        subk,
+                        conditions.view_of(),
+                        mode,
+                        false,
+                        false,
+                    )
+                    if result.len() > 0 { return base.path.to_module_specifier(result) }
+                }
+            },
+            .None => {},
+        }
+    }
+    base.path.to_module_specifier(try_get_module_name_from_exports_or_imports(
+        options,
+        host,
+        target_file_name,
+        package_directory,
+        package_name,
+        exports,
+        conditions,
+        .Exact,
+        false,
+        false,
+    ))
+}
+
+pub fn try_get_module_name_from_package_json_imports<H: ?Discard + ModuleSpecifierGenerationHost>(
+    module_file_name: view str,
+    source_directory: view str,
+    options: resolve.ResolveOptions,
+    host: view H,
+    import_mode: resolve.ModuleKind,
+    prefer_ts_extension: bool,
+) -> str {
+    if !options.get_resolve_package_json_imports() { return "" }
+    let ancestor_directory: str = host.get_nearest_ancestor_directory_with_package_json(source_directory)
+    if ancestor_directory.len() == 0 { return "" }
+    let package_json_path: str = base.path.rooted_directory_path_resolve_file(ancestor_directory, "package.json")
+    let info: Option<resolve.InfoCacheEntry> = host.get_package_json_info(package_json_path)
+    let .Some(entry) = info else { return "" }
+    let imports: resolve.ExportsOrImports = match entry.get_contents() {
+        .Some(package_json) => package_json.fields.imports,
+        .None => return "",
+    }
+    if imports.value_type() != .Object { return "" }
+    let conditions: Vec<str> = resolve.get_conditions(options, import_mode)
+    match imports.as_object_view() {
+        .Some(top) => {
+            for i in 0..top.len() {
+                let .Some(k) = top.key_view_at(i) else { continue }
+                if k == "#" || k == "#/" || !k.starts_with("#") { continue }
+                if k.starts_with("#/")
+                    && options.get_module_resolution_kind() != .NodeNext
+                    && options.get_module_resolution_kind() != .Bundler
+                {
+                    continue
+                }
+                let mode: MatchingMode = if k.ends_with("/") {
+                    .Directory
+                } else if k.contains("*") {
+                    .Pattern
+                } else {
+                    .Exact
+                }
+                let .Some(value) = top.value_view_at(i) else { continue }
+                let result: str = try_get_module_name_from_exports_or_imports_value(
+                    options,
+                    host,
+                    module_file_name,
+                    ancestor_directory,
+                    k,
+                    value,
+                    conditions.view_of(),
+                    mode,
+                    true,
+                    prefer_ts_extension,
+                )
+                if result.len() > 0 { return base.path.to_module_specifier(result) }
+            }
+        },
+        .None => return "",
+    }
+    ""
+}
+
+pub fn try_get_module_name_from_paths<H: ?Discard + ModuleSpecifierGenerationHost>(
+    relative_to_base_url: view str,
+    file_name: view str,
+    paths: std.OrderedMap<str, Vec<str>>,
+    allowed_endings: Vec<ModuleSpecifierEnding>,
+    base_directory: view str,
+    host: view H,
+    options: resolve.ResolveOptions,
+) -> str {
+    let case_sensitivity: base.path.CaseSensitivity = ModuleSpecifierGenerationHost.case_sensitivity(host)
+    let entries: Vec<(str, Vec<str>)> = paths.entries()
+    for i in 0..entries.len() {
+        let key: view str = entries[i].0
+        let values: view Vec<str> = entries[i].1
+        for vi in 0..values.len() {
+            let pattern_text: view str = values[vi]
+            let normalized: str = base.path.normalize_path(pattern_text)
+            let resolved_pattern: str = resolve_path_pattern_if_in_same_volume(normalized, base_directory, case_sensitivity)
+            let pattern: str = if resolved_pattern.len() == 0 { normalized.clone() } else { resolved_pattern }
+            let star_index: i64 = match std.text.find_sub_in(pattern, 0, pattern.len(), "*") {
+                .Some(v) => v.to_i64(),
+                .None => -1i64,
+            }
+            let ok: bool = star_index >= 0
+            let pieces: StringViewPair = cut_star(pattern, star_index)
+            let prefix: view str = pieces.first
+            let suffix: view str = pieces.second
+
+            let candidates: Vec<(ModuleSpecifierEnding, str)> = Vec.new<(ModuleSpecifierEnding, str)>()
+            for ei in 0..allowed_endings.len() {
+                let ending: ModuleSpecifierEnding = allowed_endings[ei]
+                let one: Vec<ModuleSpecifierEnding> = Vec.new<ModuleSpecifierEnding>()
+                one.push(ending)
+                let result: str = process_ending(
+                    base.path.to_module_specifier(relative_to_base_url),
+                    file_name,
+                    one,
+                    options,
+                    host,
+                )
+                candidates.push((ending, result))
+            }
+            if base.path.try_get_extension_from_path(pattern).len() > 0 {
+                candidates.push((.JsExtension, base.path.to_module_specifier(relative_to_base_url)))
+            }
+
+            if ok {
+                for ci in 0..candidates.len() {
+                    let c: (ModuleSpecifierEnding, str) = candidates[ci].clone()
+                    let value: view str = c.1
+                    if value.len() >= prefix.len() + suffix.len()
+                        && base.text.has_prefix(value, prefix, case_sensitivity is .CaseSensitive)
+                        && base.text.has_suffix(value, suffix, case_sensitivity is .CaseSensitive)
+                        && validate_ending(c, relative_to_base_url, file_name, options, host)
+                    {
+                        let matched_star: view str = value[prefix.len()..value.len() - suffix.len()]
+                        if !base.path.path_is_relative(matched_star) {
+                            return replace_first_star(key, matched_star)
+                        }
+                    }
+                }
+            } else {
+                let found: bool = false
+                for ci in 0..candidates.len() {
+                    let c = candidates[ci].clone()
+                    if c.0 != .Minimal && pattern == c.1 { found = true; break }
+                }
+                if !found {
+                    for ci in 0..candidates.len() {
+                        let c = candidates[ci].clone()
+                        if c.0 == .Minimal && pattern == c.1
+                            && validate_ending(c, relative_to_base_url, file_name, options, host)
+                        {
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if found { return key.to_owned() }
+            }
+        }
+    }
+    ""
+}
+
+fn validate_ending<H: ?Discard + ModuleSpecifierGenerationHost>(
+    c: (ModuleSpecifierEnding, str),
+    relative_to_base_url: view str,
+    file_name: view str,
+    options: resolve.ResolveOptions,
+    host: view H,
+) -> bool {
+    if c.0 != .Minimal { return true }
+    let one: Vec<ModuleSpecifierEnding> = Vec.new<ModuleSpecifierEnding>()
+    one.push(c.0)
+    let processed: str = process_ending(
+        base.path.to_module_specifier(relative_to_base_url),
+        file_name,
+        one,
+        options,
+        host,
+    )
+    c.1 == processed
+}

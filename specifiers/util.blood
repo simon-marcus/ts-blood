@@ -1,0 +1,328 @@
+/// Helpers of internal/modulespecifiers: path text, endings, node_modules paths, entrypoints.
+namespace specifiers
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+priv fn ordering_of(v: i64) -> Ordering {
+    if v < 0 { .Less } else if v > 0 { .Greater } else { .Equal }
+}
+
+priv fn clamp_sign(v: i64) -> i64 {
+    if v < 0 { -1 } else if v > 0 { 1 } else { 0 }
+}
+
+priv fn index_of_ending(endings: Vec<ModuleSpecifierEnding>, ending: ModuleSpecifierEnding) -> i64 {
+    for i in 0..endings.len() {
+        if endings[i] == ending { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn contains_ending(endings: Vec<ModuleSpecifierEnding>, ending: ModuleSpecifierEnding) -> bool {
+    index_of_ending(endings, ending) >= 0
+}
+
+priv fn last_index_dot(s: view str) -> i64 {
+    if s.len() == 0 { return -1i64 }
+    let i: u64 = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn last_index_sub(s: view str, needle: view str) -> Option<u64> {
+    if needle.len() == 0 { return .Some(s.len()) }
+    if needle.len() > s.len() { return .None }
+    let i: u64 = s.len() - needle.len()
+    while true {
+        if s[i..i + needle.len()] == needle { return .Some(i) }
+        if i == 0 { return .None }
+        i -= 1
+    }
+    .None
+}
+
+priv fn atom_str(p: ast.Program, a: ast.Atom) -> str {
+    std.bytes.to_str(p.atoms.text(a)) ?? ""
+}
+
+pub fn count_path_components(path: view str) -> i64 {
+    let initial: u64 = if path.starts_with("./") { 2 } else { 0 }
+    std.text.count(path[initial..], "/").to_i64()
+}
+
+pub fn compare_paths_by_redirect(a: ModulePath, b: ModulePath, case_sensitivity: base.path.CaseSensitivity) -> i64 {
+    // Redirects sort first, matching Strada's compareBooleans(b.isRedirect, a.isRedirect).
+    if a.is_redirect != b.is_redirect {
+        return if a.is_redirect { -1 } else { 1 }
+    }
+    let da = base.path.rooted_file_path_directory_separator_count(a.file_name)
+    let db = base.path.rooted_file_path_directory_separator_count(b.file_name)
+    if da < db { return -1 }
+    if da > db { return 1 }
+    case_sensitivity.compare_file_paths(a.file_name, b.file_name)
+}
+
+pub fn path_is_bare_specifier(path: view str) -> bool {
+    !base.path.path_is_absolute(path) && !base.path.path_is_relative(path)
+}
+
+/// Go: IsExcludedByRegex. The regexp engine lives in package resolve (AutoImportSpecifierExcludeRegexes
+/// is a language server preference, not used by the checker node builder).
+pub fn is_excluded_by_regex(module_specifier: view str, excludes: [str]) -> bool {
+    if excludes.len() == 0 { return false }
+    let patterns: Vec<str> = Vec.with_capacity<str>(excludes.len())
+    for i in 0..excludes.len() { patterns.push(excludes[i].clone()) }
+    resolve.is_excluded_by_regex(module_specifier, patterns)
+}
+
+pub fn get_js_extension_for_declaration_file_extension(ext: view str) -> str {
+    if ext == ".d.ts" { return ".js" }
+    if ext == ".d.mts" { return ".mjs" }
+    if ext == ".d.cts" { return ".cjs" }
+    // .d.json.ts and the like
+    own(ext[2..ext.len() - 3])
+}
+
+/// Remaps files like `foo.d.json.ts` or `foo.module.d.css.ts` back to their real non-JS names.
+pub fn try_get_real_file_name_for_non_js_declaration_file_name(file_name: view str) -> str {
+    let base_name: str = base.path.get_base_file_name(file_name)
+    if !file_name.ends_with(".ts") || !base_name.contains(".d.") || base_name.ends_with(".d.ts") {
+        return ""
+    }
+    let no_extension: view str = base.path.remove_file_extension(file_name)
+    let last_dot: i64 = last_index_dot(no_extension)
+    if last_dot < 0 { return "" }
+    let ext: view str = no_extension[last_dot.to_u64()..]
+    let dot_d: u64 = std.text.find_sub_in(no_extension, 0, no_extension.len(), ".d.") ?? 0
+    let result: str = own(no_extension[0..dot_d])
+    result.push(ext)
+    result
+}
+
+pub fn try_get_js_extension_for_file(file_name: view str, options: view resolve.ResolveOptions) -> str {
+    let ext: view str = base.path.try_get_extension_from_path(file_name)
+    if ext == ".ts" || ext == ".d.ts" { return ".js" }
+    if ext == ".tsx" {
+        if options.jsx == .Preserve { return ".jsx" }
+        return ".js"
+    }
+    if ext == ".js" || ext == ".jsx" || ext == ".json" { return ext.to_owned() }
+    if ext == ".d.mts" || ext == ".mts" || ext == ".mjs" { return ".mjs" }
+    if ext == ".d.cts" || ext == ".cts" || ext == ".cjs" { return ".cjs" }
+    ""
+}
+
+priv fn get_js_extension_for_file(file_name: view str, options: view resolve.ResolveOptions) -> str {
+    let result: str = try_get_js_extension_for_file(file_name, options)
+    if result.len() == 0 { assert false }
+    result
+}
+
+priv fn get_js_extension_for_file_name(file_name: view str, options: view resolve.ResolveOptions) -> str {
+    try_get_js_extension_for_file(file_name, options)
+}
+
+priv fn try_get_any_file_from_path<H: ?Discard + ModuleSpecifierGenerationHost>(host: view H, path: view str) -> bool {
+    // We check all js, `node` and `json` extensions in addition to TS, since node module
+    // resolution would also choose those over the directory.
+    // tsoptions.GetSupportedExtensions with AllowJs true and extra [".node", ".json"].
+    let groups: Vec<Vec<str>> = base.path.all_supported_extensions()
+    let extras: [str; 2] = [".node", ".json"]
+    for g in 0..groups.len() {
+        let exts = groups[g]
+        for i in 0..exts.len() {
+            if host.file_exists(base.path.rooted_file_path_append_suffix(path, exts[i])) { return true }
+        }
+    }
+    for i in 0..2 {
+        if host.file_exists(base.path.rooted_file_path_append_suffix(path, extras[i])) { return true }
+    }
+    false
+}
+
+pub fn get_paths_relative_to_root_dirs(
+    path: view str,
+    root_dirs: [str],
+    case_sensitivity: base.path.CaseSensitivity,
+) -> Vec<str> {
+    let results: Vec<str> = Vec.new<str>()
+    for i in 0..root_dirs.len() {
+        let relative_path: str = get_relative_path_if_in_same_volume(path, root_dirs[i], case_sensitivity)
+        if !is_path_relative_to_parent(relative_path) {
+            results.push(relative_path)
+        }
+    }
+    results
+}
+
+pub fn is_path_relative_to_parent(path: view str) -> bool {
+    base.path.relative_path_is_parent_relative(path)
+}
+
+pub fn get_relative_path_if_in_same_volume(
+    path: view str,
+    directory_path: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    match case_sensitivity.relative_path_from_directory(directory_path, path) {
+        .Some(relative_path) => relative_path,
+        .None => "",
+    }
+}
+
+pub fn resolve_path_pattern_if_in_same_volume(
+    path: view str,
+    directory_path: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    let relative_path: str = base.path.resolve_relative_path_to_directory_or_url(
+        directory_path,
+        path,
+        false,
+        directory_path,
+        case_sensitivity,
+    )
+    if base.path.is_rooted_disk_path(relative_path) { return "" }
+    relative_path
+}
+
+pub fn package_json_paths_are_equal(
+    a: view str,
+    b: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> bool {
+    if a == b { return true }
+    if a == "" || b == "" { return false }
+    case_sensitivity.compare_paths(a, b) == 0
+}
+
+pub fn prefers_ts_extension(allowed_endings: Vec<ModuleSpecifierEnding>) -> bool {
+    let js_priority: i64 = index_of_ending(allowed_endings, .JsExtension)
+    let ts_priority: i64 = index_of_ending(allowed_endings, .TsExtension)
+    if ts_priority > -1 { return ts_priority < js_priority }
+    false
+}
+
+pub fn replace_first_star(s: view str, replacement: view str) -> str {
+    match std.text.find_sub_in(s, 0, s.len(), "*") {
+        .Some(index) => {
+            let out: str = own(s[0..index])
+            out.push(replacement)
+            out.push(s[index + 1..])
+            out
+        },
+        .None => s.to_owned(),
+    }
+}
+
+pub fn get_node_module_path_parts(file_name: view str) -> Option<NodeModulePathParts> {
+    let full_path: view str = file_name
+    let top_level_node_modules_index: i64 = -1i64
+    let package_name_start: i64 = -1i64
+    let package_root_index: i64 = -1i64
+    let has_nested_node_modules: bool = false
+    let part_end: i64 = 0i64
+    // 0 before, 1 node_modules, 2 scope, 3 package content
+    let state: u8 = 0u8
+
+    while part_end >= 0 {
+        let part_start: i64 = part_end
+        part_end = match std.text.find_sub_in(full_path, (part_start + 1).to_u64(), full_path.len(), "/") {
+            .Some(index) => index.to_i64(),
+            .None => -1i64,
+        }
+        let start_u: u64 = part_start.to_u64()
+        if state == 0u8 {
+            if full_path[start_u..].starts_with("/node_modules/") {
+                top_level_node_modules_index = part_start
+                state = 1u8
+            }
+        } else if state == 1u8 {
+            package_name_start = part_start + 1
+            if package_name_start >= full_path.len().to_i64() { return .None }
+            if full_path.byte(package_name_start.to_u64()) == '@' {
+                state = 2u8
+            } else {
+                package_root_index = part_end
+                state = 3u8
+            }
+        } else if state == 2u8 {
+            package_root_index = part_end
+            state = 3u8
+        } else if state == 3u8 {
+            if full_path[start_u..].starts_with("/node_modules/") {
+                has_nested_node_modules = true
+                state = 1u8
+            }
+        }
+    }
+
+    if top_level_node_modules_index == -1 || package_name_start == -1 {
+        return .None
+    }
+
+    let root_length: i64 = base.path.rooted_file_path_root_length(full_path).to_i64()
+    let search_root_end: i64 = if top_level_node_modules_index > root_length { top_level_node_modules_index } else { root_length }
+    let top_level_node_modules_search_root: str = base.path.rooted_directory_path_from_normalized(
+        full_path[0..search_root_end.to_u64()],
+    )
+    let top_level_node_modules_directory: str = base.path.rooted_directory_path_from_normalized(
+        full_path[0..(top_level_node_modules_index + "/node_modules".len().to_i64()).to_u64()],
+    )
+    if package_root_index == -1 {
+        return .Some(NodeModulePathParts {
+            top_level_node_modules_search_root,
+            top_level_node_modules_directory,
+            package_name: own(full_path[package_name_start.to_u64()..]),
+            has_nested_node_modules,
+            is_direct_node_modules_file: true,
+        })
+    }
+    let package_root_directory: str = base.path.rooted_directory_path_from_normalized(
+        full_path[0..package_root_index.to_u64()],
+    )
+    .Some(NodeModulePathParts {
+        top_level_node_modules_search_root,
+        top_level_node_modules_directory,
+        package_root_directory,
+        package_name: own(full_path[package_name_start.to_u64()..package_root_index.to_u64()]),
+        package_relative_path: base.path.relative_path_from_normalized(
+            full_path[(package_root_index + 1).to_u64()..],
+        ),
+        has_nested_node_modules,
+    })
+}
+
+pub fn get_package_name_from_directory(path: view str) -> str {
+    let needle: str = "/node_modules/"
+    let .Some(index) = last_index_sub(path, needle) else { return "" }
+    let basename: view str = path[index + needle.len()..]
+    if basename.len() == 0 { return "" }
+    if basename.byte(0) == '.' { return "" }
+    let next_slash: i64 = match std.text.find_sub_in(basename, 0, basename.len(), "/") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    if next_slash == -1 { return basename.to_owned() }
+    let next_u: u64 = next_slash.to_u64()
+    if basename.byte(0) != '@' || next_u == basename.len() - 1 { return own(basename[0..next_u]) }
+    let second_slash: i64 = match std.text.find_sub_in(basename, next_u + 1, basename.len(), "/") {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+    if second_slash == -1 { return basename.to_owned() }
+    own(basename[0..second_slash.to_u64()])
+}
+
+pub fn all_keys_start_with_dot(obj: view base.json.Object) -> bool {
+    for i in 0..obj.len() {
+        let .Some(k) = obj.key_view_at(i) else { continue }
+        if !k.starts_with(".") { return false }
+    }
+    true
+}
