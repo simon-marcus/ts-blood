@@ -1,47 +1,644 @@
 /// Pseudo types as nodes and as types.
 namespace check
 
+priv fn pseudo_report_fallback(c: Checker, p: ast.Program, b: NodeBuilder, node: ast.Node) {
+    let tracker = c.nb(b).tracker
+    c.symbol_tracker_report_inference_fallback(p, tracker, node)
+}
+
+priv fn pseudo_set_suppress(mut c: Checker, b: NodeBuilder, value: bool) {
+    let (i, x) = c.nb_at(b)
+    c.node_builders[i].contexts[x].suppress_report_inference_fallback = value
+}
+
+priv fn pseudo_append_type_node(r: ast.Reader, node: ast.Node, mut res: Vec<ast.Node>, has_undefined: bool) -> bool {
+    if r.is_union_type_node(node) {
+        let types = r.union_type_types(node)
+        let flag = has_undefined
+        for i in 0..r.list_len(types) {
+            flag = pseudo_append_type_node(r, r.list_at(types, i), mut res, flag)
+        }
+        return flag
+    }
+    if r.kind(node) == .UndefinedKeyword {
+        if has_undefined { return true }
+        res.push(node)
+        return true
+    }
+    res.push(node)
+    has_undefined
+}
+
 // pseudotypenodebuilder.go:15 NodeBuilderImpl.pseudoTypeToNodeWithCheckerFallback
 pub fn Checker.nb_pseudo_type_to_node_with_checker_fallback(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, t: PseudoType, checker_type: ast.Ty) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.pseudoTypeToNodeWithCheckerFallback")
+    let rec = c.pseudo_type(t)
+    if rec.kind == .Inferred {
+        if !c.nb(b).suppress_report_inference_fallback {
+            if rec.error_nodes.len() > 0 {
+                for i in 0..rec.error_nodes.len() {
+                    pseudo_report_fallback(c, p, b, rec.error_nodes.at(c, p, i))
+                }
+            } else {
+                pseudo_report_fallback(c, p, b, rec.node)
+            }
+        }
+        let old_suppress = c.nb(b).suppress_report_inference_fallback
+        pseudo_set_suppress(mut c, b, true)
+        let result = c.nb_type_to_type_node(p, b, mut o, checker_type)
+        pseudo_set_suppress(mut c, b, old_suppress)
+        return result
+    } else if rec.kind == .Direct {
+        let existing = rec.node
+        if !c.nb_can_reuse_existing_js_type_node(p, b, existing, checker_type) {
+            if !c.nb(b).suppress_report_inference_fallback {
+                pseudo_report_fallback(c, p, b, existing)
+            }
+            let old_suppress = c.nb(b).suppress_report_inference_fallback
+            pseudo_set_suppress(mut c, b, true)
+            let result = c.nb_type_to_type_node(p, b, mut o, checker_type)
+            pseudo_set_suppress(mut c, b, old_suppress)
+            return result
+        }
+    }
+    c.nb_pseudo_type_to_node(p, b, mut o, t)
 }
 
 // pseudotypenodebuilder.go:48 NodeBuilderImpl.pseudoTypeToNode
 pub fn Checker.nb_pseudo_type_to_node(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, t: PseudoType) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.pseudoTypeToNode")
+    let rec = c.pseudo_type(t)
+    match rec.kind {
+        .Direct => return c.nb_reuse_type_node(p, b, mut o, rec.node),
+        .Inferred => {
+            let node = rec.node
+            if rec.error_nodes.len() > 0 {
+                for i in 0..rec.error_nodes.len() {
+                    pseudo_report_fallback(c, p, b, rec.error_nodes.at(c, p, i))
+                }
+            } else if p.tree.is_entity_name_expression(node) && p.tree.is_declaration(p.parent(node)) {
+                pseudo_report_fallback(c, p, b, p.parent(node))
+            } else {
+                pseudo_report_fallback(c, p, b, node)
+            }
+            if rec.is_signature_return {
+                let sig = c.get_signature_from_declaration(p, node)
+                return c.nb_serialize_return_type_for_signature(p, b, mut o, sig, false)
+            }
+            if p.kind(p.parent(node)) == .ReturnStatement {
+                let enclosing = p.tree.get_containing_function(node)
+                if p.tree.is_accessor(enclosing) {
+                    return c.nb_serialize_type_for_declaration(p, b, mut o, enclosing, ast.Ty {}, ast.Sym {}, false)
+                }
+                let sig = c.get_signature_from_declaration(p, enclosing)
+                return c.nb_serialize_return_type_for_signature(p, b, mut o, sig, false)
+            }
+            if p.kind(p.parent(node)) == .ArrowFunction && p.tree.arrow_function_body(p.parent(node)) == node {
+                let sig = c.get_signature_from_declaration(p, p.parent(node))
+                return c.nb_serialize_return_type_for_signature(p, b, mut o, sig, false)
+            }
+            if p.tree.is_declaration(p.parent(node)) {
+                return c.nb_serialize_type_for_declaration(p, b, mut o, p.parent(node), ast.Ty {}, ast.Sym {}, false)
+            }
+            let ty = c.get_type_of_expression(p, node)
+            return c.nb_type_to_type_node(p, b, mut o, ty)
+        },
+        .NoResult => {
+            let node = rec.node
+            pseudo_report_fallback(c, p, b, node)
+            if p.tree.is_function_like(node) && !p.tree.is_accessor(node) {
+                let sig = c.get_signature_from_declaration(p, node)
+                return c.nb_serialize_return_type_for_signature(p, b, mut o, sig, false)
+            }
+            return c.nb_serialize_type_for_declaration(p, b, mut o, node, ast.Ty {}, ast.Sym {}, false)
+        },
+        .MaybeConstLocation => {
+            let node = rec.node
+            let is_in_const = c.is_const_context(p, node)
+            if !is_in_const && is_in_const_context(p, node) {
+                let contextual_type = c.get_contextual_type(p, node, ast.CTX_NONE)
+                let t_const = c.nb_pseudo_type_to_type(p, b, rec.const_type)
+                if t_const.id != 0 && c.is_literal_of_contextual_type(p, t_const, c.instantiate_contextual_type(p, contextual_type, node, ast.CTX_NONE)) {
+                    is_in_const = true
+                }
+            }
+            if is_in_const {
+                return c.nb_pseudo_type_to_node(p, b, mut o, rec.const_type)
+            } else {
+                return c.nb_pseudo_type_to_node(p, b, mut o, rec.regular_type)
+            }
+        },
+        .Union => {
+            let res: Vec<ast.Node> = []
+            let has_elided_type = false
+            let has_undefined = false
+            let types = rec.types
+            for i in 0..types.len() {
+                let m = types.at(c, i)
+                let mrec = c.pseudo_type(m)
+                if !c.strict_null_checks && (mrec.kind == .Undefined || mrec.kind == .Null) {
+                    has_elided_type = true
+                    continue
+                }
+                let node = c.nb_pseudo_type_to_node(p, b, mut o, m)
+                has_undefined = pseudo_append_type_node(o.reader(p), node, mut res, has_undefined)
+            }
+            if res.len() == 1 { return res[0] }
+            if res.len() == 0 {
+                if has_elided_type { return o.overlay.new_token(.AnyKeyword) }
+                return o.overlay.new_token(.NeverKeyword)
+            }
+            let list = o.overlay.new_node_list(res)
+            return o.overlay.new_union_type(list)
+        },
+        .Undefined => {
+            if !c.strict_null_checks { return o.overlay.new_token(.AnyKeyword) }
+            return o.overlay.new_token(.UndefinedKeyword)
+        },
+        .Null => {
+            if !c.strict_null_checks { return o.overlay.new_token(.AnyKeyword) }
+            let null_kw = o.overlay.new_null_keyword()
+            return o.overlay.new_literal_type(null_kw)
+        },
+        .Any => return o.overlay.new_token(.AnyKeyword),
+        .String => return o.overlay.new_token(.StringKeyword),
+        .Number => return o.overlay.new_token(.NumberKeyword),
+        .BigInt => return o.overlay.new_token(.BigIntKeyword),
+        .Boolean => return o.overlay.new_token(.BooleanKeyword),
+        .False => {
+            let false_kw = o.overlay.new_false_keyword()
+            return o.overlay.new_literal_type(false_kw)
+        },
+        .True => {
+            let true_kw = o.overlay.new_true_keyword()
+            return o.overlay.new_literal_type(true_kw)
+        },
+        .SingleCallSignature => {
+            let signature = rec.node
+            let signature_id = c.get_signature_from_declaration(p, signature)
+            let expanded = c.get_expanded_parameters(p, signature_id, true)
+            let expanded_params = expanded[0]
+            let scope = c.nb_enter_new_scope(p, b, mut o, signature, expanded_params,
+                c.sig_type_parameters(signature_id), c.signature(signature_id).parameters, c.signature(signature_id).mapper)
+            let type_params = ast.List {}
+            if rec.type_parameters.len() > 0 {
+                let res: Vec<ast.Node> = []
+                for i in 0..rec.type_parameters.len() {
+                    res.push(c.nb_reuse_node(p, b, mut o, rec.type_parameters.at(c, p, i)))
+                }
+                type_params = o.overlay.new_node_list(res)
+            }
+            let params = c.nb_pseudo_parameters_to_node_list(p, b, mut o, rec.parameters)
+            let return_type = c.nb_pseudo_type_to_node(p, b, mut o, rec.return_type)
+            let result = o.overlay.new_function_type(type_params, params, return_type)
+            c.nb_leave_scope(b, scope)
+            return result
+        },
+        .Tuple => {
+            let res: Vec<ast.Node> = []
+            let elements = rec.types
+            for i in 0..elements.len() {
+                res.push(c.nb_pseudo_type_to_node(p, b, mut o, elements.at(c, i)))
+            }
+            let list = o.overlay.new_node_list(res)
+            let result = o.overlay.new_tuple_type(list)
+            o.add_emit_flags(result, emit.EF_SINGLE_LINE)
+            return o.overlay.new_type_operator(.ReadonlyKeyword, result)
+        },
+        .ObjectLiteral => {
+            let elements = rec.elements
+            if elements.len() == 0 {
+                let result = o.overlay.new_type_literal(o.overlay.new_node_list([]))
+                o.add_emit_flags(result, emit.EF_SINGLE_LINE)
+                return result
+            }
+            let first_name = elements.at(c, 0).name
+            let is_const = c.is_const_context(p, p.parent(p.parent(first_name)))
+            let new_elements: Vec<ast.Node> = []
+            let restore_object_literal_flags = c.nb_save_restore_flags(p, b)
+            let current_flags = c.nb(b).flags
+            c.nb_set_flags(b, current_flags | NB_IN_OBJECT_TYPE_LITERAL)
+            for i in 0..elements.len() {
+                let e = elements.at(c, i)
+                let modifiers = ast.List {}
+                if is_const || (e.kind == .PropertyAssignment && e.readonly_) {
+                    let modifier = o.overlay.new_token(.ReadonlyKeyword)
+                    modifiers = o.overlay.new_node_list([modifier])
+                }
+                let is_property_assignment = e.kind == .PropertyAssignment
+                let scope = NodeBuilderScope {}
+                if !is_property_assignment {
+                    let signature = c.get_signature_from_declaration(p, e.signature)
+                    let expanded = c.get_expanded_parameters(p, signature, true)
+                    let expanded_params = expanded[0]
+                    scope = c.nb_enter_new_scope(p, b, mut o, e.signature, expanded_params,
+                        c.sig_type_parameters(signature), c.signature(signature).parameters, c.signature(signature).mapper)
+                }
+                let new_prop = ast.Node {}
+                match e.kind {
+                    .Method => {
+                        let type_params = ast.List {}
+                        if e.type_parameters.len() > 0 {
+                            let res: Vec<ast.Node> = []
+                            for ti in 0..e.type_parameters.len() {
+                                res.push(c.nb_reuse_node(p, b, mut o, e.type_parameters.at(c, p, ti)))
+                            }
+                            type_params = o.overlay.new_node_list(res)
+                        }
+                        if is_const {
+                            let name = c.nb_reuse_name(p, b, mut o, e.name, false)
+                            let params = c.nb_pseudo_parameters_to_node_list(p, b, mut o, e.parameters)
+                            let ret = c.nb_pseudo_type_to_node(p, b, mut o, e.t)
+                            let function_type = o.overlay.new_function_type(type_params, params, ret)
+                            new_prop = o.overlay.new_property_signature(modifiers, name, ast.Node {}, function_type, ast.Node {})
+                        } else {
+                            let name = c.nb_reuse_name(p, b, mut o, e.name, true)
+                            let params = c.nb_pseudo_parameters_to_node_list(p, b, mut o, e.parameters)
+                            let ret = c.nb_pseudo_type_to_node(p, b, mut o, e.t)
+                            new_prop = o.overlay.new_method_signature(modifiers, name, ast.Node {}, type_params, params, ret)
+                        }
+                    },
+                    .PropertyAssignment => {
+                        let name = c.nb_reuse_name(p, b, mut o, e.name, false)
+                        let prop_type = c.nb_pseudo_type_to_node(p, b, mut o, e.t)
+                        new_prop = o.overlay.new_property_signature(modifiers, name, ast.Node {}, prop_type, ast.Node {})
+                    },
+                    .SetAccessor => {
+                        let name = c.nb_reuse_name(p, b, mut o, e.name, false)
+                        let parameter = c.nb_pseudo_parameter_to_node(p, b, mut o, e.parameters.at(c, 0))
+                        let params = o.overlay.new_node_list([parameter])
+                        new_prop = o.overlay.new_set_accessor(ast.List {}, name, ast.List {}, params, ast.Node {}, ast.Node {}, ast.Node {})
+                    },
+                    .GetAccessor => {
+                        let name = c.nb_reuse_name(p, b, mut o, e.name, false)
+                        let accessor_type = c.nb_pseudo_type_to_node(p, b, mut o, e.t)
+                        new_prop = o.overlay.new_get_accessor(ast.List {}, name, ast.List {}, ast.List {}, accessor_type, ast.Node {}, ast.Node {})
+                    }
+                }
+                if c.nb(b).enclosing_file == p.get_source_file_of_node(e.name) {
+                    o.set_comment_range(new_prop, p.span(p.parent(e.name)))
+                }
+                new_elements.push(new_prop)
+                if !is_property_assignment {
+                    c.nb_leave_scope(b, scope)
+                }
+            }
+            c.nb_restore_flags(b, restore_object_literal_flags)
+            let result = o.overlay.new_type_literal(o.overlay.new_node_list(new_elements))
+            if (c.nb(b).flags & NB_MULTILINE_OBJECT_LITERALS) == 0 {
+                o.add_emit_flags(result, emit.EF_SINGLE_LINE)
+            }
+            return result
+        },
+        .StringLiteral | .NumericLiteral | .BigIntLiteral => {
+            let source = rec.node
+            let reused = c.nb_reuse_node(p, b, mut o, source)
+            return o.overlay.new_literal_type(reused)
+        }
+    }
 }
 
 // pseudotypenodebuilder.go:327 NodeBuilderImpl.pseudoParametersToNodeList
 pub fn Checker.nb_pseudo_parameters_to_node_list(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, params: PseudoParameters) -> ast.List {
-    base.todo("check: NodeBuilderImpl.pseudoParametersToNodeList")
+    let res: Vec<ast.Node> = []
+    for i in 0..params.len() {
+        let param = params.at(c, i)
+        res.push(c.nb_pseudo_parameter_to_node(p, b, mut o, param))
+    }
+    o.overlay.new_node_list(res)
 }
 
 // pseudotypenodebuilder.go:335 NodeBuilderImpl.pseudoParameterToNode
 pub fn Checker.nb_pseudo_parameter_to_node(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, p_: PseudoParameter) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.pseudoParameterToNode")
+    let dot_dot_dot = ast.Node {}
+    let question_mark = ast.Node {}
+    if p_.rest { dot_dot_dot = o.overlay.new_token(.DotDotDotToken) }
+    if p_.optional { question_mark = o.overlay.new_token(.QuestionToken) }
+    let original = p.parent(p_.name)
+    let symbol = p.tree.symbol(original)
+    let name = c.nb_parameter_to_parameter_declaration_name(p, b, mut o, symbol, original)
+    let type_node = c.nb_pseudo_type_to_node(p, b, mut o, p_.t)
+    let parameter = o.overlay.new_parameter(ast.List {}, dot_dot_dot, name, question_mark, type_node, ast.Node {})
+    if p.kind(original) == .Parameter {
+        c.nb_set_comment_range(p, b, mut o, parameter, original)
+    }
+    parameter
 }
 
 // pseudotypenodebuilder.go:362 NodeBuilderImpl.pseudoTypeEquivalentToType
 pub fn Checker.nb_pseudo_type_equivalent_to_type(mut c: Checker, p: ast.Program, b: NodeBuilder, t: PseudoType, type_: ast.Ty, is_optional_annotated: bool, report_errors: bool) -> bool {
-    base.todo("check: NodeBuilderImpl.pseudoTypeEquivalentToType")
+    if type_.id != 0 && c.is_error_type(p, type_) { return true }
+    let type_from_pseudo = c.nb_pseudo_type_to_type(p, b, t)
+    if type_from_pseudo == type_ { return true }
+    let undefined_stripped = type_
+    if is_optional_annotated {
+        undefined_stripped = c.get_type_with_facts(p, type_, ast.FACT_NE_UNDEFINED)
+    }
+    if type_from_pseudo.id != 0 && type_.id != 0 {
+        if is_optional_annotated {
+            if undefined_stripped == type_from_pseudo { return true }
+            if (c.flags(type_from_pseudo) & ast.TF_UNION) != 0 && (c.flags(undefined_stripped) & ast.TF_UNION) != 0 {
+                if c.compare_types_identical(p, type_from_pseudo, undefined_stripped) == TERNARY_TRUE {
+                    return true
+                }
+            }
+        }
+        if c.get_regular_type_of_literal_type(p, type_from_pseudo) == c.get_regular_type_of_literal_type(p, type_) {
+            return true
+        }
+        if (c.flags(type_from_pseudo) & ast.TF_UNION) != 0 && (c.flags(type_) & ast.TF_UNION) != 0 {
+            if c.compare_types_identical(p, type_from_pseudo, type_) == TERNARY_TRUE {
+                return true
+            }
+        }
+    }
+    let rec = c.pseudo_type(t)
+    match rec.kind {
+        .Inferred => {
+            if rec.error_nodes.len() > 0 {
+                if report_errors {
+                    for i in 0..rec.error_nodes.len() {
+                        pseudo_report_fallback(c, p, b, rec.error_nodes.at(c, p, i))
+                    }
+                }
+                return false
+            }
+            if report_errors { pseudo_report_fallback(c, p, b, rec.node) }
+            return false
+        },
+        .ObjectLiteral => {
+            let elements = rec.elements
+            if type_.id == 0 { return false }
+            let target_props = c.get_properties_of_type(p, undefined_stripped)
+            let target_decl_count: u32 = 0
+            for i in 0..target_props.len() {
+                let prop = target_props.at(c, i)
+                target_decl_count += c.sym_declarations(p, prop).len()
+            }
+            if elements.len() != target_decl_count { return false }
+            for i in 0..elements.len() {
+                let e = elements.at(c, i)
+                let elem_symbol = p.tree.symbol(p.parent(e.name))
+                let target_prop = ast.Sym {}
+                if elem_symbol.id != 0 {
+                    target_prop = c.get_property_of_type(p, undefined_stripped, c.sym_name(p, elem_symbol))
+                }
+                if target_prop.id == 0 {
+                    for j in 0..target_props.len() {
+                        let prop = target_props.at(c, j)
+                        let vd = c.sym_value_declaration(p, prop)
+                        if vd.id != 0 && p.tree.name(vd) == e.name {
+                            target_prop = prop
+                            break
+                        }
+                    }
+                    if target_prop.id == 0 {
+                        if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                        return false
+                    }
+                }
+                let target_is_optional = (c.sym_flags(p, target_prop) & ast.SF_OPTIONAL) != 0
+                if e.optional != target_is_optional {
+                    if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                    return false
+                }
+                let prop_type = c.remove_missing_type(p, c.get_type_of_symbol(p, target_prop), target_is_optional)
+                match e.kind {
+                    .PropertyAssignment => {
+                        if !c.nb_pseudo_type_equivalent_to_type(p, b, e.t, prop_type, e.optional, false) {
+                            if report_errors {
+                                let d = c.pseudo_type(e.t)
+                                if d.kind == .Inferred && d.error_nodes.len() > 0 {
+                                    for k in 0..d.error_nodes.len() {
+                                        pseudo_report_fallback(c, p, b, d.error_nodes.at(c, p, k))
+                                    }
+                                } else if !c.is_structural_pseudo_type(p, e.t) {
+                                    pseudo_report_fallback(c, p, b, p.parent(e.name))
+                                }
+                            }
+                            return false
+                        }
+                    },
+                    .Method => {
+                        let target_sig = c.get_single_call_signature(p, prop_type)
+                        if target_sig.id != 0 {
+                            let param_eq = c.nb_pseudo_parameters_equivalent_to_parameters(p, b, e.parameters, target_sig, report_errors, p.parent(e.name))
+                            if !param_eq { return false }
+                            let target_predicate = c.get_type_predicate_of_signature(p, target_sig)
+                            if target_predicate.id != 0 {
+                                if !c.nb_pseudo_return_type_matches_predicate(p, b, e.t, target_predicate) {
+                                    if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                                    return false
+                                }
+                            } else {
+                                let target_return = c.get_return_type_of_signature(p, target_sig)
+                                if !c.nb_pseudo_type_equivalent_to_type(p, b, e.t, target_return, false, false) {
+                                    if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                                    return false
+                                }
+                            }
+                        }
+                    },
+                    .GetAccessor => {
+                        if !c.nb_pseudo_type_equivalent_to_type(p, b, e.t, prop_type, false, false) {
+                            if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                            return false
+                        }
+                    },
+                    .SetAccessor => {
+                        let write_type = c.get_write_type_of_symbol(p, target_prop)
+                        let parameter = e.parameters.at(c, 0)
+                        if !c.nb_pseudo_type_equivalent_to_type(p, b, parameter.t, write_type, false, false) {
+                            if report_errors { pseudo_report_fallback(c, p, b, p.parent(e.name)) }
+                            return false
+                        }
+                    }
+                }
+            }
+            return true
+        },
+        .Tuple => {
+            if undefined_stripped.id == 0 || !c.is_tuple_type(p, undefined_stripped) { return false }
+            let tuple_target = c.target_tuple(undefined_stripped)
+            if (tuple_target.combined_flags & ast.EF_NON_REQUIRED) != 0 { return false }
+            let element_types = c.get_type_arguments(p, undefined_stripped)
+            let elements = rec.types
+            if elements.len() != element_types.len() { return false }
+            for i in 0..elements.len() {
+                if !c.nb_pseudo_type_equivalent_to_type(p, b, elements.at(c, i), element_types.at(c, i), false, report_errors) {
+                    return false
+                }
+            }
+            return true
+        },
+        .SingleCallSignature => {
+            let target_sig = c.get_single_call_signature(p, undefined_stripped)
+            if target_sig.id == 0 { return false }
+            let target_type_parameters = c.sig_type_parameters(target_sig)
+            if target_type_parameters.len() != rec.type_parameters.len() {
+                if report_errors { pseudo_report_fallback(c, p, b, rec.node) }
+                return false
+            }
+            let param_eq = c.nb_pseudo_parameters_equivalent_to_parameters(p, b, rec.parameters, target_sig, report_errors, rec.node)
+            if !param_eq { return false }
+            let target_predicate = c.get_type_predicate_of_signature(p, target_sig)
+            if target_predicate.id != 0 {
+                if !c.nb_pseudo_return_type_matches_predicate(p, b, rec.return_type, target_predicate) {
+                    if report_errors { pseudo_report_fallback(c, p, b, rec.node) }
+                    return false
+                }
+            } else {
+                let target_return = c.get_return_type_of_signature(p, target_sig)
+                if !c.nb_pseudo_type_equivalent_to_type(p, b, rec.return_type, target_return, false, report_errors) {
+                    return false
+                }
+            }
+            return true
+        },
+        .NoResult => {
+            if report_errors { pseudo_report_fallback(c, p, b, rec.node) }
+            return false
+        },
+        _ => return false
+    }
 }
 
 // pseudotypenodebuilder.go:585 NodeBuilderImpl.pseudoParametersEquivalentToParameters
 pub fn Checker.nb_pseudo_parameters_equivalent_to_parameters(mut c: Checker, p: ast.Program, b: NodeBuilder, params: PseudoParameters, target_sig: ast.Sig, report_errors: bool, non_param_error_location: ast.Node) -> bool {
-    base.todo("check: NodeBuilderImpl.pseudoParametersEquivalentToParameters")
+    let this_parameter = c.sig_this_parameter(target_sig)
+    let offset: u32 = 0
+    if this_parameter.id != 0 && params.len() == 0 {
+        if report_errors { pseudo_report_fallback(c, p, b, non_param_error_location) }
+        return false
+    } else if this_parameter.id != 0 && p.tree.is_this_identifier(params.at(c, 0).name) {
+        let p0 = params.at(c, 0)
+        let param_type = c.get_type_of_parameter(p, this_parameter)
+        if !c.nb_pseudo_type_equivalent_to_type(p, b, p0.t, param_type, p0.optional, false) {
+            if report_errors { pseudo_report_fallback(c, p, b, p.parent(p0.name)) }
+            return false
+        }
+        offset = 1
+    } else if this_parameter.id != 0 {
+        if report_errors { pseudo_report_fallback(c, p, b, non_param_error_location) }
+        return false
+    }
+    let target_params = c.signature(target_sig).parameters
+    if target_params.len() != params.len() - offset {
+        if report_errors { pseudo_report_fallback(c, p, b, non_param_error_location) }
+        return false
+    }
+    for i in 0..target_params.len() {
+        let target_param = target_params.at(c, i)
+        let param = params.at(c, offset + i)
+        let declaration = c.sym_value_declaration(p, target_param)
+        if param.optional != c.is_optional_parameter(p, declaration) {
+            if report_errors { pseudo_report_fallback(c, p, b, p.parent(param.name)) }
+            return false
+        }
+        let param_type = c.get_type_of_parameter(p, target_param)
+        if !c.nb_pseudo_type_equivalent_to_type(p, b, param.t, param_type, param.optional, false) {
+            if report_errors { pseudo_report_fallback(c, p, b, p.parent(param.name)) }
+            return false
+        }
+    }
+    true
 }
 
 // pseudotypenodebuilder.go:632
 pub fn Checker.is_structural_pseudo_type(c: Checker, p: ast.Program, t: PseudoType) -> bool {
-    base.todo("check: isStructuralPseudoType")
+    let rec = c.pseudo_type(t)
+    match rec.kind {
+        .ObjectLiteral | .Tuple | .SingleCallSignature => true,
+        .MaybeConstLocation => c.is_structural_pseudo_type(p, rec.const_type) || c.is_structural_pseudo_type(p, rec.regular_type),
+        _ => false
+    }
 }
 
 // pseudotypenodebuilder.go:645 NodeBuilderImpl.pseudoReturnTypeMatchesPredicate
 pub fn Checker.nb_pseudo_return_type_matches_predicate(mut c: Checker, p: ast.Program, b: NodeBuilder, rt: PseudoType, predicate: TypePredicate) -> bool {
-    base.todo("check: NodeBuilderImpl.pseudoReturnTypeMatchesPredicate")
+    let rec = c.pseudo_type(rt)
+    if rec.kind != .Direct { return false }
+    let node = rec.node
+    if !p.tree.is_type_predicate_node(node) { return false }
+    let is_asserts = p.tree.type_predicate_asserts_modifier(node).id != 0
+    let predicate_rec = c.type_predicate(predicate)
+    let predicate_is_asserts = predicate_rec.kind == .AssertsThis || predicate_rec.kind == .AssertsIdentifier
+    if is_asserts != predicate_is_asserts { return false }
+    let parameter_name = p.tree.type_predicate_parameter_name(node)
+    let is_this = p.tree.is_this_type_node(parameter_name)
+    let predicate_is_this = predicate_rec.kind == .This || predicate_rec.kind == .AssertsThis
+    if is_this != predicate_is_this { return false }
+    if !is_this {
+        if compare_bytes(c.atom_text(p, p.text(parameter_name)), c.atom_text(p, predicate_rec.parameter_name)) != Ordering.Equal {
+            return false
+        }
+    }
+    let predicate_type = p.tree.type_predicate_type(node)
+    if predicate_rec.t.id != 0 {
+        if predicate_type.id == 0 { return false }
+        let predicate_type_from_node = c.get_type_from_type_node(p, predicate_type)
+        if predicate_type_from_node != predicate_rec.t {
+            if c.compare_types_identical(p, predicate_type_from_node, predicate_rec.t) != TERNARY_TRUE {
+                return false
+            }
+        }
+    } else if predicate_type.id != 0 {
+        return false
+    }
+    true
 }
 
 // pseudotypenodebuilder.go:689 NodeBuilderImpl.pseudoTypeToType
 pub fn Checker.nb_pseudo_type_to_type(mut c: Checker, p: ast.Program, b: NodeBuilder, t: PseudoType) -> ast.Ty {
-    base.todo("check: NodeBuilderImpl.pseudoTypeToType")
+    let rec = c.pseudo_type(t)
+    match rec.kind {
+        .Direct => return c.get_type_from_type_node(p, rec.node),
+        .Inferred => {
+            let node = rec.node
+            if rec.is_signature_return {
+                let sig = c.get_signature_from_declaration(p, node)
+                return c.get_return_type_of_signature(p, sig)
+            }
+            let regular = c.get_regular_type_of_expression(p, node)
+            return c.get_widened_type(p, regular)
+        },
+        .NoResult => return ast.Ty {},
+        .MaybeConstLocation => {
+            if c.is_const_context(p, rec.node) {
+                return c.nb_pseudo_type_to_type(p, b, rec.const_type)
+            }
+            return c.nb_pseudo_type_to_type(p, b, rec.regular_type)
+        },
+        .Union => {
+            let res: Vec<ast.Ty> = []
+            let has_elided_type = false
+            let types = rec.types
+            for i in 0..types.len() {
+                let m = types.at(c, i)
+                let mrec = c.pseudo_type(m)
+                if !c.strict_null_checks && (mrec.kind == .Undefined || mrec.kind == .Null) {
+                    has_elided_type = true
+                    continue
+                }
+                let mt = c.nb_pseudo_type_to_type(p, b, m)
+                if mt.id == 0 { return ast.Ty {} }
+                res.push(mt)
+            }
+            if res.len() == 1 { return res[0] }
+            if res.len() == 0 {
+                if has_elided_type { return c.any_type }
+                return c.never_type
+            }
+            return c.get_union_type(p, res)
+        },
+        .Undefined => return c.undefined_widening_type,
+        .Null => return c.null_widening_type,
+        .Any => return c.any_type,
+        .String => return c.string_type,
+        .Number => return c.number_type,
+        .BigInt => return c.bigint_type,
+        .Boolean => return c.boolean_type,
+        .False => return c.false_type,
+        .True => return c.true_type,
+        .StringLiteral | .NumericLiteral | .BigIntLiteral => return c.get_regular_type_of_expression(p, rec.node),
+        .ObjectLiteral | .SingleCallSignature | .Tuple => return ast.Ty {}
+    }
 }
