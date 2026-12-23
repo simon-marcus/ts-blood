@@ -111,7 +111,7 @@ def main():
     with ThreadPoolExecutor(args.j) as pool:
         for path, (state, detail) in zip(paths, pool.map(lambda p: compare(args.program, p), paths)):
             if state == "different" and str(path.relative_to(CASES)) in KNOWN:
-                state = "different as known"
+                state, detail = "different as known", ""  # GitHub would show the text as an error
             counts[state] = counts.get(state, 0) + 1
             if state.startswith("with"):
                 written += detail
