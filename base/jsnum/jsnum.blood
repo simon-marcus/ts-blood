@@ -1,0 +1,723 @@
+/// JavaScript Number and PseudoBigInt semantics ported from Go's `internal/jsnum`.
+namespace base.jsnum
+
+pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+pub const MIN_SAFE_INTEGER: f64 = -9007199254740991.0
+
+/// A JavaScript IEEE-754 double-precision number.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Number {
+    pub value: f64
+}
+
+pub fn Number.new(value: f64) -> Number {
+    Number { value }
+}
+
+pub fn nan() -> Number {
+    Number { value: std.f64.NAN }
+}
+
+pub fn inf(sign: i64) -> Number {
+    if sign >= 0 {
+        Number { value: std.f64.INFINITY }
+    } else {
+        Number { value: std.f64.NEG_INFINITY }
+    }
+}
+
+pub fn negative_zero() -> Number {
+    Number { value: std.f64.from_bits(0x8000_0000_0000_0000u64) }
+}
+
+pub fn Number.from_bits(bits: u64) -> Number {
+    Number { value: std.f64.from_bits(bits) }
+}
+
+pub fn Number.to_bits(n: Number) -> u64 {
+    n.value.to_bits()
+}
+
+pub fn Number.is_nan(n: Number) -> bool {
+    n.value.is_nan()
+}
+
+pub fn Number.is_inf(n: Number) -> bool {
+    n.value.is_infinite()
+}
+
+pub fn Number.is_finite(n: Number) -> bool {
+    n.value.is_finite()
+}
+
+priv fn is_non_finite(x: f64) -> bool {
+    let mask: u64 = 0x7FF0_0000_0000_0000u64
+    (x.to_bits() & mask) == mask
+}
+
+/// ECMAScript ToInt32 (https://tc39.es/ecma262/2024/multipage/abstract-operations.html#sec-toint32).
+pub fn Number.to_int32(n: Number) -> i32 {
+    let x: f64 = n.value
+    let smi: i32 = x.to_i32()
+    if smi.to_f64() == x {
+        return smi
+    }
+    if is_non_finite(x) {
+        return 0
+    }
+    let t: f64 = x.trunc()
+    let m: f64 = t % 4294967296.0
+    m.to_i64().to_i32()
+}
+
+/// ECMAScript ToUint32 (https://tc39.es/ecma262/2024/multipage/abstract-operations.html#sec-touint32).
+pub fn Number.to_uint32(n: Number) -> u32 {
+    n.to_int32().to_u32()
+}
+
+priv fn Number.to_shift_count(n: Number) -> u32 {
+    n.to_uint32() & 31u32
+}
+
+pub fn Number.signed_right_shift(x: Number, y: Number) -> Number {
+    Number.new((x.to_int32() >> y.to_shift_count().to_i32()).to_f64())
+}
+
+pub fn Number.unsigned_right_shift(x: Number, y: Number) -> Number {
+    Number.new((x.to_uint32() >> y.to_shift_count()).to_f64())
+}
+
+pub fn Number.left_shift(x: Number, y: Number) -> Number {
+    Number.new((x.to_uint32() << y.to_shift_count()).to_i32().to_f64())
+}
+
+pub fn Number.bitwise_not(x: Number) -> Number {
+    Number.new((~x.to_int32()).to_f64())
+}
+
+pub fn Number.bitwise_or(x: Number, y: Number) -> Number {
+    Number.new((x.to_int32() | y.to_int32()).to_f64())
+}
+
+pub fn Number.bitwise_and(x: Number, y: Number) -> Number {
+    Number.new((x.to_int32() & y.to_int32()).to_f64())
+}
+
+pub fn Number.bitwise_xor(x: Number, y: Number) -> Number {
+    Number.new((x.to_int32() ^ y.to_int32()).to_f64())
+}
+
+pub fn Number.trunc(x: Number) -> Number {
+    Number.new(x.value.trunc())
+}
+
+pub fn Number.floor(x: Number) -> Number {
+    Number.new(x.value.floor())
+}
+
+pub fn Number.abs(x: Number) -> Number {
+    Number.new(x.value.abs())
+}
+
+/// ECMAScript Number::remainder.
+pub fn Number.remainder(n: Number, d: Number) -> Number {
+    if n.is_nan() || d.is_nan() || n.is_inf() || d.value == 0.0 {
+        return nan()
+    }
+    if d.is_inf() || n.value == 0.0 {
+        return n
+    }
+    Number.new(n.value % d.value)
+}
+
+/// ECMAScript Number::exponentiate.
+pub fn Number.exponentiate(base: Number, exponent: Number) -> Number {
+    let b: f64 = base.value
+    let e: f64 = exponent.value
+    if (b == 1.0 || b == -1.0) && e.is_infinite() {
+        return nan()
+    }
+    if b == 1.0 && e.is_nan() {
+        return nan()
+    }
+
+    // Exact integer big.Int path when result exceeds 53 bits and fits in finite f64.
+    // 0x1p63 = 9223372036854775808.0; -0x1p63 = MinInt64 as f64.
+    let min_i64_f: f64 = -9223372036854775808.0
+    let p63_f: f64 = 9223372036854775808.0
+    if b >= min_i64_f && b < p63_f && b == b.trunc()
+        && e >= 0.0 && e < p63_f && e == e.trunc() && !e.is_infinite()
+    {
+        let magnitude: f64 = e * b.abs().log2()
+        if magnitude > 53.0 && magnitude <= std.f64.MAX.log2() {
+            let ri: std.bigint.BigInt = std.bigint.BigInt.from_i64(b.to_i64()).pow(e.to_u32())
+            return Number.new(ri.to_f64())
+        }
+    }
+
+    Number.new(b.pow(e))
+}
+
+// --- ECMAScript Number::toString ---
+
+/// Formats a finite positive `x` into `out` using ECMAScript `Number::toString` rules
+/// (shortest round-trip decimal digits via `std.json.put_f64`'s zmij formatter).
+pub fn push_number_str(mut out: std.bytes.Bytes, n: Number) {
+    let x: f64 = n.value
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if x.is_infinite() {
+        if x < 0.0 {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+    if x == 0.0 {
+        out.push_byte('0')
+        return
+    }
+
+    // Fast path for safe integers.
+    if x >= MIN_SAFE_INTEGER && x <= MAX_SAFE_INTEGER {
+        let iv: i64 = x.to_i64()
+        if iv.to_f64() == x {
+            out.push_i64(iv)
+            return
+        }
+    }
+
+    if x < 0.0 {
+        out.push_byte('-')
+    }
+    let ax: f64 = x.abs()
+
+    // Obtain shortest round-trip decimal digits from Blood std's zmij formatter on the stack.
+    let raw: [u8; 32] = [0u8; 32]
+    let raw_len: u64 = 0
+    std.json.put_f64(mut raw, mut raw_len, ax)
+
+    // Parse significant digits (stripped of leading and trailing zeros) and ECMAScript `n_exp`
+    // where value = 0.d_0 d_1 ... d_{k-1} * 10^n_exp.
+    let digits: [u8; 24] = [0u8; 24]
+    let k: u64 = 0
+    let seen_nonzero: bool = false
+    let seen_dot: bool = false
+    let frac_leading_zeros: i64 = 0
+    let int_digits: i64 = 0
+    let explicit_exp: i64 = 0
+    let i: u64 = 0
+    while i < raw_len {
+        let b: u8 = raw[i]
+        if b == '.' {
+            seen_dot = true
+            i += 1
+        } else if b == 'e' || b == 'E' {
+            i += 1
+            let exp_neg: bool = false
+            if i < raw_len && (raw[i] == '-' || raw[i] == '+') {
+                exp_neg = raw[i] == '-'
+                i += 1
+            }
+            let ev: i64 = 0
+            while i < raw_len {
+                ev = ev * 10 + (raw[i] - '0').to_i64()
+                i += 1
+            }
+            explicit_exp = if exp_neg { -ev } else { ev }
+        } else {
+            if !seen_dot {
+                if seen_nonzero || b != '0' {
+                    seen_nonzero = true
+                    digits[k] = b
+                    k += 1
+                    int_digits += 1
+                }
+            } else {
+                if !seen_nonzero {
+                    if b == '0' {
+                        frac_leading_zeros += 1
+                    } else {
+                        seen_nonzero = true
+                        digits[k] = b
+                        k += 1
+                    }
+                } else {
+                    digits[k] = b
+                    k += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Strip trailing zeros from significant digits.
+    while k > 1 && digits[k - 1] == '0' {
+        k -= 1
+    }
+
+    let n_exp: i64 = if int_digits > 0 {
+        int_digits + explicit_exp
+    } else {
+        explicit_exp - frac_leading_zeros
+    }
+
+    // ECMAScript 2024 Number::toString steps 6-10.
+    let ki: i64 = k.to_i64()
+    if ki <= n_exp && n_exp <= 21 {
+        for j in 0..k { out.push_byte(digits[j]) }
+        let zeros: i64 = n_exp - ki
+        let z: i64 = 0
+        while z < zeros {
+            out.push_byte('0')
+            z += 1
+        }
+    } else if n_exp > 0 && n_exp <= 21 {
+        let split: u64 = n_exp.to_u64()
+        for j in 0..split { out.push_byte(digits[j]) }
+        out.push_byte('.')
+        for j in split..k { out.push_byte(digits[j]) }
+    } else if n_exp > -6 && n_exp <= 0 {
+        out.push_byte('0')
+        out.push_byte('.')
+        let zeros: i64 = -n_exp
+        let z: i64 = 0
+        while z < zeros {
+            out.push_byte('0')
+            z += 1
+        }
+        for j in 0..k { out.push_byte(digits[j]) }
+    } else {
+        out.push_byte(digits[0])
+        if k > 1 {
+            out.push_byte('.')
+            for j in 1..k { out.push_byte(digits[j]) }
+        }
+        out.push_byte('e')
+        let e_val: i64 = n_exp - 1
+        if e_val >= 0 {
+            out.push_byte('+')
+            out.push_u64(e_val.to_u64())
+        } else {
+            out.push_byte('-')
+            out.push_u64((-e_val).to_u64())
+        }
+    }
+}
+
+/// Converts `n` to a JavaScript string, matching Go's `jsnum.Number.String()`.
+pub fn Number.to_str(n: Number) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    push_number_str(mut out, n)
+    out.to_str() ?? ""
+}
+
+impl std.Show for Number {
+    fn show(x: Number, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+// --- ECMAScript StringToNumber (Go: jsnum.FromString) ---
+
+priv fn trim_str_white_space(bytes: [u8]) -> [u8] from { bytes } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0
+    while start < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(bytes, start)
+        if !base.text.is_str_white_space(d.ch) {
+            break
+        }
+        start += d.size
+    }
+    let end: u64 = n
+    while end > start {
+        let d: base.text.DecodedRune = base.text.decode_last_rune(bytes[start..end])
+        if !base.text.is_str_white_space(d.ch) {
+            break
+        }
+        end -= d.size
+    }
+    bytes[start..end]
+}
+
+priv fn is_number_byte(b: u8) -> bool {
+    if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+        return true
+    }
+    match b {
+        '.' | '-' | '+' | 'x' | 'X' | 'o' | 'O' => true,
+        _ => false,
+    }
+}
+
+priv fn is_all_digits(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_all_binary(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] != '0' && bytes[i] != '1' { return false }
+    }
+    true
+}
+
+priv fn is_all_octal(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '7' { return false }
+    }
+    true
+}
+
+priv fn is_all_hex(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn trim_leading_zeros(bytes: [u8]) -> [u8] from { bytes } {
+    let n: u64 = bytes.len()
+    if n == 0 || bytes[0] != '0' {
+        return bytes
+    }
+    let i: u64 = 0
+    while i < n && bytes[i] == '0' {
+        i += 1
+    }
+    if i == n { bytes[n - 1..n] } else { bytes[i..n] }
+}
+
+priv fn trim_trailing_zeros(bytes: [u8]) -> [u8] from { bytes } {
+    let n: u64 = bytes.len()
+    if n == 0 || bytes[n - 1] != '0' {
+        return bytes
+    }
+    let i: u64 = n
+    while i > 0 && bytes[i - 1] == '0' {
+        i -= 1
+    }
+    if i == 0 { bytes[0..1] } else { bytes[0..i] }
+}
+
+priv fn parse_radix_int_to_number(digits: [u8], radix: u32, max_u64_digits: u64, max_f64_digits: u64) -> Number {
+    let trimmed: [u8] = trim_leading_zeros(digits)
+    if trimmed.len() == 1 && trimmed[0] == '0' {
+        return Number.new(0.0)
+    }
+    if trimmed.len() > max_f64_digits {
+        return inf(1)
+    }
+    if trimmed.len() <= max_u64_digits {
+        let acc: u64 = 0
+        let r64: u64 = radix.to_u64()
+        for i in 0..trimmed.len() {
+            let b: u8 = trimmed[i]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10).to_u64()
+            } else {
+                (b - 'A' + 10).to_u64()
+            }
+            acc = acc * r64 + d
+        }
+        return Number.new(acc.to_f64())
+    }
+    let s: str = std.text.from_utf8_slice(trimmed) ?? ""
+    let bi: std.bigint.BigInt = std.bigint.BigInt.parse_radix(s, radix) ?? std.bigint.BigInt.zero()
+    Number.new(bi.to_f64())
+}
+
+priv fn try_parse_int(bytes: [u8]) -> Option<Number> {
+    let n: u64 = bytes.len()
+    if n > 2 && bytes[0] == '0' {
+        let p1: u8 = bytes[1]
+        let rest: [u8] = bytes[2..n]
+        if p1 == 'b' || p1 == 'B' {
+            if !is_all_binary(rest) { return .Some(nan()) }
+            return .Some(parse_radix_int_to_number(rest, 2u32, 64, 1025))
+        }
+        if p1 == 'o' || p1 == 'O' {
+            if !is_all_octal(rest) { return .Some(nan()) }
+            return .Some(parse_radix_int_to_number(rest, 8u32, 21, 343))
+        }
+        if p1 == 'x' || p1 == 'X' {
+            if !is_all_hex(rest) { return .Some(nan()) }
+            return .Some(parse_radix_int_to_number(rest, 16u32, 16, 257))
+        }
+    }
+
+    let trimmed: [u8] = trim_leading_zeros(bytes)
+    if trimmed.len() == 0 || !is_all_digits(trimmed) {
+        return .None
+    }
+    .Some(parse_radix_int_to_number(trimmed, 10u32, 19, 310))
+}
+
+priv fn find_byte(bytes: [u8], target: u8) -> u64 {
+    for i in 0..bytes.len() {
+        if bytes[i] == target { return i }
+    }
+    bytes.len()
+}
+
+priv fn find_exp_byte(bytes: [u8]) -> u64 {
+    for i in 0..bytes.len() {
+        if bytes[i] == 'e' || bytes[i] == 'E' { return i }
+    }
+    bytes.len()
+}
+
+priv fn parse_float_bytes(bytes: [u8]) -> f64 {
+    let n: u64 = bytes.len()
+    let dot_idx: u64 = find_byte(bytes, '.')
+    let has_dot: bool = dot_idx < n
+
+    let a: [u8] = bytes[0..0]
+    let b: [u8] = bytes[0..0]
+    let c: [u8] = bytes[0..0]
+    let has_exp: bool = false
+
+    if has_dot {
+        a = bytes[0..dot_idx]
+        let rest: [u8] = bytes[dot_idx + 1..n]
+        let exp_idx: u64 = find_exp_byte(rest)
+        if exp_idx < rest.len() {
+            has_exp = true
+            b = rest[0..exp_idx]
+            c = rest[exp_idx + 1..rest.len()]
+        } else {
+            b = rest
+        }
+    } else {
+        let exp_idx: u64 = find_exp_byte(bytes)
+        if exp_idx < n {
+            has_exp = true
+            a = bytes[0..exp_idx]
+            c = bytes[exp_idx + 1..n]
+        } else {
+            a = bytes
+        }
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len() + 3)
+
+    if a.len() == 0 {
+        if has_dot && b.len() == 0 { return std.f64.NAN }
+        if has_exp && c.len() == 0 { return std.f64.NAN }
+        buf.push_byte('0')
+    } else {
+        let at: [u8] = trim_leading_zeros(a)
+        if !is_all_digits(at) { return std.f64.NAN }
+        buf.push_bytes(at)
+    }
+
+    if has_dot {
+        buf.push_byte('.')
+        if b.len() == 0 {
+            buf.push_byte('0')
+        } else {
+            let bt: [u8] = trim_trailing_zeros(b)
+            if !is_all_digits(bt) { return std.f64.NAN }
+            buf.push_bytes(bt)
+        }
+    }
+
+    if has_exp {
+        buf.push_byte('e')
+        let ci: u64 = 0
+        if ci < c.len() && c[ci] == '-' {
+            buf.push_byte('-')
+            ci += 1
+        } else if ci < c.len() && c[ci] == '+' {
+            ci += 1
+        }
+        let ct: [u8] = trim_leading_zeros(c[ci..c.len()])
+        if ct.len() == 0 || !is_all_digits(ct) { return std.f64.NAN }
+        buf.push_bytes(ct)
+    }
+
+    std.num.parse_f64_bytes(buf.view_of()) ?? std.f64.NAN
+}
+
+/// ECMAScript StringToNumber, matching Go's `jsnum.FromString`.
+pub fn from_string(bytes: [u8]) -> Number {
+    let s: [u8] = trim_str_white_space(bytes)
+    let n: u64 = s.len()
+    if n == 0 {
+        return Number.new(0.0)
+    }
+    if s.eq("Infinity") || s.eq("+Infinity") {
+        return inf(1)
+    }
+    if s.eq("-Infinity") {
+        return inf(-1)
+    }
+
+    for i in 0..n {
+        if !is_number_byte(s[i]) {
+            return nan()
+        }
+    }
+
+    if try_parse_int(s) is .Some(v) {
+        return v
+    }
+
+    let negative: bool = false
+    let start: u64 = 0
+    if s[0] == '-' {
+        negative = true
+        start = 1
+    } else if s[0] == '+' {
+        start = 1
+    }
+
+    if start >= n {
+        return nan()
+    }
+    let first: u8 = s[start]
+    if (first < '0' || first > '9') && first != '.' {
+        return nan()
+    }
+
+    let f: f64 = parse_float_bytes(s[start..n])
+    if f.is_nan() {
+        return nan()
+    }
+    let sign: f64 = if negative { -1.0 } else { 1.0 }
+    Number.new(std.f64.copysign(f, sign))
+}
+
+/// Reports whether `name` is the canonical JS string form of a number (`FromString(name).String() == name`).
+pub fn is_numeric_literal_name(name: [u8]) -> bool {
+    let canonical: str = from_string(name).to_str()
+    name.eq(canonical)
+}
+
+// --- PseudoBigInt (Go: jsnum/pseudobigint.go) ---
+
+/// Represents a JS-like bigint. Zero has `negative: false` and `base10_value: ""`.
+@derive(Eq)
+pub struct PseudoBigInt {
+    pub negative: bool
+    pub base10_value: str
+}
+
+pub fn PseudoBigInt.zero() -> PseudoBigInt {
+    PseudoBigInt { negative: false, base10_value: "" }
+}
+
+pub fn PseudoBigInt.new(value: [u8], negative: bool) -> PseudoBigInt {
+    let n: u64 = value.len()
+    let i: u64 = 0
+    while i < n && value[i] == '0' {
+        i += 1
+    }
+    let trimmed: [u8] = value[i..n]
+    let base10: str = std.text.from_utf8_slice(trimmed) ?? ""
+    PseudoBigInt {
+        negative: negative && base10.len() != 0,
+        base10_value: base10,
+    }
+}
+
+pub fn PseudoBigInt.to_str(v: PseudoBigInt) -> str {
+    if v.base10_value.len() == 0 {
+        return "0"
+    }
+    if v.negative {
+        let s: str = "-"
+        s.push(v.base10_value)
+        return s
+    }
+    v.base10_value.clone()
+}
+
+pub fn PseudoBigInt.sign(v: PseudoBigInt) -> i32 {
+    if v.base10_value.len() == 0 { return 0 }
+    if v.negative { -1 } else { 1 }
+}
+
+pub fn PseudoBigInt.compare(v: PseudoBigInt, other: PseudoBigInt) -> Ordering {
+    let sv: i32 = v.sign()
+    let so: i32 = other.sign()
+    if sv < so { return .Less }
+    if sv > so { return .Greater }
+    let lv: u64 = v.base10_value.len()
+    let lo: u64 = other.base10_value.len()
+    let mag: Ordering = if lv < lo {
+        .Less
+    } else if lv > lo {
+        .Greater
+    } else {
+        base.text.compare_strings_case_sensitive(v.base10_value, other.base10_value)
+    }
+    if v.negative {
+        match mag {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal,
+        }
+    } else {
+        mag
+    }
+}
+
+pub fn parse_valid_big_int(text: [u8]) -> PseudoBigInt {
+    let negative: bool = text.len() > 0 && text[0] == '-'
+    let body: [u8] = if negative { text[1..] } else { text }
+    let parsed: str = parse_pseudo_big_int(body)
+    PseudoBigInt.new(parsed, negative)
+}
+
+pub fn parse_pseudo_big_int(string_value: [u8]) -> str {
+    let n: u64 = string_value.len()
+    let s: [u8] = if n > 0 && string_value[n - 1] == 'n' {
+        string_value[0..n - 1]
+    } else {
+        string_value
+    }
+    let sn: u64 = s.len()
+    let radix: u32 = if sn > 1 {
+        match s[1] {
+            'b' | 'B' => 2u32,
+            'o' | 'O' => 8u32,
+            'x' | 'X' => 16u32,
+            _ => 10u32,
+        }
+    } else {
+        10u32
+    }
+    if radix == 10 {
+        let i: u64 = 0
+        while i < sn && s[i] == '0' {
+            i += 1
+        }
+        if i == sn {
+            return "0"
+        }
+        return std.text.from_utf8_slice(s[i..sn]) ?? "0"
+    }
+    // Strip numeric separator underscores `_` from non-decimal literal before BigInt.parse_radix.
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sn - 2)
+    for i in 2..sn {
+        let b: u8 = s[i]
+        if b != '_' {
+            clean.push_byte(b)
+        }
+    }
+    let clean_str: str = clean.to_str() ?? ""
+    let bi: std.bigint.BigInt = std.bigint.BigInt.parse_radix(clean_str, radix) ?? std.bigint.BigInt.zero()
+    bi.to_str()
+}
