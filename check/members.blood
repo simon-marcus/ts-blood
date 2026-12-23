@@ -2,256 +2,1207 @@
 namespace check
 
 // checker.go:19375
-pub fn Checker.report_circularity_error(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: reportCircularityError")
+pub fn Checker.report_circularity_error(mut c: Checker, p: ast.Program, move symbol: ast.Sym) -> ast.Ty {
+    let declaration = c.sym_value_declaration(p, symbol)
+    if declaration.id != 0 {
+        // A type annotation that refers to the variable itself, directly or not.
+        if p.type_node(declaration).id != 0 {
+            let name = c.symbol_to_string(p, symbol)
+            let _ = c.error(p, declaration, diag.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION, [.Text(name)])
+            return c.error_type
+        }
+        // An initializer that does.
+        if c.no_implicit_any && (p.kind(declaration) != .Parameter || p.initializer(declaration).id != 0) {
+            let name = c.symbol_to_string(p, symbol)
+            let _ = c.error(p, declaration, diag.X_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_TYPE_ANNOTATION_AND_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_c4b02b75b, [.Text(name)])
+        }
+    } else if (c.sym_flags(p, symbol) & ast.SF_ALIAS) != 0 {
+        let node = c.get_declaration_of_alias_symbol(p, symbol)
+        if node.id != 0 {
+            let name = c.symbol_to_string(p, symbol)
+            let _ = c.error(p, node, diag.CIRCULAR_DEFINITION_OF_IMPORT_ALIAS_0, [.Text(name)])
+        }
+    }
+    // A parameter of a function expression can end up with itself as its contextual type after the inference of type
+    // arguments; that has been reported as an implicit any already.
+    c.any_type
 }
 
 // checker.go:19399
-pub fn Checker.get_properties_of_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> Syms {
-    base.todo("check: getPropertiesOfType")
+pub fn Checker.get_properties_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Syms {
+    let reduced = c.get_reduced_apparent_type(p, t)
+    if (c.flags(reduced) & ast.TF_UNION_OR_INTERSECTION) != 0 { return c.get_properties_of_union_or_intersection_type(p, reduced) }
+    c.get_properties_of_object_type(p, reduced)
 }
 
 // checker.go:19407
-pub fn Checker.get_properties_of_object_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> Syms {
-    base.todo("check: getPropertiesOfObjectType")
+pub fn Checker.get_properties_of_object_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Syms {
+    if (c.flags(t) & ast.TF_OBJECT) == 0 { return Syms {} }
+    let _ = c.resolve_structured_type_members(p, t)
+    c.structured_get_properties(p, t)
 }
 
 // checker.go:19418
-pub fn Checker.get_layout_properties_of_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> Syms {
-    base.todo("check: getLayoutPropertiesOfType")
+/// For classes and interfaces the symbols of the shared member layout, which aren't instantiated. Whoever needs only the
+/// declarations, flags or names of the members and not their types spares their instantiation: `keyof T` for example.
+pub fn Checker.get_layout_properties_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Syms {
+    let reduced = c.get_reduced_apparent_type(p, t)
+    let lazy = c.get_lazy_state_of_type(p, reduced)
+    if lazy.id == 0 { return c.get_properties_of_type(p, reduced) }
+    let layout = c.lazy_states[lazy.id.to_u64()].layout.id.to_u64()
+    if c.member_layouts[layout].layout_properties.is_nil() {
+        let members = c.member_layouts[layout].members
+        let properties = c.new_syms(c.table_len(p, members))
+        for i in 0..properties.len() {
+            let symbol = c.table_entry(p, members, i).symbol
+            properties.set(mut c, i, symbol)
+        }
+        c.member_layouts[layout].layout_properties = properties
+    }
+    c.member_layouts[layout].layout_properties
 }
 
 // checker.go:19431
-pub fn Checker.get_property_count_of_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> u32 {
-    base.todo("check: getPropertyCountOfType")
+pub fn Checker.get_property_count_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> u32 {
+    let reduced = c.get_reduced_apparent_type(p, t)
+    let lazy = c.get_lazy_state_of_type(p, reduced)
+    if lazy.id != 0 { return c.table_len(p, c.layout_of(lazy).members) }
+    c.get_properties_of_type(p, reduced).len()
 }
 
 // checker.go:19439
-pub fn Checker.get_lazy_state_of_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> LazyState {
-    base.todo("check: getLazyStateOfType")
+pub fn Checker.get_lazy_state_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> LazyState {
+    if (c.flags(t) & ast.TF_OBJECT) == 0 { return LazyState {} }
+    let _ = c.resolve_structured_type_members(p, t)
+    c.structured_get_lazy_state(p, t)
 }
 
 // checker.go:19446
-pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> Syms {
-    base.todo("check: getPropertiesOfUnionOrIntersectionType")
+pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Syms {
+    let at = c.as_union(t)
+    if !c.unions[at].resolved_properties.is_nil() { return c.unions[at].resolved_properties }
+    let types = c.unions[at].types
+    let is_intersection = (c.flags(t) & ast.TF_INTERSECTION) != 0
+    if !is_intersection {
+        // A property of the union must be in all its types: it's enough to look at those of the type without index
+        // signature that has the fewest.
+        let smallest: u32 = 0
+        let smallest_count: u32 = 0
+        let found = false
+        for i in 0..types.len() {
+            let current = types.at(c, i)
+            if c.get_index_infos_of_type(p, current).len() != 0 { continue }
+            let count = c.get_property_count_of_type(p, current)
+            if !found || count < smallest_count {
+                found = true
+                smallest = i
+                smallest_count = count
+                if count == 0 { break }
+            }
+        }
+        if found { types = types.slice(smallest, smallest + 1) }
+    }
+    let props: Vec<ast.Sym> = []
+    let checked = KeySet.new()
+    for i in 0..types.len() {
+        let properties = c.get_properties_of_type(p, types.at(c, i))
+        for j in 0..properties.len() {
+            let name = c.sym_name(p, properties.at(c, j))
+            // The names of one type are all different.
+            if types.len() > 1 && !checked.add_if_absent(id_key(name.id)) { continue }
+            let combined = c.get_property_of_union_or_intersection_type(p, t, name, is_intersection)
+            if combined.id != 0 { props.push(combined) }
+        }
+    }
+    let result = c.syms(props)
+    c.unions[at].resolved_properties = result
+    result
 }
 
 // checker.go:19488
-pub fn Checker.get_property_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Sym {
-    base.todo("check: getPropertyOfType")
+@inline
+pub fn Checker.get_property_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom) -> ast.Sym {
+    c.get_property_of_type_ex(p, t, name, false, false)
 }
 
 // checker.go:19500
-pub fn Checker.get_property_of_type_ex(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, skip_object_function_property_augment: bool, include_type_only_members: bool) -> ast.Sym {
-    base.todo("check: getPropertyOfTypeEx")
+/// The property with this name. Makes the properties of unions, takes the apparent type of primitive types and type
+/// parameters, and adds the properties of Object and Function where they belong.
+pub fn Checker.get_property_of_type_ex(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom, skip_object_function_property_augment: bool, include_type_only_members: bool) -> ast.Sym {
+    let u = c.get_reduced_apparent_type(p, t)
+    let flags = c.flags(u)
+    if (flags & ast.TF_OBJECT) != 0 {
+        if c.resolving_object_type_stack.len() != 0 && (c.object_flags(u) & ast.OF_MEMBERS_RESOLVED) == 0 {
+            let declared = c.get_declared_property_of_resolving_type(p, u, name)
+            if declared.id != 0 { return declared }
+        }
+        let _ = c.resolve_structured_type_members(p, u)
+        let symbol = c.structured_get_member(p, u, name)
+        if symbol.id != 0 {
+            let owner = c.type_symbol(u)
+            // In the type of a module `export type * from './foo'` can be skipped over, so that `symbol_is_value` can't
+            // see that the symbol comes through a type-only export.
+            if !include_type_only_members && owner.id != 0 && (c.sym_flags(p, owner) & ast.SF_VALUE_MODULE) != 0
+                && c.type_only_export_star(owner, name).id != 0 { return ast.Sym {} }
+            if c.symbol_is_value_ex(p, symbol, include_type_only_members) { return symbol }
+        }
+        if skip_object_function_property_augment { return ast.Sym {} }
+        let s = c.structured(u)
+        let function_type = if u == c.any_function_type { c.global_function_type }
+            else if s.call_signature_count != 0 { c.global_callable_function_type }
+            else if s.signatures.len() != 0 { c.global_newable_function_type }
+            else { ast.Ty {} }
+        if function_type.id != 0 {
+            let of_function = c.get_property_of_object_type(p, function_type, name)
+            if of_function.id != 0 { return of_function }
+        }
+        let object = c.global_object_type
+        return c.get_property_of_object_type(p, object, name)
+    }
+    if (flags & ast.TF_INTERSECTION) != 0 {
+        let prop = c.get_property_of_union_or_intersection_type(p, u, name, true)
+        if prop.id != 0 || skip_object_function_property_augment { return prop }
+        return c.get_property_of_union_or_intersection_type(p, u, name, false)
+    }
+    if (flags & ast.TF_UNION) != 0 { return c.get_property_of_union_or_intersection_type(p, u, name, skip_object_function_property_augment) }
+    ast.Sym {}
 }
 
 // checker.go:19560
-pub fn Checker.get_declared_property_of_resolving_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Sym {
-    base.todo("check: getDeclaredPropertyOfResolvingType")
+/// Members declared in a class or interface can be read while its member layout is built, so that its base types can
+/// refer to them without a circularity. What is found here goes into the resolved members in the end.
+pub fn Checker.get_declared_property_of_resolving_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom) -> ast.Sym {
+    let i = c.resolving_object_type_stack.len()
+    while i > 0 {
+        i -= 1
+        let r = c.resolving_object_type_stack[i]
+        if r.t != t { continue }
+        let resolved = c.table_get(p, r.resolved_members, name)
+        if resolved.id != 0 { return resolved }
+        let source = c.resolve_declared_members(p, c.get_target_type(p, t))
+        let symbol = c.table_get(p, c.interface(source).declared_members, name)
+        if symbol.id != 0 && c.is_named_member(p, symbol, name) {
+            resolved = c.instantiate_symbol(p, symbol, r.mapper)
+        } else {
+            for j in 0..r.base_types.len() {
+                let of_base = c.get_property_of_type_ex(p, r.base_types.at(c, j), name, true, false)
+                if of_base.id != 0 && !c.is_static_private_identifier_property(p, of_base) { resolved = of_base; break }
+            }
+        }
+        if resolved.id != 0 {
+            if c.resolving_object_type_stack[i].resolved_members.id == 0 {
+                let members = c.new_table()
+                c.resolving_object_type_stack[i].resolved_members = members
+            }
+            c.table_set(c.resolving_object_type_stack[i].resolved_members, name, resolved)
+        }
+        return resolved
+    }
+    ast.Sym {}
 }
 
 // checker.go:19592
-pub fn Checker.get_value_member_of_resolved_object_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom, skip_object_function_property_augment: bool) -> (ast.Sym, bool) {
-    base.todo("check: getValueMemberOfResolvedObjectType")
+/// Looks a value member up in an object type that isn't mapped and whose members are resolved, with the answer of
+/// `get_property_of_type_ex(t, name, skip, false)`. False if that is needed: the type isn't such a type or is that of a
+/// module, the symbol isn't a value, or there is no member and Object or Function could have it.
+@inline
+pub fn Checker.get_value_member_of_resolved_object_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom, skip_object_function_property_augment: bool) -> (ast.Sym, bool) {
+    let r = c.types[t.id.to_u64()]
+    if r.flags != ast.TF_OBJECT || (r.object_flags & (ast.OF_MAPPED | ast.OF_MEMBERS_RESOLVED)) != ast.OF_MEMBERS_RESOLVED
+        || r.symbol.id != 0 && (c.sym_flags(p, r.symbol) & ast.SF_VALUE_MODULE) != 0 { return (ast.Sym {}, false) }
+    let prop = c.structured_get_member(p, t, name)
+    if prop.id == 0 { return (prop, skip_object_function_property_augment) }
+    (prop, (c.sym_flags(p, prop) & ast.SF_VALUE) != 0)
 }
 
 // checker.go:19605
-pub fn Checker.get_type_of_property_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> ast.Ty {
-    base.todo("check: getTypeOfPropertyOfType")
+/// No type if there is no such property.
+pub fn Checker.get_type_of_property_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom) -> ast.Ty {
+    let prop = c.get_property_of_type(p, t, name)
+    if prop.id != 0 { c.get_type_of_symbol(p, prop) } else { ast.Ty {} }
 }
 
 // checker.go:19613
-pub fn Checker.get_signatures_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, kind: SignatureKind) -> Sigs {
-    base.todo("check: getSignaturesOfType")
+@inline
+pub fn Checker.get_signatures_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, kind: SignatureKind) -> Sigs {
+    c.get_signatures_of_structured_type(p, c.get_reduced_apparent_type(p, t), kind)
 }
 
 // checker.go:19617
-pub fn Checker.get_signatures_of_structured_type(mut c: Checker, p: ast.Program, t: ast.Ty, kind: SignatureKind) -> Sigs {
-    base.todo("check: getSignaturesOfStructuredType")
+pub fn Checker.get_signatures_of_structured_type(mut c: Checker, p: ast.Program, move t: ast.Ty, kind: SignatureKind) -> Sigs {
+    if (c.flags(t) & ast.TF_STRUCTURED_TYPE) == 0 || (c.object_flags(t) & (ast.OF_MAPPED | ast.OF_REVERSE_MAPPED)) != 0 { return Sigs {} }
+    let _ = c.resolve_structured_type_members(p, t)
+    let s = c.structured(t)
+    if kind == .Call { s.signatures.slice(0, s.call_signature_count) } else { s.signatures.slice(s.call_signature_count, s.signatures.len()) }
 }
 
 // checker.go:19631
-pub fn Checker.get_index_infos_of_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> IndexInfos {
-    base.todo("check: getIndexInfosOfType")
+@inline
+pub fn Checker.get_index_infos_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> IndexInfos {
+    c.get_index_infos_of_structured_type(p, c.get_reduced_apparent_type(p, t))
 }
 
 // checker.go:19635
-pub fn Checker.get_index_infos_of_structured_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> IndexInfos {
-    base.todo("check: getIndexInfosOfStructuredType")
+pub fn Checker.get_index_infos_of_structured_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> IndexInfos {
+    if (c.flags(t) & ast.TF_STRUCTURED_TYPE) == 0 { return IndexInfos {} }
+    let _ = c.resolve_structured_type_members(p, t)
+    c.structured(t).index_infos
 }
 
 // checker.go:19644
-pub fn Checker.get_index_info_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty) -> IndexInfo {
-    base.todo("check: getIndexInfoOfType")
+pub fn Checker.get_index_info_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move key_type: ast.Ty) -> IndexInfo {
+    c.find_index_info(p, c.get_index_infos_of_type(p, t), key_type)
 }
 
 // checker.go:19650
-pub fn Checker.get_index_type_of_type(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getIndexTypeOfType")
+pub fn Checker.get_index_type_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move key_type: ast.Ty) -> ast.Ty {
+    let info = c.get_index_info_of_type(p, t, key_type)
+    if info.id != 0 { c.index_info(info).value_type } else { ast.Ty {} }
 }
 
 // checker.go:19658
-pub fn Checker.get_index_type_of_type_ex(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty, default_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getIndexTypeOfTypeEx")
+pub fn Checker.get_index_type_of_type_ex(mut c: Checker, p: ast.Program, move t: ast.Ty, move key_type: ast.Ty, move default_type: ast.Ty) -> ast.Ty {
+    let result = c.get_index_type_of_type(p, t, key_type)
+    if result.id != 0 { result } else { default_type }
 }
 
 // checker.go:19665
-pub fn Checker.get_applicable_index_info(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty) -> IndexInfo {
-    base.todo("check: getApplicableIndexInfo")
+pub fn Checker.get_applicable_index_info(mut c: Checker, p: ast.Program, move t: ast.Ty, move key_type: ast.Ty) -> IndexInfo {
+    c.find_applicable_index_info(p, c.get_index_infos_of_type(p, t), key_type)
 }
 
 // checker.go:19669
-pub fn Checker.get_applicable_index_info_for_name(mut c: Checker, p: ast.Program, t: ast.Ty, name: ast.Atom) -> IndexInfo {
-    base.todo("check: getApplicableIndexInfoForName")
+pub fn Checker.get_applicable_index_info_for_name(mut c: Checker, p: ast.Program, move t: ast.Ty, move name: ast.Atom) -> IndexInfo {
+    let index_infos = c.get_index_infos_of_type(p, t)
+    // Most types have none: no literal type for the name then.
+    if index_infos.len() == 0 { return IndexInfo {} }
+    let key_type = if is_late_bound_name(p, c.atom_text(p, name)) { c.es_symbol_type } else { c.get_string_literal_type(name) }
+    c.find_applicable_index_info(p, index_infos, key_type)
 }
 
 // checker.go:19681
-pub fn Checker.find_applicable_index_info(mut c: Checker, p: ast.Program, index_infos: IndexInfos, key_type: ast.Ty) -> IndexInfo {
-    base.todo("check: findApplicableIndexInfo")
+pub fn Checker.find_applicable_index_info(mut c: Checker, p: ast.Program, index_infos: IndexInfos, move key_type: ast.Ty) -> IndexInfo {
+    // An index signature for `string` counts only if no other applies.
+    let string_index_info = IndexInfo {}
+    let applicable_info = IndexInfo {}
+    let applicable_types: Vec<ast.Ty> = []      // only if there is more than one
+    let is_readonly = true
+    for i in 0..index_infos.len() {
+        let info = index_infos.at(c, i)
+        let r = c.index_info(info)
+        if r.key_type == c.string_type { string_index_info = info; continue }
+        if !c.is_applicable_index_type(p, key_type, r.key_type) { continue }
+        if applicable_info.id == 0 { applicable_info = info } else {
+            if applicable_types.len() == 0 { applicable_types.push(c.index_info(applicable_info).value_type) }
+            applicable_types.push(r.value_type)
+        }
+        if !r.is_readonly { is_readonly = false }
+    }
+    if applicable_info.id == 0 {
+        if string_index_info.id != 0 && c.is_applicable_index_type(p, key_type, c.string_type) { return string_index_info }
+        return applicable_info
+    }
+    if applicable_types.len() == 0 { return applicable_info }
+    // More than one applies: an index info of their intersection. Nobody asks for its key type, so that is `unknown`.
+    let value_type = c.get_intersection_type(p, applicable_types)
+    c.new_index_info(c.unknown_type, value_type, is_readonly, ast.Node {}, Nodes {})
 }
 
 // checker.go:19720
-pub fn Checker.is_applicable_index_type(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: isApplicableIndexType")
+/// A `string` index signature applies to what is assignable to `string` or `number`, a `number` one to what is assignable
+/// to `number`, `${number}` and to numeric string literals.
+pub fn Checker.is_applicable_index_type(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty) -> bool {
+    if c.is_type_assignable_to(p, source, target) { return true }
+    if target == c.string_type { return c.is_type_assignable_to(p, source, c.number_type) }
+    if target != c.number_type { return false }
+    if source == c.numeric_string_type { return true }
+    if (c.flags(source) & ast.TF_STRING_LITERAL) == 0 { return false }
+    match c.literal(source).value { .Str(text) => base.jsnum.is_numeric_literal_name(c.atom_text(p, text)), _ => false }
 }
 
 // checker.go:19728
-pub fn Checker.resolve_structured_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: resolveStructuredTypeMembers")
+/// Returns `t`, whose `structured(t)` is complete then.
+@inline
+pub fn Checker.resolve_structured_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    if (c.object_flags(t) & ast.OF_MEMBERS_RESOLVED) == 0 { c.resolve_members(p, t) }
+    t
+}
+
+/// The part of resolveStructuredTypeMembers that runs once.
+priv fn Checker.resolve_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let flags = c.flags(t)
+    if (flags & ast.TF_OBJECT) != 0 {
+        let object_flags = c.object_flags(t)
+        if (object_flags & (ast.OF_CLASS_OR_INTERFACE | ast.OF_REFERENCE)) != 0 { c.resolve_object_type_members(p, t) }
+        else if (object_flags & ast.OF_REVERSE_MAPPED) != 0 { c.resolve_reverse_mapped_type_members(p, t) }
+        else if (object_flags & ast.OF_ANONYMOUS) != 0 { c.resolve_anonymous_type_members(p, t) }
+        else if (object_flags & ast.OF_MAPPED) != 0 { c.resolve_mapped_type_members(p, t) }
+        else { unhandled<()>("Unhandled case in resolveStructuredTypeMembers") }
+    } else if (flags & ast.TF_UNION) != 0 { c.resolve_union_type_members(p, t) }
+    else if (flags & ast.TF_INTERSECTION) != 0 { c.resolve_intersection_type_members(p, t) }
+    else { unhandled<()>("Unhandled case in resolveStructuredTypeMembers") }
 }
 
 // checker.go:19755
-pub fn Checker.resolve_object_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveObjectTypeMembers")
+pub fn Checker.resolve_object_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let mapper = ast.Mapper {}
+    let type_parameters = Tys {}
+    let type_arguments = Tys {}
+    let source = c.get_target_type(p, t)
+    if (c.object_flags(t) & ast.OF_REFERENCE) != 0 {
+        type_parameters = c.interface(source).all_type_parameters
+        type_arguments = c.get_type_arguments(p, t)
+        // The type itself is `this`.
+        if type_arguments.len() + 1 == type_parameters.len() { type_arguments = c.append_tys(type_arguments, t) }
+    }
+    let _ = c.resolve_declared_members(p, source)
+    let resolved = c.interface(source)
+    let call_signatures = resolved.declared_call_signatures
+    let construct_signatures = resolved.declared_construct_signatures
+    let index_infos = resolved.declared_index_infos
+    if !c.same_types(type_parameters, type_arguments) {
+        mapper = c.new_type_mapper(type_parameters, type_arguments)
+        call_signatures = c.instantiate_signatures(p, call_signatures, mapper)
+        construct_signatures = c.instantiate_signatures(p, construct_signatures, mapper)
+        index_infos = c.instantiate_index_infos(p, index_infos, mapper)
+    }
+    let base_types = c.get_base_types(p, source)
+    // The declared members can be read while the base types are instantiated, whose type arguments can refer to this type.
+    let level = c.resolving_object_type_stack.len()
+    c.resolving_object_type_stack.push(ResolvingObjectType { t, mapper })
+    let instantiated = base_types
+    if base_types.len() != 0 && type_arguments.len() != 0 {
+        let this_argument = type_arguments.at(c, type_arguments.len() - 1)
+        instantiated = c.new_tys(base_types.len())
+        for i in 0..base_types.len() {
+            let base_type = c.instantiate_type(p, base_types.at(c, i), mapper)
+            let with_this = c.get_type_with_this_argument(p, base_type, this_argument, false)
+            instantiated.set(mut c, i, with_this)
+        }
+    }
+    c.resolving_object_type_stack[level].base_types = instantiated
+    // The layout comes before the inherited signatures, which can depend on it in a circle.
+    let layout = c.get_member_layout(p, t, instantiated)
+    for i in 0..instantiated.len() {
+        let base_type = instantiated.at(c, i)
+        call_signatures = c.concatenate_signatures(call_signatures, c.get_signatures_of_type(p, base_type, .Call))
+        construct_signatures = c.concatenate_signatures(construct_signatures, c.get_signatures_of_type(p, base_type, .Construct))
+        let inherited = if base_type != c.any_type { c.get_index_infos_of_type(p, base_type) }
+            else { c.index_infos([c.any_base_type_index_info]) }
+        index_infos = c.inherit_index_infos(p, index_infos, inherited)
+    }
+    c.set_structured_type_members(p, t, ast.Table {}, call_signatures, construct_signatures, index_infos)
+    let lazy = LazyState { id: c.lazy_states.len().to_u32() }
+    c.lazy_states.push(LazyStateRec { layout, mapper, base_types: instantiated })
+    c.objects[c.as_object(t)].lazy = lazy
+    c.propagate_resolved_declared_members(p)
+    c.resolving_object_type_stack.truncate(level)
+}
+
+/// Go: `slices.Equal`.
+priv fn Checker.same_types(c: Checker, a: Tys, b: Tys) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a.at(c, i) != b.at(c, i) { return false } }
+    true
+}
+
+/// Go: `core.Concatenate`: no copy if one of them is empty.
+priv fn Checker.concatenate_signatures(mut c: Checker, a: Sigs, b: Sigs) -> Sigs {
+    if b.len() == 0 { return a }
+    if a.len() == 0 { return b }
+    let result = c.new_sigs(a.len() + b.len())
+    for i in 0..a.len() { let s = a.at(c, i); result.set(mut c, i, s) }
+    for i in 0..b.len() { let s = b.at(c, i); result.set(mut c, a.len() + i, s) }
+    result
+}
+
+/// Adds the inherited infos for keys that `own` doesn't have.
+priv fn Checker.inherit_index_infos(mut c: Checker, p: ast.Program, own: IndexInfos, inherited: IndexInfos) -> IndexInfos {
+    if inherited.len() == 0 { return own }
+    if own.len() == 0 { return inherited }
+    let result = own
+    for i in 0..inherited.len() {
+        let info = inherited.at(c, i)
+        if c.find_index_info(p, own, c.index_info(info).key_type).id == 0 { result = c.append_index_infos(result, info) }
+    }
+    result
 }
 
 // checker.go:19820
+/// Hands on the members that get_declared_property_of_resolving_type has made.
 pub fn Checker.propagate_resolved_declared_members(mut c: Checker, p: ast.Program) {
-    base.todo("check: propagateResolvedDeclaredMembers")
+    let level = c.resolving_object_type_stack.len() - 1
+    let r = c.resolving_object_type_stack[level]
+    if r.resolved_members.id == 0 { return }
+    let at = c.as_structured(r.t)
+    let members = c.layout_of(c.object(r.t).lazy).members
+    for i in 0..c.table_len(p, r.resolved_members) {
+        let symbol = c.table_entry(p, r.resolved_members, i).symbol
+        let index = c.table_find(p, members, c.sym_name(p, symbol))
+        if index < 0 { continue }
+        if c.structured_types[at].properties.is_nil() {
+            let properties = c.new_syms(c.table_len(p, members))
+            c.structured_types[at].properties = properties
+        }
+        let properties = c.structured_types[at].properties
+        properties.set(mut c, index.to_u32(), symbol)
+    }
+    c.resolving_object_type_stack[level].resolved_members = ast.Table {}
 }
 
 // checker.go:19834
-pub fn Checker.get_member_layout(mut c: Checker, p: ast.Program, t: ast.Ty, base_types: Tys) -> MemberLayout {
-    base.todo("check: getMemberLayout")
+pub fn Checker.get_member_layout(mut c: Checker, p: ast.Program, move t: ast.Ty, base_types: Tys) -> MemberLayout {
+    if (c.object_flags(t) & ast.OF_REFERENCE) == 0 { return c.create_member_layout(p, t, base_types) }
+    let source = c.get_target_type(p, t)
+    let key = c.get_member_layout_key(p, source, base_types)
+    let layout = c.member_layout_cache.get(key)
+    if layout.id == 0 {
+        layout = c.create_member_layout(p, source, base_types)
+        c.member_layout_cache.set(key, layout)
+    }
+    layout
 }
 
 // checker.go:19851
-pub fn Checker.get_member_layout_key(mut c: Checker, p: ast.Program, t: ast.Ty, base_types: Tys) -> Key {
-    base.todo("check: getMemberLayoutKey")
+pub fn Checker.get_member_layout_key(mut c: Checker, p: ast.Program, move t: ast.Ty, base_types: Tys) -> Key {
+    let b = KeyBuilder {}
+    b.write_type(t)
+    // Late binding can add declared members, so their number is a part of the key.
+    b.write_int(c.table_len(p, c.interface(t).declared_members).to_i64())
+    b.write_int(base_types.len().to_i64())
+    for i in 0..base_types.len() {
+        let base_type = base_types.at(c, i)
+        if (c.object_flags(base_type) & ast.OF_REFERENCE) != 0 {
+            let _ = c.resolve_structured_type_members(p, base_type)
+            b.write_byte('+')
+            b.write_uint32(c.lazy_states[c.object(base_type).lazy.id.to_u64()].layout.id)
+        } else {
+            b.write_byte('-')
+            b.write_type(base_type)
+        }
+    }
+    b.hash()
 }
 
 // checker.go:19871
-pub fn Checker.create_member_layout(mut c: Checker, p: ast.Program, t: ast.Ty, base_types: Tys) -> MemberLayout {
-    base.todo("check: createMemberLayout")
+pub fn Checker.create_member_layout(mut c: Checker, p: ast.Program, move t: ast.Ty, base_types: Tys) -> MemberLayout {
+    let members = ast.Table {}
+    let indices: Vec<i32> = []
+    let declared = c.interface(t).declared_members
+    for i in 0..c.table_len(p, declared) {
+        let e = c.table_entry(p, declared, i)
+        if c.is_named_member(p, e.symbol, e.key) { c.add_layout_member(p, mut members, mut indices, e.symbol, -1) }
+    }
+    for i in 0..base_types.len() {
+        let base_type = base_types.at(c, i)
+        if (c.object_flags(base_type) & (ast.OF_REFERENCE | ast.OF_CLASS_OR_INTERFACE)) != 0 {
+            let _ = c.resolve_structured_type_members(p, base_type)
+            let inherited = c.layout_of(c.object(base_type).lazy).members
+            for j in 0..c.table_len(p, inherited) {
+                let symbol = c.table_entry(p, inherited, j).symbol
+                if !c.is_static_private_identifier_property(p, symbol) { c.add_layout_member(p, mut members, mut indices, symbol, i.to_i32()) }
+            }
+        } else {
+            let inherited = c.get_properties_of_type(p, base_type)
+            for j in 0..inherited.len() {
+                let symbol = inherited.at(c, j)
+                if !c.is_static_private_identifier_property(p, symbol) { c.add_layout_member(p, mut members, mut indices, symbol, i.to_i32()) }
+            }
+        }
+    }
+    let layout = MemberLayout { id: c.member_layouts.len().to_u32() }
+    c.member_layouts.push(MemberLayoutRec { members, base_indices: c.base_indices.len().to_u32() })
+    for i in indices { c.base_indices.push(i) }
+    layout
+}
+
+priv fn Checker.add_layout_member(mut c: Checker, p: ast.Program, mut members: ast.Table, mut indices: Vec<i32>, move symbol: ast.Sym, base_index: i32) {
+    if members.id == 0 { members = c.new_table() }
+    let name = c.sym_name(p, symbol)
+    if c.table_add_if_absent(members, name, symbol) { indices.push(base_index) }
 }
 
 // checker.go:19917
 pub fn Checker.find_index_info(c: Checker, p: ast.Program, index_infos: IndexInfos, key_type: ast.Ty) -> IndexInfo {
-    base.todo("check: findIndexInfo")
+    c.find_info(index_infos.view_of(c), key_type)
+}
+
+/// The same for a list in the making.
+pub fn Checker.find_info(c: Checker, index_infos: [IndexInfo], key_type: ast.Ty) -> IndexInfo {
+    for info in index_infos { if c.index_info(info).key_type == key_type { return info } }
+    IndexInfo {}
 }
 
 // checker.go:20340
-pub fn Checker.get_type_with_this_argument(mut c: Checker, p: ast.Program, t: ast.Ty, this_argument: ast.Ty, need_apparent_type: bool) -> ast.Ty {
-    base.todo("check: getTypeWithThisArgument")
+pub fn Checker.get_type_with_this_argument(mut c: Checker, p: ast.Program, move t: ast.Ty, move this_argument: ast.Ty, need_apparent_type: bool) -> ast.Ty {
+    if (c.object_flags(t) & ast.OF_REFERENCE) != 0 && (c.flags(t) & ast.TF_OBJECT) != 0 {
+        let target = c.object(t).target
+        let type_arguments = c.get_type_arguments(p, t)
+        if c.interface_type_parameters(target).len() != type_arguments.len() { return t }
+        let with_this = c.new_tys(type_arguments.len() + 1)
+        for i in 0..type_arguments.len() { let u = type_arguments.at(c, i); with_this.set(mut c, i, u) }
+        let last = if this_argument.id != 0 { this_argument } else { c.interface(target).this_type }
+        with_this.set(mut c, type_arguments.len(), last)
+        let result = c.create_type_reference(target, with_this)
+        if c.object(result).resolved_type_arguments != with_this { c.free_tys(with_this) }
+        return result
+    }
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        let new_types: Vec<ast.Ty> = []
+        for i in 0..types.len() {
+            let u = types.at(c, i)
+            let v = c.get_type_with_this_argument(p, u, this_argument, need_apparent_type)
+            if new_types.len() == 0 {
+                if v == u { continue }
+                new_types.reserve(types.len().to_u64())
+                for j in 0..i { new_types.push(types.at(c, j)) }
+            }
+            new_types.push(v)
+        }
+        if new_types.len() == 0 { return t }
+        return c.get_intersection_type(p, new_types)
+    }
+    if need_apparent_type { return c.get_apparent_type(p, t) }
+    t
 }
 
 // checker.go:20365
+/// Go: addInheritedMembers. Returns the table, a new one if there was none.
 pub fn Checker.add_inherited_members(mut c: Checker, p: ast.Program, symbols: ast.Table, base_symbols: Syms) -> ast.Table {
-    base.todo("check: addInheritedMembers")
+    let result = symbols
+    for i in 0..base_symbols.len() {
+        let base_ = base_symbols.at(c, i)
+        if !c.is_inherited_member(p, result, base_) { continue }
+        if result.id == 0 { result = c.new_table() }
+        c.table_set(result, c.sym_name(p, base_), base_)
+    }
+    result
 }
 
 // checker.go:20378
+/// Whether add_inherited_members would add the symbol of the base to these.
 pub fn Checker.is_inherited_member(c: Checker, p: ast.Program, symbols: ast.Table, base_: ast.Sym) -> bool {
-    base.todo("check: isInheritedMember")
+    if c.is_static_private_identifier_property(p, base_) { return false }
+    let s = c.table_get(p, symbols, c.sym_name(p, base_))
+    s.id == 0 || (c.sym_flags(p, s) & ast.SF_VALUE) == 0
 }
 
 // checker.go:20386
-pub fn Checker.resolve_declared_members(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: resolveDeclaredMembers")
+/// Returns `t`, whose `interface(t)` has the declared members then.
+pub fn Checker.resolve_declared_members(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    let at = c.as_interface(t)
+    if c.interfaces[at].declared_members_resolved { return t }
+    let symbol = c.type_symbol(t)
+    let members = c.get_members_of_symbol(p, symbol)
+    c.interfaces[at].declared_members_resolved = true
+    c.interfaces[at].declared_members = members
+    let calls = c.get_signatures_of_symbol(p, c.table_get(p, members, ast.ATOM_INTERNAL_CALL))
+    c.interfaces[at].declared_call_signatures = calls
+    let constructs = c.get_signatures_of_symbol(p, c.table_get(p, members, ast.ATOM_INTERNAL_NEW))
+    c.interfaces[at].declared_construct_signatures = constructs
+    let index_infos = c.get_index_infos_of_symbol(p, symbol)
+    c.interfaces[at].declared_index_infos = index_infos
+    t
 }
 
 // checker.go:21426
-pub fn Checker.resolve_anonymous_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveAnonymousTypeMembers")
+pub fn Checker.resolve_anonymous_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let d = c.object(t)
+    if d.target.id != 0 {
+        c.set_structured_type_members(p, t, ast.Table {}, Sigs {}, Sigs {}, IndexInfos {})
+        let members = c.create_instantiated_symbol_table(p, c.get_properties_of_object_type(p, d.target), d.mapper)
+        let call_signatures = c.instantiate_signatures(p, c.get_signatures_of_type(p, d.target, .Call), d.mapper)
+        let construct_signatures = c.instantiate_signatures(p, c.get_signatures_of_type(p, d.target, .Construct), d.mapper)
+        let index_infos = c.instantiate_index_infos(p, c.get_index_infos_of_type(p, d.target), d.mapper)
+        c.set_structured_type_members(p, t, members, call_signatures, construct_signatures, index_infos)
+        return
+    }
+    let symbol = c.get_merged_symbol(p, c.type_symbol(t))
+    let flags = c.sym_flags(p, symbol)
+    if (flags & ast.SF_TYPE_LITERAL) != 0 {
+        c.set_structured_type_members(p, t, ast.Table {}, Sigs {}, Sigs {}, IndexInfos {})
+        let members = c.get_members_of_symbol(p, symbol)
+        let call_signatures = c.get_signatures_of_symbol(p, c.table_get(p, members, ast.ATOM_INTERNAL_CALL))
+        let construct_signatures = c.get_signatures_of_symbol(p, c.table_get(p, members, ast.ATOM_INTERNAL_NEW))
+        let index_infos = c.get_index_infos_of_symbol(p, symbol)
+        c.set_structured_type_members(p, t, members, call_signatures, construct_signatures, index_infos)
+        return
+    }
+    // A function, class, enum or module, or several of them.
+    let members = c.get_exports_of_symbol(p, symbol)
+    if symbol == c.global_this_symbol { members = c.variables_only(p, members) }
+    let base_constructor_index_info = IndexInfo {}
+    if (flags & ast.SF_CLASS) != 0 {
+        let class_type = c.get_declared_type_of_class_or_interface(p, symbol)
+        let base_constructor_type = c.get_base_constructor_type_of_class(p, class_type)
+        if (c.flags(base_constructor_type) & (ast.TF_OBJECT | ast.TF_INTERSECTION | ast.TF_TYPE_VARIABLE)) != 0 {
+            // Most static members of the base are hidden, 'prototype' for example: then the exports serve as they are.
+            let base_props = c.get_properties_of_type(p, base_constructor_type)
+            for i in 0..base_props.len() {
+                if !c.is_inherited_member(p, members, base_props.at(c, i)) { continue }
+                members = c.table_clone(p, members)
+                let _ = c.add_inherited_members(p, members, base_props.slice(i, base_props.len()))
+                break
+            }
+        } else if base_constructor_type == c.any_type { base_constructor_index_info = c.any_base_type_index_info }
+    }
+    c.set_structured_type_members(p, t, members, Sigs {}, Sigs {}, IndexInfos {})
+    let index_infos = IndexInfos {}
+    let index_symbol = c.table_get(p, members, ast.ATOM_INTERNAL_INDEX)
+    if index_symbol.id != 0 { index_infos = c.get_index_infos_of_index_symbol(p, index_symbol, members) } else {
+        if base_constructor_index_info.id != 0 { index_infos = c.append_index_infos(index_infos, base_constructor_index_info) }
+        if (flags & ast.SF_ENUM) != 0
+            && ((c.flags(c.get_declared_type_of_symbol(p, symbol)) & ast.TF_ENUM) != 0 || c.has_number_like_property(p, t)) {
+            index_infos = c.append_index_infos(index_infos, c.enum_number_index_info)
+        }
+    }
+    if index_infos.len() != 0 { c.structured_types[c.as_structured(t)].index_infos = index_infos }
+    // The signatures come last because one can use `typeof` with a name that refers to this type. Nobody sees that there
+    // are none yet: a qualified name can't refer to signatures.
+    if (flags & (ast.SF_FUNCTION | ast.SF_METHOD)) != 0 {
+        let signatures = c.get_signatures_of_symbol(p, symbol)
+        if signatures.len() != 0 {
+            let at = c.as_structured(t)
+            c.structured_types[at].signatures = signatures
+            c.structured_types[at].call_signature_count = signatures.len()
+        }
+    }
+    if (flags & ast.SF_CLASS) != 0 {
+        let class_type = c.get_declared_type_of_class_or_interface(p, symbol)
+        let construct_signatures = c.get_signatures_of_symbol(p, c.table_get(p, c.sym_members(p, symbol), ast.ATOM_INTERNAL_CONSTRUCTOR))
+        if construct_signatures.len() == 0 { construct_signatures = c.get_default_construct_signatures(p, class_type) }
+        if construct_signatures.len() != 0 {
+            let all = c.concatenate_signatures(c.structured(t).signatures, construct_signatures)
+            c.structured_types[c.as_structured(t)].signatures = all
+        }
+    }
+}
+
+/// The members of `globalThis`: no block scoped variables, and no ambient modules.
+priv fn Checker.variables_only(mut c: Checker, p: ast.Program, members: ast.Table) -> ast.Table {
+    let result = c.new_table()
+    for i in 0..c.table_len(p, members) {
+        let s = c.table_entry(p, members, i).symbol
+        let flags = c.sym_flags(p, s)
+        if (flags & ast.SF_BLOCK_SCOPED) != 0 { continue }
+        if (flags & ast.SF_VALUE_MODULE) != 0 {
+            let declarations = c.sym_declarations(p, s)
+            let all_ambient = declarations.len() != 0
+            for j in 0..declarations.len() { if !p.tree.is_ambient_module(declarations.at(c, p, j)) { all_ambient = false } }
+            if all_ambient { continue }
+        }
+        c.table_set(result, c.sym_name(p, s), s)
+    }
+    result
+}
+
+priv fn Checker.has_number_like_property(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
+    let properties = c.structured_get_properties(p, t)
+    for i in 0..properties.len() {
+        if (c.flags(c.get_type_of_symbol(p, properties.at(c, i))) & ast.TF_NUMBER_LIKE) != 0 { return true }
+    }
+    false
 }
 
 // checker.go:21517
 pub fn Checker.create_instantiated_symbol_table(mut c: Checker, p: ast.Program, symbols: Syms, m: ast.Mapper) -> ast.Table {
-    base.todo("check: createInstantiatedSymbolTable")
+    if symbols.len() == 0 { return ast.Table {} }
+    let result = c.new_table()
+    for i in 0..symbols.len() {
+        let symbol = symbols.at(c, i)
+        let instantiated = c.instantiate_symbol(p, symbol, m)
+        c.table_set(result, c.sym_name(p, symbol), instantiated)
+    }
+    result
 }
 
 // checker.go:21628
-pub fn Checker.get_default_construct_signatures(mut c: Checker, p: ast.Program, class_type: ast.Ty) -> Sigs {
-    base.todo("check: getDefaultConstructSignatures")
+pub fn Checker.get_default_construct_signatures(mut c: Checker, p: ast.Program, move class_type: ast.Ty) -> Sigs {
+    let base_constructor_type = c.get_base_constructor_type_of_class(p, class_type)
+    let base_signatures = c.get_signatures_of_type(p, base_constructor_type, .Construct)
+    let declaration = c.get_class_like_declaration_of_symbol(p, c.type_symbol(class_type))
+    let is_abstract = declaration.id != 0 && p.tree.has_syntactic_modifier(declaration, ast.MF_ABSTRACT)
+    let local = c.local_type_parameters(class_type)
+    if base_signatures.len() == 0 {
+        let flags = if is_abstract { ast.SIG_CONSTRUCT | ast.SIG_ABSTRACT } else { ast.SIG_CONSTRUCT }
+        let sig = c.new_signature(flags, ast.Node {}, local, ast.Sym {}, Syms {}, class_type, TypePredicate {}, 0)
+        return c.sigs([sig])
+    }
+    let base_type_node = c.get_base_type_node_of_class(p, class_type)
+    let is_java_script = declaration.id != 0 && p.tree.is_in_js_file(declaration)
+    let type_arguments = c.get_type_arguments_from_node(p, base_type_node)
+    let given = type_arguments.len()
+    let result: Vec<ast.Sig> = []
+    for i in 0..base_signatures.len() {
+        let base_sig = base_signatures.at(c, i)
+        let type_parameters = c.sig_type_parameters(base_sig)
+        let min_type_argument_count = c.get_min_type_argument_count(p, type_parameters)
+        if !is_java_script && !(given >= min_type_argument_count && given <= type_parameters.len()) { continue }
+        let sig = if type_parameters.len() != 0 {
+            let filled = c.fill_missing_type_arguments(p, type_arguments, type_parameters, min_type_argument_count, is_java_script)
+            c.create_signature_instantiation(p, base_sig, filled)
+        } else { c.clone_signature(p, base_sig) }
+        c.set_sig_type_parameters(sig, local)
+        let at = sig.id.to_u64()
+        c.signatures[at].resolved_return_type = class_type
+        if is_abstract { c.signatures[at].flags |= ast.SIG_ABSTRACT } else { c.signatures[at].flags &= ~ast.SIG_ABSTRACT }
+        result.push(sig)
+    }
+    if result.len() == 0 { Sigs {} } else { c.sigs(result) }
+}
+
+/// What the closures of Go's resolveMappedTypeMembers share.
+priv struct MappedMembers {
+    t: ast.Ty
+    type_parameter: ast.Ty
+    name_type: ast.Ty
+    template_type: ast.Ty
+    modifiers_type: ast.Ty
+    modifiers: u32
+    should_link_prop_declarations: bool
+    members: ast.Table
+    index_infos: Vec<IndexInfo>
 }
 
 // checker.go:21665
-pub fn Checker.resolve_mapped_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveMappedTypeMembers")
+/// In { [P in K]: T } the type parameter is P, the constraint type K and the template type T.
+pub fn Checker.resolve_mapped_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let members = c.new_table()
+    // Before anything else, so that recursive references see an empty object type.
+    c.set_structured_type_members(p, t, ast.Table {}, Sigs {}, Sigs {}, IndexInfos {})
+    let type_parameter = c.get_type_parameter_from_mapped_type(p, t)
+    let constraint_type = c.get_constraint_type_from_mapped_type(p, t)
+    let target = c.object(t).target
+    let mapped_type = if target.id != 0 { target } else { t }
+    let name_type = c.get_name_type_from_mapped_type(p, mapped_type)
+    let should_link_prop_declarations = c.get_mapped_type_name_type_kind(p, mapped_type) != .Remapping
+    let template_type = c.get_template_type_from_mapped_type(p, mapped_type)
+    // The `T` of `keyof T`.
+    let modifiers_type = c.get_apparent_type(p, c.get_modifiers_type_from_mapped_type(p, t))
+    let modifiers = c.get_mapped_type_modifiers(p, t)
+    let m = MappedMembers {
+        t, type_parameter, name_type, template_type, modifiers_type, modifiers, should_link_prop_declarations, members, index_infos: []
+    }
+    if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        // { [P in keyof T]: X }
+        c.for_each_mapped_type_property_key_type_and_index_signature_key_type(p, modifiers_type, ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false,
+            { c, p, key_type => c.add_mapped_member_for_key_type(p, mut m, key_type) })
+    } else {
+        let keys = c.get_lower_bound_of_key_type(p, constraint_type)
+        c.for_each_type(p, keys, { c, p, key_type => c.add_mapped_member_for_key_type(p, mut m, key_type) })
+    }
+    let index_infos = if m.index_infos.len() == 0 { IndexInfos {} } else { c.index_infos(m.index_infos) }
+    c.set_structured_type_members(p, t, members, Sigs {}, Sigs {}, index_infos)
+}
+
+/// Go: addMemberForKeyType.
+priv fn Checker.add_mapped_member_for_key_type(mut c: Checker, p: ast.Program, mut m: MappedMembers, move key_type: ast.Ty) {
+    let prop_name_type = key_type
+    if m.name_type.id != 0 {
+        let mapper = c.append_type_mapping(p, c.object(m.t).mapper, m.type_parameter, key_type)
+        prop_name_type = c.instantiate_type(p, m.name_type, mapper)
+    }
+    c.for_each_type(p, prop_name_type, { c, p, t => c.add_mapped_member(p, mut m, key_type, t) })
+}
+
+/// Go: addMemberForKeyTypeWorker. A property for a literal type, an index signature for `string` and its like.
+priv fn Checker.add_mapped_member(mut c: Checker, p: ast.Program, mut m: MappedMembers, move key_type: ast.Ty, move prop_name_type: ast.Ty) {
+    if c.is_type_usable_as_property_name(p, prop_name_type) {
+        let prop_name = c.get_property_name_from_type(p, prop_name_type)
+        // Equal members of different string enums are different types with one property name: the name type of the
+        // property is their union.
+        let existing = c.table_get(p, m.members, prop_name)
+        if existing.id != 0 {
+            let name_type = c.get_union_type(p, [c.value_symbol_extra.get(existing.id).name_type, prop_name_type])
+            c.set_name_type(existing, name_type)
+            let keys = c.get_union_type(p, [c.mapped_symbol_links.get(existing.id).key_type, key_type])
+            c.mapped_symbol_links.rows[c.mapped_symbol_links.place(existing.id)].key_type = keys
+            return
+        }
+        let modifiers_prop = ast.Sym {}
+        if c.is_type_usable_as_property_name(p, key_type) {
+            modifiers_prop = c.get_property_of_type(p, m.modifiers_type, c.get_property_name_from_type(p, key_type))
+        }
+        let was_optional = modifiers_prop.id != 0 && (c.sym_flags(p, modifiers_prop) & ast.SF_OPTIONAL) != 0
+        let is_optional = (m.modifiers & ast.MAPPED_INCLUDE_OPTIONAL) != 0
+            || (m.modifiers & ast.MAPPED_EXCLUDE_OPTIONAL) == 0 && was_optional
+        let is_readonly = (m.modifiers & ast.MAPPED_INCLUDE_READONLY) != 0
+            || (m.modifiers & ast.MAPPED_EXCLUDE_READONLY) == 0 && modifiers_prop.id != 0 && c.is_readonly_symbol(p, modifiers_prop)
+        let strip_optional = c.strict_null_checks && !is_optional && was_optional
+        let late_flag = if modifiers_prop.id != 0 { c.sym_check_flags(modifiers_prop) & ast.CF_LATE } else { 0 }
+        let check_flags = late_flag | ast.CF_MAPPED | (if is_readonly { ast.CF_READONLY } else { 0 })
+            | (if strip_optional { ast.CF_STRIP_OPTIONAL } else { 0 })
+        let prop = c.new_symbol_ex(ast.SF_PROPERTY | (if is_optional { ast.SF_OPTIONAL } else { 0 }), prop_name, check_flags)
+        c.value_symbol_extra.set(prop.id, ValueSymbolExtra { containing_type: m.t, name_type: prop_name_type })
+        c.mapped_symbol_links.set(prop.id, MappedSymbolLinks { key_type, synthetic_origin: modifiers_prop })
+        if modifiers_prop.id != 0 && m.should_link_prop_declarations {
+            c.set_sym_declarations(prop, c.sym_declarations(p, modifiers_prop))
+        }
+        c.table_set(m.members, prop_name, prop)
+        return
+    }
+    let name_flags = c.flags(prop_name_type)
+    if !c.is_valid_index_key_type(p, prop_name_type) && (name_flags & (ast.TF_ANY | ast.TF_ENUM)) == 0 { return }
+    let index_key_type = if (name_flags & (ast.TF_ANY | ast.TF_STRING)) != 0 { c.string_type }
+        else if (name_flags & (ast.TF_NUMBER | ast.TF_ENUM)) != 0 { c.number_type }
+        else { prop_name_type }
+    let prop_type = c.instantiate_type(p, m.template_type, c.append_type_mapping(p, c.object(m.t).mapper, m.type_parameter, key_type))
+    let modifiers_index_info = c.get_applicable_index_info(p, m.modifiers_type, prop_name_type)
+    let is_readonly = (m.modifiers & ast.MAPPED_INCLUDE_READONLY) != 0
+        || (m.modifiers & ast.MAPPED_EXCLUDE_READONLY) == 0 && modifiers_index_info.id != 0 && c.index_info(modifiers_index_info).is_readonly
+    let index_info = c.new_index_info(index_key_type, prop_type, is_readonly, ast.Node {}, Nodes {})
+    c.append_index_info(p, mut m.index_infos, index_info, true)
 }
 
 // checker.go:21755
-pub fn Checker.get_type_of_mapped_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfMappedSymbol")
+pub fn Checker.get_type_of_mapped_symbol(mut c: Checker, p: ast.Program, move symbol: ast.Sym) -> ast.Ty {
+    let have = c.value_symbol_links.get(symbol.id).resolved_type
+    if have.id != 0 { return have }
+    let mapped_type = c.value_symbol_extra.get(symbol.id).containing_type
+    if !c.push_type_resolution(.Symbol(symbol), .Type) {
+        c.mapped_types[c.as_mapped(mapped_type)].contains_error = true
+        return c.error_type
+    }
+    let d = c.object(mapped_type)
+    let template_type = c.get_template_type_from_mapped_type(p, if d.target.id != 0 { d.target } else { mapped_type })
+    let type_parameter = c.get_type_parameter_from_mapped_type(p, mapped_type)
+    let mapper = c.append_type_mapping(p, d.mapper, type_parameter, c.mapped_symbol_links.get(symbol.id).key_type)
+    let prop_type = c.instantiate_type(p, template_type, mapper)
+    // With strictNullChecks an optional property has `undefined` in its type, unless that is assignable to it already. And
+    // a property that isn't optional, made from one that is, loses it.
+    if c.strict_null_checks && (c.sym_flags(p, symbol) & ast.SF_OPTIONAL) != 0
+        && !c.maybe_type_of_kind(p, prop_type, ast.TF_UNDEFINED | ast.TF_VOID) {
+        prop_type = c.get_optional_type(p, prop_type, true)
+    } else if (c.sym_check_flags(symbol) & ast.CF_STRIP_OPTIONAL) != 0 { prop_type = c.remove_missing_or_undefined_type(p, prop_type) }
+    let resolved = c.pop_type_resolution()
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        c.value_symbol_links.rows[at].resolved_type = if resolved { prop_type } else { c.error_type }
+    }
+    if !resolved {
+        let name = c.symbol_to_string(p, symbol)
+        let type_name = c.type_to_string(p, mapped_type, ast.Node {})
+        let _ = c.error(p, c.current_node, diag.TYPE_OF_PROPERTY_0_CIRCULARLY_REFERENCES_ITSELF_IN_MAPPED_TYPE_1, [.Text(name), .Text(type_name)])
+    }
+    c.value_symbol_links.get(symbol.id).resolved_type
 }
 
 // checker.go:21792
-pub fn Checker.get_lower_bound_of_key_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getLowerBoundOfKeyType")
+/// The keys of a mapped type that are known to be there, `keyof T` for a T with a constraint for example.
+pub fn Checker.get_lower_bound_of_key_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    let flags = c.flags(t)
+    if (flags & ast.TF_INDEX) != 0 {
+        let u = c.get_apparent_type(p, c.index_type(t).target)
+        if c.is_generic_tuple_type(p, u) { return c.get_known_keys_of_tuple_type(p, u) }
+        return c.get_index_type(p, u)
+    }
+    if (flags & ast.TF_CONDITIONAL) != 0 {
+        let d = c.conditional(t)
+        let root = c.conditional_root(d.root)
+        if root.is_distributive {
+            let constraint = c.get_lower_bound_of_key_type(p, d.check_type)
+            if constraint != d.check_type {
+                let mapper = c.prepend_type_mapping(p, root.check_type, constraint, d.mapper)
+                return c.get_conditional_type_instantiation(p, t, mapper, false, TypeAlias {})
+            }
+        }
+        return t
+    }
+    if (flags & ast.TF_UNION) != 0 { return c.map_type_ex(p, t, { c, p, u => c.get_lower_bound_of_key_type(p, u) }, true) }
+    if (flags & ast.TF_INTERSECTION) != 0 {
+        // As get_type_from_intersection_type_node we keep string & {}, number & {} and bigint & {}, which prevent subtype
+        // reduction in unions.
+        let types = c.types_of(t).to_vec(c)
+        if types.len() == 2 && (c.flags(types[0]) & (ast.TF_STRING | ast.TF_NUMBER | ast.TF_BIG_INT)) != 0
+            && types[1] == c.empty_type_literal_type { return t }
+        for i in 0..types.len() {
+            let u = c.get_lower_bound_of_key_type(p, types[i])
+            types[i] = u
+        }
+        return c.get_intersection_type(p, types)
+    }
+    t
 }
 
 // checker.go:21823
-pub fn Checker.resolve_union_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveUnionTypeMembers")
+/// The members and properties of union types stay empty: `get_properties_of_type` makes them.
+pub fn Checker.resolve_union_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let types = c.types_of(t)
+    let lists: Vec<Sigs> = Vec.with_capacity(types.len().to_u64())
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        let signatures = if u == c.global_function_type { c.sigs([c.unknown_signature]) } else { c.get_signatures_of_type(p, u, .Call) }
+        lists.push(signatures)
+    }
+    let call_signatures = c.get_union_signatures(p, lists)
+    if call_signatures.len() == 0 { call_signatures = c.get_array_member_call_signatures(p, t) }
+    lists.clear()
+    for i in 0..types.len() {
+        let signatures = c.get_signatures_of_type(p, types.at(c, i), .Construct)
+        lists.push(signatures)
+    }
+    let construct_signatures = c.get_union_signatures(p, lists)
+    let index_infos = c.get_union_index_infos(p, types)
+    c.set_structured_type_members(p, t, ast.Table {}, call_signatures, construct_signatures, index_infos)
 }
 
 // checker.go:21842
-pub fn Checker.get_array_member_call_signatures(mut c: Checker, p: ast.Program, t: ast.Ty) -> Sigs {
-    base.todo("check: getArrayMemberCallSignatures")
+/// If the union consists of instantiations of one member of Array or ReadonlyArray, `(A[] | B[])["member"]` becomes
+/// `(A | B)[]["member"]`, since we pretend that arrays are covariant anyway.
+pub fn Checker.get_array_member_call_signatures(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Sigs {
+    let types = c.types_of(t)
+    let member_name = ast.Atom {}
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        let symbol = c.type_symbol(u)
+        if (c.object_flags(u) & ast.OF_INSTANTIATED) == 0 || symbol.id == 0 || c.sym_parent(p, symbol).id == 0
+            || !c.is_array_or_tuple_symbol(p, c.sym_parent(p, symbol)) { return Sigs {} }
+        if i == 0 { member_name = c.sym_name(p, symbol) } else if member_name != c.sym_name(p, symbol) { return Sigs {} }
+    }
+    let array_arg = c.map_type(p, t, { c, p, u =>
+        let is_readonly = c.is_readonly_array_symbol(p, c.sym_parent(p, c.type_symbol(u)))
+        let array = if is_readonly { c.global_readonly_array_type } else { c.global_array_type }
+        c.get_mapped_type(p, c.interface_type_parameters(array).at(c, 0), c.mapper(u))
+    })
+    let is_readonly = c.some_type(p, t, { c, p, u => c.is_readonly_array_symbol(p, c.sym_parent(p, c.type_symbol(u))) })
+    let array_type = c.create_array_type_ex(p, array_arg, is_readonly)
+    c.get_signatures_of_type(p, c.get_type_of_property_of_type(p, array_type, member_name), .Call)
 }
 
 // checker.go:21865
-pub fn Checker.is_array_or_tuple_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isArrayOrTupleSymbol")
+pub fn Checker.is_array_or_tuple_symbol(mut c: Checker, p: ast.Program, move symbol: ast.Sym) -> bool {
+    let array = c.type_symbol(c.global_array_type)
+    let readonly_array = c.type_symbol(c.global_readonly_array_type)
+    if symbol.id == 0 || array.id == 0 || readonly_array.id == 0 { return false }
+    c.get_symbol_if_same_reference(p, symbol, array).id != 0 || c.get_symbol_if_same_reference(p, symbol, readonly_array).id != 0
 }
 
 // checker.go:21872
-pub fn Checker.is_readonly_array_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isReadonlyArraySymbol")
+pub fn Checker.is_readonly_array_symbol(mut c: Checker, p: ast.Program, move symbol: ast.Sym) -> bool {
+    let readonly_array = c.type_symbol(c.global_readonly_array_type)
+    symbol.id != 0 && readonly_array.id != 0 && c.get_symbol_if_same_reference(p, symbol, readonly_array).id != 0
 }
 
 // checker.go:21883
+/// The signatures that every type of the union has. Generic ones must match exactly, others can have additional optional
+/// parameters and different return types; the return type is then the union of these.
 pub fn Checker.get_union_signatures(mut c: Checker, p: ast.Program, signature_lists: [Sigs]) -> Sigs {
-    base.todo("check: getUnionSignatures")
+    let result = Sigs {}
+    let index_with_length_over_one: u64 = 0
+    let count_length_over_one = 0u32
+    for i in 0..signature_lists.len() {
+        let list = signature_lists[i]
+        if list.len() == 0 { return Sigs {} }
+        if list.len() > 1 {
+            index_with_length_over_one = i
+            count_length_over_one += 1
+        }
+        for j in 0..list.len() {
+            let signature = list.at(c, j)
+            // Only if no signature with the same parameters is there already.
+            if result.len() != 0 && c.find_matching_signature(p, result, signature, false, false, true).id != 0 { continue }
+            let union_signatures = c.find_matching_signatures(p, signature_lists, signature, i.to_u32())
+            if union_signatures.is_nil() { continue }
+            let s = signature
+            if union_signatures.len() > 1 {
+                let this_parameter = c.combined_this_parameter(p, signature, union_signatures)
+                s = c.create_union_signature(p, signature, union_signatures)
+                c.set_sig_this_parameter(s, this_parameter)
+            }
+            result = c.append_sigs(result, s)
+        }
+    }
+    if result.len() != 0 || count_length_over_one > 1 { return result }
+    // No signature stands for all the others. If only one type has overloads, we can combine each of these with the
+    // signatures of the others. With more than one we would need every combination, in an order that isn't obvious.
+    let master_list = signature_lists[index_with_length_over_one]
+    let results = master_list.to_vec(c)
+    for signatures in signature_lists {
+        if signatures == master_list { continue }
+        let signature = signatures.at(c, 0)
+        let type_parameters = c.sig_type_parameters(signature)
+        if type_parameters.len() != 0 {
+            for i in 0..results.len() {
+                let others = c.sig_type_parameters(results[i])
+                if others.len() != 0 && !c.compare_type_parameters_identical(p, type_parameters, others) { return Sigs {} }
+            }
+        }
+        for i in 0..results.len() {
+            let combined = c.combine_union_or_intersection_member_signatures(p, results[i], signature, true)
+            results[i] = combined
+        }
+    }
+    c.sigs(results)
+}
+
+/// `this` of a union signature: the intersection of those of its signatures.
+priv fn Checker.combined_this_parameter(mut c: Checker, p: ast.Program, move signature: ast.Sig, union_signatures: Sigs) -> ast.Sym {
+    let first = ast.Sym {}
+    let this_types: Vec<ast.Ty> = []
+    for i in 0..union_signatures.len() {
+        let this_parameter = c.sig_this_parameter(union_signatures.at(c, i))
+        if this_parameter.id == 0 { continue }
+        if first.id == 0 { first = this_parameter }
+        let this_type = c.get_type_of_symbol(p, this_parameter)
+        this_types.push(this_type)
+    }
+    if first.id == 0 { return c.sig_this_parameter(signature) }
+    let this_type = c.get_intersection_type(p, this_types)
+    c.create_symbol_with_type(p, first, this_type)
 }
 
 // checker.go:21954
-pub fn Checker.combine_union_or_intersection_member_signatures(mut c: Checker, p: ast.Program, left: ast.Sig, right: ast.Sig, is_union: bool) -> ast.Sig {
-    base.todo("check: combineUnionOrIntersectionMemberSignatures")
+pub fn Checker.combine_union_or_intersection_member_signatures(mut c: Checker, p: ast.Program, move left: ast.Sig, move right: ast.Sig, is_union: bool) -> ast.Sig {
+    let left_parameters = c.sig_type_parameters(left)
+    let right_parameters = c.sig_type_parameters(right)
+    let type_params = if left_parameters.len() == 0 { right_parameters } else { left_parameters }
+    let param_mapper = ast.Mapper {}
+    // The defaults of the type parameters are those of the first signature.
+    if left_parameters.len() != 0 && right_parameters.len() != 0 { param_mapper = c.new_type_mapper(right_parameters, left_parameters) }
+    let l = c.signature(left)
+    let r = c.signature(right)
+    let flags = (l.flags | r.flags) & (ast.SIG_PROPAGATING_FLAGS & ~ast.SIG_HAS_REST_PARAMETER)
+    let params = c.combine_union_or_intersection_parameters(p, left, right, param_mapper, is_union)
+    if params.len() != 0 && (c.sym_check_flags(params.at(c, params.len() - 1)) & ast.CF_REST_PARAMETER) != 0 { flags |= ast.SIG_HAS_REST_PARAMETER }
+    let this_param = c.combine_union_or_intersection_this_param(p, c.sig_this_parameter(left), c.sig_this_parameter(right), param_mapper, is_union)
+    let min_arg_count = if l.min_argument_count > r.min_argument_count { l.min_argument_count } else { r.min_argument_count }
+    let result = c.new_signature(flags, l.declaration, type_params, this_param, params, ast.Ty {}, TypePredicate {}, min_arg_count)
+    let left_composite = c.sig_extra(left).composite
+    let signatures = match left_composite { .Union(list) => c.append_sigs(list, right), _ => c.sigs([left, right]) }
+    c.signature_extras[c.as_sig_extra(result)].composite = if is_union { .Union(signatures) } else { .Intersection(signatures) }
+    let same_kind = match left_composite { .Union(_) => is_union, .Intersection(_) => !is_union, .None => false }
+    let left_mapper = if same_kind { l.mapper } else { ast.Mapper {} }
+    let mapper = if param_mapper.id == 0 { left_mapper }
+        else if left_mapper.id != 0 { c.combine_type_mappers(left_mapper, param_mapper) }
+        else { param_mapper }
+    c.signatures[result.id.to_u64()].mapper = mapper
+    result
 }
 
 // checker.go:21993
-pub fn Checker.combine_union_or_intersection_parameters(mut c: Checker, p: ast.Program, left: ast.Sig, right: ast.Sig, mapper: ast.Mapper, is_union: bool) -> Syms {
-    base.todo("check: combineUnionOrIntersectionParameters")
+pub fn Checker.combine_union_or_intersection_parameters(mut c: Checker, p: ast.Program, move left: ast.Sig, move right: ast.Sig, mapper: ast.Mapper, is_union: bool) -> Syms {
+    let left_count = c.get_parameter_count(p, left)
+    let right_count = c.get_parameter_count(p, right)
+    let left_is_longest = left_count >= right_count
+    let longest_count = if left_is_longest { left_count } else { right_count }
+    let longest = if left_is_longest { left } else { right }
+    let shorter = if left_is_longest { right } else { left }
+    let either_has_effective_rest = c.has_effective_rest_parameter(p, left) || c.has_effective_rest_parameter(p, right)
+    let needs_extra_rest_element = either_has_effective_rest && !c.has_effective_rest_parameter(p, longest)
+    let params: Vec<ast.Sym> = Vec.with_capacity(longest_count.to_u64() + 1)
+    for i in 0..longest_count {
+        let pos = i.to_i32()
+        let longest_param_type = c.try_get_type_at_position(p, longest, pos)
+        if longest == right { longest_param_type = c.instantiate_type(p, longest_param_type, mapper) }
+        let shorter_param_type = c.try_get_type_at_position(p, shorter, pos)
+        if shorter_param_type.id == 0 { shorter_param_type = c.unknown_type }
+        if shorter == right { shorter_param_type = c.instantiate_type(p, shorter_param_type, mapper) }
+        let combined_param_type = c.get_union_or_intersection_type(p, [longest_param_type, shorter_param_type], !is_union, .Literal)
+        let is_rest_param = either_has_effective_rest && !needs_extra_rest_element && i + 1 == longest_count
+        let is_optional = pos >= c.get_min_argument_count(p, longest) && pos >= c.get_min_argument_count(p, shorter)
+        let left_name = if i < left_count { c.get_parameter_name_at_position(p, left, pos) } else { ast.Atom {} }
+        let right_name = if i < right_count { c.get_parameter_name_at_position(p, right, pos) } else { ast.Atom {} }
+        let param_name = if left_name == right_name { left_name }
+            else if c.is_no_name(p, left_name) { right_name }
+            else if c.is_no_name(p, right_name) { left_name }
+            else { ast.Atom {} }
+        if c.is_no_name(p, param_name) { param_name = c.atom(p, "arg$i") }
+        let check_flags = if is_rest_param { ast.CF_REST_PARAMETER } else if is_optional { ast.CF_OPTIONAL_PARAMETER } else { 0 }
+        let flags = ast.SF_FUNCTION_SCOPED_VARIABLE | (if is_optional && !is_rest_param { ast.SF_OPTIONAL } else { 0 })
+        let param_symbol = c.new_symbol_ex(flags, param_name, check_flags)
+        let param_type = if is_rest_param { c.create_array_type(p, combined_param_type) } else { combined_param_type }
+        c.value_symbol_links.set(param_symbol.id, ValueSymbolLinks { resolved_type: param_type })
+        params.push(param_symbol)
+    }
+    if needs_extra_rest_element {
+        let rest_param_symbol = c.new_symbol_ex(ast.SF_FUNCTION_SCOPED_VARIABLE, c.atom(p, "args"), ast.CF_REST_PARAMETER)
+        let rest_type = c.create_array_type(p, c.get_type_at_position(p, shorter, longest_count.to_i32()))
+        if shorter == right { rest_type = c.instantiate_type(p, rest_type, mapper) }
+        c.value_symbol_links.set(rest_param_symbol.id, ValueSymbolLinks { resolved_type: rest_type })
+        params.push(rest_param_symbol)
+    }
+    c.syms(params)
 }
 
+/// Go's `name == ""`.
+priv fn Checker.is_no_name(c: Checker, p: ast.Program, name: ast.Atom) -> bool { name.id == 0 || c.atom_text(p, name).len() == 0 }
+
 // checker.go:22059
-pub fn Checker.combine_union_or_intersection_this_param(mut c: Checker, p: ast.Program, left: ast.Sym, right: ast.Sym, mapper: ast.Mapper, is_union: bool) -> ast.Sym {
-    base.todo("check: combineUnionOrIntersectionThisParam")
+pub fn Checker.combine_union_or_intersection_this_param(mut c: Checker, p: ast.Program, move left: ast.Sym, move right: ast.Sym, mapper: ast.Mapper, is_union: bool) -> ast.Sym {
+    if left.id == 0 { return right }
+    if right.id == 0 { return left }
+    // `this` can be read or written, so perhaps it should be invariant, and signatures with different ones shouldn't be
+    // merged. To be permissive in calls we intersect them, as the other parameters of union signatures.
+    let left_type = c.get_type_of_symbol(p, left)
+    let right_type = c.instantiate_type(p, c.get_type_of_symbol(p, right), mapper)
+    let this_type = c.get_union_or_intersection_type(p, [left_type, right_type], !is_union, .Literal)
+    c.create_symbol_with_type(p, left, this_type)
 }
 
 // checker.go:22073
-pub fn Checker.resolve_intersection_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveIntersectionTypeMembers")
+/// The members and properties of intersection types stay empty: `get_properties_of_type` makes them.
+pub fn Checker.resolve_intersection_type_members(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let types = c.types_of(t)
+    let call_signatures: Vec<ast.Sig> = []
+    let construct_signatures: Vec<ast.Sig> = []
+    let index_infos: Vec<IndexInfo> = []
+    let (mixin_flags, mixin_count) = c.find_mixins(p, types)
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        // The construct signatures of mixin constructor types are dropped, and their return types mixed into those of the
+        // others: '{ new(...args: any[]) => A } & { new(s: string) => B }' has the single 'new(s: string) => A & B'.
+        if !mixin_flags[i.to_u64()] {
+            let signatures = c.get_signatures_of_type(p, u, .Construct)
+            if signatures.len() != 0 && mixin_count > 0 {
+                let mixed = c.new_sigs(signatures.len())
+                for j in 0..signatures.len() {
+                    let s = signatures.at(c, j)
+                    let clone = c.clone_signature(p, s)
+                    let return_type = c.include_mixin_type(p, c.get_return_type_of_signature(p, s), types, mixin_flags, i)
+                    c.signatures[clone.id.to_u64()].resolved_return_type = return_type
+                    mixed.set(mut c, j, clone)
+                }
+                signatures = mixed
+            }
+            c.append_signatures(p, mut construct_signatures, signatures)
+        }
+        c.append_signatures(p, mut call_signatures, c.get_signatures_of_type(p, u, .Call))
+        let infos = c.get_index_infos_of_type(p, u)
+        for j in 0..infos.len() { c.append_index_info(p, mut index_infos, infos.at(c, j), false) }
+    }
+    let calls = if call_signatures.len() == 0 { Sigs {} } else { c.sigs(call_signatures) }
+    let constructs = if construct_signatures.len() == 0 { Sigs {} } else { c.sigs(construct_signatures) }
+    let infos = if index_infos.len() == 0 { IndexInfos {} } else { c.index_infos(index_infos) }
+    c.set_structured_type_members(p, t, ast.Table {}, calls, constructs, infos)
 }
 
 // checker.go:22106
-pub fn Checker.append_signatures(mut c: Checker, p: ast.Program, signatures: Sigs, new_signatures: Sigs) -> Sigs {
-    base.todo("check: appendSignatures")
+/// Adds those that aren't identical to one that is there.
+pub fn Checker.append_signatures(mut c: Checker, p: ast.Program, mut signatures: Vec<ast.Sig>, new_signatures: Sigs) {
+    for i in 0..new_signatures.len() {
+        let sig = new_signatures.at(c, i)
+        let is_new = true
+        for j in 0..signatures.len() {
+            let result = c.compare_signatures_identical(p, signatures[j], sig, false, false, false, .Identical)
+            if !result.is_false() { is_new = false; break }
+        }
+        if is_new { signatures.push(sig) }
+    }
 }
 
 // checker.go:22117
-pub fn Checker.append_index_info(mut c: Checker, p: ast.Program, index_infos: IndexInfos, new_info: IndexInfo, union: bool) -> IndexInfos {
-    base.todo("check: appendIndexInfo")
+/// Adds the info, or combines it with the one that has the same key.
+pub fn Checker.append_index_info(mut c: Checker, p: ast.Program, mut index_infos: Vec<IndexInfo>, move new_info: IndexInfo, union: bool) {
+    let n = c.index_info(new_info)
+    for i in 0..index_infos.len() {
+        let info = c.index_info(index_infos[i])
+        if info.key_type != n.key_type { continue }
+        let value_type = if union { c.get_union_type(p, [info.value_type, n.value_type]) } else { c.get_intersection_type(p, [info.value_type, n.value_type]) }
+        let is_readonly = if union { info.is_readonly || n.is_readonly } else { info.is_readonly && n.is_readonly }
+        let combined = c.new_index_info(info.key_type, value_type, is_readonly, ast.Node {}, Nodes {})
+        index_infos[i] = combined
+        return
+    }
+    index_infos.push(new_info)
 }
