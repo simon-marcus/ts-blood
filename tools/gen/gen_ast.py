@@ -80,7 +80,8 @@ def flags():
             for i, line in enumerate(x.strip() for x in block.splitlines() if x.strip()):
                 left, sep, right = line.partition("=")
                 if sep:
-                    prev = right.strip()
+                    # Go shifts bind more tightly than subtraction (SymbolFlagsAll).
+                    prev = re.sub(r"^(1\s*<<\s*\d+)\s*-", r"(\1) -", right.strip())
                 n = left.split()[0]
                 key = n[0].upper() + n[1:]
                 for prefix, short in PREFIX.items():
