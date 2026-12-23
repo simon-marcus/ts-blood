@@ -43,8 +43,8 @@ dependencies. Production program.load always freezes complete library trees.
 ## Installed projects
 
 ```sh
-python3 tools/program_oracle/bench.py --find ~/Code
-python3 tools/program_oracle/bench.py ~/Code/{gilbertmarcus,rail-scroll-motion,basilias-in07-eval}/tsconfig.json
+python3 tools/program_oracle/bench.py --find DIRECTORY
+python3 tools/program_oracle/bench.py DIRECTORY/{project-a,project-b}/tsconfig.json
 ```
 
 The overlay reads each config with Go and saves normalized roots and options
@@ -83,7 +83,7 @@ file names, matching the directory recorded in the input header.
 ```sh
 tsc="$PWD/.ref/bin/tsc-go"
 out/program/harness explain out/program/project-0 >out/program/explain.actual
-(cd ~/Code/gilbertmarcus && "$tsc" --noCheck --noEmit --incremental false --listFilesOnly --explainFiles) >out/program/explain.expected
+(cd DIRECTORY/project-a && "$tsc" --noCheck --noEmit --incremental false --listFilesOnly --explainFiles) >out/program/explain.expected
 cmp out/program/explain.expected out/program/explain.actual
 ```
 

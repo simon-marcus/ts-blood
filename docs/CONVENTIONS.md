@@ -33,3 +33,8 @@ review, but in the data layout of this repo. Don't look at other ports of TypeSc
 - Small commits that build, straight to `main`: `git pull --rebase origin main`, check, `git push origin HEAD:main`. Push often.
 - Only touch the files of your task. If you need a change elsewhere, make it small and say so in the commit.
 - Every commit message ends with `Co-Authored-By: Claude Code <noreply@anthropic.com>`.
+
+## This repository is public
+
+Nothing about the machine or its owner goes into files or commit messages: no names or contents of private projects, no home directory paths, no
+output of tools run on private code. For measurements on real projects use checkouts of open source projects under `out/projects/`.
