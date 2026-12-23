@@ -1,0 +1,135 @@
+namespace ast
+
+pub const SEMANTIC_MEANING_NONE: u32 = 0
+pub const SEMANTIC_MEANING_VALUE: u32 = 1
+pub const SEMANTIC_MEANING_TYPE: u32 = 2
+pub const SEMANTIC_MEANING_NAMESPACE: u32 = 4
+pub const SEMANTIC_MEANING_ALL: u32 = 7
+
+pub fn Tree.get_meaning_from_declaration(t: Tree, n: Node) -> u32 {
+    match t.kind(n) {
+        .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration | .PropertySignature |
+        .PropertyAssignment | .ShorthandPropertyAssignment | .MethodDeclaration | .MethodSignature |
+        .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression |
+        .ArrowFunction | .CatchClause | .JsxAttribute => SEMANTIC_MEANING_VALUE,
+        .TypeParameter | .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .TypeLiteral => SEMANTIC_MEANING_TYPE,
+        .EnumMember | .ClassDeclaration => SEMANTIC_MEANING_VALUE | SEMANTIC_MEANING_TYPE,
+        .ModuleDeclaration => {
+            if t.is_ambient_module(n) || t.get_module_instance_state(n) is .Instantiated {
+                SEMANTIC_MEANING_NAMESPACE | SEMANTIC_MEANING_VALUE
+            } else { SEMANTIC_MEANING_NAMESPACE }
+        },
+        .SourceFile => SEMANTIC_MEANING_NAMESPACE | SEMANTIC_MEANING_VALUE,
+        _ => SEMANTIC_MEANING_ALL
+    }
+}
+
+@derive(Copy, Eq, Ord)
+pub enum ModuleInstanceState { Unknown, NonInstantiated, Instantiated, ConstEnumOnly }
+
+pub fn Tree.is_instantiated_module(t: Tree, n: Node, preserve_const_enums: bool) -> bool {
+    let state = t.get_module_instance_state(n)
+    state is .Instantiated || (preserve_const_enums && state is .ConstEnumOnly)
+}
+pub fn Tree.node_has_name(t: Tree, stmt: Node, id: Node) -> bool {
+    let name = t.name(stmt)
+    if name.id != 0 { return t.is_identifier(name) && t.text(name) == t.text(id) }
+    if t.is_variable_statement(stmt) {
+        let decls = t.variable_declaration_list_declarations(t.variable_statement_declaration_list(stmt))
+        for i in 0..t.list_len(decls) {
+            if t.node_has_name(t.list_at(decls, i), id) { return true }
+        }
+    }
+    false
+}
+pub fn Tree.property_name_or_name(t: Tree, n: Node) -> Node {
+    let prop = t.property_name(n)
+    if prop.id != 0 { prop } else { t.name(n) }
+}
+
+// During binding parent links may not exist yet. Track the enclosing modules and
+// blocks explicitly, falling back to parent links only above the initial root.
+pub fn Tree.get_module_instance_state(t: Tree, n: Node) -> ModuleInstanceState {
+    let visited = Map.new<u32, ModuleInstanceState>()
+    let stack: Vec<Node> = []
+    t.get_module_instance_state_worker(n, mut stack, mut visited)
+}
+priv fn Tree.get_module_instance_state_cached(t: Tree, n: Node, mut stack: Vec<Node>, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    if visited.get_cloned(n.id) is .Some(value) {
+        return if value is .Unknown { .NonInstantiated } else { value }
+    }
+    visited.insert(n.id, ModuleInstanceState.Unknown)
+    let state = t.get_module_instance_state_worker(n, mut stack, mut visited)
+    visited.insert(n.id, state)
+    state
+}
+priv fn Tree.get_module_instance_state_worker(t: Tree, n: Node, mut stack: Vec<Node>, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    match t.kind(n) {
+        .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration => { return .NonInstantiated },
+        .EnumDeclaration => { if t.is_enum_const(n) { return .ConstEnumOnly } },
+        .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration => {
+            if !t.has_syntactic_modifier(n, MF_EXPORT) { return .NonInstantiated }
+        },
+        .ExportDeclaration => {
+            let clause = t.export_declaration_export_clause(n)
+            if t.module_specifier(n).id == 0 && t.is_named_exports(clause) {
+                let state = ModuleInstanceState.NonInstantiated
+                let elements = t.elements(clause)
+                for i in 0..t.list_len(elements) {
+                    let result = t.get_module_instance_state_for_alias_target(t.list_at(elements, i), stack, mut visited)
+                    if result > state { state = result }
+                    if state is .Instantiated { break }
+                }
+                return state
+            }
+        },
+        .ModuleBlock => {
+            stack.push(n)
+            let state = ModuleInstanceState.NonInstantiated
+            let stmts = t.statements(n)
+            for i in 0..t.list_len(stmts) {
+                let result = t.get_module_instance_state_cached(t.list_at(stmts, i), mut stack, mut visited)
+                if result is .Instantiated { state = result; break }
+                if result is .ConstEnumOnly { state = result }
+            }
+            let _ = stack.pop() ?? Node {}
+            return state
+        },
+        .ModuleDeclaration => {
+            let body = t.module_declaration_body(n)
+            if body.id != 0 {
+                stack.push(n)
+                let result = t.get_module_instance_state_cached(body, mut stack, mut visited)
+                let _ = stack.pop() ?? Node {}
+                return result
+            }
+        },
+        _ => {}
+    }
+    .Instantiated
+}
+priv fn Tree.get_module_instance_state_for_alias_target(t: Tree, n: Node, stack: [Node], mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    let name = t.property_name_or_name(n)
+    if !t.is_identifier(name) { return .Instantiated }
+    let i = stack.len()
+    let current = n
+    loop {
+        if i != 0 { i -= 1; current = stack[i] } else { current = t.parent(current) }
+        if current.id == 0 { return .Instantiated }
+        if !(t.kind(current) is .Block | .ModuleBlock | .SourceFile) { continue }
+        let found = ModuleInstanceState.Unknown
+        let stmts = t.statements(current)
+        for j in 0..t.list_len(stmts) {
+            let stmt = t.list_at(stmts, j)
+            if !t.node_has_name(stmt, name) { continue }
+            let path: Vec<Node> = []
+            for ancestor in stack[0..i] { path.push(ancestor) }
+            path.push(current)
+            let state = t.get_module_instance_state_cached(stmt, mut path, mut visited)
+            if state > found { found = state }
+            if found is .Instantiated { return found }
+            if t.is_import_equals_declaration(stmt) { found = .Instantiated }
+        }
+        if found != ModuleInstanceState.Unknown { return found }
+    }
+}
