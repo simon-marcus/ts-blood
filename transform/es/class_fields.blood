@@ -1,0 +1,437 @@
+//! Fields, private names, static blocks and auto-accessors of classes. Go: classfields.go, in files after what they are about.
+namespace transform.es
+
+const FACT_CLASS_WAS_DECORATED: u32 = 1
+const FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE: u32 = 2
+const FACT_NEEDS_CLASS_SUPER_REFERENCE: u32 = 4
+const FACT_NEEDS_SUBSTITUTION_FOR_THIS_IN_CLASS_STATIC_FIELD: u32 = 8
+const FACT_WILL_HOIST_INITIALIZERS_TO_CONSTRUCTOR: u32 = 16
+
+const ACCESSOR_STORAGE: str = "_accessor_storage"
+
+/// Go: classLexicalEnvironment. `exists` is Go's difference between nil and an empty one.
+@derive(Copy)
+struct ClassEnvironment {
+    exists: bool = false
+    facts: u32 = 0
+    /// For brand checks on static members and `this` in static initializers.
+    class_constructor: ast.Node = ast.Node {}
+    class_this: ast.Node = ast.Node {}
+    /// For `super` in static initializers.
+    super_class_reference: ast.Node = ast.Node {}
+}
+/// Go: classLexicalEnv with its privateEnvironment.
+struct ClassScope {
+    /// 1 + the index of the scope around it, or 0.
+    previous: u32 = 0
+    data: ClassEnvironment = ClassEnvironment {}
+    /// A prefix for the variables that hold private elements.
+    class_name: ast.Node = ast.Node {}
+    /// For the brand check on private methods.
+    weak_set_name: ast.Node = ast.Node {}
+    private_names: Map<u64, PrivateIdentifierInfo> = Map.new()
+}
+
+/// Which visitor of the transformer is at work.
+@derive(Copy)
+enum FieldsPass {
+    Main
+    /// Only for aliases of classes, where no fields are.
+    Substitution
+    Modifier
+    DiscardedValue
+    HeritageClause
+    AssignmentTarget
+    ClassElement
+    /// The elements that an auto-accessor became, for a second time.
+    AccessorFieldResult
+    ArrayAssignmentElement
+    ObjectAssignmentElement
+}
+
+struct ClassFields {
+    use_define_for_class_fields: bool
+    legacy_decorators: bool
+    transform_initializers_using_set: bool
+    transform_initializers_using_define: bool
+    transform_initializers: bool
+    transform_private_elements_or_static_blocks: bool
+    transform_auto_accessors: bool
+    transform_this_in_static_initializers: bool
+    transform_super_in_static_initializers: bool
+    transform_private_static_elements_in_file: bool = false
+    resolver: bind.ReferenceResolver
+
+    /// Expressions of computed names that have no place anymore, for the next one that is executed. In the order of the text.
+    pending_expressions: Vec<ast.Node> = []
+    /// The same as statements, with static initializers, for decorated classes.
+    pending_statements: Vec<ast.Node> = []
+    scopes: Vec<ClassScope> = []
+    /// 1 + the index of the current scope, or 0 outside of classes.
+    scope: u32 = 0
+    current_class_container: ast.Node = ast.Node {}
+    current_class_element: ast.Node = ast.Node {}
+    /// By the declaration of a class: what stands for its name in static initializers.
+    class_aliases: Map<u32, ast.Node> = Map.new()
+    enclosing_class_declarations: Set<u32> = Set.new()
+    in_iteration_statement: bool = false
+    inside_computed_property_name: bool = false
+    parent_node: ast.Node = ast.Node {}
+    current_node: ast.Node = ast.Node {}
+}
+
+/// Go: newClassFieldsTransformer, which gives nothing for the options that need no transformation.
+pub fn class_fields<H: bind.Hooks>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options, resolver: bind.ReferenceResolver, mut h: H) -> ast.Node {
+    let define = options.use_define_for_class_fields
+    if options.target >= syntax.scan.ScriptTarget.ESNext && define { return file }
+    let before_es2022 = options.target < syntax.scan.ScriptTarget.ES2022
+    let tx = ClassFields {
+        use_define_for_class_fields: define
+        legacy_decorators: options.experimental_decorators
+        transform_initializers_using_set: !define
+        transform_initializers_using_define: define && before_es2022
+        transform_initializers: !define || before_es2022
+        transform_private_elements_or_static_blocks: before_es2022
+        transform_auto_accessors: options.target < syntax.scan.ScriptTarget.ESNext
+        transform_this_in_static_initializers: before_es2022
+        transform_super_in_static_initializers: before_es2022
+        resolver
+    }
+    let _ = c.overlay.aggregate_subtree_facts(p, file)
+    tx.node(mut h, mut c, p, file)
+}
+
+fn ClassFields.node<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_node(p, n) { mut c, child => tx.visit(mut h, mut c, p, child) } }
+fn ClassFields.nodes<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, l: ast.List) -> ast.List { c.visit_nodes(p, l) { mut c, child => tx.visit(mut h, mut c, p, child) } }
+fn ClassFields.each_child<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_each_child(p, n) { mut c, child => tx.visit(mut h, mut c, p, child) } }
+/// Go: VisitSlice
+fn ClassFields.slice<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, nodes: [ast.Node]) -> Vec<ast.Node> {
+    let changed = c.visit_slice(p, nodes) { mut c, child => tx.visit(mut h, mut c, p, child) }
+    changed ?? concat([nodes])
+}
+fn ClassFields.node_by<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, pass: FieldsPass, n: ast.Node) -> ast.Node { c.visit_node(p, n) { mut c, child => tx.visit_by(mut h, mut c, p, pass, child) } }
+fn ClassFields.nodes_by<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, pass: FieldsPass, l: ast.List) -> ast.List { c.visit_nodes(p, l) { mut c, child => tx.visit_by(mut h, mut c, p, pass, child) } }
+fn ClassFields.each_child_by<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, pass: FieldsPass, n: ast.Node) -> ast.Node { c.visit_each_child(p, n) { mut c, child => tx.visit_by(mut h, mut c, p, pass, child) } }
+fn ClassFields.visit_by<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, pass: FieldsPass, n: ast.Node) -> ast.Node {
+    match pass {
+        .Main => tx.visit(mut h, mut c, p, n),
+        .Substitution => tx.visit_for_substitution(mut h, mut c, p, n),
+        .Modifier => tx.visit_modifier(c, p, n),
+        .DiscardedValue => tx.visit_discarded_value(mut h, mut c, p, n),
+        .HeritageClause => tx.visit_heritage_clause(mut h, mut c, p, n),
+        .AssignmentTarget => tx.visit_assignment_target(mut h, mut c, p, n),
+        .ClassElement => tx.visit_class_element(mut h, mut c, p, n),
+        .AccessorFieldResult => tx.visit_accessor_field_result(mut h, mut c, p, n),
+        .ArrayAssignmentElement => tx.visit_array_assignment_element(mut h, mut c, p, n),
+        .ObjectAssignmentElement => tx.visit_object_assignment_element(mut h, mut c, p, n)
+    }
+}
+
+/// Must variables for private fields be declared for each round of a loop? So it is for a class expression in its body.
+fn ClassFields.requires_block_scoped_var(tx: ClassFields, r: ast.Reader) -> bool {
+    tx.in_iteration_statement && tx.current_class_container.id != 0 && r.is_class_expression(tx.current_class_container)
+}
+/// The variable of the class itself only needs it for computed names of instance fields.
+fn ClassFields.class_expression_needs_block_scoped_temp(tx: ClassFields, r: ast.Reader) -> bool {
+    if !tx.requires_block_scoped_var(r) { return false }
+    let members = r.members(tx.current_class_container)
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if r.is_property_declaration(member) && !r.has_static_modifier(member) && r.is_computed_property_name(r.name(member)) { return true }
+    }
+    false
+}
+
+priv fn ClassFields.visit_source_file<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if p.file_of(c.most_original(n)).is_declaration_file { return n }
+    tx.scope = 0
+    tx.transform_private_static_elements_in_file = c.emit_flags(n) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS != 0
+    let visited = tx.each_child(mut h, mut c, p, n)
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(visited, helpers)
+    visited
+}
+
+fn ClassFields.visit_modifier(tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.kind(n) is .AccessorKeyword { return if tx.should_transform_auto_accessors_in_current_class() { NONE } else { n } }
+    if r.is_modifier(n) { n } else { NONE }
+}
+
+/// Where a subtree has no fields and no `this` or `super`, names of classes can still need their alias.
+priv fn ClassFields.visit_for_substitution<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .Identifier => tx.visit_identifier(mut h, mut c, p, n),
+        .PropertyAccessExpression => if r.is_identifier(r.name(n)) { tx.visit_property_access_expression_for_substitution(mut h, mut c, p, n, .Substitution) }
+            else { tx.each_child_by(mut h, mut c, p, .Substitution, n) },
+        _ => tx.each_child_by(mut h, mut c, p, .Substitution, n)
+    }
+}
+
+fn ClassFields.visit<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let grandparent = tx.parent_node
+    tx.parent_node = tx.current_node
+    tx.current_node = n
+    let result = if c.reader(p).subtree_facts(n) & (ast.SUB_CONTAINS_CLASS_FIELDS | ast.SUB_CONTAINS_LEXICAL_THIS_OR_SUPER) != 0 { tx.visit_class_fields(mut h, mut c, p, n) }
+        else if tx.current_class_container.id != 0 && tx.class_aliases.len() > 0 { tx.visit_for_substitution(mut h, mut c, p, n) }
+        else { n }
+    tx.current_node = tx.parent_node
+    tx.parent_node = grandparent
+    result
+}
+priv fn ClassFields.visit_class_fields<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .SourceFile => tx.visit_source_file(mut h, mut c, p, n),
+        .ClassDeclaration | .ClassExpression => tx.visit_class(mut h, mut c, p, n),
+        // These are for visit_class_element.
+        .ClassStaticBlockDeclaration | .PropertyDeclaration => {
+            assert false
+            n
+        },
+        .PropertyAssignment | .VariableDeclaration | .Parameter | .BindingElement => tx.visit_named_evaluation(mut h, mut c, p, n),
+        .VariableStatement => tx.visit_variable_statement(mut h, mut c, p, n),
+        .ExportAssignment => tx.visit_export_assignment(mut h, mut c, p, n),
+        .PrivateIdentifier => tx.visit_private_identifier(mut c, p, n),
+        .PropertyAccessExpression => tx.visit_property_access_expression(mut h, mut c, p, n),
+        .ElementAccessExpression => tx.visit_element_access_expression(mut h, mut c, p, n),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut h, mut c, p, n, false),
+        .BinaryExpression => tx.visit_binary_expression(mut h, mut c, p, n, false),
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut h, mut c, p, n, false),
+        .CallExpression => tx.visit_call_expression(mut h, mut c, p, n),
+        .ExpressionStatement => tx.visit_expression_statement(mut h, mut c, p, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut h, mut c, p, n),
+        .ForStatement => tx.visit_for_statement(mut h, mut c, p, n),
+        .ForInStatement | .ForOfStatement | .DoStatement | .WhileStatement => {
+            let saved = tx.in_iteration_statement
+            tx.in_iteration_statement = true
+            let result = tx.each_child(mut h, mut c, p, n)
+            tx.in_iteration_statement = saved
+            result
+        },
+        .ThisKeyword => tx.visit_this_expression(mut c, p, n),
+        .FunctionDeclaration | .FunctionExpression => {
+            let saved = tx.in_iteration_statement
+            tx.in_iteration_statement = false
+            let element = if tx.is_function_of_static_member(c, p, n) { tx.current_class_element } else { NONE }
+            let result = tx.each_child_in_class_element(mut h, mut c, p, element, n)
+            tx.in_iteration_statement = saved
+            result
+        },
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            let saved = tx.in_iteration_statement
+            tx.in_iteration_statement = false
+            let result = tx.each_child_in_class_element(mut h, mut c, p, n, n)
+            tx.in_iteration_statement = saved
+            result
+        },
+        _ => tx.each_child(mut h, mut c, p, n)
+    }
+}
+
+/// Go: setCurrentClassElementAnd with visitEachChildOfNode
+priv fn ClassFields.each_child_in_class_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, n: ast.Node) -> ast.Node {
+    let saved = tx.current_class_element
+    tx.current_class_element = element
+    let result = tx.each_child(mut h, mut c, p, n)
+    tx.current_class_element = saved
+    result
+}
+/// Is it a function that the decorators transformer made from a static member of the class, like the descriptor of a private
+/// auto-accessor? Then `this` in it is the class. In any other function it isn't. Go: visitFunctionExpressionOrDeclaration
+priv fn ClassFields.is_function_of_static_member(tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    if tx.current_class_element.id == 0 || tx.current_class_container.id == 0 { return false }
+    let original = c.most_original(n)
+    if original == n { return false }
+    let r = c.reader(p)
+    let members = r.members(tx.current_class_container)
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if c.most_original(member) == original && r.is_static(member) { return true }
+    }
+    false
+}
+
+/// An expression whose result nobody uses.
+priv fn ClassFields.visit_discarded_value<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut h, mut c, p, n, true),
+        .BinaryExpression => tx.visit_binary_expression(mut h, mut c, p, n, true),
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut h, mut c, p, n, true),
+        _ => tx.visit(mut h, mut c, p, n)
+    }
+}
+priv fn ClassFields.visit_heritage_clause<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .HeritageClause => tx.each_child_by(mut h, mut c, p, .HeritageClause, n),
+        .ExpressionWithTypeArguments => tx.visit_expression_with_type_arguments_in_heritage_clause(mut h, mut c, p, n),
+        _ => tx.visit(mut h, mut c, p, n)
+    }
+}
+
+priv fn ClassFields.visit_class_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let kind = r.kind(n)
+    match kind {
+        .Constructor | .GetAccessor | .SetAccessor | .MethodDeclaration | .PropertyDeclaration | .ClassStaticBlockDeclaration => {
+            let saved = tx.current_class_element
+            tx.current_class_element = n
+            let result = match kind {
+                .Constructor => if tx.current_class_container.id != 0 { tx.transform_constructor(mut h, mut c, p, n) } else { tx.each_child(mut h, mut c, p, n) },
+                .PropertyDeclaration => tx.visit_property_declaration(mut h, mut c, p, n),
+                // The static blocks themselves are transformed with the class.
+                .ClassStaticBlockDeclaration => if tx.transform_private_elements_or_static_blocks { NONE } else { tx.each_child(mut h, mut c, p, n) },
+                _ => tx.visit_method_or_accessor_declaration(mut h, mut c, p, n)
+            }
+            tx.current_class_element = saved
+            result
+        },
+        .ComputedPropertyName => tx.visit_computed_property_name(mut h, mut c, p, n),
+        .SemicolonClassElement => n,
+        _ => if r.is_modifier_like(n) { tx.visit_modifier(c, p, n) } else { tx.visit(mut h, mut c, p, n) }
+    }
+}
+fn ClassFields.visit_property_name<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, name: ast.Node) -> ast.Node {
+    if c.reader(p).is_computed_property_name(name) { tx.visit_computed_property_name(mut h, mut c, p, name) } else { tx.node(mut h, mut c, p, name) }
+}
+fn ClassFields.visit_accessor_field_result<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .PropertyDeclaration => tx.transform_field_initializer(mut h, mut c, p, n),
+        .GetAccessor | .SetAccessor => tx.visit_class_element(mut h, mut c, p, n),
+        _ => {
+            assert false
+            NONE
+        }
+    }
+}
+
+/// The declaration that an identifier of the parse tree means. The resolver can't look around a node that a transformer made.
+fn ClassFields.referenced_value_declaration<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.overlay.index_of(n) != 0 { NONE } else { tx.resolver.get_referenced_value_declaration(mut h, p, n) }
+}
+/// The name of a class in its own static initializers becomes the alias, as a decorator can change what the name means.
+priv fn ClassFields.visit_identifier<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let declaration = tx.referenced_value_declaration(mut h, mut c, p, c.most_original(n))
+    if declaration.id == 0 || !tx.enclosing_class_declarations.contains(declaration.id) { return n }
+    let alias = tx.class_aliases.get(declaration.id) ?? NONE
+    if alias.id == 0 { return n }
+    let clone = c.clone_node(p, alias)
+    let span = c.reader(p).span(n)
+    c.set_source_map_range(clone, span)
+    c.set_comment_range(clone, span)
+    clone
+}
+
+/// A private name that no class declares becomes an empty identifier, which makes the code wrong. As a statement it stays, for a
+/// SyntaxError at runtime.
+priv fn ClassFields.visit_private_identifier(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !tx.transform_private_elements_or_static_blocks { return n }
+    if tx.parent_node.id != 0 && c.reader(p).is_statement(tx.parent_node) { return n }
+    let result = c.new_identifier(p, "")
+    c.set_original(result, n)
+    result
+}
+
+/// Go: visitPropertyAssignment, visitVariableDeclaration, visitParameterDeclaration and visitBindingElement
+priv fn ClassFields.visit_named_evaluation<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let named = tx.transform_name_of_class(mut c, p, n)
+    tx.each_child(mut h, mut c, p, named)
+}
+/// The node with a name for its class, if it is an anonymous class that must move. Go: the calls of isNamedEvaluationAnd and
+/// transformNamedEvaluation
+fn ClassFields.transform_name_of_class(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let class = named_evaluation_function(c, p, n)
+    if class.id == 0 || !tx.is_anonymous_class_needing_assigned_name(c, p, class) { return n }
+    transform_named_evaluation(mut c, p, n, false, "")
+}
+priv fn ClassFields.visit_export_assignment<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let class = named_evaluation_function(c, p, n)
+    let node = n
+    if class.id != 0 && tx.is_anonymous_class_needing_assigned_name(c, p, class) {
+        node = if c.reader(p).export_assignment_is_export_equals(n) { transform_named_evaluation(mut c, p, n, true, "") }
+            else { transform_named_evaluation(mut c, p, n, true, "default") }
+    }
+    tx.each_child(mut h, mut c, p, node)
+}
+
+priv fn ClassFields.visit_variable_statement<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = std.mem.take(mut tx.pending_statements)
+    let visited = tx.each_child(mut h, mut c, p, n)
+    let pending = std.mem.replace(mut tx.pending_statements, move saved)
+    if pending.len() == 0 { return visited }
+    let list = c.overlay.new_node_list(concat([[visited], pending]))
+    c.overlay.new_syntax_list(list)
+}
+
+fn ClassFields.inject_pending_expressions(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> ast.Node {
+    if tx.pending_expressions.len() == 0 { return expression }
+    let pending = std.mem.take(mut tx.pending_expressions)
+    if !c.reader(p).is_parenthesized_expression(expression) {
+        pending.push(expression)
+        return c.inline_expressions(p, pending)
+    }
+    pending.push(c.reader(p).expression(expression))
+    let inner = c.inline_expressions(p, pending)
+    c.update(p, c.overlay.new_parenthesized_expression(inner), expression)
+}
+/// Computed names are evaluated in the scope around the class. Go: visitComputedPropertyName and getPropertyNameExpressionIfNeeded
+fn ClassFields.visit_computed_name_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> ast.Node {
+    let (saved_scope, saved_inside) = (tx.scope, tx.inside_computed_property_name)
+    tx.inside_computed_property_name = true
+    if tx.scope != 0 && tx.scopes[(tx.scope - 1).to_u64()].previous != 0 { tx.scope = tx.scopes[(tx.scope - 1).to_u64()].previous }
+    let result = tx.node(mut h, mut c, p, expression)
+    tx.scope = saved_scope
+    tx.inside_computed_property_name = saved_inside
+    result
+}
+priv fn ClassFields.visit_computed_property_name<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let visited = tx.visit_computed_name_expression(mut h, mut c, p, c.reader(p).expression(n))
+    let expression = tx.inject_pending_expressions(mut c, p, visited)
+    c.update(p, c.overlay.new_computed_property_name(expression), n)
+}
+
+priv fn ClassFields.visit_for_statement<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let initializer = tx.node_by(mut h, mut c, p, .DiscardedValue, c.reader(p).for_statement_initializer(n))
+    let condition = tx.node(mut h, mut c, p, c.reader(p).for_statement_condition(n))
+    let incrementor = tx.node_by(mut h, mut c, p, .DiscardedValue, c.reader(p).for_statement_incrementor(n))
+    let saved = tx.in_iteration_statement
+    tx.in_iteration_statement = true
+    let body = c.visit_iteration_body(p, c.reader(p).for_statement_statement(n)) { mut c, child => tx.visit(mut h, mut c, p, child) }
+    tx.in_iteration_statement = saved
+    c.update(p, c.overlay.new_for_statement(initializer, condition, incrementor, body), n)
+}
+priv fn ClassFields.visit_expression_statement<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let expression = c.reader(p).expression(n)
+    if c.reader(p).is_private_identifier(expression) && tx.transform_private_elements_or_static_blocks { return n }
+    let visited = tx.node_by(mut h, mut c, p, .DiscardedValue, expression)
+    c.update(p, c.overlay.new_expression_statement(visited), n)
+}
+priv fn ClassFields.visit_parenthesized_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, discarded: bool) -> ast.Node {
+    let expression = tx.node_by(mut h, mut c, p, if discarded { .DiscardedValue } else { .Main }, c.reader(p).expression(n))
+    c.update(p, c.overlay.new_parenthesized_expression(expression), n)
+}
+
+/// `this` in a static initializer that moves out of the class, or in a computed name.
+priv fn ClassFields.visit_this_expression(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !tx.transform_this_in_static_initializers || !tx.environment().exists { return n }
+    let was_decorated = tx.environment().facts & FACT_CLASS_WAS_DECORATED != 0
+    // The ES decorators transformer evaluates computed names in an arrow function around the class, where `this` is right.
+    if tx.inside_computed_property_name && (!was_decorated || tx.legacy_decorators) {
+        let class_this = tx.try_get_class_this_no_container()
+        if class_this.id != 0 { return class_this }
+    }
+    if tx.current_class_element.id != 0 && is_static_property_declaration_or_class_static_block(c.reader(p), tx.current_class_element) {
+        let class_this = tx.try_get_class_this_no_container()
+        if class_this.id != 0 { return class_this }
+        // A legacy decorator can replace the class, so that no expression means it.
+        if was_decorated && tx.legacy_decorators {
+            let zero = c.new_void_zero_expression(p)
+            return c.overlay.new_parenthesized_expression(zero)
+        }
+    }
+    n
+}
+
+fn is_static_property_declaration_or_class_static_block(r: ast.Reader, n: ast.Node) -> bool {
+    r.is_class_static_block_declaration(n) || (r.is_property_declaration(n) && r.has_static_modifier(n))
+}

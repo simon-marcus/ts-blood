@@ -1,0 +1,364 @@
+//! ES decorators. Go: esdecorator.go, in files after what they are about. A class with decorators becomes a function around the
+//! class, which evaluates the decorators before it and applies them in a `static {}` block at its start.
+//!
+//! The order in which JavaScript evaluates a class, as far as it matters here:
+//!
+//!  1. Class decorators are evaluated, outside of the private names of the class.
+//!  2. `extends` is evaluated, outside of them too.
+//!  3. The class gets its name.
+//!  4. For each member its decorators are evaluated, then its computed name.
+//!  5. Decorators are applied to static methods, accessors and auto-accessors,
+//!  6. to instance methods, accessors and auto-accessors,
+//!  7. to static fields,
+//!  8. to instance fields,
+//!  9. and to the class.
+//! 10. The binding of the class is initialized.
+//! 11. Extra initializers of static methods run.
+//! 12. Static fields are initialized, with their extra initializers, and static blocks run.
+//! 13. Extra initializers of the class run.
+//!
+//! In a constructor the extra initializers of instance methods run first. Then each field or auto-accessor is initialized, followed
+//! by its extra initializers.
+namespace transform.es
+
+@derive(Copy, Eq)
+enum LexicalEntryKind {
+    Class
+    ClassElement
+    Name
+    Other
+}
+/// What the current place in the text is in. Go: lexicalEntry, a linked list instead of a stack.
+struct LexicalEntry {
+    kind: LexicalEntryKind
+    class_info: u64 = 0
+    saved_pending_expressions: Vec<ast.Node> = []
+    class_this: ast.Node = ast.Node {}
+    class_super: ast.Node = ast.Node {}
+    depth: u32 = 0
+}
+
+/// Variables of one decorated element, by the steps above.
+@derive(Copy)
+struct MemberInfo {
+    member: ast.Node
+    /// 4
+    decorators_name: ast.Node
+    /// 12 and the constructor
+    initializers_name: ast.Node = ast.Node {}
+    extra_initializers_name: ast.Node = ast.Node {}
+    descriptor_name: ast.Node = ast.Node {}
+}
+struct ClassInfo {
+    class: ast.Node = ast.Node {}
+    /// 1
+    class_decorators_name: ast.Node = ast.Node {}
+    /// 10
+    class_descriptor_name: ast.Node = ast.Node {}
+    /// 13
+    class_extra_initializers_name: ast.Node = ast.Node {}
+    /// `_classThis` and `_classSuper`, if needed
+    class_this: ast.Node = ast.Node {}
+    class_super: ast.Node = ast.Node {}
+    metadata_reference: ast.Node = ast.Node {}
+    /// In the order of the text
+    member_infos: Vec<MemberInfo> = []
+    /// The constructor
+    instance_method_extra_initializers_name: ast.Node = ast.Node {}
+    /// 11
+    static_method_extra_initializers_name: ast.Node = ast.Node {}
+    static_non_field_decoration_statements: Vec<ast.Node> = []
+    non_static_non_field_decoration_statements: Vec<ast.Node> = []
+    static_field_decoration_statements: Vec<ast.Node> = []
+    non_static_field_decoration_statements: Vec<ast.Node> = []
+    has_static_initializers: bool = false
+    has_non_ambient_instance_fields: bool = false
+    has_static_private_class_elements: bool = false
+    pending_static_initializers: Vec<ast.Node> = []
+    pending_instance_initializers: Vec<ast.Node> = []
+}
+
+/// Which visitor of the transformer is at work.
+@derive(Copy)
+enum DecoratorPass {
+    Main
+    /// `this` outside of the class
+    OuterThis
+    DiscardedValue
+    /// Without decorators
+    Modifier
+    ExportStrippingModifier
+    ClassElement
+    NonConstructorClassElement
+    ConstructorClassElement
+    ArrayAssignment
+    ObjectAssignment
+}
+
+struct EsDecorators {
+    entries: Vec<LexicalEntry> = []
+    /// The first one stands for none.
+    infos: Vec<ClassInfo> = [ClassInfo {}]
+    class_info: u64 = 0
+    class_this: ast.Node = ast.Node {}
+    class_super: ast.Node = ast.Node {}
+    pending_expressions: Vec<ast.Node> = []
+    outer_this: ast.Node = ast.Node {}
+    should_transform_private_static_elements_in_file: bool = false
+}
+
+/// Go: newESDecoratorTransformer, which gives nothing for the options that need no transformation.
+pub fn es_decorator(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
+    if options.experimental_decorators || (options.target >= syntax.scan.ScriptTarget.ESNext && options.use_define_for_class_fields) { return file }
+    if c.overlay.aggregate_subtree_facts(p, file) & ast.SUB_CONTAINS_DECORATORS == 0 { return file }
+    let tx = EsDecorators {}
+    tx.visit_source_file(mut c, p, file)
+}
+
+fn EsDecorators.node(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, child) } }
+fn EsDecorators.nodes(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, l: ast.List) -> ast.List { c.visit_nodes(p, l) { mut c, child => tx.visit(mut c, p, child) } }
+fn EsDecorators.each_child(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node { c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) } }
+/// Go: VisitSlice
+fn EsDecorators.slice(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, nodes: [ast.Node]) -> Vec<ast.Node> {
+    let changed = c.visit_slice(p, nodes) { mut c, child => tx.visit(mut c, p, child) }
+    changed ?? concat([nodes])
+}
+fn EsDecorators.node_by(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, pass: DecoratorPass, n: ast.Node) -> ast.Node { c.visit_node(p, n) { mut c, child => tx.visit_by(mut c, p, pass, child) } }
+fn EsDecorators.nodes_by(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, pass: DecoratorPass, l: ast.List) -> ast.List { c.visit_nodes(p, l) { mut c, child => tx.visit_by(mut c, p, pass, child) } }
+fn EsDecorators.each_child_by(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, pass: DecoratorPass, n: ast.Node) -> ast.Node { c.visit_each_child(p, n) { mut c, child => tx.visit_by(mut c, p, pass, child) } }
+fn EsDecorators.visit_by(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, pass: DecoratorPass, n: ast.Node) -> ast.Node {
+    match pass {
+        .Main => tx.visit(mut c, p, n),
+        .OuterThis => tx.visit_outer_this(mut c, p, n),
+        .DiscardedValue => tx.visit_discarded_value(mut c, p, n),
+        .Modifier => if c.reader(p).kind(n) is .Decorator { NONE } else { n },
+        .ExportStrippingModifier => if c.reader(p).kind(n) is .ExportKeyword | .Decorator { NONE } else { n },
+        .ClassElement => tx.visit_class_element(mut c, p, n),
+        .NonConstructorClassElement => if c.reader(p).kind(n) is .Constructor { n } else { tx.visit_class_element(mut c, p, n) },
+        .ConstructorClassElement => if c.reader(p).kind(n) is .Constructor { tx.visit_class_element(mut c, p, n) } else { n },
+        .ArrayAssignment => tx.visit_array_assignment_element(mut c, p, n),
+        .ObjectAssignment => tx.visit_object_assignment_element(mut c, p, n)
+    }
+}
+
+priv fn EsDecorators.update_state(mut tx: EsDecorators) {
+    tx.class_info = 0
+    tx.class_this = NONE
+    tx.class_super = NONE
+    let n = tx.entries.len()
+    if n == 0 { return }
+    let element = match tx.entries[n - 1].kind {
+        .Class => {
+            tx.class_info = tx.entries[n - 1].class_info
+            return
+        },
+        .ClassElement => n - 1,
+        // A name of an element is evaluated around the class, thus in the element that the class is in.
+        .Name => if n >= 4 && tx.entries[n - 4].kind == LexicalEntryKind.ClassElement { n - 4 } else { return },
+        .Other => return
+    }
+    tx.class_info = tx.entries[element - 1].class_info
+    tx.class_this = tx.entries[element].class_this
+    tx.class_super = tx.entries[element].class_super
+}
+priv fn EsDecorators.top_is(tx: EsDecorators, kind: LexicalEntryKind) -> bool { tx.entries.len() > 0 && tx.entries[tx.entries.len() - 1].kind == kind }
+fn EsDecorators.enter_class(mut tx: EsDecorators, class_info: u64) {
+    let saved_pending_expressions = std.mem.take(mut tx.pending_expressions)
+    tx.entries.push(LexicalEntry { kind: .Class, class_info, saved_pending_expressions })
+    tx.update_state()
+}
+fn EsDecorators.exit_class(mut tx: EsDecorators) {
+    assert tx.top_is(.Class)
+    tx.leave()
+}
+priv fn EsDecorators.leave(mut tx: EsDecorators) {
+    if tx.entries.try_pop() is .Some(entry) { tx.pending_expressions = entry.saved_pending_expressions.clone() }
+    tx.update_state()
+}
+fn EsDecorators.enter_class_element(mut tx: EsDecorators, r: ast.Reader, n: ast.Node) {
+    assert tx.top_is(.Class)
+    let info = tx.entries[tx.entries.len() - 1].class_info
+    let entry = LexicalEntry { kind: .ClassElement }
+    if is_static_property_declaration_or_class_static_block(r, n) {
+        entry.class_this = tx.infos[info].class_this
+        entry.class_super = tx.infos[info].class_super
+    }
+    tx.entries.push(move entry)
+    tx.update_state()
+}
+fn EsDecorators.exit_class_element(mut tx: EsDecorators) {
+    assert tx.top_is(.ClassElement)
+    let _ = tx.entries.try_pop()
+    tx.update_state()
+}
+fn EsDecorators.enter_name(mut tx: EsDecorators) {
+    assert tx.top_is(.ClassElement)
+    tx.entries.push(LexicalEntry { kind: .Name })
+    tx.update_state()
+}
+fn EsDecorators.exit_name(mut tx: EsDecorators) {
+    assert tx.top_is(.Name)
+    let _ = tx.entries.try_pop()
+    tx.update_state()
+}
+priv fn EsDecorators.enter_other(mut tx: EsDecorators) {
+    if tx.top_is(.Other) {
+        assert tx.pending_expressions.len() == 0
+        let top = tx.entries.len() - 1
+        tx.entries[top].depth += 1
+        return
+    }
+    let saved_pending_expressions = std.mem.take(mut tx.pending_expressions)
+    tx.entries.push(LexicalEntry { kind: .Other, saved_pending_expressions })
+    tx.update_state()
+}
+priv fn EsDecorators.exit_other(mut tx: EsDecorators) {
+    assert tx.top_is(.Other)
+    let top = tx.entries.len() - 1
+    if tx.entries[top].depth > 0 {
+        assert tx.pending_expressions.len() == 0
+        tx.entries[top].depth -= 1
+        return
+    }
+    tx.leave()
+}
+
+priv fn EsDecorators.visit_source_file(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let visited = tx.each_child(mut c, p, n)
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(visited, helpers)
+    if tx.should_transform_private_static_elements_in_file { c.add_emit_flags(visited, emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS) }
+    visited
+}
+
+fn EsDecorators.visit_outer_this(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.kind(n) is .ThisKeyword {
+        if tx.outer_this.id == 0 { tx.outer_this = c.new_unique_name_ex(p, "_outerThis", emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC }) }
+        return tx.outer_this
+    }
+    if r.subtree_facts(n) & ast.SUB_CONTAINS_LEXICAL_THIS == 0 { return n }
+    tx.each_child_by(mut c, p, .OuterThis, n)
+}
+
+fn EsDecorators.visit(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let wanted = ast.SUB_CONTAINS_DECORATORS
+    if tx.class_this.id != 0 {
+        wanted |= ast.SUB_CONTAINS_LEXICAL_THIS
+        if tx.class_super.id != 0 { wanted |= ast.SUB_CONTAINS_LEXICAL_SUPER }
+    }
+    if r.subtree_facts(n) & wanted == 0 { return n }
+    match r.kind(n) {
+        .Decorator => NONE,
+        .ClassDeclaration => tx.visit_class_declaration(mut c, p, n),
+        .ClassExpression => tx.visit_class_expression(mut c, p, n),
+        // These are for visit_class_element.
+        .Constructor | .PropertyDeclaration | .ClassStaticBlockDeclaration => {
+            assert false
+            NONE
+        },
+        .Parameter => tx.visit_parameter_declaration(mut c, p, n),
+        .BinaryExpression => tx.visit_binary_expression(mut c, p, n, false),
+        .PropertyAssignment | .VariableDeclaration | .BindingElement => tx.visit_named_evaluation_site(mut c, p, n, c.reader(p).initializer(n)),
+        .ExportAssignment => tx.visit_named_evaluation_site(mut c, p, n, c.reader(p).expression(n)),
+        .ThisKeyword => if tx.class_this.id != 0 { tx.class_this } else { n },
+        .ForStatement => tx.visit_for_statement(mut c, p, n),
+        .ExpressionStatement => tx.each_child_by(mut c, p, .DiscardedValue, n),
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut c, p, n, .Main),
+        .PartiallyEmittedExpression => tx.visit_partially_emitted_expression(mut c, p, n, .Main),
+        .CallExpression => tx.visit_call_expression(mut c, p, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, p, n),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, p, n, false),
+        .PropertyAccessExpression => tx.visit_property_access_expression(mut c, p, n),
+        .ElementAccessExpression => tx.visit_element_access_expression(mut c, p, n),
+        .ComputedPropertyName => tx.visit_computed_property_name(mut c, p, n),
+        .MethodDeclaration | .SetAccessor | .GetAccessor | .FunctionExpression | .FunctionDeclaration => {
+            tx.enter_other()
+            let result = tx.each_child(mut c, p, n)
+            tx.exit_other()
+            result
+        },
+        _ => tx.each_child(mut c, p, n)
+    }
+}
+fn EsDecorators.visit_class_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .Constructor => tx.visit_constructor_declaration(mut c, p, n),
+        .MethodDeclaration => tx.visit_method_declaration(mut c, p, n),
+        .GetAccessor => tx.visit_get_accessor_declaration(mut c, p, n),
+        .SetAccessor => tx.visit_set_accessor_declaration(mut c, p, n),
+        .PropertyDeclaration => tx.visit_property_declaration(mut c, p, n),
+        .ClassStaticBlockDeclaration => tx.visit_class_static_block_declaration(mut c, p, n),
+        _ => tx.visit(mut c, p, n)
+    }
+}
+/// An expression whose result nobody uses.
+priv fn EsDecorators.visit_discarded_value(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, p, n, true),
+        .BinaryExpression => tx.visit_binary_expression(mut c, p, n, true),
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut c, p, n, .DiscardedValue),
+        .PartiallyEmittedExpression => tx.visit_partially_emitted_expression(mut c, p, n, .DiscardedValue),
+        _ => tx.visit(mut c, p, n)
+    }
+}
+priv fn EsDecorators.visit_for_statement(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let initializer = tx.node_by(mut c, p, .DiscardedValue, c.reader(p).for_statement_initializer(n))
+    let condition = tx.node(mut c, p, c.reader(p).for_statement_condition(n))
+    let incrementor = tx.node_by(mut c, p, .DiscardedValue, c.reader(p).for_statement_incrementor(n))
+    let body = c.visit_iteration_body(p, c.reader(p).for_statement_statement(n)) { mut c, child => tx.visit(mut c, p, child) }
+    c.update(p, c.overlay.new_for_statement(initializer, condition, incrementor, body), n)
+}
+priv fn EsDecorators.visit_parenthesized_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, pass: DecoratorPass) -> ast.Node {
+    let expression = tx.node_by(mut c, p, pass, c.reader(p).expression(n))
+    c.update(p, c.overlay.new_parenthesized_expression(expression), n)
+}
+priv fn EsDecorators.visit_partially_emitted_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, pass: DecoratorPass) -> ast.Node {
+    let expression = tx.node_by(mut c, p, pass, c.reader(p).expression(n))
+    c.update(p, c.overlay.new_partially_emitted_expression(expression), n)
+}
+
+fn EsDecorators.visit_parameter_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old: ast.Node) -> ast.Node {
+    let n = tx.name_class(mut c, p, old, c.reader(p).initializer(old))
+    let r = c.reader(p)
+    let (dots, old_name, old_initializer) = (r.dot_dot_dot_token(n), r.name(n), r.initializer(n))
+    let name = tx.node(mut c, p, old_name)
+    let initializer = tx.node(mut c, p, old_initializer)
+    let updated = c.update(p, c.overlay.new_parameter(NO_LIST, dots, name, NONE, NONE, initializer), n)
+    if updated != n {
+        // The source map of the node begins behind decorators and modifiers, but its comments are those of the whole.
+        let (span, moved) = { let r = c.reader(p)
+            (r.span(n), transform.move_range_past_modifiers(r, n)) }
+        c.set_comment_range(updated, span)
+        c.overlay.set_span(updated, moved)
+        c.set_source_map_range(updated, moved)
+        c.set_emit_flags(name, emit.EF_NO_TRAILING_SOURCE_MAP)
+    }
+    updated
+}
+
+/// Go: visitNamedEvaluationSite
+priv fn EsDecorators.visit_named_evaluation_site(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old: ast.Node, expression: ast.Node) -> ast.Node {
+    let n = tx.name_class(mut c, p, old, expression)
+    tx.each_child(mut c, p, n)
+}
+/// The node with a name for its class, if that has decorators and no name. Go: the calls of isNamedEvaluationAnd with
+/// isAnonymousClassNeedingAssignedName, and of transformNamedEvaluation
+fn EsDecorators.name_class(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, expression: ast.Node) -> ast.Node {
+    let class = named_evaluation_function(c, p, n)
+    let r = c.reader(p)
+    if class.id == 0 || !r.is_class_expression(class) || r.name(class).id != 0 || !is_decorated_class_like(r, class) { return n }
+    let ignore_empty = can_ignore_empty_string_literal_in_assigned_name(r, expression)
+    transform_named_evaluation(mut c, p, n, ignore_empty, "")
+}
+fn is_decorated_class_like(r: ast.Reader, class: ast.Node) -> bool {
+    r.class_or_constructor_parameter_is_decorated(false, class) || r.child_is_decorated(false, class, NONE)
+}
+/// `(@dec class {})` becomes a function with `var class_1 = class { };`, which gives a name, so that "" can't be ignored.
+/// `(class { @dec x; })` becomes one with `return class { };`, which gives none.
+priv fn can_ignore_empty_string_literal_in_assigned_name(r: ast.Reader, n: ast.Node) -> bool {
+    if n.id == 0 { return false }
+    let inner = r.skip_outer_expressions(n, ast.OEK_ALL)
+    r.is_class_expression(inner) && r.name(inner).id == 0 && !r.class_or_constructor_parameter_is_decorated(false, inner)
+}

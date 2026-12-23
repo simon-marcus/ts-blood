@@ -1,0 +1,85 @@
+//! Class fields, private names, static blocks and auto-accessors. The outputs are those of Go's transformers. tools/emitbench compares far more.
+namespace transform.es
+
+@derive(Copy)
+enum Step {
+    UseStrict
+    Decorators
+    Fields
+    DecoratorsAndFields
+}
+struct Case {
+    title: str
+    step: Step
+    target: syntax.scan.ScriptTarget
+    define: bool = true
+    common_js: bool = false
+    input: str
+    output: str
+}
+
+/// What the transformers make of a file, without the text of helpers. `root` gets the changed file.
+fn transformed(text: [u8], step: Step, options: transform.Options) -> (Vec<u8>, bool) needs { std.tasks.Tasks } {
+    let f = syntax.parse.parse_source_file(text, ast.ParseOptions { script_kind: syntax.parse.TS }, "/main.ts", "/main.ts")
+    bind.bind_file(mut f, bind.Options {})
+    let _ = f.tree.aggregate_subtree_facts(f.info.root)
+    let files: Vec<ast.File> = [move f]
+    let p = ast.Program.freeze(move files)
+    let c = emit.EmitContext.new(p)
+    let h = bind.Frozen {}
+    let file = p.files[0].root
+    let root = match step {
+        .UseStrict => use_strict(mut c, p, file, options),
+        .Decorators => es_decorator(mut c, p, file, options),
+        .Fields => class_fields(mut c, p, file, options, bind.ReferenceResolver {}, mut h),
+        .DecoratorsAndFields => {
+            let decorated = es_decorator(mut c, p, file, options)
+            class_fields(mut c, p, decorated, options, bind.ReferenceResolver {}, mut h)
+        }
+    }
+    let printer = emit.printer.Printer.new(emit.printer.Options { no_emit_helpers: true, target: options.target })
+    (printer.emit_file(emit.printer.Source.new(p, c), root).clone(), root == file)
+}
+fn Case.check(e: Case) needs { std.tasks.Tasks } {
+    let options = transform.Options { target: e.target, use_define_for_class_fields: e.define }
+    if e.common_js {
+        options.module_kind = transform.MODULE_COMMON_JS
+        options.module_format = transform.MODULE_COMMON_JS
+    }
+    let (bytes, _) = transformed(e.input, e.step, options)
+    let actual = bytes[..]
+    if actual.ends_with("\n") { actual = actual[..actual.len() - 1] }
+    if !actual.eq(e.output) { let _ = dbg("${e.title}: expected ${e.output}\ngot ${std.text.from_utf8_lossy(actual)}") }
+    assert actual.eq(e.output)
+}
+
+priv const CLASS_FIELDS_CASES: [Case; 18] = [
+    Case { title: "assigned fields", step: .Fields, target: .ES2022, define: false, input: "class C { a = 1; b; static c = 2; static { this.d = 3; } }", output: "class C {\n    constructor() {\n        this.a = 1;\n    }\n    static { this.c = 2; }\n    static { this.d = 3; }\n}" },
+    Case { title: "defined fields", step: .Fields, target: .ES2015, input: "class C { a = 1; b; \"c d\" = 2; [e] = 3; static f = this; }", output: "var _a, _b;\nclass C {\n    constructor() {\n        Object.defineProperty(this, \"a\", {\n            enumerable: true,\n            configurable: true,\n            writable: true,\n            value: 1\n        });\n        Object.defineProperty(this, \"b\", {\n            enumerable: true,\n            configurable: true,\n            writable: true,\n            value: void 0\n        });\n        Object.defineProperty(this, \"c d\", {\n            enumerable: true,\n            configurable: true,\n            writable: true,\n            value: 2\n        });\n        Object.defineProperty(this, _b, {\n            enumerable: true,\n            configurable: true,\n            writable: true,\n            value: 3\n        });\n    }\n}\n_a = C, _b = e;\nObject.defineProperty(C, \"f\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: _a\n});" },
+    Case { title: "native fields stay", step: .Fields, target: .ES2022, input: "class C { a = 1; static { this.b = 2; } #c; }", output: "class C {\n    a = 1;\n    static { this.b = 2; }\n    #c;\n}" },
+    Case { title: "fields go behind super()", step: .Fields, target: .ES2015, define: false, input: "class C extends B { a = 1; constructor(x) { \"use strict\"; x(); super(x); this.b = 2; } }", output: "class C extends B {\n    constructor(x) {\n        \"use strict\";\n        x();\n        super(x);\n        this.a = 1;\n        this.b = 2;\n    }\n}" },
+    Case { title: "fields go into try", step: .Fields, target: .ES2015, define: false, input: "class C extends B { a = 1; constructor() { try { super(); } finally { } } }", output: "class C extends B {\n    constructor() { try {\n        super();\n        this.a = 1;\n    }\n    finally { } }\n}" },
+    Case { title: "a constructor for a derived class", step: .Fields, target: .ES2015, define: false, input: "class C extends B { a = 1; }", output: "class C extends B {\n    constructor() {\n        super(...arguments);\n        this.a = 1;\n    }\n}" },
+    Case { title: "private fields", step: .Fields, target: .ES2015, input: "class C { #a = 1; m(o) { this.#a = o.#a; this.#a++; o.f().#a += 2; return #a in o; } }", output: "var _C_a;\nclass C {\n    constructor() {\n        _C_a.set(this, 1);\n    }\n    m(o) { var _a, _b; __classPrivateFieldSet(this, _C_a, __classPrivateFieldGet(o, _C_a, \"f\"), \"f\"); __classPrivateFieldSet(this, _C_a, (_a = __classPrivateFieldGet(this, _C_a, \"f\"), _a++, _a), \"f\"); __classPrivateFieldSet(_b = o.f(), _C_a, __classPrivateFieldGet(_b, _C_a, \"f\") + 2, \"f\"); return __classPrivateFieldIn(_C_a, o); }\n}\n_C_a = new WeakMap();" },
+    Case { title: "private methods and accessors", step: .Fields, target: .ES2015, input: "class C { #m() { } get #x() { return 1; } set #x(v) { } n() { this.#m(); this.#x = this.#x; } }", output: "var _C_instances, _C_m, _C_x_get, _C_x_set;\nclass C {\n    constructor() {\n        _C_instances.add(this);\n    }\n    n() { __classPrivateFieldGet(this, _C_instances, \"m\", _C_m).call(this); __classPrivateFieldSet(this, _C_instances, __classPrivateFieldGet(this, _C_instances, \"a\", _C_x_get), \"a\", _C_x_set); }\n}\n_C_instances = new WeakSet(), _C_m = function _C_m() { }, _C_x_get = function _C_x_get() { return 1; }, _C_x_set = function _C_x_set(v) { };" },
+    Case { title: "static private members", step: .Fields, target: .ES2015, input: "class C { static #a = 1; static #m() { return C.#a; } static n() { C.#m(); C.#a = 2; } }", output: "var _a, _C_a, _C_m;\nclass C {\n    static n() { __classPrivateFieldGet(C, _a, \"m\", _C_m).call(C); __classPrivateFieldSet(C, _a, 2, \"f\", _C_a); }\n}\n_a = C, _C_m = function _C_m() { return __classPrivateFieldGet(C, _a, \"f\", _C_a); };\n_C_a = { value: 1 };" },
+    Case { title: "private names as targets", step: .Fields, target: .ES2015, input: "class C { #a; m() { [this.#a, ...this.#a] = [1]; ({ x: this.#a } = this); } }", output: "var _C_a;\nclass C {\n    constructor() {\n        _C_a.set(this, void 0);\n    }\n    m() { var _a, _b, _c; _a = this, _b = this, [({ set value(_d) { __classPrivateFieldSet(_a, _C_a, _d, \"f\"); } }).value, ...({ set value(_d) { __classPrivateFieldSet(_b, _C_a, _d, \"f\"); } }).value] = [1]; (_c = this, { x: ({ set value(_d) { __classPrivateFieldSet(_c, _C_a, _d, \"f\"); } }).value } = this); }\n}\n_C_a = new WeakMap();" },
+    Case { title: "private names in optional chains and templates", step: .Fields, target: .ES2015, input: "class C { #a; m(o) { o?.#a; o?.#a.b(); o.#a`t`; } }", output: "var _C_a;\nclass C {\n    constructor() {\n        _C_a.set(this, void 0);\n    }\n    m(o) { __classPrivateFieldGet(o, _C_a, \"f\"); __classPrivateFieldGet(o, _C_a, \"f\").b(); __classPrivateFieldGet(o, _C_a, \"f\").bind(o) `t`; }\n}\n_C_a = new WeakMap();" },
+    Case { title: "static blocks", step: .Fields, target: .ES2015, input: "class C { static { var a = this; } static b = 1; static { super.c = 2; } }", output: "var _a;\nclass C {\n}\n_a = C;\n(() => {\n    var a = _a;\n})();\nObject.defineProperty(C, \"b\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: 1\n});\n(() => {\n    super.c = 2;\n})();" },
+    Case { title: "super in static fields", step: .Fields, target: .ES2015, input: "class C extends B { static a = super.x; static b = super.y(1); static c = super.z++; }", output: "var _a, _b, _c, _d;\nclass C extends (_b = B) {\n}\n_a = C;\nObject.defineProperty(C, \"a\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: Reflect.get(_b, \"x\", _a)\n});\nObject.defineProperty(C, \"b\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: Reflect.get(_b, \"y\", _a).call(_a, 1)\n});\nObject.defineProperty(C, \"c\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: (Reflect.set(_b, \"z\", (_d = Reflect.get(_b, \"z\", _a), _c = _d++, _d), _a), _c)\n});" },
+    Case { title: "auto-accessors", step: .Fields, target: .ES2015, input: "class C { accessor a = 1; static accessor b; accessor [c()] = 2; }", output: "var _a, _C_a_accessor_storage, _C_b_accessor_storage, _C__a_accessor_storage, _b;\nclass C {\n    constructor() {\n        _C_a_accessor_storage.set(this, 1);\n        _C__a_accessor_storage.set(this, 2);\n    }\n    get a() { return __classPrivateFieldGet(this, _C_a_accessor_storage, \"f\"); }\n    set a(value) { __classPrivateFieldSet(this, _C_a_accessor_storage, value, \"f\"); }\n    static get b() { return __classPrivateFieldGet(_a, _a, \"f\", _C_b_accessor_storage); }\n    static set b(value) { __classPrivateFieldSet(_a, _a, value, \"f\", _C_b_accessor_storage); }\n    get [(_C_a_accessor_storage = new WeakMap(), _C__a_accessor_storage = new WeakMap(), _b = c())]() { return __classPrivateFieldGet(this, _C__a_accessor_storage, \"f\"); }\n    set [_b](value) { __classPrivateFieldSet(this, _C__a_accessor_storage, value, \"f\"); }\n}\n_a = C;\n_C_b_accessor_storage = { value: void 0 };" },
+    Case { title: "auto-accessors with private fields", step: .Fields, target: .ES2022, input: "class C { accessor a = 1; accessor #b; }", output: "class C {\n    #a_accessor_storage = 1;\n    get a() { return this.#a_accessor_storage; }\n    set a(value) { this.#a_accessor_storage = value; }\n    #b_accessor_storage;\n    get #b() { return this.#b_accessor_storage; }\n    set #b(value) { this.#b_accessor_storage = value; }\n}" },
+    Case { title: "class expressions", step: .Fields, target: .ES2015, input: "let C = class { static a = 1; static b = C.a; #c; };", output: "var _a, _C_c;\nlet C = (_a = class {\n        constructor() {\n            _C_c.set(this, void 0);\n        }\n    },\n    _C_c = new WeakMap(),\n    __setFunctionName(_a, \"C\"),\n    Object.defineProperty(_a, \"a\", {\n        enumerable: true,\n        configurable: true,\n        writable: true,\n        value: 1\n    }),\n    Object.defineProperty(_a, \"b\", {\n        enumerable: true,\n        configurable: true,\n        writable: true,\n        value: C.a\n    }),\n    _a);" },
+    Case { title: "class expressions in loops", step: .Fields, target: .ES2015, input: "for (const x of y) { z.push(class { #a = x; static b = 1; }); }", output: "var _a;\nfor (const x of y) {\n    let _a_1;\n    z.push((_a = class {\n            constructor() {\n                _a_1.set(this, x);\n            }\n        },\n        _a_1 = new WeakMap(),\n        Object.defineProperty(_a, \"b\", {\n            enumerable: true,\n            configurable: true,\n            writable: true,\n            value: 1\n        }),\n        _a));\n}" },
+    Case { title: "anonymous default class", step: .Fields, target: .ES2015, input: "export default class { static a = this.name; }", output: "var _a;\nclass default_1 {\n}\n_a = default_1;\nObject.defineProperty(default_1, \"a\", {\n    enumerable: true,\n    configurable: true,\n    writable: true,\n    value: _a.name\n});\nexport default default_1;" },
+]
+test "class fields" { for e in CLASS_FIELDS_CASES { provide { std.tasks.PoolTasks } { e.check() } } }
+test "files without anything to do stay the same node" {
+    let options = transform.Options { target: .ES2015 }
+    provide { std.tasks.PoolTasks } {
+        for step in [Step.Decorators, Step.Fields] {
+            let (_, same) = transformed("class C { m() { return this; } }", step, options)
+            assert same
+        }
+    }
+}

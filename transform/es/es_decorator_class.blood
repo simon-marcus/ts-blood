@@ -1,0 +1,512 @@
+//! A decorated class as a function around a class expression.
+namespace transform.es
+
+const FILE_LEVEL: u32 = emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL
+const RESERVED: u32 = emit.GEN_OPTIMISTIC | emit.GEN_RESERVED_IN_NESTED_SCOPES
+
+priv fn unique_name(mut c: emit.EmitContext, p: ast.Program, text: [u8], flags: u32) -> ast.Node {
+    c.new_unique_name_ex(p, text, emit.AutoGenerateOptions { flags })
+}
+/// `_static_private_get_name_suffix` for the variables of a declaration
+fn create_helper_variable(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, suffix: [u8]) -> ast.Node {
+    let text = std.bytes.Bytes.new()
+    {
+        let r = c.reader(p)
+        let name = r.name(n)
+        let is_private = name.id != 0 && r.is_private_identifier(name)
+        text.push_byte('_')
+        if r.is_static(n) { text.push_str("static_") }
+        if is_private { text.push_str("private_") }
+        if r.is_set_accessor_declaration(n) { text.push_str("set_") }
+        if r.is_get_accessor_declaration(n) { text.push_str("get_") }
+        let own = if name.id == 0 || c.has_auto_generate_info(name) { [] } else { r.text_bytes(name) }
+        if name.id != 0 && r.is_identifier(name) && !c.has_auto_generate_info(name) { text.push_bytes(own) }
+        else if is_private && !c.has_auto_generate_info(name) { if own.len() > 1 { text.push_bytes(own[1..]) } }
+        else if name.id != 0 && r.is_string_literal(name) && syntax.scan.is_identifier_text(own, syntax.scan.LanguageVariant.Standard) { text.push_bytes(own) }
+        else if r.is_class_like(n) { text.push_str("class") }
+        else { text.push_str("member") }
+        text.push_byte('_')
+        text.push_bytes(suffix)
+    }
+    unique_name(mut c, p, text.view_of(), RESERVED)
+}
+fn create_let(mut c: emit.EmitContext, name: ast.Node, initializer: ast.Node) -> ast.Node { create_variable(mut c, NO_LIST, name, initializer, ast.NF_LET) }
+priv fn create_variable(mut c: emit.EmitContext, modifiers: ast.List, name: ast.Node, initializer: ast.Node, flags: u32) -> ast.Node {
+    let declaration = c.overlay.new_variable_declaration(name, NONE, NONE, initializer)
+    let list = c.overlay.new_node_list([declaration])
+    let declarations = c.overlay.new_variable_declaration_list(list, flags)
+    c.overlay.new_variable_statement(modifiers, declarations)
+}
+priv fn empty_array(mut c: emit.EmitContext) -> ast.Node {
+    let list = c.overlay.new_node_list([])
+    c.overlay.new_array_literal_expression(list, false)
+}
+/// An access of a property whose name is known.
+fn named_access(mut c: emit.EmitContext, p: ast.Program, object: ast.Node, name: [u8]) -> ast.Node {
+    let property = c.new_identifier(p, name)
+    c.new_property_access(object, property)
+}
+fn static_block_of(mut c: emit.EmitContext, statements: [ast.Node], multi_line: bool) -> ast.Node {
+    let list = c.overlay.new_node_list(statements)
+    let body = c.overlay.new_block(list, multi_line)
+    c.overlay.new_class_static_block_declaration(NO_LIST, body)
+}
+priv fn this_or(mut c: emit.EmitContext, class_this: ast.Node) -> ast.Node { if class_this.id != 0 { class_this } else { c.new_this_expression() } }
+/// The name of a class, or what follows its decorators
+priv fn class_name_range(r: ast.Reader, class: ast.Node) -> ast.Span {
+    let name = r.name(class)
+    if name.id != 0 { r.span(name) } else { transform.move_range_past_decorators(r, class) }
+}
+priv fn is_static_private_or_auto_accessor(r: ast.Reader, member: ast.Node) -> bool {
+    (r.is_private_identifier_class_element_declaration(member) || r.is_auto_accessor_property_declaration(member)) && r.has_static_modifier(member)
+}
+
+/// What a first pass over the members tells, before they are visited.
+priv fn create_class_info(mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> ClassInfo {
+    let info = ClassInfo { class, metadata_reference: unique_name(mut c, p, "_metadata", FILE_LEVEL) }
+    let members = c.reader(p).list_items(c.reader(p).members(class))
+    if c.reader(p).node_is_decorated(false, class, NONE, NONE) {
+        // Fields with private names can use the `_classThis` of a class around them, which must thus be another name.
+        let needs_unique = { let r = c.reader(p)
+            members.any { member => is_static_private_or_auto_accessor(r, member) } }
+        info.class_this = unique_name(mut c, p, "_classThis", if needs_unique { RESERVED } else { FILE_LEVEL })
+    }
+    for member in members {
+        let r = c.reader(p)
+        let is_static = r.has_static_modifier(member)
+        if r.is_method_or_accessor(member) && r.node_or_child_is_decorated(false, member, class, NONE) {
+            let range = class_name_range(r, class)
+            if is_static && info.static_method_extra_initializers_name.id == 0 {
+                info.static_method_extra_initializers_name = unique_name(mut c, p, "_staticExtraInitializers", FILE_LEVEL)
+                let this_arg = this_or(mut c, info.class_this)
+                let initializer = c.new_run_initializers_helper(p, this_arg, info.static_method_extra_initializers_name, NONE)
+                c.set_source_map_range(initializer, range)
+                info.pending_static_initializers.push(initializer)
+            } else if !is_static && info.instance_method_extra_initializers_name.id == 0 {
+                info.instance_method_extra_initializers_name = unique_name(mut c, p, "_instanceExtraInitializers", FILE_LEVEL)
+                let this_arg = c.new_this_expression()
+                let initializer = c.new_run_initializers_helper(p, this_arg, info.instance_method_extra_initializers_name, NONE)
+                c.set_source_map_range(initializer, range)
+                info.pending_instance_initializers.push(initializer)
+            }
+        }
+        let r = c.reader(p)
+        if r.is_class_static_block_declaration(member) {
+            if !is_class_named_evaluation_helper_block(c, p, member) { info.has_static_initializers = true }
+        } else if r.is_property_declaration(member) {
+            if is_static { if r.initializer(member).id != 0 || r.has_decorators(member) { info.has_static_initializers = true } }
+            else if !r.has_syntactic_modifier(member, ast.MF_AMBIENT) { info.has_non_ambient_instance_fields = true }
+        }
+        if is_static_private_or_auto_accessor(r, member) { info.has_static_private_class_elements = true }
+        if info.static_method_extra_initializers_name.id != 0 && info.instance_method_extra_initializers_name.id != 0 &&
+            info.has_static_initializers && info.has_non_ambient_instance_fields && info.has_static_private_class_elements { break }
+    }
+    move info
+}
+
+/// Go: transformClassLike. The function around the class, already called.
+priv fn EsDecorators.transform_class_like(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old_class: ast.Node) -> ast.Node {
+    c.start_variable_environment()
+    let class = old_class
+    // A class whose name was left empty gets "", or the variable in which it will be would name it.
+    if !class_has_declared_or_explicitly_assigned_name(c, p, class) && c.reader(p).class_or_constructor_parameter_is_decorated(false, class) {
+        let empty = c.new_string_literal(p, "")
+        class = inject_class_named_evaluation_helper_block_if_missing(mut c, p, class, empty, NONE)
+    }
+    let class_reference = c.get_local_name_ex(p, class, emit.AssignedNameOptions {})
+    let info = tx.infos.len()
+    tx.infos.push(create_class_info(mut c, p, class))
+    let class_this = tx.infos[info].class_this
+    let metadata = tx.infos[info].metadata_reference
+    let definition: Vec<ast.Node> = []
+    let transform_private_static = false
+
+    // 1. Decorators can't see private names of the class, and one of them can replace the class.
+    let decorators = tx.transform_all_decorators_of_declaration(mut c, p, c.reader(p).decorators(class))
+    let is_decorated = decorators.len() > 0
+    if is_decorated {
+        assert class_this.id != 0
+        let decorators_name = unique_name(mut c, p, "_classDecorators", FILE_LEVEL)
+        let descriptor_name = unique_name(mut c, p, "_classDescriptor", FILE_LEVEL)
+        let extra_initializers_name = unique_name(mut c, p, "_classExtraInitializers", FILE_LEVEL)
+        tx.infos[info].class_decorators_name = decorators_name
+        tx.infos[info].class_descriptor_name = descriptor_name
+        tx.infos[info].class_extra_initializers_name = extra_initializers_name
+        let list = c.overlay.new_node_list(decorators)
+        let array = c.overlay.new_array_literal_expression(list, false)
+        definition.push(create_let(mut c, decorators_name, array))
+        definition.push(create_let(mut c, descriptor_name, NONE))
+        let empty = empty_array(mut c)
+        definition.push(create_let(mut c, extra_initializers_name, empty))
+        definition.push(create_let(mut c, class_this, NONE))
+        if tx.infos[info].has_static_private_class_elements {
+            transform_private_static = true
+            tx.should_transform_private_static_elements_in_file = true
+        }
+    }
+
+    // 2. `super` in static initializers will be written with this variable.
+    let extends_clause = c.reader(p).get_heritage_clause(class, .ExtendsKeyword)
+    let extends_element = { let r = c.reader(p)
+        let types = if extends_clause.id != 0 { r.heritage_clause_types(extends_clause) } else { NO_LIST }
+        if r.list_len(types) > 0 { r.list_at(types, 0) } else { NONE } }
+    let old_extends_expression = if extends_element.id != 0 { c.reader(p).expression(extends_element) } else { NONE }
+    let extends_expression = tx.node(mut c, p, old_extends_expression)
+    let heritage_clauses = NO_LIST
+    if extends_expression.id != 0 {
+        let class_super = unique_name(mut c, p, "_classSuper", FILE_LEVEL)
+        tx.infos[info].class_super = class_super
+        // `0, class {}`, or the variable would name the class or function.
+        let r = c.reader(p)
+        let unwrapped = r.skip_outer_expressions(extends_expression, ast.OEK_ALL)
+        let is_anonymous = r.is_arrow_function(unwrapped) || ((r.is_class_expression(unwrapped) || r.is_function_expression(unwrapped)) && r.name(unwrapped).id == 0)
+        let safe = if is_anonymous { c.new_comma_expression(c.new_numeric_literal(p, "0"), extends_expression) } else { extends_expression }
+        definition.push(create_let(mut c, class_super, safe))
+        let element = c.update(p, c.overlay.new_expression_with_type_arguments(class_super, NO_LIST), extends_element)
+        let types = c.overlay.new_node_list([element])
+        let clause = c.update(p, c.overlay.new_heritage_clause(.ExtendsKeyword, types), extends_clause)
+        heritage_clauses = c.overlay.new_node_list([clause])
+    }
+    let class_super = tx.infos[info].class_super
+    let renamed_class_this = this_or(mut c, class_this)
+
+    // 3. The callers gave the class a name, if one is needed.
+    // 4. The transformation of the constructor depends on all other members, so that it is visited after them.
+    tx.enter_class(info)
+    let leading: Vec<ast.Node> = [create_metadata(mut c, p, metadata, class_super)]
+    let members = tx.nodes_by(mut c, p, .NonConstructorClassElement, c.reader(p).members(class))
+    members = tx.nodes_by(mut c, p, .ConstructorClassElement, members)
+    if tx.pending_expressions.len() > 0 {
+        // In the static block `this` is the class.
+        tx.outer_this = NONE
+        for pending in std.mem.take(mut tx.pending_expressions) {
+            let expression = pending
+            if c.reader(p).subtree_facts(pending) & ast.SUB_CONTAINS_LEXICAL_THIS != 0 { expression = tx.node_by(mut c, p, .OuterThis, pending) }
+            leading.push(c.overlay.new_expression_statement(expression))
+        }
+        if tx.outer_this.id != 0 {
+            let this_expression = c.new_this_expression()
+            let first = create_let(mut c, tx.outer_this, this_expression)
+            definition = concat([[first], definition])
+        }
+    }
+    tx.exit_class()
+
+    let synthetic_constructor = NONE
+    if tx.infos[info].pending_instance_initializers.len() > 0 && c.reader(p).get_first_constructor_with_body(class).id == 0 {
+        let statements: Vec<ast.Node> = []
+        let is_derived = { let r = c.reader(p)
+            extends_element.id != 0 && !(r.kind(r.skip_outer_expressions(old_extends_expression, ast.OEK_ALL)) is .NullKeyword) }
+        if is_derived {
+            let spread = c.overlay.new_spread_element(c.new_identifier(p, "arguments"))
+            let callee = c.overlay.new_super_keyword()
+            let call = c.new_call(callee, [spread])
+            statements.push(c.overlay.new_expression_statement(call))
+        }
+        for statement in tx.prepare_constructor(mut c, p, info) { statements.push(statement) }
+        let body = c.overlay.new_block(c.overlay.new_node_list(statements), true)
+        let parameters = c.overlay.new_node_list([])
+        synthetic_constructor = c.overlay.new_constructor(NO_LIST, NO_LIST, parameters, NONE, NONE, body)
+    }
+
+    let static_extra = tx.infos[info].static_method_extra_initializers_name
+    if static_extra.id != 0 {
+        let empty = empty_array(mut c)
+        definition.push(create_let(mut c, static_extra, empty))
+    }
+    let instance_extra = tx.infos[info].instance_method_extra_initializers_name
+    if instance_extra.id != 0 {
+        let empty = empty_array(mut c)
+        definition.push(create_let(mut c, instance_extra, empty))
+    }
+    declare_member_infos(mut c, p, tx.infos[info].member_infos, true, mut definition)
+    declare_member_infos(mut c, p, tx.infos[info].member_infos, false, mut definition)
+
+    // 5 to 8
+    leading = concat([leading, tx.infos[info].static_non_field_decoration_statements, tx.infos[info].non_static_non_field_decoration_statements,
+        tx.infos[info].static_field_decoration_statements, tx.infos[info].non_static_field_decoration_statements])
+    // 9 and 10
+    if is_decorated { tx.apply_class_decorators(mut c, p, info, class, class_reference, renamed_class_this, mut leading) }
+    leading.push(create_symbol_metadata(mut c, p, renamed_class_this, metadata))
+    // 11 and 12
+    let pending = std.mem.take(mut tx.infos[info].pending_static_initializers)
+    let trailing = expression_statements(mut c, p, pending)
+    // 13
+    let class_extra = tx.infos[info].class_extra_initializers_name
+    if class_extra.id != 0 {
+        let helper = c.new_run_initializers_helper(p, renamed_class_this, class_extra, NONE)
+        let statement = c.overlay.new_expression_statement(helper)
+        c.set_source_map_range(statement, class_name_range(c.reader(p), class))
+        trailing.push(statement)
+    }
+    if trailing.len() > 0 && !tx.infos[info].has_static_initializers {
+        leading = concat([leading, trailing])
+        trailing = []
+    }
+
+    let leading_block = static_block_of(mut c, leading, true)
+    // Tells the class fields transformer that `this` in the block isn't `_classThis`.
+    if transform_private_static { c.set_emit_flags(leading_block, emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS) }
+    let items = c.reader(p).list_items(members)
+    // The block follows the one that sets the name of the class.
+    let at = 0u64
+    for i in 0..items.len() { if is_class_named_evaluation_helper_block(c, p, items[i]) {
+        at = i + 1
+        break
+    } }
+    let new_members = concat([items[..at], [leading_block], items[at..]])
+    if synthetic_constructor.id != 0 { new_members.push(synthetic_constructor) }
+    if trailing.len() > 0 { new_members.push(static_block_of(mut c, trailing, true)) }
+    members = new_list_like(mut c, p, new_members, members)
+
+    let environment = c.end_variable_environment()
+    let class_expression = NONE
+    if is_decorated {
+        // var C = class { ... }; return C = _classThis;
+        class_expression = c.overlay.new_class_expression(NO_LIST, NONE, NO_LIST, heritage_clauses, members)
+        c.set_original(class_expression, class)
+        class_expression = inject_class_this_assignment_if_missing(mut c, p, class_expression, class_this)
+        definition.push(create_variable(mut c, NO_LIST, class_reference, class_expression, ast.NF_NONE))
+        let result = c.new_assignment_expression(class_reference, class_this)
+        definition.push(c.overlay.new_return_statement(result))
+    } else {
+        class_expression = c.overlay.new_class_expression(NO_LIST, c.reader(p).name(class), NO_LIST, heritage_clauses, members)
+        c.set_original(class_expression, class)
+        definition.push(c.overlay.new_return_statement(class_expression))
+    }
+    if transform_private_static {
+        c.add_emit_flags(class_expression, emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS)
+        for member in c.reader(p).list_items(c.reader(p).members(class_expression)) {
+            if is_static_private_or_auto_accessor(c.reader(p), member) { c.add_emit_flags(member, emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS) }
+        }
+    }
+    if c.merge_environment(p, definition, environment) is .Some(merged) { definition = move merged }
+    c.new_immediately_invoked_arrow_function(definition)
+}
+/// A statement for each expression, with its range for the source map.
+fn expression_statements(mut c: emit.EmitContext, p: ast.Program, expressions: [ast.Node]) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    for expression in expressions {
+        let statement = c.overlay.new_expression_statement(expression)
+        c.set_source_map_range(statement, c.source_map_range(c.reader(p), expression))
+        result.push(statement)
+    }
+    result
+}
+/// `__esDecorate(null, _classDescriptor = { value: _classThis }, _classDecorators, { kind: "class", name: _classThis.name, metadata:
+/// _metadata }, null, _classExtraInitializers); C = _classThis = _classDescriptor.value;`
+priv fn EsDecorators.apply_class_decorators(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, info: u64, class: ast.Node, class_reference: ast.Node, class_this: ast.Node, mut out: Vec<ast.Node>) {
+    let (descriptor_name, decorators_name, extra_name) = (tx.infos[info].class_descriptor_name, tx.infos[info].class_decorators_name, tx.infos[info].class_extra_initializers_name)
+    let value_name = c.new_identifier(p, "value")
+    let value = c.overlay.new_property_assignment(NO_LIST, value_name, NONE, NONE, class_this)
+    let descriptor = c.overlay.new_object_literal_expression(c.overlay.new_node_list([value]), false)
+    let descriptor_assignment = c.new_assignment_expression(descriptor_name, descriptor)
+    let name = named_access(mut c, p, class_this, "name")
+    let context = c.new_es_decorate_class_context_object(p, name, tx.infos[info].metadata_reference)
+    let (constructor, initializers) = (c.overlay.new_null_keyword(), c.overlay.new_null_keyword())
+    let helper = c.new_es_decorate_helper(p, [constructor, descriptor_assignment, decorators_name, context, initializers, extra_name])
+    let statement = c.overlay.new_expression_statement(helper)
+    c.set_source_map_range(statement, transform.move_range_past_decorators(c.reader(p), class))
+    out.push(statement)
+    let new_class = named_access(mut c, p, descriptor_name, "value")
+    let assignment = c.new_assignment_expression(class_reference, c.new_assignment_expression(class_this, new_class))
+    out.push(c.overlay.new_expression_statement(assignment))
+}
+/// Go: emitMemberInfoDeclarations
+priv fn declare_member_infos(mut c: emit.EmitContext, p: ast.Program, infos: [MemberInfo], is_static: bool, mut out: Vec<ast.Node>) {
+    for info in infos {
+        if c.reader(p).is_static(info.member) != is_static { continue }
+        out.push(create_let(mut c, info.decorators_name, NONE))
+        for name in [info.initializers_name, info.extra_initializers_name] {
+            if name.id == 0 { continue }
+            let empty = empty_array(mut c)
+            out.push(create_let(mut c, name, empty))
+        }
+        if info.descriptor_name.id != 0 { out.push(create_let(mut c, info.descriptor_name, NONE)) }
+    }
+}
+
+fn EsDecorators.visit_class_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !is_decorated_class_like(c.reader(p), n) {
+        let modifiers = tx.nodes_by(mut c, p, .Modifier, c.reader(p).modifiers(n))
+        let heritage_clauses = tx.nodes(mut c, p, c.reader(p).heritage_clauses(n))
+        tx.enter_class(0)
+        let members = tx.nodes_by(mut c, p, .ClassElement, c.reader(p).members(n))
+        tx.exit_class()
+        return c.update(p, c.overlay.new_class_declaration(modifiers, c.reader(p).name(n), NO_LIST, heritage_clauses, members), n)
+    }
+    let r = c.reader(p)
+    let (is_export, is_default) = (r.has_syntactic_modifier(n, ast.MF_EXPORT), r.has_syntactic_modifier(n, ast.MF_DEFAULT))
+    let class = n
+    if r.name(n).id == 0 {
+        let original = c.most_original(n)
+        let original_name = r.name(if r.is_class_like(original) { original } else { n })
+        let class_name = if original_name.id != 0 { c.new_string_literal_from_node(p, original_name) } else { c.new_string_literal(p, "default") }
+        class = inject_class_named_evaluation_helper_block_if_missing(mut c, p, n, class_name, NONE)
+    }
+    let statements: Vec<ast.Node> = []
+    let iife = tx.transform_class_like(mut c, p, class)
+    let has_name = c.reader(p).name(class).id != 0
+    if is_export && is_default {
+        // let C = (() => { ... })(); export default C;
+        // or without a name: export default (() => { ... })();
+        let exported = iife
+        if has_name {
+            let name = c.get_local_name(p, class)
+            statements.push(tx.declare_class(mut c, p, class, NO_LIST, name, iife))
+            exported = c.get_declaration_name(p, class)
+        }
+        let statement = c.new_export_default(exported)
+        c.set_original(statement, class)
+        c.assign_comment_range(p, statement, class)
+        c.set_source_map_range(statement, transform.move_range_past_decorators(c.reader(p), class))
+        statements.push(statement)
+    } else {
+        // let C = (() => { ... })(); export { C };
+        assert has_name
+        let modifiers = tx.nodes_by(mut c, p, .ExportStrippingModifier, c.reader(p).modifiers(class))
+        let name = c.get_local_name_ex(p, class, emit.AssignedNameOptions { allow_source_maps: true })
+        let statement = tx.declare_class(mut c, p, class, modifiers, name, iife)
+        c.set_original(statement, class)
+        c.assign_comment_range(p, statement, class)
+        statements.push(statement)
+        if is_export {
+            let export_statement = c.new_external_module_export(name)
+            c.set_original(export_statement, class)
+            statements.push(export_statement)
+        }
+    }
+    transform.single_or_many(mut c, statements)
+}
+priv fn EsDecorators.declare_class(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, class: ast.Node, modifiers: ast.List, name: ast.Node, iife: ast.Node) -> ast.Node {
+    let declaration = c.overlay.new_variable_declaration(name, NONE, NONE, iife)
+    c.set_original(declaration, class)
+    let list = c.overlay.new_node_list([declaration])
+    let declarations = c.overlay.new_variable_declaration_list(list, ast.NF_LET)
+    c.overlay.new_variable_statement(modifiers, declarations)
+}
+fn EsDecorators.visit_class_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if is_decorated_class_like(c.reader(p), n) {
+        let iife = tx.transform_class_like(mut c, p, n)
+        c.set_original(iife, n)
+        return iife
+    }
+    let modifiers = tx.nodes_by(mut c, p, .Modifier, c.reader(p).modifiers(n))
+    let heritage_clauses = tx.nodes(mut c, p, c.reader(p).heritage_clauses(n))
+    tx.enter_class(0)
+    let members = tx.nodes_by(mut c, p, .ClassElement, c.reader(p).members(n))
+    tx.exit_class()
+    c.update(p, c.overlay.new_class_expression(modifiers, c.reader(p).name(n), NO_LIST, heritage_clauses, members), n)
+}
+
+/// Extra initializers of instance members that no field after them could take along.
+priv fn EsDecorators.prepare_constructor(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, info: u64) -> Vec<ast.Node> {
+    let pending = std.mem.take(mut tx.infos[info].pending_instance_initializers)
+    if pending.len() == 0 { return [] }
+    let expression = c.inline_expressions(p, pending)
+    [c.overlay.new_expression_statement(expression)]
+}
+fn EsDecorators.visit_constructor_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.enter_class_element(c.reader(p), n)
+    let modifiers = tx.nodes_by(mut c, p, .Modifier, c.reader(p).modifiers(n))
+    let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+    let old_body = c.reader(p).body(n)
+    let body = NONE
+    if old_body.id != 0 && tx.class_info != 0 {
+        let info = tx.class_info
+        let initializers = tx.prepare_constructor(mut c, p, info)
+        if initializers.len() > 0 {
+            let old_list = c.reader(p).block_statements(old_body)
+            let old = c.reader(p).list_items(old_list)
+            let prologue = c.standard_prologue_len(p, old)
+            let statements = concat([old[..prologue]])
+            let super_path = transform.find_super_statement_index_path(c.reader(p), old_list, prologue.to_u32())
+            if super_path.len() > 0 { tx.transform_constructor_body(mut c, p, mut statements, old, prologue, super_path, initializers) } else {
+                for statement in initializers { statements.push(statement) }
+                for statement in tx.slice(mut c, p, old[prologue..]) { statements.push(statement) }
+            }
+            body = c.overlay.new_block(c.overlay.new_node_list(statements), true)
+            set_original_and_range(mut c, p, body, old_body)
+        }
+    }
+    if body.id == 0 { body = tx.node(mut c, p, old_body) }
+    tx.exit_class_element()
+    c.update(p, c.overlay.new_constructor(modifiers, NO_LIST, parameters, NONE, NONE, body), n)
+}
+/// Adds the visited statements to `out`, with the initializers behind super(), which can be inside of `try` blocks.
+/// Go: transformConstructorBodyWorker
+priv fn EsDecorators.transform_constructor_body(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, mut out: Vec<ast.Node>, statements: [ast.Node], start: u64, super_path: [u32], initializers: [ast.Node]) {
+    let super_index = super_path[0].to_u64()
+    let super_statement = statements[super_index]
+    for i in start..super_index { out.push(tx.node(mut c, p, statements[i])) }
+    let r = c.reader(p)
+    if r.is_try_statement(super_statement) {
+        let try_block = r.try_statement_try_block(super_statement)
+        let inner: Vec<ast.Node> = []
+        tx.transform_constructor_body(mut c, p, mut inner, r.list_items(r.block_statements(try_block)), 0, super_path[1..], initializers)
+        let block = c.overlay.new_block(c.overlay.new_node_list(inner), true)
+        set_range(mut c, p, block, try_block)
+        let catch_clause = tx.node(mut c, p, c.reader(p).try_statement_catch_clause(super_statement))
+        let finally_block = tx.node(mut c, p, c.reader(p).try_statement_finally_block(super_statement))
+        out.push(c.update(p, c.overlay.new_try_statement(block, catch_clause, finally_block), super_statement))
+    } else {
+        out.push(tx.node(mut c, p, super_statement))
+        for statement in initializers { out.push(statement) }
+    }
+    for i in super_index + 1..statements.len() { out.push(tx.node(mut c, p, statements[i])) }
+}
+
+priv fn symbol_metadata(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let symbol = c.new_identifier(p, "Symbol")
+    named_access(mut c, p, symbol, "metadata")
+}
+/// `const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(null) : void 0;`, or with a class above
+/// `Object.create(_classSuper[Symbol.metadata] ?? null)`
+priv fn create_metadata(mut c: emit.EmitContext, p: ast.Program, name: ast.Node, class_super: ast.Node) -> ast.Node {
+    let above = c.overlay.new_null_keyword()
+    if class_super.id != 0 {
+        let key = symbol_metadata(mut c, p)
+        above = c.new_binary(c.overlay.new_element_access_expression(class_super, NONE, key, ast.NF_NONE), .QuestionQuestionToken, above)
+    }
+    let object = c.new_global_method_call(p, "Object", "create", [above])
+    let symbol = c.new_identifier(p, "Symbol")
+    let is_function = c.new_type_check(p, symbol, "function")
+    let key = symbol_metadata(mut c, p)
+    let condition = c.new_logical_and_expression(is_function, key)
+    let otherwise = c.new_void_zero_expression(p)
+    let value = c.new_conditional(condition, object, otherwise)
+    create_variable(mut c, NO_LIST, name, value, ast.NF_CONST)
+}
+/// `if (_metadata) Object.defineProperty(target, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });`
+priv fn create_symbol_metadata(mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node) -> ast.Node {
+    let key = symbol_metadata(mut c, p)
+    let properties: Vec<ast.Node> = []
+    for name in ["enumerable", "configurable", "writable", "value"] {
+        let property = c.new_identifier(p, name)
+        let setting = if name == "value" { value } else { c.new_true_expression() }
+        properties.push(c.overlay.new_property_assignment(NO_LIST, property, NONE, NONE, setting))
+    }
+    let descriptor = c.overlay.new_object_literal_expression(c.overlay.new_node_list(properties), false)
+    let call = c.new_object_define_property_call(p, target, key, descriptor)
+    let statement = c.overlay.new_expression_statement(call)
+    let result = c.overlay.new_if_statement(value, statement, NONE)
+    c.set_emit_flags(result, emit.EF_SINGLE_LINE)
+    result
+}
+
+/// `static { _classThis = this; }` at the start of the class
+priv fn inject_class_this_assignment_if_missing(mut c: emit.EmitContext, p: ast.Program, class: ast.Node, class_this: ast.Node) -> ast.Node {
+    if class_has_class_this_assignment(c, p, class) { return class }
+    let this_expression = c.new_this_expression()
+    let expression = c.new_assignment_expression(class_this, this_expression)
+    let statement = c.overlay.new_expression_statement(expression)
+    let block = static_block_of(mut c, [statement], false)
+    c.set_class_this(block, class_this)
+    let name = c.reader(p).name(class)
+    if name.id != 0 { c.set_source_map_range(statement, c.reader(p).span(name)) }
+    let old_members = c.reader(p).members(class)
+    let members = new_list_like(mut c, p, concat([[block], c.reader(p).list_items(old_members)]), old_members)
+    let updated = update_class(mut c, p, class, c.reader(p).modifiers(class), name, c.reader(p).heritage_clauses(class), members)
+    c.set_class_this(updated, class_this)
+    updated
+}

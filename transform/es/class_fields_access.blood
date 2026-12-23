@@ -1,0 +1,409 @@
+//! Accesses, calls and assignments of private names, and of `super` in static initializers.
+namespace transform.es
+
+/// Is `super` at the current place one of a static initializer that moves out of the class?
+fn ClassFields.transforms_super(tx: ClassFields, r: ast.Reader) -> bool {
+    tx.transform_super_in_static_initializers && tx.current_class_element.id != 0 &&
+        is_static_property_declaration_or_class_static_block(r, tx.current_class_element) && tx.environment().exists
+}
+priv fn ClassEnvironment.was_decorated(e: ClassEnvironment) -> bool { e.facts & FACT_CLASS_WAS_DECORATED != 0 }
+priv fn ClassEnvironment.has_super_reference(e: ClassEnvironment) -> bool { e.class_constructor.id != 0 && e.super_class_reference.id != 0 }
+
+/// Gives a node of a transformer the range of another one.
+fn set_range(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, from_node: ast.Node) {
+    let span = c.reader(p).span(from_node)
+    c.overlay.set_span(n, span)
+}
+fn set_original_and_range(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, original: ast.Node) {
+    c.set_original(n, original)
+    set_range(mut c, p, n, original)
+}
+
+priv fn ClassFields.create_private_identifier_access<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, info: PrivateIdentifierInfo, receiver: ast.Node) -> ast.Node {
+    let visited = tx.node(mut h, mut c, p, receiver)
+    create_private_identifier_access_helper(mut c, p, info, visited)
+}
+priv fn drop_leading_comments(mut c: emit.EmitContext, p: ast.Program, receiver: ast.Node) {
+    let end = c.reader(p).span(receiver).end
+    c.set_comment_range(receiver, ast.Span { pos: ast.SYNTHETIC.pos, end })
+}
+priv fn create_private_identifier_access_helper(mut c: emit.EmitContext, p: ast.Program, info: PrivateIdentifierInfo, receiver: ast.Node) -> ast.Node {
+    drop_leading_comments(mut c, p, receiver)
+    let function = match info.kind {
+        .Accessor => info.getter_name,
+        .Method => info.method_name,
+        .Field => if info.is_static { info.variable_name } else { NONE },
+        .Untransformed => {
+            assert false
+            NONE
+        }
+    }
+    c.new_class_private_field_get_helper(p, receiver, info.brand_check_identifier, info.kind, function)
+}
+
+/// `#id in expr`
+priv fn ClassFields.transform_private_identifier_in_in_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.access_private_identifier(c, p, c.reader(p).binary_expression_left(n)) is .Some(info) {
+        let receiver = tx.node(mut h, mut c, p, c.reader(p).binary_expression_right(n))
+        let result = c.new_class_private_field_in_helper(p, info.brand_check_identifier, receiver)
+        c.set_original(result, n)
+        return result
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+
+fn ClassFields.visit_property_access_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (expression, name) = (r.expression(n), r.name(n))
+    if r.is_private_identifier(name) {
+        if tx.access_private_identifier(c, p, name) is .Some(info) {
+            let result = tx.create_private_identifier_access(mut h, mut c, p, info, expression)
+            set_original_and_range(mut c, p, result, n)
+            return result
+        }
+    }
+    let is_identifier = c.reader(p).is_identifier(name)
+    if is_identifier && c.reader(p).is_super_property(n) && tx.transforms_super(c.reader(p)) {
+        let data = tx.environment()
+        if data.was_decorated() { return tx.visit_invalid_super_property(mut h, mut c, p, n) }
+        if data.has_super_reference() {
+            // `Reflect.get(_baseTemp, "x", _classTemp)` for `super.x`
+            let key = c.new_string_literal_from_node(p, name)
+            let super_property = c.new_reflect_get_call(p, data.super_class_reference, key, data.class_constructor)
+            set_original_and_range(mut c, p, super_property, expression)
+            return super_property
+        }
+    }
+    // A plain name is no reference, so that it can't become an alias.
+    if is_identifier { tx.visit_property_access_expression_for_substitution(mut h, mut c, p, n, .Main) } else { tx.each_child(mut h, mut c, p, n) }
+}
+fn ClassFields.visit_property_access_expression_for_substitution<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, pass: FieldsPass) -> ast.Node {
+    let r = c.reader(p)
+    let (old, question_dot, name, flags) = (r.expression(n), r.question_dot_token(n), r.name(n), r.flags(n))
+    let expression = tx.node_by(mut h, mut c, p, pass, old)
+    if expression == old { return n }
+    c.update(p, c.overlay.new_property_access_expression(expression, question_dot, name, flags), n)
+}
+
+fn ClassFields.visit_element_access_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (expression, argument) = (r.expression(n), r.element_access_expression_argument_expression(n))
+    if r.is_super_property(n) && tx.transforms_super(r) {
+        let data = tx.environment()
+        if data.was_decorated() { return tx.visit_invalid_super_property(mut h, mut c, p, n) }
+        if data.has_super_reference() {
+            // `Reflect.get(_baseTemp, x, _classTemp)` for `super[x]`
+            let key = tx.node(mut h, mut c, p, argument)
+            let super_property = c.new_reflect_get_call(p, data.super_class_reference, key, data.class_constructor)
+            set_original_and_range(mut c, p, super_property, expression)
+            return super_property
+        }
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+/// `(void 0).x` for `super.x`
+fn ClassFields.visit_invalid_super_property<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let flags = r.flags(n)
+    if r.is_property_access_expression(n) {
+        let name = r.name(n)
+        let zero = c.new_void_zero_expression(p)
+        return c.update(p, c.overlay.new_property_access_expression(zero, NONE, name, flags), n)
+    }
+    let zero = c.new_void_zero_expression(p)
+    let argument = tx.node(mut h, mut c, p, c.reader(p).element_access_expression_argument_expression(n))
+    c.update(p, c.overlay.new_element_access_expression(zero, NONE, argument, flags), n)
+}
+
+fn unary_operator(r: ast.Reader, n: ast.Node) -> ast.Kind {
+    if r.is_prefix_unary_expression(n) { r.prefix_unary_expression_operator(n) } else { r.postfix_unary_expression_operator(n) }
+}
+fn unary_operand(r: ast.Reader, n: ast.Node) -> ast.Node {
+    if r.is_prefix_unary_expression(n) { r.prefix_unary_expression_operand(n) } else { r.postfix_unary_expression_operand(n) }
+}
+fn ClassFields.visit_pre_or_postfix_unary_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    let operator = unary_operator(r, n)
+    if operator != ast.Kind.PlusPlusToken && operator != ast.Kind.MinusMinusToken { return tx.each_child(mut h, mut c, p, n) }
+    let is_prefix = r.is_prefix_unary_expression(n)
+    let operand = r.skip_parentheses(unary_operand(r, n))
+    if r.is_property_access_expression(operand) && r.is_private_identifier(r.name(operand)) {
+        if tx.access_private_identifier(c, p, r.name(operand)) is .Some(info) {
+            let receiver = tx.node(mut h, mut c, p, r.expression(operand))
+            let (read_expression, initialize_expression) = create_copiable_receiver_expr(mut c, p, receiver)
+            let expression = create_private_identifier_access_helper(mut c, p, info, read_expression)
+            let temp = if !is_prefix && !discarded { new_hoisted_temp(mut c, p) } else { NONE }
+            expression = expand_pre_or_postfix_increment_or_decrement_expression(mut c, p, n, expression, temp)
+            let assign_receiver = if initialize_expression.id != 0 { initialize_expression } else { read_expression }
+            expression = tx.create_private_identifier_assignment(mut h, mut c, p, info, assign_receiver, expression, .EqualsToken, false)
+            set_original_and_range(mut c, p, expression, n)
+            return comma_with_temp(mut c, p, expression, temp, n)
+        }
+    } else if r.is_super_property(operand) && tx.transforms_super(r) {
+        // `(Reflect.set(_baseTemp, "a", (_a = Reflect.get(_baseTemp, "a", _classTemp), _b = ++_a), _classTemp), _b)` for `++super.a`
+        // `(Reflect.set(_baseTemp, _a = f(), (_b = Reflect.get(_baseTemp, _a, _classTemp), _c = _b++), _classTemp), _c)` for `super[f()]++`
+        let data = tx.environment()
+        if data.was_decorated() {
+            let visited = tx.visit_invalid_super_property(mut h, mut c, p, operand)
+            let unary = if is_prefix { c.overlay.new_prefix_unary_expression(operator, visited) } else { c.overlay.new_postfix_unary_expression(visited, operator) }
+            return c.update(p, unary, n)
+        }
+        if data.has_super_reference() {
+            let (getter_name, setter_name) = (NONE, NONE)
+            if r.is_property_access_expression(operand) {
+                if r.is_identifier(r.name(operand)) {
+                    getter_name = c.new_string_literal_from_node(p, r.name(operand))
+                    setter_name = getter_name
+                }
+            } else {
+                let argument = r.element_access_expression_argument_expression(operand)
+                if transform.is_simple_inlineable_expression(r, argument) {
+                    getter_name = argument
+                    setter_name = argument
+                } else {
+                    getter_name = new_hoisted_temp(mut c, p)
+                    let visited = tx.node(mut h, mut c, p, argument)
+                    setter_name = c.new_assignment_expression(getter_name, visited)
+                }
+            }
+            if setter_name.id != 0 && getter_name.id != 0 {
+                let expression = c.new_reflect_get_call(p, data.super_class_reference, getter_name, data.class_constructor)
+                set_range(mut c, p, expression, operand)
+                let temp = if !discarded { new_hoisted_temp(mut c, p) } else { NONE }
+                expression = expand_pre_or_postfix_increment_or_decrement_expression(mut c, p, n, expression, temp)
+                expression = c.new_reflect_set_call(p, data.super_class_reference, setter_name, expression, data.class_constructor)
+                set_original_and_range(mut c, p, expression, n)
+                return comma_with_temp(mut c, p, expression, temp, n)
+            }
+        }
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+/// `expression, temp` with the range of n, or only the expression if there is no variable.
+priv fn comma_with_temp(mut c: emit.EmitContext, p: ast.Program, expression: ast.Node, temp: ast.Node, n: ast.Node) -> ast.Node {
+    if temp.id == 0 { return expression }
+    let result = c.new_comma_expression(expression, temp)
+    set_range(mut c, p, result, n)
+    result
+}
+fn new_hoisted_temp(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let temp = c.new_temp_variable(p)
+    c.add_variable_declaration(temp)
+    temp
+}
+/// `_a = expression, _b = ++_a`, or `_a = expression, _b = _a++, _a`. Without `result_variable` nothing gets the result.
+fn expand_pre_or_postfix_increment_or_decrement_expression(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, expression: ast.Node, result_variable: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (is_prefix, operator, operand) = (r.is_prefix_unary_expression(n), unary_operator(r, n), unary_operand(r, n))
+    let temp = new_hoisted_temp(mut c, p)
+    let result = c.new_assignment_expression(temp, expression)
+    set_range(mut c, p, result, operand)
+    let operation = if is_prefix { c.overlay.new_prefix_unary_expression(operator, temp) } else { c.overlay.new_postfix_unary_expression(temp, operator) }
+    set_range(mut c, p, operation, n)
+    if result_variable.id != 0 {
+        operation = c.new_assignment_expression(result_variable, operation)
+        set_range(mut c, p, operation, n)
+    }
+    result = c.new_comma_expression(result, operation)
+    set_range(mut c, p, result, n)
+    if !is_prefix {
+        result = c.new_comma_expression(result, temp)
+        set_range(mut c, p, result, n)
+    }
+    result
+}
+
+/// The expression to read a receiver again, and the one that must run before, or NONE if the first is enough.
+priv fn create_copiable_receiver_expr(mut c: emit.EmitContext, p: ast.Program, receiver: ast.Node) -> (ast.Node, ast.Node) {
+    let clone = if c.reader(p).node_is_synthesized(receiver) { receiver } else { c.clone_node(p, receiver) }
+    if transform.is_simple_inlineable_expression(c.reader(p), receiver) { return (clone, NONE) }
+    let read_expression = new_hoisted_temp(mut c, p)
+    (read_expression, c.new_assignment_expression(read_expression, clone))
+}
+
+/// `this` for a call, and what to call. Go: createCallBinding
+priv fn create_call_binding(mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> (ast.Node, ast.Node) {
+    let r = c.reader(p)
+    if r.is_super_property(n) { return (c.new_this_expression(), n) }
+    if !r.is_property_access_expression(n) { return (c.new_void_zero_expression(p), n) }
+    let (expression, name) = (r.expression(n), r.name(n))
+    if !should_be_captured_in_temp_variable(r, expression) { return (expression, n) }
+    let this_arg = new_hoisted_temp(mut c, p)
+    let assignment = c.new_assignment_expression(this_arg, expression)
+    let target = c.overlay.new_parenthesized_expression(assignment)
+    (this_arg, c.new_property_access(target, name))
+}
+priv fn should_be_captured_in_temp_variable(r: ast.Reader, n: ast.Node) -> bool {
+    !(r.kind(r.skip_parentheses(n)) is .Identifier | .ThisKeyword | .NumericLiteral | .BigIntLiteral | .StringLiteral)
+}
+
+priv fn ClassFields.is_access_of_private_name(tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    let r = c.reader(p)
+    r.is_property_access_expression(n) && r.is_private_identifier(r.name(n)) && tx.access_private_identifier(c, p, r.name(n)) is .Some(_)
+}
+
+fn ClassFields.visit_call_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (callee, question_dot, flags) = (r.expression(n), r.question_dot_token(n), r.flags(n))
+    let expression = r.skip_outer_expressions(callee, ast.OEK_ALL)
+    if tx.is_access_of_private_name(c, p, expression) {
+        // obj.#x()
+        let (this_arg, target) = create_call_binding(mut c, p, expression)
+        let visited_target = tx.node(mut h, mut c, p, target)
+        let restored = c.restore_outer_expressions(p, callee, visited_target, ast.OEK_ALL)
+        let all: Vec<ast.Node> = [tx.node(mut h, mut c, p, this_arg)]
+        let arguments = tx.nodes(mut h, mut c, p, c.reader(p).arguments(n))
+        for a in c.reader(p).list_items(arguments) { all.push(a) }
+        let call_name = c.new_identifier(p, "call")
+        let is_chain = flags & ast.NF_OPTIONAL_CHAIN != 0
+        let access = if is_chain { c.overlay.new_property_access_expression(restored, question_dot, call_name, ast.NF_OPTIONAL_CHAIN) } else { c.new_property_access(restored, call_name) }
+        let list = c.overlay.new_node_list(all)
+        return c.update(p, c.overlay.new_call_expression(access, NONE, NO_LIST, list, flags), n)
+    }
+    if r.is_super_property(callee) && tx.transforms_super(r) && tx.environment().class_constructor.id != 0 {
+        // `Reflect.get(_baseTemp, "f", _classTemp).call(_classTemp, ...)` for `super.f(...)`
+        let target = tx.node(mut h, mut c, p, callee)
+        let class_constructor = tx.environment().class_constructor
+        let arguments = tx.nodes(mut h, mut c, p, c.reader(p).arguments(n))
+        let items = c.reader(p).list_items(arguments)
+        let invocation = c.new_function_call_call(p, target, class_constructor, items)
+        set_original_and_range(mut c, p, invocation, n)
+        return invocation
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+
+fn ClassFields.visit_tagged_template_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (old_tag, flags) = (r.tagged_template_expression_tag(n), r.flags(n))
+    let tag = r.skip_outer_expressions(old_tag, ast.OEK_ALL)
+    let bound = NONE
+    if tx.is_access_of_private_name(c, p, tag) {
+        let (this_arg, target) = create_call_binding(mut c, p, tag)
+        let visited_target = tx.node(mut h, mut c, p, target)
+        let restored = c.restore_outer_expressions(p, old_tag, visited_target, ast.OEK_ALL)
+        let bind_name = c.new_identifier(p, "bind")
+        let access = c.new_property_access(restored, bind_name)
+        let visited_this = tx.node(mut h, mut c, p, this_arg)
+        bound = c.new_call(access, [visited_this])
+    } else if r.is_super_property(old_tag) && tx.transforms_super(r) && tx.environment().class_constructor.id != 0 {
+        // Reflect.get(_baseTemp, "f", _classTemp).bind(_classTemp)`x` for super.f`x`
+        let target = tx.node(mut h, mut c, p, old_tag)
+        bound = c.new_function_bind_call(p, target, tx.environment().class_constructor, [])
+        set_original_and_range(mut c, p, bound, n)
+    } else { return tx.each_child(mut h, mut c, p, n) }
+    let template = tx.node(mut h, mut c, p, c.reader(p).tagged_template_expression_template(n))
+    c.update(p, c.overlay.new_tagged_template_expression(bound, NONE, NO_LIST, template, flags), n)
+}
+
+priv fn ClassFields.update_binary<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, left: ast.Node) -> ast.Node {
+    let right = tx.node(mut h, mut c, p, c.reader(p).binary_expression_right(n))
+    let operator = c.reader(p).binary_expression_operator_token(n)
+    c.update(p, c.overlay.new_binary_expression(NO_LIST, left, NONE, operator, right), n)
+}
+
+fn ClassFields.visit_binary_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, initial: ast.Node, discarded: bool) -> ast.Node {
+    let n = initial
+    if c.reader(p).is_destructuring_assignment(n) {
+        // ({ x: obj.#x, y: super.x, z: super[x] } = ...)
+        let saved = std.mem.take(mut tx.pending_expressions)
+        let left = tx.node_by(mut h, mut c, p, .AssignmentTarget, c.reader(p).binary_expression_left(n))
+        let result = tx.update_binary(mut h, mut c, p, n, left)
+        let pending = std.mem.replace(mut tx.pending_expressions, move saved)
+        if pending.len() > 0 {
+            pending.push(result)
+            result = c.inline_expressions(p, pending)
+        }
+        return result
+    }
+    if c.reader(p).is_assignment_expression(n, false) {
+        n = tx.transform_name_of_class(mut c, p, n)
+        let r = c.reader(p)
+        let (old_left, old_right) = (r.binary_expression_left(n), r.binary_expression_right(n))
+        let operator = r.kind(r.binary_expression_operator_token(n))
+        let left = r.skip_outer_expressions(old_left, ast.OEK_PARTIALLY_EMITTED_EXPRESSIONS | ast.OEK_PARENTHESES)
+        if r.is_property_access_expression(left) && r.is_private_identifier(r.name(left)) {
+            // obj.#x = ...
+            if tx.access_private_identifier(c, p, r.name(left)) is .Some(info) {
+                let result = tx.create_private_identifier_assignment(mut h, mut c, p, info, r.expression(left), old_right, operator, false)
+                set_original_and_range(mut c, p, result, n)
+                return result
+            }
+        } else if r.is_super_property(old_left) && tx.transforms_super(r) {
+            // super.x = ...
+            // super[x] += ...
+            let data = tx.environment()
+            if data.was_decorated() {
+                let invalid = tx.visit_invalid_super_property(mut h, mut c, p, old_left)
+                return tx.update_binary(mut h, mut c, p, n, invalid)
+            }
+            if data.has_super_reference() {
+                let result = tx.assign_super_property(mut h, mut c, p, n, old_left, operator, data, discarded)
+                if result.id != 0 { return result }
+            }
+        }
+    }
+    let r = c.reader(p)
+    if r.kind(r.binary_expression_operator_token(n)) is .InKeyword && r.is_private_identifier(r.binary_expression_left(n)) {
+        return tx.transform_private_identifier_in_in_expression(mut h, mut c, p, n)
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+/// `(Reflect.set(_baseTemp, "x", _a = 1, _classTemp), _a)` for `super.x = 1`
+/// `(Reflect.set(_baseTemp, _a = f(), _b = Reflect.get(_baseTemp, _a, _classTemp) + 1, _classTemp), _b)` for `super[f()] += 1`
+priv fn ClassFields.assign_super_property<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, left: ast.Node, operator: ast.Kind, data: ClassEnvironment, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    let setter_name = if r.is_element_access_expression(left) { tx.node(mut h, mut c, p, r.element_access_expression_argument_expression(left)) }
+        else if r.is_identifier(r.name(left)) { c.new_string_literal_from_node(p, r.name(left)) } else { return NONE }
+    let expression = tx.node(mut h, mut c, p, c.reader(p).binary_expression_right(n))
+    if operator.is_compound_assignment() {
+        let getter_name = setter_name
+        if !transform.is_simple_inlineable_expression(c.reader(p), setter_name) {
+            getter_name = new_hoisted_temp(mut c, p)
+            setter_name = c.new_assignment_expression(getter_name, setter_name)
+        }
+        let super_property_get = c.new_reflect_get_call(p, data.super_class_reference, getter_name, data.class_constructor)
+        set_original_and_range(mut c, p, super_property_get, left)
+        expression = c.new_binary(super_property_get, transform.get_non_assignment_operator_for_compound_assignment(operator), expression)
+        set_range(mut c, p, expression, n)
+    }
+    let temp = if discarded { NONE } else { new_hoisted_temp(mut c, p) }
+    if temp.id != 0 {
+        expression = c.new_assignment_expression(temp, expression)
+        set_range(mut c, p, expression, n)
+    }
+    expression = c.new_reflect_set_call(p, data.super_class_reference, setter_name, expression, data.class_constructor)
+    set_original_and_range(mut c, p, expression, n)
+    comma_with_temp(mut c, p, expression, temp, n)
+}
+
+fn ClassFields.create_private_identifier_assignment<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, info: PrivateIdentifierInfo, old_receiver: ast.Node, old_right: ast.Node, operator: ast.Kind, suppress_receiver_comments: bool) -> ast.Node {
+    let receiver = tx.node(mut h, mut c, p, old_receiver)
+    if ast.is_logical_or_coalescing_assignment_operator(operator) {
+        let (read_expression, initialize_expression) = create_copiable_receiver_expr(mut c, p, receiver)
+        if initialize_expression.id == 0 { initialize_expression = read_expression }
+        let setter_receiver = c.clone_node(p, read_expression)
+        let left = create_private_identifier_access_helper(mut c, p, info, initialize_expression)
+        let right = tx.create_private_identifier_assignment(mut h, mut c, p, info, setter_receiver, old_right, .EqualsToken, true)
+        return c.new_binary(left, transform.get_non_assignment_operator_for_compound_assignment(operator), right)
+    }
+    let right = tx.node(mut h, mut c, p, old_right)
+    if operator.is_compound_assignment() {
+        let (read_expression, initialize_expression) = create_copiable_receiver_expr(mut c, p, receiver)
+        receiver = if initialize_expression.id != 0 { initialize_expression } else { read_expression }
+        let left = create_private_identifier_access_helper(mut c, p, info, read_expression)
+        right = c.new_binary(left, transform.get_non_assignment_operator_for_compound_assignment(operator), right)
+    }
+    drop_leading_comments(mut c, p, receiver)
+    if suppress_receiver_comments { c.add_emit_flags(receiver, emit.EF_NO_COMMENTS) }
+    let function = match info.kind {
+        .Accessor => info.setter_name,
+        .Method => NONE,
+        .Field => if info.is_static { info.variable_name } else { NONE },
+        .Untransformed => {
+            assert false
+            NONE
+        }
+    }
+    c.new_class_private_field_set_helper(p, receiver, info.brand_check_identifier, right, info.kind, function)
+}

@@ -1,0 +1,208 @@
+//! What stands for the private names of a class: Go's private environments.
+namespace transform.es
+
+@derive(Copy)
+struct PrivateIdentifierInfo {
+    kind: emit.PrivateIdentifierKind
+    is_static: bool = false
+    /// A reserved name like #constructor or a duplicate isn't.
+    is_valid: bool = false
+    /// The WeakMap of an instance field, the WeakSet for instance methods and accessors, or the class for static members.
+    brand_check_identifier: ast.Node = ast.Node {}
+    /// Holds a static field.
+    variable_name: ast.Node = ast.Node {}
+    method_name: ast.Node = ast.Node {}
+    getter_name: ast.Node = ast.Node {}
+    setter_name: ast.Node = ast.Node {}
+}
+
+fn ClassFields.start_class_lexical_environment(mut tx: ClassFields) {
+    tx.scopes.push(ClassScope { previous: tx.scope })
+    tx.scope = tx.scopes.len().to_u32()
+}
+fn ClassFields.end_class_lexical_environment(mut tx: ClassFields) {
+    assert tx.scope == tx.scopes.len().to_u32()
+    tx.scope = tx.scopes[tx.at()].previous
+    tx.scopes.truncate(tx.scopes.len() - 1)
+}
+priv fn ClassFields.at(tx: ClassFields) -> u64 {
+    assert tx.scope != 0
+    (tx.scope - 1).to_u64()
+}
+/// A copy of the current environment. Outside of classes, and before anything asked for it, it doesn't exist.
+fn ClassFields.environment(tx: ClassFields) -> ClassEnvironment { if tx.scope == 0 { ClassEnvironment {} } else { tx.scopes[tx.at()].data } }
+/// Go: getClassLexicalEnvironment, which makes it if it doesn't exist
+fn ClassFields.class_lexical_environment(mut tx: ClassFields) -> ClassEnvironment {
+    let i = tx.at()
+    tx.scopes[i].data.exists = true
+    tx.scopes[i].data
+}
+fn ClassFields.set_environment(mut tx: ClassFields, data: ClassEnvironment) {
+    let i = tx.at()
+    tx.scopes[i].data = data
+}
+fn ClassFields.set_class_constructor(mut tx: ClassFields, class_constructor: ast.Node) {
+    let data = tx.class_lexical_environment()
+    data.class_constructor = class_constructor
+    tx.set_environment(data)
+}
+fn ClassFields.set_class_name(mut tx: ClassFields, name: ast.Node) {
+    let i = tx.at()
+    tx.scopes[i].class_name = name
+}
+
+/// The variable for the class in static initializers, or NONE.
+fn ClassFields.try_get_class_this_no_container(mut tx: ClassFields) -> ast.Node {
+    let data = tx.class_lexical_environment()
+    if data.class_this.id != 0 { data.class_this } else { data.class_constructor }
+}
+fn ClassFields.try_get_class_this(mut tx: ClassFields, r: ast.Reader) -> ast.Node {
+    let class_this = tx.try_get_class_this_no_container()
+    if class_this.id != 0 { return class_this }
+    if tx.current_class_container.id != 0 { r.name(tx.current_class_container) } else { NONE }
+}
+
+/// By text, or for generated names by the node they are made for: names with the same text can belong to different nodes.
+priv fn private_name_key(c: emit.EmitContext, p: ast.Program, name: ast.Node) -> u64 {
+    if c.has_auto_generate_info(name) { return c.get_node_for_generated_name(p, name).id.to_u64() | 0x100000000 }
+    c.reader(p).text(name).id.to_u64()
+}
+fn ClassFields.set_private_identifier(mut tx: ClassFields, c: emit.EmitContext, p: ast.Program, name: ast.Node, info: PrivateIdentifierInfo) {
+    let i = tx.at()
+    let _ = tx.scopes[i].private_names.put(private_name_key(c, p, name), info)
+}
+/// Only what the current class declares.
+fn ClassFields.get_private_identifier(tx: ClassFields, c: emit.EmitContext, p: ast.Program, name: ast.Node) -> Option<PrivateIdentifierInfo> {
+    let info: PrivateIdentifierInfo = tx.scopes[tx.at()].private_names.get(private_name_key(c, p, name)) ?? return .None
+    .Some(info)
+}
+/// What the innermost class with the name has for it, if it is transformed.
+fn ClassFields.access_private_identifier(tx: ClassFields, c: emit.EmitContext, p: ast.Program, name: ast.Node) -> Option<PrivateIdentifierInfo> {
+    if tx.scope == 0 { return .None }
+    let key = private_name_key(c, p, name)
+    let scope = tx.scope
+    while scope != 0 {
+        let i = (scope - 1).to_u64()
+        if tx.scopes[i].private_names.contains(key) {
+            let info = tx.scopes[i].private_names.get(key) ?? return .None
+            return if info.kind is .Untransformed { .None } else { .Some(info) }
+        }
+        scope = tx.scopes[i].previous
+    }
+    .None
+}
+
+priv fn ClassFields.declare(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, identifier: ast.Node) {
+    if tx.requires_block_scoped_var(c.reader(p)) { c.add_lexical_declaration(identifier) } else { c.add_variable_declaration(identifier) }
+}
+/// `_` or `_C_` with the name of the class
+priv fn ClassFields.hoisted_prefix(tx: ClassFields, r: ast.Reader) -> std.bytes.Bytes {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_byte('_')
+    let class_name = tx.scopes[tx.at()].class_name
+    if class_name.id != 0 {
+        prefix.push_bytes(r.text_bytes(class_name))
+        prefix.push_byte('_')
+    }
+    move prefix
+}
+fn ClassFields.create_hoisted_variable_for_class(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, name_text: [u8], suffix: str) -> ast.Node {
+    let text = tx.hoisted_prefix(c.reader(p))
+    text.push_bytes(name_text)
+    let suffix_atom = c.intern(p, suffix)
+    let identifier = c.new_unique_name_ex(p, text.view_of(), emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_RESERVED_IN_NESTED_SCOPES, suffix: suffix_atom })
+    tx.declare(mut c, p, identifier)
+    identifier
+}
+fn ClassFields.create_hoisted_variable_for_private_name(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, name: ast.Node, suffix: str) -> ast.Node {
+    if !c.has_auto_generate_info(name) {
+        let text = c.reader(p).text_bytes(name)
+        return tx.create_hoisted_variable_for_class(mut c, p, emit.remove_leading_hash(text), suffix)
+    }
+    let prefix = tx.hoisted_prefix(c.reader(p))
+    let prefix_atom = c.intern(p, prefix.view_of())
+    let suffix_atom = c.intern(p, suffix)
+    let options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_RESERVED_IN_NESTED_SCOPES, prefix: prefix_atom, suffix: suffix_atom }
+    let identifier = c.new_generated_name_for_node_ex(p, name, options)
+    tx.declare(mut c, p, identifier)
+    identifier
+}
+
+priv fn is_reserved_private_name(c: emit.EmitContext, p: ast.Program, name: ast.Node) -> bool {
+    !c.has_auto_generate_info(name) && c.reader(p).text_bytes(name)[..].eq("#constructor")
+}
+
+/// `name = new WeakMap()` or `new WeakSet()`, for the next expression that is executed.
+priv fn ClassFields.initialize_weak_collection(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, name: ast.Node, constructor_name: str) {
+    let callee = c.new_identifier(p, constructor_name)
+    let arguments = c.overlay.new_node_list([])
+    let value = c.overlay.new_new_expression(callee, NO_LIST, arguments)
+    tx.pending_expressions.push(c.new_assignment_expression(name, value))
+}
+fn ClassFields.create_brand_check_weak_set_for_private_methods(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program) {
+    let weak_set_name = tx.scopes[tx.at()].weak_set_name
+    assert weak_set_name.id != 0
+    tx.initialize_weak_collection(mut c, p, weak_set_name, "WeakSet")
+}
+
+fn ClassFields.add_private_identifier_property_declaration_to_environment(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, name: ast.Node) {
+    let data = tx.class_lexical_environment()
+    let is_static = c.reader(p).has_static_modifier(n)
+    let is_valid = !is_reserved_private_name(c, p, name) && tx.get_private_identifier(c, p, name) is .None
+    let variable = tx.create_hoisted_variable_for_private_name(mut c, p, name, "")
+    if is_static {
+        let class = if data.class_this.id != 0 { data.class_this } else { data.class_constructor }
+        tx.set_private_identifier(c, p, name, PrivateIdentifierInfo { kind: .Field, is_static, is_valid, brand_check_identifier: class, variable_name: variable })
+    } else {
+        tx.set_private_identifier(c, p, name, PrivateIdentifierInfo { kind: .Field, is_static, is_valid, brand_check_identifier: variable })
+        tx.initialize_weak_collection(mut c, p, variable, "WeakMap")
+    }
+}
+/// Go: addPrivateIdentifierToEnvironment, with the functions for each kind of member
+fn ClassFields.add_private_identifier_to_environment(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) {
+    let data = tx.class_lexical_environment()
+    let r = c.reader(p)
+    let (name, kind, is_static, is_auto_accessor) = (r.name(n), r.kind(n), r.has_static_modifier(n), r.is_auto_accessor_property_declaration(n))
+    if kind is .PropertyDeclaration && !is_auto_accessor { return tx.add_private_identifier_property_declaration_to_environment(mut c, p, n, name) }
+    let previous = tx.get_private_identifier(c, p, name)
+    let is_valid = !is_reserved_private_name(c, p, name) && previous is .None
+    let info = PrivateIdentifierInfo { kind: .Accessor, is_static, is_valid }
+    match kind {
+        .MethodDeclaration => {
+            info.kind = .Method
+            info.method_name = tx.create_hoisted_variable_for_private_name(mut c, p, name, "")
+        },
+        .GetAccessor => info.getter_name = tx.create_hoisted_variable_for_private_name(mut c, p, name, "_get"),
+        .SetAccessor => info.setter_name = tx.create_hoisted_variable_for_private_name(mut c, p, name, "_set"),
+        _ => {
+            info.getter_name = tx.create_hoisted_variable_for_private_name(mut c, p, name, "_get")
+            info.setter_name = tx.create_hoisted_variable_for_private_name(mut c, p, name, "_set")
+        }
+    }
+    info.brand_check_identifier = if is_static { if data.class_this.id != 0 { data.class_this } else { data.class_constructor } } else { tx.scopes[tx.at()].weak_set_name }
+    assert info.brand_check_identifier.id != 0
+    // The getter and the setter of a name go together.
+    if previous is .Some(other) && other.kind is .Accessor && other.is_static == is_static {
+        if kind is .GetAccessor && other.getter_name.id == 0 {
+            other.getter_name = info.getter_name
+            info = other
+        } else if kind is .SetAccessor && other.setter_name.id == 0 {
+            other.setter_name = info.setter_name
+            info = other
+        }
+    }
+    tx.set_private_identifier(c, p, name, info)
+}
+
+fn ClassFields.get_hoisted_function_name(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if tx.access_private_identifier(c, p, r.name(n)) is .Some(info) {
+        return match info.kind {
+            .Method => info.method_name,
+            .Accessor => if r.is_get_accessor_declaration(n) { info.getter_name } else if r.is_set_accessor_declaration(n) { info.setter_name } else { NONE },
+            _ => NONE
+        }
+    }
+    assert false
+    NONE
+}

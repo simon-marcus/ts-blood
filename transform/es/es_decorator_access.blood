@@ -1,0 +1,274 @@
+//! `super` in static initializers, assignments, computed names and the expressions of decorators.
+namespace transform.es
+
+fn EsDecorators.visit_call_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (callee, arguments) = (r.expression(n), r.arguments(n))
+    if !r.is_super_property(callee) || tx.class_this.id == 0 { return tx.each_child(mut c, p, n) }
+    let expression = tx.node(mut c, p, callee)
+    let visited = tx.nodes(mut c, p, arguments)
+    let items = c.reader(p).list_items(visited)
+    let invocation = c.new_function_call_call(p, expression, tx.class_this, items)
+    set_original_and_range(mut c, p, invocation, n)
+    invocation
+}
+fn EsDecorators.visit_tagged_template_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (old_tag, old_template, flags) = (r.tagged_template_expression_tag(n), r.tagged_template_expression_template(n), r.flags(n))
+    if !r.is_super_property(old_tag) || tx.class_this.id == 0 { return tx.each_child(mut c, p, n) }
+    let tag = tx.node(mut c, p, old_tag)
+    let bound = c.new_function_bind_call(p, tag, tx.class_this, [])
+    set_original_and_range(mut c, p, bound, n)
+    let template = tx.node(mut c, p, old_template)
+    c.update(p, c.overlay.new_tagged_template_expression(bound, NONE, NO_LIST, template, flags), n)
+}
+priv fn EsDecorators.transforms_super(tx: EsDecorators, r: ast.Reader, n: ast.Node) -> bool {
+    tx.class_this.id != 0 && tx.class_super.id != 0 && r.is_super_property(n)
+}
+fn EsDecorators.visit_property_access_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (expression, name) = (r.expression(n), r.name(n))
+    if !tx.transforms_super(r, n) || !r.is_identifier(name) { return tx.each_child(mut c, p, n) }
+    let property_name = c.new_string_literal_from_node(p, name)
+    let property = c.new_reflect_get_call(p, tx.class_super, property_name, tx.class_this)
+    set_original_and_range(mut c, p, property, expression)
+    property
+}
+fn EsDecorators.visit_element_access_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (expression, argument) = (r.expression(n), r.element_access_expression_argument_expression(n))
+    if !tx.transforms_super(r, n) { return tx.each_child(mut c, p, n) }
+    let property_name = tx.node(mut c, p, argument)
+    let property = c.new_reflect_get_call(p, tx.class_super, property_name, tx.class_this)
+    set_original_and_range(mut c, p, property, expression)
+    property
+}
+/// The name in `super.x` or `super[x]` as an expression, or NONE if the access is another one.
+priv fn EsDecorators.super_property_name(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if !tx.transforms_super(r, n) { return NONE }
+    if r.is_element_access_expression(n) { return tx.node(mut c, p, r.element_access_expression_argument_expression(n)) }
+    let name = r.name(n)
+    if r.is_identifier(name) { c.new_string_literal_from_node(p, name) } else { NONE }
+}
+/// A name to read with and one to write with, which assigns the first one if that must be kept in a variable.
+priv fn getter_and_setter_name(mut c: emit.EmitContext, p: ast.Program, name: ast.Node) -> (ast.Node, ast.Node) {
+    if transform.is_simple_inlineable_expression(c.reader(p), name) { return (name, name) }
+    let temp = new_hoisted_temp(mut c, p)
+    (temp, c.new_assignment_expression(temp, name))
+}
+
+fn EsDecorators.visit_binary_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old: ast.Node, discarded: bool) -> ast.Node {
+    let n = old
+    let r = c.reader(p)
+    let (left, token, right) = (r.binary_expression_left(n), r.binary_expression_operator_token(n), r.binary_expression_right(n))
+    let operator = r.kind(token)
+    if r.is_destructuring_assignment(n) {
+        let pattern = tx.visit_assignment_pattern(mut c, p, left)
+        let value = tx.node(mut c, p, right)
+        return c.update(p, c.overlay.new_binary_expression(NO_LIST, pattern, NONE, token, value), n)
+    }
+    if r.is_assignment_expression(n, false) {
+        let named = tx.name_class(mut c, p, n, right)
+        if named != n { return tx.each_child(mut c, p, named) }
+        let name = tx.super_property_name(mut c, p, left)
+        if name.id != 0 { return tx.assign_super_property(mut c, p, n, name, discarded) }
+    }
+    if operator is .CommaToken {
+        let first = tx.node_by(mut c, p, .DiscardedValue, left)
+        let second = tx.node_by(mut c, p, if discarded { .DiscardedValue } else { .Main }, right)
+        return c.update(p, c.overlay.new_binary_expression(NO_LIST, first, NONE, token, second), n)
+    }
+    tx.each_child(mut c, p, n)
+}
+/// `super.x = ...`, `super[x] = ...`, or the same with another assignment operator
+priv fn EsDecorators.assign_super_property(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, name: ast.Node, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    let (left, right) = (r.binary_expression_left(n), r.binary_expression_right(n))
+    let operator = r.kind(r.binary_expression_operator_token(n))
+    let expression = tx.node(mut c, p, right)
+    let setter_name = name
+    if operator.is_compound_assignment() {
+        let (getter, setter) = getter_and_setter_name(mut c, p, name)
+        setter_name = setter
+        let get = c.new_reflect_get_call(p, tx.class_super, getter, tx.class_this)
+        set_original_and_range(mut c, p, get, left)
+        expression = c.new_binary(get, transform.get_non_assignment_operator_for_compound_assignment(operator), expression)
+        set_range(mut c, p, expression, n)
+    }
+    let temp = if discarded { NONE } else { new_hoisted_temp(mut c, p) }
+    if temp.id != 0 {
+        expression = c.new_assignment_expression(temp, expression)
+        set_range(mut c, p, expression, n)
+    }
+    tx.set_super_property(mut c, p, n, setter_name, expression, temp)
+}
+priv fn EsDecorators.set_super_property(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, name: ast.Node, value: ast.Node, temp: ast.Node) -> ast.Node {
+    let expression = c.new_reflect_set_call(p, tx.class_super, name, value, tx.class_this)
+    set_original_and_range(mut c, p, expression, n)
+    if temp.id == 0 { return expression }
+    let result = c.new_comma_expression(expression, temp)
+    set_range(mut c, p, result, n)
+    result
+}
+/// `_a = Reflect.get(_super, "x"), _a++, Reflect.set(_super, "x", _a)` for `super.x++`, where `_a` makes a number or bigint of the
+/// value. If somebody uses the result, another variable keeps it: `y = (_a = Reflect.get(_super, "x"), _b = _a++,
+/// Reflect.set(_super, "x", _a), _b)`.
+fn EsDecorators.visit_pre_or_postfix_unary_expression(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, discarded: bool) -> ast.Node {
+    let r = c.reader(p)
+    if !(unary_operator(r, n) is .PlusPlusToken | .MinusMinusToken) { return tx.each_child(mut c, p, n) }
+    let operand = r.skip_parentheses(unary_operand(r, n))
+    let name = tx.super_property_name(mut c, p, operand)
+    if name.id == 0 { return tx.each_child(mut c, p, n) }
+    let (getter_name, setter_name) = getter_and_setter_name(mut c, p, name)
+    let get = c.new_reflect_get_call(p, tx.class_super, getter_name, tx.class_this)
+    set_original_and_range(mut c, p, get, n)
+    let temp = if discarded { NONE } else { new_hoisted_temp(mut c, p) }
+    let expression = expand_pre_or_postfix_increment_or_decrement_expression(mut c, p, n, get, temp)
+    tx.set_super_property(mut c, p, n, setter_name, expression, temp)
+}
+
+/// The name of an element as an expression, and what the element is called with.
+fn EsDecorators.visit_referenced_property_name(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> (ast.Node, ast.Node) {
+    let r = c.reader(p)
+    if r.is_property_name_literal(n) || r.is_private_identifier(n) {
+        let literal = c.new_string_literal_from_node(p, n)
+        return (literal, tx.node(mut c, p, n))
+    }
+    let expression = r.expression(n)
+    if r.is_property_name_literal(expression) && !r.is_identifier(expression) {
+        let literal = c.new_string_literal_from_node(p, expression)
+        return (literal, tx.node(mut c, p, n))
+    }
+    let referenced_name = c.new_generated_name_for_node(p, n)
+    c.add_variable_declaration(referenced_name)
+    let visited = tx.node(mut c, p, expression)
+    let key = c.new_prop_key_helper(p, visited)
+    let assignment = c.new_assignment_expression(referenced_name, key)
+    let injected = tx.inject_pending_expressions(mut c, p, assignment)
+    (referenced_name, c.update(p, c.overlay.new_computed_property_name(injected), n))
+}
+fn EsDecorators.visit_property_name(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_computed_property_name(n) { tx.visit_computed_property_name(mut c, p, n) } else { tx.node(mut c, p, n) }
+}
+fn EsDecorators.visit_computed_property_name(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let expression = tx.node(mut c, p, c.reader(p).expression(n))
+    if !transform.is_simple_inlineable_expression(c.reader(p), expression) { expression = tx.inject_pending_expressions(mut c, p, expression) }
+    c.update(p, c.overlay.new_computed_property_name(expression), n)
+}
+
+priv fn EsDecorators.visit_destructuring_assignment_target(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).kind(n) is .ObjectLiteralExpression | .ArrayLiteralExpression { return tx.visit_assignment_pattern(mut c, p, n) }
+    let name = tx.super_property_name(mut c, p, n)
+    if name.id == 0 { return tx.each_child(mut c, p, n) }
+    let parameter = c.new_temp_variable(p)
+    let set = c.new_reflect_set_call(p, tx.class_super, name, parameter, tx.class_this)
+    let expression = c.new_assignment_target_wrapper(p, parameter, set)
+    set_original_and_range(mut c, p, expression, n)
+    expression
+}
+priv fn EsDecorators.visit_assignment_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old: ast.Node) -> ast.Node {
+    if !c.reader(p).is_assignment_expression(old, true) { return tx.visit_destructuring_assignment_target(mut c, p, old) }
+    let n = tx.name_class(mut c, p, old, c.reader(p).binary_expression_right(old))
+    let target = tx.visit_destructuring_assignment_target(mut c, p, c.reader(p).binary_expression_left(n))
+    let initializer = tx.node(mut c, p, c.reader(p).binary_expression_right(n))
+    let operator = c.reader(p).binary_expression_operator_token(n)
+    c.update(p, c.overlay.new_binary_expression(NO_LIST, target, NONE, operator, initializer), n)
+}
+fn EsDecorators.visit_array_assignment_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_omitted_expression(n) { return tx.each_child(mut c, p, n) }
+    if !r.is_spread_element(n) { return tx.visit_assignment_element(mut c, p, n) }
+    let old = r.expression(n)
+    if !r.is_left_hand_side_expression(old) { return tx.each_child(mut c, p, n) }
+    let expression = tx.visit_destructuring_assignment_target(mut c, p, old)
+    c.update(p, c.overlay.new_spread_element(expression), n)
+}
+priv fn EsDecorators.visit_assignment_property(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let (old_name, initializer) = (c.reader(p).name(n), c.reader(p).initializer(n))
+    let name = tx.node(mut c, p, old_name)
+    let is_assignment = c.reader(p).is_assignment_expression(initializer, true)
+    if !is_assignment && !c.reader(p).is_left_hand_side_expression(initializer) { return tx.each_child(mut c, p, n) }
+    let target = if is_assignment { tx.visit_assignment_element(mut c, p, initializer) } else { tx.visit_destructuring_assignment_target(mut c, p, initializer) }
+    c.update(p, c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, target), n)
+}
+fn EsDecorators.visit_object_assignment_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    match r.kind(n) {
+        .SpreadAssignment => {
+            let old = r.expression(n)
+            if !r.is_left_hand_side_expression(old) { return tx.each_child(mut c, p, n) }
+            let expression = tx.visit_destructuring_assignment_target(mut c, p, old)
+            c.update(p, c.overlay.new_spread_assignment(expression), n)
+        },
+        .ShorthandPropertyAssignment => {
+            let named = tx.name_class(mut c, p, n, r.shorthand_property_assignment_object_assignment_initializer(n))
+            tx.each_child(mut c, p, named)
+        },
+        .PropertyAssignment => tx.visit_assignment_property(mut c, p, n),
+        _ => tx.each_child(mut c, p, n)
+    }
+}
+priv fn EsDecorators.visit_assignment_pattern(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_array_literal_expression(n) {
+        let elements = tx.nodes_by(mut c, p, .ArrayAssignment, c.reader(p).array_literal_expression_elements(n))
+        let multi_line = c.reader(p).array_literal_expression_multi_line(n)
+        return c.update(p, c.overlay.new_array_literal_expression(elements, multi_line), n)
+    }
+    let properties = tx.nodes_by(mut c, p, .ObjectAssignment, c.reader(p).object_literal_expression_properties(n))
+    let multi_line = c.reader(p).object_literal_expression_multi_line(n)
+    c.update(p, c.overlay.new_object_literal_expression(properties, multi_line), n)
+}
+
+/// Puts pending expressions before another one, inside of its parentheses. The other one can be NONE.
+priv fn prepend_expressions(mut c: emit.EmitContext, p: ast.Program, pending: [ast.Node], expression: ast.Node) -> ast.Node {
+    if pending.len() == 0 { return expression }
+    if expression.id == 0 { return c.inline_expressions(p, pending) }
+    if c.reader(p).is_parenthesized_expression(expression) {
+        let inner = c.inline_expressions(p, concat([pending, [c.reader(p).expression(expression)]]))
+        return c.update(p, c.overlay.new_parenthesized_expression(inner), expression)
+    }
+    c.inline_expressions(p, concat([pending, [expression]]))
+}
+priv fn EsDecorators.inject_pending_expressions(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> ast.Node {
+    let pending = std.mem.take(mut tx.pending_expressions)
+    prepend_expressions(mut c, p, pending, expression)
+}
+fn EsDecorators.inject_pending_initializers(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, info: u64, is_static: bool, expression: ast.Node) -> ast.Node {
+    let pending = if is_static { std.mem.take(mut tx.infos[info].pending_static_initializers) } else { std.mem.take(mut tx.infos[info].pending_instance_initializers) }
+    prepend_expressions(mut c, p, pending, expression)
+}
+
+fn EsDecorators.transform_all_decorators_of_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, decorators: [ast.Node]) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    for decorator in decorators { result.push(tx.transform_decorator(mut c, p, decorator)) }
+    result
+}
+priv fn EsDecorators.transform_decorator(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, decorator: ast.Node) -> ast.Node {
+    let expression = tx.node(mut c, p, c.reader(p).expression(decorator))
+    c.set_emit_flags(expression, emit.EF_NO_COMMENTS)
+    // `a.b` as a decorator is called with `a` as `this`.
+    let r = c.reader(p)
+    if !(r.kind(r.skip_outer_expressions(expression, ast.OEK_ALL)) is .PropertyAccessExpression | .ElementAccessExpression) { return expression }
+    let (target, this_arg) = create_decorator_call_binding(mut c, p, expression)
+    let bound = c.new_function_bind_call(p, target, this_arg, [])
+    c.restore_outer_expressions(p, expression, bound, ast.OEK_ALL)
+}
+/// The function to call and its `this`. Go: createCallBinding
+priv fn create_decorator_call_binding(mut c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> (ast.Node, ast.Node) {
+    let r = c.reader(p)
+    let callee = r.skip_outer_expressions(expression, ast.OEK_ALL)
+    if r.is_super_property(callee) || r.kind(callee) is .SuperKeyword { return (callee, c.new_this_expression()) }
+    if c.emit_flags(callee) & emit.EF_HELPER_NAME != 0 { return (callee, c.new_void_zero_expression(p)) }
+    let is_property = r.is_property_access_expression(callee)
+    if !is_property && !r.is_element_access_expression(callee) { return (expression, c.new_void_zero_expression(p)) }
+    let object = r.expression(callee)
+    let name = if is_property { r.name(callee) } else { r.element_access_expression_argument_expression(callee) }
+    if r.kind(r.skip_parentheses(object)) is .ThisKeyword | .NumericLiteral | .BigIntLiteral | .StringLiteral { return (callee, object) }
+    let this_arg = new_hoisted_temp(mut c, p)
+    let assignment = c.new_assignment_expression(this_arg, object)
+    set_range(mut c, p, assignment, object)
+    let target = if is_property { c.new_property_access(assignment, name) } else { c.overlay.new_element_access_expression(assignment, NONE, name, ast.NF_NONE) }
+    set_range(mut c, p, target, callee)
+    (target, this_arg)
+}

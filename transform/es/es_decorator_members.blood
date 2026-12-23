@@ -1,0 +1,379 @@
+//! Decorated members of classes, and the descriptors that stand in for private ones.
+namespace transform.es
+
+/// Which descriptor a private element gets. Go: createDescriptorFunc
+@derive(Copy)
+enum DescriptorKind {
+    None
+    Method
+    GetAccessor
+    SetAccessor
+    AccessorProperty
+}
+/// Go: partialResult
+@derive(Copy)
+struct ElementResult {
+    modifiers: ast.List = ast.List {}
+    name: ast.Node = ast.Node {}
+    initializers_name: ast.Node = ast.Node {}
+    extra_initializers_name: ast.Node = ast.Node {}
+    descriptor_name: ast.Node = ast.Node {}
+    this_arg: ast.Node = ast.Node {}
+}
+
+priv fn finish_class_element(mut c: emit.EmitContext, p: ast.Program, updated: ast.Node, original: ast.Node) -> ast.Node {
+    if updated != original {
+        // The source map begins behind decorators and modifiers, but the comments are those of the whole.
+        c.assign_comment_range(p, updated, original)
+        c.set_source_map_range(updated, transform.move_range_past_decorators(c.reader(p), original))
+    }
+    updated
+}
+priv fn keep_modifier(mut c: emit.EmitContext, p: ast.Program, modifiers: ast.List, kind: ast.Kind) -> ast.List {
+    c.visit_nodes(p, modifiers) { mut c, child => if c.reader(p).kind(child) == kind { child } else { NONE } }
+}
+
+/// Evaluates the decorators of a member, adds the statement that applies them, and visits its name.
+priv fn EsDecorators.partial_transform_class_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, member: ast.Node, descriptor_kind: DescriptorKind) -> ElementResult {
+    let info = tx.class_info
+    if info == 0 {
+        let modifiers = tx.nodes_by(mut c, p, .Modifier, c.reader(p).modifiers(member))
+        tx.enter_name()
+        let name = tx.visit_property_name(mut c, p, c.reader(p).name(member))
+        tx.exit_name()
+        return ElementResult { modifiers, name }
+    }
+    // Decorators are evaluated outside of the class, where `this` isn't the class.
+    let saved_class_this = tx.class_this
+    tx.class_this = NONE
+    let decorators = tx.transform_all_decorators_of_declaration(mut c, p, c.reader(p).decorators(member))
+    tx.class_this = saved_class_this
+    let result = ElementResult { modifiers: tx.nodes_by(mut c, p, .Modifier, c.reader(p).modifiers(member)) }
+    if decorators.len() > 0 { tx.decorate_class_element(mut c, p, info, member, descriptor_kind, decorators, mut result) }
+    if result.name.id == 0 {
+        tx.enter_name()
+        result.name = tx.visit_property_name(mut c, p, c.reader(p).name(member))
+        tx.exit_name()
+    }
+    let r = c.reader(p)
+    // Without modifiers the comments before the name would be written twice.
+    if r.list_len(result.modifiers) == 0 && (r.is_method_declaration(member) || r.is_property_declaration(member)) { c.set_emit_flags(result.name, emit.EF_NO_LEADING_COMMENTS) }
+    result
+}
+/// `_member_decorators = [...]` among the pending expressions, and a call of `__esDecorate` among the statements of the class.
+priv fn EsDecorators.decorate_class_element(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, info: u64, member: ast.Node, descriptor_kind: DescriptorKind, decorators: [ast.Node], mut result: ElementResult) {
+    let decorators_name = create_helper_variable(mut c, p, member, "decorators")
+    let list = c.overlay.new_node_list(decorators)
+    let array = c.overlay.new_array_literal_expression(list, false)
+    let assignment = c.new_assignment_expression(decorators_name, array)
+    let at = tx.infos[info].member_infos.len()
+    tx.infos[info].member_infos.push(MemberInfo { member, decorators_name })
+    tx.pending_expressions.push(assignment)
+
+    let r = c.reader(p)
+    let is_static = r.is_static(member)
+    let is_auto_accessor = r.is_auto_accessor_property_declaration(member)
+    let is_property = r.is_property_declaration(member)
+    let is_private_element = r.is_private_identifier_class_element_declaration(member)
+    let kind: str = match r.kind(member) {
+        .GetAccessor => "getter",
+        .SetAccessor => "setter",
+        .MethodDeclaration => "method",
+        _ => if is_auto_accessor { "accessor" } else { "field" }
+    }
+    let has_get = !(r.kind(member) is .SetAccessor)
+    let has_set = is_property || r.kind(member) is .SetAccessor
+
+    let member_name = r.name(member)
+    let is_private = r.is_private_identifier(member_name)
+    let name_computed = !(r.is_identifier(member_name) || is_private)
+    let name = member_name
+    if name_computed {
+        let literal = if r.is_property_name_literal(member_name) { member_name } else { r.expression(member_name) }
+        if r.is_property_name_literal(literal) && !r.is_identifier(literal) { name = c.new_string_literal_from_node(p, literal) } else {
+            tx.enter_name()
+            let (referenced, visited) = tx.visit_referenced_property_name(mut c, p, member_name)
+            tx.exit_name()
+            name = referenced
+            result.name = visited
+        }
+    }
+    let metadata = tx.infos[info].metadata_reference
+    let context = c.new_es_decorate_class_element_context_object(p, kind, emit.ElementContext { name_computed, name, is_static, is_private, has_get, has_set, metadata })
+
+    let initializers = NONE
+    let extra_initializers = NONE
+    if is_property {
+        initializers = create_helper_variable(mut c, p, member, "initializers")
+        extra_initializers = create_helper_variable(mut c, p, member, "extraInitializers")
+        tx.infos[info].member_infos[at].initializers_name = initializers
+        tx.infos[info].member_infos[at].extra_initializers_name = extra_initializers
+        result.initializers_name = initializers
+        result.extra_initializers_name = extra_initializers
+        if is_static { result.this_arg = tx.infos[info].class_this }
+    } else {
+        extra_initializers = if is_static { tx.infos[info].static_method_extra_initializers_name } else { tx.infos[info].instance_method_extra_initializers_name }
+        assert extra_initializers.id != 0
+        initializers = c.overlay.new_null_keyword()
+    }
+    let constructor = if is_property && !is_auto_accessor { c.overlay.new_null_keyword() } else { c.new_this_expression() }
+    let descriptor_arg = NONE
+    if is_private_element && !(descriptor_kind is .None) {
+        let modifiers = if is_property { NO_LIST } else { keep_modifier(mut c, p, result.modifiers, .AsyncKeyword) }
+        let descriptor = tx.create_descriptor_object(mut c, p, descriptor_kind, member, modifiers)
+        result.descriptor_name = create_helper_variable(mut c, p, member, "descriptor")
+        tx.infos[info].member_infos[at].descriptor_name = result.descriptor_name
+        descriptor_arg = c.new_assignment_expression(result.descriptor_name, descriptor)
+    } else { descriptor_arg = c.overlay.new_null_keyword() }
+    let helper = c.new_es_decorate_helper(p, [constructor, descriptor_arg, decorators_name, context, initializers, extra_initializers])
+    let statement = c.overlay.new_expression_statement(helper)
+    c.set_source_map_range(statement, transform.move_range_past_decorators(c.reader(p), member))
+    if is_property && !is_auto_accessor {
+        if is_static { tx.infos[info].static_field_decoration_statements.push(statement) } else { tx.infos[info].non_static_field_decoration_statements.push(statement) }
+    } else if is_static { tx.infos[info].static_non_field_decoration_statements.push(statement) }
+    else { tx.infos[info].non_static_non_field_decoration_statements.push(statement) }
+}
+
+fn EsDecorators.visit_method_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.enter_class_element(c.reader(p), n)
+    let result = tx.partial_transform_class_element(mut c, p, n, .Method)
+    if result.descriptor_name.id != 0 {
+        tx.exit_class_element()
+        let value = named_access(mut c, p, result.descriptor_name, "value")
+        let forwarder = create_get_forwarder(mut c, p, result.modifiers, result.name, value)
+        return finish_class_element(mut c, p, forwarder, n)
+    }
+    let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+    let body = tx.node(mut c, p, c.reader(p).body(n))
+    tx.exit_class_element()
+    let asterisk = c.reader(p).asterisk_token(n)
+    let updated = c.update(p, c.overlay.new_method_declaration(result.modifiers, asterisk, result.name, NONE, NO_LIST, parameters, NONE, NONE, body), n)
+    finish_class_element(mut c, p, updated, n)
+}
+fn EsDecorators.visit_get_accessor_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.enter_class_element(c.reader(p), n)
+    let result = tx.partial_transform_class_element(mut c, p, n, .GetAccessor)
+    if result.descriptor_name.id != 0 {
+        tx.exit_class_element()
+        let forwarder = create_get_accessor_descriptor_forwarder(mut c, p, result.modifiers, result.name, result.descriptor_name)
+        return finish_class_element(mut c, p, forwarder, n)
+    }
+    let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+    let body = tx.node(mut c, p, c.reader(p).body(n))
+    tx.exit_class_element()
+    let updated = c.update(p, c.overlay.new_get_accessor(result.modifiers, result.name, NO_LIST, parameters, NONE, NONE, body), n)
+    finish_class_element(mut c, p, updated, n)
+}
+fn EsDecorators.visit_set_accessor_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.enter_class_element(c.reader(p), n)
+    let result = tx.partial_transform_class_element(mut c, p, n, .SetAccessor)
+    if result.descriptor_name.id != 0 {
+        tx.exit_class_element()
+        let forwarder = create_set_accessor_descriptor_forwarder(mut c, p, result.modifiers, result.name, result.descriptor_name)
+        return finish_class_element(mut c, p, forwarder, n)
+    }
+    let parameters = tx.nodes(mut c, p, c.reader(p).parameters(n))
+    let body = tx.node(mut c, p, c.reader(p).body(n))
+    tx.exit_class_element()
+    let updated = c.update(p, c.overlay.new_set_accessor(result.modifiers, result.name, NO_LIST, parameters, NONE, NONE, body), n)
+    finish_class_element(mut c, p, updated, n)
+}
+
+fn EsDecorators.visit_class_static_block_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    tx.enter_class_element(c.reader(p), n)
+    let result = NONE
+    if is_class_named_evaluation_helper_block(c, p, n) {
+        result = tx.each_child(mut c, p, n)
+        // A new block must still be known as one that sets the name.
+        let assigned_name = c.assigned_name(n)
+        if assigned_name.id != 0 && result != n { c.set_assigned_name(result, assigned_name) }
+    } else if is_class_this_assignment_block(c, p, n) {
+        let saved = tx.class_this
+        tx.class_this = NONE
+        result = tx.each_child(mut c, p, n)
+        tx.class_this = saved
+    } else {
+        // Variables for the block stay in the block.
+        c.start_variable_environment()
+        result = tx.each_child(mut c, p, n)
+        let variables = c.end_variable_environment()
+        if variables.len() > 0 {
+            let r = c.reader(p)
+            let body = r.body(result)
+            let multi_line = r.block_multi_line(body)
+            let statements = concat([variables, r.list_items(r.block_statements(body))])
+            result = static_block_of(mut c, statements, multi_line)
+        }
+        if tx.class_info != 0 {
+            let info = tx.class_info
+            tx.infos[info].has_static_initializers = true
+            let pending = std.mem.take(mut tx.infos[info].pending_static_initializers)
+            if pending.len() > 0 {
+                // In a block of their own they can't mean variables of this one.
+                let block = static_block_of(mut c, expression_statements(mut c, p, pending), true)
+                tx.exit_class_element()
+                return transform.single_or_many(mut c, [block, result])
+            }
+        }
+    }
+    tx.exit_class_element()
+    result
+}
+
+fn EsDecorators.visit_property_declaration(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, old: ast.Node) -> ast.Node {
+    let n = tx.name_class(mut c, p, old, c.reader(p).initializer(old))
+    tx.enter_class_element(c.reader(p), n)
+    // The TypeScript transformer elides these.
+    assert !c.reader(p).has_syntactic_modifier(n, ast.MF_AMBIENT)
+    let is_accessor = c.reader(p).has_accessor_modifier(n)
+    let is_static = c.reader(p).is_static(n)
+    let result = tx.partial_transform_class_element(mut c, p, n, if is_accessor { .AccessorProperty } else { .None })
+
+    c.start_variable_environment()
+    let initializer = tx.node(mut c, p, c.reader(p).initializer(n))
+    if result.initializers_name.id != 0 {
+        let this_arg = if result.this_arg.id != 0 { result.this_arg } else { c.new_this_expression() }
+        if initializer.id == 0 { initializer = c.new_void_zero_expression(p) }
+        initializer = c.new_run_initializers_helper(p, this_arg, result.initializers_name, initializer)
+    }
+    let info = tx.class_info
+    if is_static && info != 0 && initializer.id != 0 { tx.infos[info].has_static_initializers = true }
+    let variables = c.end_variable_environment()
+    if variables.len() > 0 {
+        variables.push(c.overlay.new_return_statement(initializer))
+        initializer = c.new_immediately_invoked_arrow_function(variables)
+    }
+    if info != 0 {
+        initializer = tx.inject_pending_initializers(mut c, p, info, is_static, initializer)
+        if result.extra_initializers_name.id != 0 {
+            let class_this = if is_static { tx.infos[info].class_this } else { NONE }
+            let this_arg = if class_this.id != 0 { class_this } else { c.new_this_expression() }
+            let extra = c.new_run_initializers_helper(p, this_arg, result.extra_initializers_name, NONE)
+            if is_static { tx.infos[info].pending_static_initializers.push(extra) } else { tx.infos[info].pending_instance_initializers.push(extra) }
+        }
+    }
+    tx.exit_class_element()
+    if is_accessor && result.descriptor_name.id != 0 { return tx.forward_auto_accessor(mut c, p, n, result, initializer) }
+    let updated = c.update(p, c.overlay.new_property_declaration(result.modifiers, result.name, NONE, NONE, initializer), n)
+    finish_class_element(mut c, p, updated, n)
+}
+/// `#x_1 = 1; get #x() { return _private_x_descriptor.get.call(this); } set #x(value) { _private_x_descriptor.set.call(this, value); }`
+/// for `accessor #x = 1`
+priv fn EsDecorators.forward_auto_accessor(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, result: ElementResult, initializer: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (comment_range, source_map_range) = (c.comment_range(r, n), c.source_map_range(r, n))
+    let name = r.name(n)
+    let name_range = c.source_map_range(r, name)
+    // One declaration becomes two, so that a computed name must be kept.
+    let (getter_name, setter_name) = (result.name, result.name)
+    if r.is_computed_property_name(name) && !transform.is_simple_inlineable_expression(r, r.expression(name)) {
+        let expression = r.expression(name)
+        let cache_assignment = find_computed_property_name_cache_assignment(r, name)
+        if cache_assignment.id != 0 {
+            let visited = tx.node(mut c, p, expression)
+            getter_name = c.update(p, c.overlay.new_computed_property_name(visited), name)
+            let left = c.reader(p).binary_expression_left(cache_assignment)
+            setter_name = c.update(p, c.overlay.new_computed_property_name(left), name)
+        } else {
+            let span = r.span(expression)
+            let temp = c.new_temp_variable(p)
+            c.set_source_map_range(temp, span)
+            c.add_variable_declaration(temp)
+            let visited = tx.node(mut c, p, expression)
+            let assignment = c.new_assignment_expression(temp, visited)
+            c.set_source_map_range(assignment, span)
+            getter_name = c.update(p, c.overlay.new_computed_property_name(assignment), name)
+            setter_name = c.update(p, c.overlay.new_computed_property_name(temp), name)
+        }
+    }
+    let modifiers = c.visit_nodes(p, result.modifiers) { mut c, child => if c.reader(p).kind(child) is .AccessorKeyword { NONE } else { child } }
+    let backing_field = create_accessor_property_backing_field(mut c, p, n, modifiers, initializer)
+    c.set_original(backing_field, n)
+    c.set_emit_flags(backing_field, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(backing_field, source_map_range)
+    c.set_source_map_range(c.reader(p).name(backing_field), name_range)
+    let getter = create_get_accessor_descriptor_forwarder(mut c, p, modifiers, getter_name, result.descriptor_name)
+    c.set_original(getter, n)
+    c.set_comment_range(getter, comment_range)
+    c.set_source_map_range(getter, source_map_range)
+    let setter = create_set_accessor_descriptor_forwarder(mut c, p, modifiers, setter_name, result.descriptor_name)
+    c.set_original(setter, n)
+    c.set_emit_flags(setter, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(setter, source_map_range)
+    transform.single_or_many(mut c, [backing_field, getter, setter])
+}
+
+/// `value: function () { ... }`, with "get" or "set" for accessors
+priv fn create_descriptor_method(mut c: emit.EmitContext, p: ast.Program, original: ast.Node, modifiers: ast.List, asterisk: ast.Node, kind: [u8], parameters: ast.List, old_body: ast.Node) -> ast.Node {
+    let body = old_body
+    if body.id == 0 { body = c.overlay.new_block(c.overlay.new_node_list([]), false) }
+    let range = transform.move_range_past_decorators(c.reader(p), original)
+    let function = c.overlay.new_function_expression(modifiers, asterisk, NONE, NO_LIST, parameters, NONE, NONE, body)
+    c.set_original(function, original)
+    c.set_source_map_range(function, range)
+    c.set_emit_flags(function, emit.EF_NO_COMMENTS)
+    let function_name = c.new_string_literal_from_node(p, c.reader(p).name(original))
+    let value: [u8] = "value"
+    let named = c.new_set_function_name_helper(p, function, function_name, if kind == value { "" } else { kind })
+    let property = c.new_identifier(p, kind)
+    let method = c.overlay.new_property_assignment(NO_LIST, property, NONE, NONE, named)
+    c.set_original(method, original)
+    c.set_source_map_range(method, range)
+    c.set_emit_flags(method, emit.EF_NO_COMMENTS)
+    method
+}
+/// The object that a decorator of a private element gets instead of a property descriptor. Go: the createDescriptor functions
+priv fn EsDecorators.create_descriptor_object(mut tx: EsDecorators, mut c: emit.EmitContext, p: ast.Program, kind: DescriptorKind, member: ast.Node, modifiers: ast.List) -> ast.Node {
+    if kind is .AccessorProperty { return create_accessor_property_descriptor_object(mut c, p, member) }
+    let parameters = if kind is .GetAccessor { NO_LIST } else { tx.nodes(mut c, p, c.reader(p).parameters(member)) }
+    let body = tx.node(mut c, p, c.reader(p).body(member))
+    if kind is .GetAccessor { parameters = c.overlay.new_node_list([]) }
+    let asterisk = if kind is .Method { c.reader(p).asterisk_token(member) } else { NONE }
+    let property: str = match kind {
+        .GetAccessor => "get",
+        .SetAccessor => "set",
+        _ => "value"
+    }
+    let method = create_descriptor_method(mut c, p, member, modifiers, asterisk, property, parameters, body)
+    c.overlay.new_object_literal_expression(c.overlay.new_node_list([method]), false)
+}
+/// `{ get() { return this.#x_1; }, set(value) { this.#x_1 = value; } }`
+priv fn create_accessor_property_descriptor_object(mut c: emit.EmitContext, p: ast.Program, member: ast.Node) -> ast.Node {
+    let backing = accessor_storage_name(mut c, p, c.reader(p).name(member))
+    let read = c.new_property_access(c.new_this_expression(), backing)
+    let get_body = c.overlay.new_block(c.overlay.new_node_list([c.overlay.new_return_statement(read)]), false)
+    let get_parameters = c.overlay.new_node_list([])
+    let getter = create_descriptor_method(mut c, p, member, NO_LIST, NONE, "get", get_parameters, get_body)
+    let set_parameters = c.overlay.new_node_list([value_parameter(mut c, p)])
+    let written = c.new_property_access(c.new_this_expression(), backing)
+    let assignment = c.new_assignment_expression(written, c.new_identifier(p, "value"))
+    let set_body = c.overlay.new_block(c.overlay.new_node_list([c.overlay.new_expression_statement(assignment)]), false)
+    let setter = create_descriptor_method(mut c, p, member, NO_LIST, NONE, "set", set_parameters, set_body)
+    c.overlay.new_object_literal_expression(c.overlay.new_node_list([getter, setter]), false)
+}
+priv fn value_parameter(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    c.overlay.new_parameter(NO_LIST, NONE, c.new_identifier(p, "value"), NONE, NONE, NONE)
+}
+
+/// `get name() { return value; }`, for a method too: `get #m() { return _private_m_descriptor.value; }`
+priv fn create_get_forwarder(mut c: emit.EmitContext, p: ast.Program, modifiers: ast.List, name: ast.Node, value: ast.Node) -> ast.Node {
+    let static_only = keep_modifier(mut c, p, modifiers, .StaticKeyword)
+    let parameters = c.overlay.new_node_list([])
+    let body = c.overlay.new_block(c.overlay.new_node_list([c.overlay.new_return_statement(value)]), false)
+    c.overlay.new_get_accessor(static_only, name, NO_LIST, parameters, NONE, NONE, body)
+}
+priv fn create_get_accessor_descriptor_forwarder(mut c: emit.EmitContext, p: ast.Program, modifiers: ast.List, name: ast.Node, descriptor_name: ast.Node) -> ast.Node {
+    let function = named_access(mut c, p, descriptor_name, "get")
+    let this_arg = c.new_this_expression()
+    let call = c.new_function_call_call(p, function, this_arg, [])
+    create_get_forwarder(mut c, p, modifiers, name, call)
+}
+priv fn create_set_accessor_descriptor_forwarder(mut c: emit.EmitContext, p: ast.Program, modifiers: ast.List, name: ast.Node, descriptor_name: ast.Node) -> ast.Node {
+    let static_only = keep_modifier(mut c, p, modifiers, .StaticKeyword)
+    let parameters = c.overlay.new_node_list([value_parameter(mut c, p)])
+    let function = named_access(mut c, p, descriptor_name, "set")
+    let (this_arg, value) = (c.new_this_expression(), c.new_identifier(p, "value"))
+    let call = c.new_function_call_call(p, function, this_arg, [value])
+    let body = c.overlay.new_block(c.overlay.new_node_list([c.overlay.new_return_statement(call)]), false)
+    c.overlay.new_set_accessor(static_only, name, NO_LIST, parameters, NONE, NONE, body)
+}

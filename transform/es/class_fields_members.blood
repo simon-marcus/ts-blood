@@ -1,0 +1,520 @@
+//! Members of classes: methods, fields, auto-accessors and the constructor that gets the initializers.
+namespace transform.es
+
+fn ClassFields.should_transform_auto_accessors_in_current_class(tx: ClassFields) -> bool {
+    // For ESNext only where initializers move to the constructor.
+    tx.transform_auto_accessors || tx.environment().facts & FACT_WILL_HOIST_INITIALIZERS_TO_CONSTRUCTOR != 0
+}
+fn ClassFields.should_always_transform_private_static_elements(_tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    c.reader(p).has_static_modifier(n) && c.emit_flags(n) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS != 0
+}
+fn ClassFields.should_transform_class_element_to_weak_map(tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    tx.transform_private_elements_or_static_blocks || tx.should_always_transform_private_static_elements(c, p, n)
+}
+
+fn ClassFields.visit_method_or_accessor_declaration<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if !r.is_private_identifier_class_element_declaration(n) || !tx.should_transform_class_element_to_weak_map(c, p, n) { return tx.each_child_by(mut h, mut c, p, .ClassElement, n) }
+    let (name, asterisk) = (r.name(n), if r.is_method_declaration(n) { r.asterisk_token(n) } else { NONE })
+    if tx.is_invalid_private_element(c, p, name) { return n }
+    let function_name = tx.get_hoisted_function_name(mut c, p, n)
+    if function_name.id != 0 {
+        let modifiers = transform.extract_modifiers(mut c, p, c.reader(p).modifiers(n), ~(ast.MF_STATIC | ast.MF_ACCESSOR))
+        c.start_variable_environment()
+        let saved = tx.in_iteration_statement
+        tx.in_iteration_statement = false
+        let body = c.visit_function_body(p, c.reader(p).body(n)) { mut c, child => tx.visit(mut h, mut c, p, child) }
+        let parameters = tx.nodes(mut h, mut c, p, c.reader(p).parameters(n))
+        tx.in_iteration_statement = saved
+        let function = c.overlay.new_function_expression(modifiers, asterisk, function_name, NO_LIST, parameters, NONE, NONE, body)
+        tx.pending_expressions.push(c.new_assignment_expression(function_name, function))
+    }
+    NONE
+}
+/// Wrong code stays as it is.
+priv fn ClassFields.is_invalid_private_element(tx: ClassFields, c: emit.EmitContext, p: ast.Program, name: ast.Node) -> bool {
+    if tx.get_private_identifier(c, p, name) is .Some(info) { return info.kind is .Untransformed || !info.is_valid }
+    assert false
+    true
+}
+
+fn ClassFields.visit_property_declaration<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_auto_accessor_property_declaration(n) &&
+        (tx.should_transform_auto_accessors_in_current_class() || tx.should_always_transform_private_static_elements(c, p, n)) { return tx.transform_auto_accessor(mut h, mut c, p, n) }
+    tx.transform_field_initializer(mut h, mut c, p, n)
+}
+
+fn accessor_storage_name(mut c: emit.EmitContext, p: ast.Program, name: ast.Node) -> ast.Node {
+    let suffix = c.intern(p, ACCESSOR_STORAGE)
+    c.new_generated_private_name_for_node_ex(p, name, emit.AutoGenerateOptions { suffix })
+}
+/// `#x = 1; get x() { return this.#x; } set x(value) { this.#x = value; }` for `accessor x = 1`
+priv fn ClassFields.transform_auto_accessor<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (comment_range, source_map_range) = (c.comment_range(r, n), c.source_map_range(r, n))
+    let (name, old_modifiers, initializer) = (r.name(n), r.modifiers(n), r.initializer(n))
+    let is_static = r.is_static(n)
+    // One declaration becomes two, so that a computed name must be kept.
+    let (getter_name, setter_name) = (name, name)
+    if r.is_computed_property_name(name) && !transform.is_simple_inlineable_expression(r, r.expression(name)) {
+        let expression = r.expression(name)
+        let cache_assignment = find_computed_property_name_cache_assignment(r, name)
+        if cache_assignment.id != 0 {
+            let visited = tx.node(mut h, mut c, p, expression)
+            getter_name = c.update(p, c.overlay.new_computed_property_name(visited), name)
+            let left = c.reader(p).binary_expression_left(cache_assignment)
+            setter_name = c.update(p, c.overlay.new_computed_property_name(left), name)
+        } else {
+            let span = r.span(expression)
+            let temp = c.new_temp_variable(p)
+            c.set_source_map_range(temp, span)
+            c.add_variable_declaration(temp)
+            let visited = tx.node(mut h, mut c, p, expression)
+            let assignment = c.new_assignment_expression(temp, visited)
+            c.set_source_map_range(assignment, span)
+            getter_name = c.update(p, c.overlay.new_computed_property_name(assignment), name)
+            setter_name = c.update(p, c.overlay.new_computed_property_name(temp), name)
+        }
+    }
+    let modifiers = tx.nodes_by(mut h, mut c, p, .Modifier, old_modifiers)
+    let backing_field = create_accessor_property_backing_field(mut c, p, n, modifiers, initializer)
+    c.set_original(backing_field, n)
+    c.add_emit_flags(backing_field, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(backing_field, source_map_range)
+
+    let receiver = if is_static { tx.try_get_class_this(c.reader(p)) } else { NONE }
+    if receiver.id == 0 { receiver = c.new_this_expression() }
+    let getter = create_accessor_property_get_redirector(mut c, p, name, modifiers, getter_name, receiver)
+    c.set_original(getter, n)
+    c.set_comment_range(getter, comment_range)
+    c.set_source_map_range(getter, source_map_range)
+    // Other modifiers, for the same ones would print their comments twice.
+    let setter_modifiers = if modifiers.id != 0 { c.overlay.create_modifiers_from_modifier_flags(c.reader(p).modifiers_to_flags(modifiers)) } else { NO_LIST }
+    let setter = create_accessor_property_set_redirector(mut c, p, name, setter_modifiers, setter_name, receiver)
+    c.set_original(setter, n)
+    c.add_emit_flags(setter, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(setter, source_map_range)
+
+    let elements = [backing_field, getter, setter]
+    let changed = c.visit_slice(p, elements) { mut c, child => tx.visit_accessor_field_result(mut h, mut c, p, child) }
+    let list = c.overlay.new_node_list(changed ?? concat([elements]))
+    c.overlay.new_syntax_list(list)
+}
+
+fn create_accessor_property_get_redirector(mut c: emit.EmitContext, p: ast.Program, property_name: ast.Node, modifiers: ast.List, name: ast.Node, receiver: ast.Node) -> ast.Node {
+    let backing = accessor_storage_name(mut c, p, property_name)
+    let access = c.new_property_access(receiver, backing)
+    let statement = c.overlay.new_return_statement(access)
+    let body = c.overlay.new_block(c.overlay.new_node_list([statement]), false)
+    let parameters = c.overlay.new_node_list([])
+    c.overlay.new_get_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body)
+}
+fn create_accessor_property_set_redirector(mut c: emit.EmitContext, p: ast.Program, property_name: ast.Node, modifiers: ast.List, name: ast.Node, receiver: ast.Node) -> ast.Node {
+    let backing = accessor_storage_name(mut c, p, property_name)
+    let parameter_name = c.new_identifier(p, "value")
+    let parameter = c.overlay.new_parameter(NO_LIST, NONE, parameter_name, NONE, NONE, NONE)
+    let access = c.new_property_access(receiver, backing)
+    let value = c.new_identifier(p, "value")
+    let statement = c.overlay.new_expression_statement(c.new_assignment_expression(access, value))
+    let body = c.overlay.new_block(c.overlay.new_node_list([statement]), false)
+    let parameters = c.overlay.new_node_list([parameter])
+    c.overlay.new_set_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body)
+}
+
+fn ClassFields.transform_field_initializer<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_private_identifier_class_element_declaration(n) { tx.transform_private_field_initializer(mut h, mut c, p, n) } else { tx.transform_public_field_initializer(mut h, mut c, p, n) }
+}
+/// `static { statement }`
+priv fn static_block(mut c: emit.EmitContext, statement: ast.Node, multi_line: bool) -> ast.Node {
+    let list = c.overlay.new_node_list([statement])
+    let body = c.overlay.new_block(list, multi_line)
+    c.overlay.new_class_static_block_declaration(NO_LIST, body)
+}
+priv fn ClassFields.update_field<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let modifiers = tx.nodes_by(mut h, mut c, p, .Modifier, c.reader(p).modifiers(n))
+    let name = tx.visit_property_name(mut h, mut c, p, c.reader(p).name(n))
+    let initializer = tx.node(mut h, mut c, p, c.reader(p).initializer(n))
+    c.update(p, c.overlay.new_property_declaration(modifiers, name, NONE, NONE, initializer), n)
+}
+priv fn ClassFields.transform_private_field_initializer<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.should_transform_class_element_to_weak_map(c, p, n) {
+        let name = c.reader(p).name(n)
+        if tx.is_invalid_private_element(c, p, name) { return n }
+        if tx.get_private_identifier(c, p, name) is .Some(info) && info.is_static && !tx.transform_private_elements_or_static_blocks {
+            // Static blocks stay, so that the initializer can be one.
+            let receiver = c.new_this_expression()
+            let statement = tx.transform_property_or_class_static_block(mut h, mut c, p, n, receiver)
+            if statement.id != 0 { return static_block(mut c, statement, true) }
+        }
+        return NONE
+    }
+    if tx.transform_initializers_using_set && !c.reader(p).has_static_modifier(n) && tx.environment().facts & FACT_WILL_HOIST_INITIALIZERS_TO_CONSTRUCTOR != 0 {
+        let modifiers = tx.nodes(mut h, mut c, p, c.reader(p).modifiers(n))
+        let name = c.reader(p).name(n)
+        return c.update(p, c.overlay.new_property_declaration(modifiers, name, NONE, NONE, NONE), n)
+    }
+    let named = tx.transform_name_of_class(mut c, p, n)
+    tx.update_field(mut h, mut c, p, named)
+}
+priv fn ClassFields.transform_public_field_initializer<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if !tx.transform_initializers || r.is_auto_accessor_property_declaration(n) { return tx.update_field(mut h, mut c, p, n) }
+    // The initializer moves away. What a computed name does stays.
+    let expression = tx.get_property_name_expression_if_needed(mut h, mut c, p, r.name(n), r.initializer(n).id != 0 || tx.use_define_for_class_fields)
+    if expression.id != 0 { flatten_comma_list(c.reader(p), expression, mut tx.pending_expressions) }
+    if c.reader(p).is_static(n) && !tx.transform_private_elements_or_static_blocks {
+        let receiver = c.new_this_expression()
+        let statement = tx.transform_property_or_class_static_block(mut h, mut c, p, n, receiver)
+        if statement.id != 0 {
+            let block = static_block(mut c, statement, false)
+            c.set_original(block, n)
+            c.set_comment_range(block, c.reader(p).span(n))
+            c.add_emit_flags(statement, emit.EF_NO_COMMENTS)
+            return block
+        }
+    }
+    NONE
+}
+
+priv fn flatten_comma_list(r: ast.Reader, n: ast.Node, mut out: Vec<ast.Node>) {
+    if r.is_parenthesized_expression(n) && r.node_is_synthesized(n) { flatten_comma_list(r, r.expression(n), mut out) }
+    else if r.is_comma_expression(n) {
+        flatten_comma_list(r, r.binary_expression_left(n), mut out)
+        flatten_comma_list(r, r.binary_expression_right(n), mut out)
+    } else { out.push(n) }
+}
+/// The last assignment to an identifier in a computed name: a transformer already keeps the name in it. Or NONE.
+fn find_computed_property_name_cache_assignment(r: ast.Reader, name: ast.Node) -> ast.Node {
+    let n = r.expression(name)
+    loop {
+        n = r.skip_outer_expressions(n, 0)
+        if !r.is_comma_expression(n) { break }
+        n = r.binary_expression_right(n)
+    }
+    if r.is_assignment_expression(n, true) && r.is_identifier(r.binary_expression_left(n)) { n } else { NONE }
+}
+/// What is left to evaluate of a computed name, or NONE. With `should_hoist` it assigns the name to a variable, if it isn't one that
+/// can stand in many places.
+priv fn ClassFields.get_property_name_expression_if_needed<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, name: ast.Node, should_hoist: bool) -> ast.Node {
+    if !c.reader(p).is_computed_property_name(name) { return NONE }
+    let has_cache = find_computed_property_name_cache_assignment(c.reader(p), name).id != 0
+    let expression = tx.visit_computed_name_expression(mut h, mut c, p, c.reader(p).expression(name))
+    let r = c.reader(p)
+    let inner = r.skip_partially_emitted_expressions(expression)
+    let inlinable = transform.is_simple_inlineable_expression(r, inner)
+    let already_transformed = has_cache || (r.is_assignment_expression(inner, true) && r.is_identifier(r.binary_expression_left(inner)) && c.has_auto_generate_info(r.binary_expression_left(inner)))
+    if !already_transformed && !inlinable && should_hoist {
+        let generated_name = c.new_generated_name_for_node(p, name)
+        if tx.requires_block_scoped_var(c.reader(p)) { c.add_lexical_declaration(generated_name) } else { c.add_variable_declaration(generated_name) }
+        return c.new_assignment_expression(generated_name, expression)
+    }
+    if inlinable || c.reader(p).is_identifier(inner) { NONE } else { expression }
+}
+
+/// The constructor of the current class with the initializers, or a new one if `constructor` is NONE and the class needs one.
+fn ClassFields.transform_constructor<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, constructor: ast.Node) -> ast.Node {
+    let container = tx.current_class_container
+    if tx.environment().facts & FACT_WILL_HOIST_INITIALIZERS_TO_CONSTRUCTOR == 0 { return tx.each_child(mut h, mut c, p, constructor) }
+    let r = c.reader(p)
+    let extends = r.get_class_extends_heritage_element(container)
+    let is_derived_class = extends.id != 0 && !(r.kind(r.skip_outer_expressions(r.expression(extends), ast.OEK_ALL)) is .NullKeyword)
+    let parameters = if constructor.id != 0 { tx.nodes(mut h, mut c, p, r.parameters(constructor)) } else { NO_LIST }
+    let body = tx.transform_constructor_body(mut h, mut c, p, container, constructor, is_derived_class)
+    if body.id == 0 { return tx.each_child(mut h, mut c, p, constructor) }
+    if constructor.id != 0 { return c.update(p, c.overlay.new_constructor(NO_LIST, NO_LIST, parameters, NONE, NONE, body), constructor) }
+    let no_parameters = c.overlay.new_node_list([])
+    let result = c.overlay.new_constructor(NO_LIST, NO_LIST, no_parameters, NONE, NONE, body)
+    set_range(mut c, p, result, container)
+    result
+}
+
+priv fn is_parameter_property_of(c: emit.EmitContext, p: ast.Program, n: ast.Node, constructor: ast.Node) -> bool {
+    c.reader(p).is_parameter_property_declaration(c.most_original(n), constructor)
+}
+/// Behind the assignments of parameter properties, which follow the prologue or super() directly.
+priv fn skip_parameter_properties(c: emit.EmitContext, p: ast.Program, statements: [ast.Node], start: u64, constructor: ast.Node) -> u64 {
+    let i = start
+    while i < statements.len() && is_parameter_property_of(c, p, statements[i], constructor) { i += 1 }
+    i
+}
+priv fn ClassFields.transform_constructor_body<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, container: ast.Node, constructor: ast.Node, is_derived_class: bool) -> ast.Node {
+    let r = c.reader(p)
+    let instance_properties = instance_properties_of(r, container)
+    let properties: Vec<ast.Node> = []
+    for property in instance_properties {
+        if tx.use_define_for_class_fields || r.initializer(property).id != 0 || r.is_private_identifier(r.name(property)) || r.has_accessor_modifier(property) { properties.push(property) }
+    }
+    let has_private_methods = has_private_instance_methods_or_accessors(r, container)
+    if constructor.id == 0 && properties.len() == 0 && !has_private_methods { return c.visit_function_body(p, NONE) { mut c, child => tx.visit(mut h, mut c, p, child) } }
+    c.start_variable_environment()
+
+    let initializers: Vec<ast.Node> = []
+    let receiver = c.new_this_expression()
+    // Initializers can call private methods.
+    if tx.transform_private_elements_or_static_blocks && has_private_methods {
+        let weak_set_name = tx.scopes[(tx.scope - 1).to_u64()].weak_set_name
+        assert weak_set_name.id != 0
+        let add = c.new_identifier(p, "add")
+        let call = c.new_method_call(p, weak_set_name, add, [receiver])
+        initializers.push(c.overlay.new_expression_statement(call))
+    }
+    if constructor.id != 0 {
+        for property in instance_properties { if is_parameter_property_of(c, p, property, constructor) { tx.add_property_statement(mut h, mut c, p, mut initializers, property, receiver) } }
+        for property in properties { if !is_parameter_property_of(c, p, property, constructor) { tx.add_property_statement(mut h, mut c, p, mut initializers, property, receiver) } }
+    } else { for property in properties { tx.add_property_statement(mut h, mut c, p, mut initializers, property, receiver) } }
+
+    let statements: Vec<ast.Node> = []
+    let old_body = if constructor.id != 0 { c.reader(p).body(constructor) } else { NONE }
+    let old_list = if old_body.id != 0 { c.reader(p).block_statements(old_body) } else { NO_LIST }
+    let old = c.reader(p).list_items(old_list)
+    if old_body.id != 0 {
+        for statement in old {
+            if !c.reader(p).is_prologue_directive(statement) { break }
+            statements.push(statement)
+        }
+        let offset = statements.len()
+        let super_path = transform.find_super_statement_index_path(c.reader(p), old_list, offset.to_u32())
+        if super_path.len() > 0 { tx.transform_constructor_body_worker(mut h, mut c, p, mut statements, old, offset, super_path, initializers, constructor) } else {
+            offset = skip_parameter_properties(c, p, old, offset, constructor)
+            for statement in initializers { statements.push(statement) }
+            for statement in tx.slice(mut h, mut c, p, old[offset..]) { statements.push(statement) }
+        }
+    } else {
+        if constructor.id == 0 && is_derived_class {
+            // super(...arguments);
+            let arguments = c.new_identifier(p, "arguments")
+            let spread = c.overlay.new_spread_element(arguments)
+            let callee = c.overlay.new_super_keyword()
+            let call = c.new_call(callee, [spread])
+            statements.push(c.overlay.new_expression_statement(call))
+        }
+        for statement in initializers { statements.push(statement) }
+    }
+    if c.end_and_merge_variable_environment(p, statements) is .Some(merged) { statements = move merged }
+    if statements.len() == 0 && constructor.id == 0 { return NONE }
+
+    let multi_line = if old_body.id != 0 && old.len() >= statements.len() { c.reader(p).block_multi_line(old_body) } else { statements.len() > 0 }
+    let list = new_list_like(mut c, p, statements, if old_body.id != 0 { old_list } else { c.reader(p).members(container) })
+    let block = c.overlay.new_block(list, multi_line)
+    if old_body.id != 0 { set_range(mut c, p, block, old_body) }
+    block
+}
+/// Adds the visited statements to `out`, with the initializers behind super(), which can be inside of `try` blocks.
+priv fn ClassFields.transform_constructor_body_worker<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, mut out: Vec<ast.Node>, statements: [ast.Node], start: u64, super_path: [u32], initializers: [ast.Node], constructor: ast.Node) {
+    let super_index = super_path[0].to_u64()
+    let super_statement = statements[super_index]
+    for statement in tx.slice(mut h, mut c, p, statements[start..super_index]) { out.push(statement) }
+    let offset = super_index + 1
+    let r = c.reader(p)
+    if r.is_try_statement(super_statement) {
+        let try_block = r.try_statement_try_block(super_statement)
+        let (old_list, multi_line) = (r.block_statements(try_block), r.block_multi_line(try_block))
+        let inner: Vec<ast.Node> = []
+        tx.transform_constructor_body_worker(mut h, mut c, p, mut inner, r.list_items(old_list), 0, super_path[1..], initializers, constructor)
+        let list = new_list_like(mut c, p, inner, old_list)
+        let catch_clause = tx.node(mut h, mut c, p, c.reader(p).try_statement_catch_clause(super_statement))
+        let finally_block = tx.node(mut h, mut c, p, c.reader(p).try_statement_finally_block(super_statement))
+        let block = c.update(p, c.overlay.new_block(list, multi_line), try_block)
+        out.push(c.update(p, c.overlay.new_try_statement(block, catch_clause, finally_block), super_statement))
+    } else {
+        for statement in tx.slice(mut h, mut c, p, [super_statement]) { out.push(statement) }
+        offset = skip_parameter_properties(c, p, statements, offset, constructor)
+        for statement in initializers { out.push(statement) }
+    }
+    for statement in tx.slice(mut h, mut c, p, statements[offset..]) { out.push(statement) }
+}
+
+/// Go: getProperties for instance properties
+priv fn instance_properties_of(r: ast.Reader, class: ast.Node) -> Vec<ast.Node> {
+    let members = r.members(class)
+    let result: Vec<ast.Node> = []
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if r.is_property_declaration(member) && !r.has_static_modifier(member) { result.push(member) }
+    }
+    result
+}
+/// Go: getPrivateInstanceMethodsAndAccessors, of which only the number is asked
+fn has_private_instance_methods_or_accessors(r: ast.Reader, class: ast.Node) -> bool {
+    let members = r.members(class)
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if !r.is_static(member) && (r.is_method_or_accessor(member) || r.is_auto_accessor_property_declaration(member)) && r.is_private_identifier(r.name(member)) { return true }
+    }
+    false
+}
+
+/// Go: a round of addPropertyOrClassStaticBlockStatements
+fn ClassFields.add_property_statement<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, mut out: Vec<ast.Node>, property: ast.Node, receiver: ast.Node) {
+    if c.reader(p).is_static(property) && !tx.transform_private_elements_or_static_blocks { return }
+    let statement = tx.transform_property_or_class_static_block(mut h, mut c, p, property, receiver)
+    if statement.id != 0 { out.push(statement) }
+}
+/// The expression that initializes the property or runs the static block. NONE if there is nothing to do.
+fn ClassFields.initializer_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, property: ast.Node, receiver: ast.Node) -> ast.Node {
+    if !c.reader(p).is_class_static_block_declaration(property) { return tx.transform_property(mut h, mut c, p, property, receiver) }
+    let saved = tx.current_class_element
+    tx.current_class_element = property
+    let result = tx.transform_class_static_block_declaration(mut h, mut c, p, property)
+    tx.current_class_element = saved
+    result
+}
+priv fn ClassFields.transform_property_or_class_static_block<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, property: ast.Node, receiver: ast.Node) -> ast.Node {
+    let expression = tx.initializer_expression(mut h, mut c, p, property, receiver)
+    if expression.id == 0 { return NONE }
+    let statement = c.overlay.new_expression_statement(expression)
+    c.set_original(statement, property)
+    c.add_emit_flags(statement, c.emit_flags(property) & emit.EF_NO_COMMENTS)
+    c.set_comment_range(statement, c.reader(p).span(property))
+    let original = c.most_original(property)
+    if c.reader(p).is_parameter_declaration(original) {
+        c.set_source_map_range(statement, c.reader(p).span(original))
+        c.add_emit_flags(statement, emit.EF_NO_COMMENTS)
+    } else { c.set_source_map_range(statement, transform.move_range_past_modifiers(c.reader(p), property)) }
+    // The statement has them too.
+    let _ = c.set_synthetic_leading_comments(expression, [])
+    let _ = c.set_synthetic_trailing_comments(expression, [])
+    // Comments of an auto-accessor are at its getter.
+    if c.reader(p).has_accessor_modifier(original) { c.add_emit_flags(statement, emit.EF_NO_COMMENTS) }
+    statement
+}
+
+priv fn ClassFields.transform_property<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, property: ast.Node, receiver: ast.Node) -> ast.Node {
+    let saved = tx.current_class_element
+    let transformed = tx.transform_property_worker(mut h, mut c, p, property, receiver)
+    if transformed.id != 0 && c.reader(p).has_static_modifier(property) {
+        c.add_emit_flags(transformed, emit.EF_NO_LEXICAL_THIS)
+        if tx.environment().facts != 0 {
+            c.set_original(transformed, property)
+            let span = c.source_map_range(c.reader(p), c.reader(p).name(property))
+            c.set_source_map_range(transformed, span)
+        }
+    }
+    tx.current_class_element = saved
+    transformed
+}
+/// The assignment, or `Object.defineProperty` if the options ask for the semantics of the standard.
+priv fn ClassFields.transform_property_worker<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, initial: ast.Node, receiver: ast.Node) -> ast.Node {
+    let property = tx.transform_name_of_class(mut c, p, initial)
+    let r = c.reader(p)
+    let (old_name, old_initializer, is_static) = (r.name(property), r.initializer(property), r.has_static_modifier(property))
+    let name = old_name
+    if r.has_accessor_modifier(property) { name = accessor_storage_name(mut c, p, old_name) }
+    else if r.is_computed_property_name(old_name) && !transform.is_simple_inlineable_expression(r, r.expression(old_name)) {
+        // The same generated name as in the expression that the computed name became.
+        let generated = c.new_generated_name_for_node(p, old_name)
+        name = c.update(p, c.overlay.new_computed_property_name(generated), old_name)
+    }
+    if is_static { tx.current_class_element = property }
+    let is_private = c.reader(p).is_private_identifier(name)
+    if is_private && tx.should_transform_class_element_to_weak_map(c, p, property) {
+        if tx.access_private_identifier(c, p, name) is .Some(info) {
+            if !(info.kind is .Field) { return NONE }
+            let initializer = tx.node(mut h, mut c, p, old_initializer)
+            if initializer.id == 0 { initializer = c.new_void_zero_expression(p) }
+            if !info.is_static {
+                let set = c.new_identifier(p, "set")
+                return c.new_method_call(p, info.brand_check_identifier, set, [receiver, initializer])
+            }
+            let value = new_named_property(mut c, p, "value", initializer)
+            let object = c.overlay.new_object_literal_expression(c.overlay.new_node_list([value]), false)
+            return c.new_assignment_expression(info.variable_name, object)
+        }
+        assert false
+    }
+    if (is_private || is_static) && old_initializer.id == 0 { return NONE }
+    let original = c.most_original(property)
+    if c.reader(p).has_abstract_modifier(original) { return NONE }
+
+    let initializer = tx.node(mut h, mut c, p, old_initializer)
+    let r = c.reader(p)
+    if r.is_parameter_property_declaration(original, r.parent(original)) && r.is_identifier(name) {
+        // The parameter wins over an initializer, which only decorators can have added, to run something before.
+        let local_name = c.clone_node(p, name)
+        if initializer.id != 0 {
+            let r = c.reader(p)
+            // `__runInitializers(this, _instanceExtraInitializers)` in `(__runInitializers(...), void 0)`
+            if r.is_parenthesized_expression(initializer) && r.is_comma_expression(r.expression(initializer)) {
+                let (left, right) = (r.binary_expression_left(r.expression(initializer)), r.binary_expression_right(r.expression(initializer)))
+                if c.is_call_to_helper(p, left, "__runInitializers") && r.is_void_expression(right) && r.is_numeric_literal(r.expression(right)) { initializer = left }
+            }
+            initializer = c.inline_expressions(p, [initializer, local_name])
+        } else { initializer = local_name }
+        c.add_emit_flags(name, emit.EF_NO_COMMENTS | emit.EF_NO_SOURCE_MAP)
+        let span = { let r = c.reader(p)
+            r.span(r.name(original)) }
+        c.set_source_map_range(local_name, span)
+        c.add_emit_flags(local_name, emit.EF_NO_COMMENTS)
+    } else if initializer.id == 0 { initializer = c.new_void_zero_expression(p) }
+
+    if !tx.use_define_for_class_fields || is_private {
+        let access = create_member_access_for_property_name(mut c, p, receiver, name, name)
+        c.add_emit_flags(access, emit.EF_NO_LEADING_COMMENTS)
+        return c.new_assignment_expression(access, initializer)
+    }
+    let r = c.reader(p)
+    let key = if r.is_computed_property_name(name) { r.expression(name) }
+        else if r.is_identifier(name) { c.new_string_literal(p, r.text_bytes(name)) } else { name }
+    let enumerable = new_named_property(mut c, p, "enumerable", c.new_true_expression())
+    let configurable = new_named_property(mut c, p, "configurable", c.new_true_expression())
+    let writable = new_named_property(mut c, p, "writable", c.new_true_expression())
+    let value = new_named_property(mut c, p, "value", initializer)
+    let descriptor = c.overlay.new_object_literal_expression(c.overlay.new_node_list([enumerable, configurable, writable, value]), true)
+    c.new_object_define_property_call(p, receiver, key, descriptor)
+}
+/// `name: value`
+fn new_named_property(mut c: emit.EmitContext, p: ast.Program, name: str, value: ast.Node) -> ast.Node {
+    let identifier = c.new_identifier(p, name)
+    c.overlay.new_property_assignment(NO_LIST, identifier, NONE, NONE, value)
+}
+/// `receiver.name` or `receiver[name]`
+fn create_member_access_for_property_name(mut c: emit.EmitContext, p: ast.Program, receiver: ast.Node, name: ast.Node, location: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_computed_property_name(name) {
+        let key = r.expression(name)
+        let access = c.overlay.new_element_access_expression(receiver, NONE, key, ast.NF_NONE)
+        set_range(mut c, p, access, location)
+        return access
+    }
+    let access = if r.is_identifier(name) || r.is_private_identifier(name) { c.new_property_access(receiver, name) }
+        else { c.overlay.new_element_access_expression(receiver, NONE, name, ast.NF_NONE) }
+    let span = c.reader(p).span(name)
+    c.set_comment_range(access, span)
+    c.set_source_map_range(access, span)
+    c.add_emit_flags(access, emit.EF_NO_NESTED_SOURCE_MAPS)
+    access
+}
+
+/// An arrow function that is called at once does what the static block did. NONE if there is nothing to do.
+priv fn ClassFields.transform_class_static_block_declaration<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !tx.transform_private_elements_or_static_blocks { return NONE }
+    let list = { let r = c.reader(p)
+        r.block_statements(r.body(n)) }
+    if is_class_this_assignment_block(c, p, n) {
+        let result = tx.first_expression(mut h, mut c, p, list)
+        let r = c.reader(p)
+        // `_classThis = _classThis`
+        return if r.is_assignment_expression(result, true) && r.binary_expression_left(result) == r.binary_expression_right(result) { NONE } else { result }
+    }
+    if is_class_named_evaluation_helper_block(c, p, n) { return tx.first_expression(mut h, mut c, p, list) }
+    c.start_variable_environment()
+    let statements = tx.slice(mut h, mut c, p, c.reader(p).list_items(list))
+    if c.end_and_merge_variable_environment(p, statements) is .Some(merged) { statements = move merged }
+    let iife = c.new_immediately_invoked_arrow_function(statements)
+    let (arrow_function, new_list, span) = { let r = c.reader(p)
+        let arrow = r.skip_parentheses(r.expression(iife))
+        (arrow, r.block_statements(r.body(arrow)), r.list_span(list)) }
+    c.set_original(arrow_function, n)
+    c.add_emit_flags(arrow_function, emit.EF_NO_LEXICAL_ARGUMENTS)
+    // For the comments at the beginning of the block.
+    c.overlay.set_list_span(new_list, span)
+    c.set_original(iife, n)
+    c.assign_source_map_range(p, iife, n)
+    c.add_emit_flags(arrow_function, emit.EF_NO_LEXICAL_THIS)
+    iife
+}
+priv fn ClassFields.first_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, statements: ast.List) -> ast.Node {
+    let expression = { let r = c.reader(p)
+        r.expression(r.list_at(statements, 0)) }
+    tx.node(mut h, mut c, p, expression)
+}

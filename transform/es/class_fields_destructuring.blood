@@ -1,0 +1,107 @@
+//! Private names and `super` as targets of destructuring assignments.
+namespace transform.es
+
+fn ClassFields.visit_assignment_target<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).kind(n) is .ObjectLiteralExpression | .ArrayLiteralExpression { tx.visit_assignment_pattern(mut h, mut c, p, n) } else { tx.visit(mut h, mut c, p, n) }
+}
+priv fn ClassFields.visit_destructuring_assignment_target<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_object_literal_expression(n) || r.is_array_literal_expression(n) { return tx.visit_assignment_pattern(mut h, mut c, p, n) }
+    if r.is_property_access_expression(n) && r.is_private_identifier(r.name(n)) { return tx.wrap_private_identifier_for_destructuring_target(mut h, mut c, p, n) }
+    if r.is_super_property(n) && tx.transforms_super(r) {
+        let data = tx.environment()
+        if data.facts & FACT_CLASS_WAS_DECORATED != 0 { return tx.visit_invalid_super_property(mut h, mut c, p, n) }
+        if data.class_constructor.id != 0 && data.super_class_reference.id != 0 {
+            let name = if r.is_element_access_expression(n) { tx.node(mut h, mut c, p, r.element_access_expression_argument_expression(n)) }
+                else if r.is_identifier(r.name(n)) { c.new_string_literal_from_node(p, r.name(n)) } else { NONE }
+            if name.id != 0 {
+                let temp = c.new_temp_variable(p)
+                let set = c.new_reflect_set_call(p, data.super_class_reference, name, temp, data.class_constructor)
+                return c.new_assignment_target_wrapper(p, temp, set)
+            }
+        }
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+
+/// `{ set value(_a) { __classPrivateFieldSet(this, _x, _a, "f"); } }.value` for `this.#x`
+priv fn ClassFields.wrap_private_identifier_for_destructuring_target<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let (expression, name) = (r.expression(n), r.name(n))
+    let parameter = c.new_generated_name_for_node(p, n)
+    if tx.access_private_identifier(c, p, name) is .Some(info) {
+        let receiver = expression
+        let r = c.reader(p)
+        // In the function `this` and `super` would mean something else.
+        if r.kind(expression) is .ThisKeyword | .SuperKeyword || !transform.is_simple_copiable_expression(r, expression) {
+            receiver = c.new_temp_variable_ex(p, emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES })
+            c.add_variable_declaration(receiver)
+            let visited = tx.node(mut h, mut c, p, expression)
+            tx.pending_expressions.push(c.new_assignment_expression(receiver, visited))
+        }
+        let assignment = tx.create_private_identifier_assignment(mut h, mut c, p, info, receiver, parameter, .EqualsToken, false)
+        return c.new_assignment_target_wrapper(p, parameter, assignment)
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+
+priv fn ClassFields.visit_assignment_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, initial: ast.Node) -> ast.Node {
+    let n = tx.transform_name_of_class(mut c, p, initial)
+    if !c.reader(p).is_assignment_expression(n, true) { return tx.visit_destructuring_assignment_target(mut h, mut c, p, n) }
+    let left = tx.visit_destructuring_assignment_target(mut h, mut c, p, c.reader(p).binary_expression_left(n))
+    let right = tx.node(mut h, mut c, p, c.reader(p).binary_expression_right(n))
+    let operator = c.reader(p).binary_expression_operator_token(n)
+    c.update(p, c.overlay.new_binary_expression(NO_LIST, left, NONE, operator, right), n)
+}
+priv fn ClassFields.visit_assignment_rest_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = c.reader(p).expression(n)
+    if !c.reader(p).is_left_hand_side_expression(old) { return tx.each_child(mut h, mut c, p, n) }
+    let expression = tx.visit_destructuring_assignment_target(mut h, mut c, p, old)
+    c.update(p, c.overlay.new_spread_element(expression), n)
+}
+fn ClassFields.visit_array_assignment_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.is_array_binding_or_assignment_element(n) {
+        if r.is_spread_element(n) { return tx.visit_assignment_rest_element(mut h, mut c, p, n) }
+        if !r.is_omitted_expression(n) { return tx.visit_assignment_element(mut h, mut c, p, n) }
+    }
+    tx.each_child(mut h, mut c, p, n)
+}
+
+priv fn ClassFields.visit_assignment_property<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let (old_name, initializer) = (c.reader(p).name(n), c.reader(p).initializer(n))
+    let name = tx.node(mut h, mut c, p, old_name)
+    let is_assignment = c.reader(p).is_assignment_expression(initializer, true)
+    if !is_assignment && !c.reader(p).is_left_hand_side_expression(initializer) { return tx.each_child(mut h, mut c, p, n) }
+    let target = if is_assignment { tx.visit_assignment_element(mut h, mut c, p, initializer) } else { tx.visit_destructuring_assignment_target(mut h, mut c, p, initializer) }
+    c.update(p, c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, target), n)
+}
+priv fn ClassFields.visit_assignment_rest_property<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = c.reader(p).expression(n)
+    if !c.reader(p).is_left_hand_side_expression(old) { return tx.each_child(mut h, mut c, p, n) }
+    let expression = tx.visit_destructuring_assignment_target(mut h, mut c, p, old)
+    c.update(p, c.overlay.new_spread_assignment(expression), n)
+}
+fn ClassFields.visit_object_assignment_element<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    match c.reader(p).kind(n) {
+        .SpreadAssignment => tx.visit_assignment_rest_property(mut h, mut c, p, n),
+        .ShorthandPropertyAssignment => {
+            let named = tx.transform_name_of_class(mut c, p, n)
+            tx.each_child(mut h, mut c, p, named)
+        },
+        .PropertyAssignment => tx.visit_assignment_property(mut h, mut c, p, n),
+        _ => tx.each_child(mut h, mut c, p, n)
+    }
+}
+
+/// `[{ set value(x) { this.#myProp = x; } }.value] = ["hello"]` for `[this.#myProp] = ["hello"]`, and the same for objects.
+priv fn ClassFields.visit_assignment_pattern<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).is_array_literal_expression(n) {
+        let elements = tx.nodes_by(mut h, mut c, p, .ArrayAssignmentElement, c.reader(p).array_literal_expression_elements(n))
+        let multi_line = c.reader(p).array_literal_expression_multi_line(n)
+        return c.update(p, c.overlay.new_array_literal_expression(elements, multi_line), n)
+    }
+    let properties = tx.nodes_by(mut h, mut c, p, .ObjectAssignmentElement, c.reader(p).object_literal_expression_properties(n))
+    let multi_line = c.reader(p).object_literal_expression_multi_line(n)
+    c.update(p, c.overlay.new_object_literal_expression(properties, multi_line), n)
+}

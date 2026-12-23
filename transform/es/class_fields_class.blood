@@ -1,0 +1,407 @@
+//! Class declarations and expressions, with what must run before and after them.
+namespace transform.es
+
+/// Does an identifier in the bodies and initializers of the class mean the class itself? Names of members don't count: they are
+/// evaluated while the name still has its first meaning.
+priv fn ClassFields.class_contains_constructor_reference<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> bool {
+    let members = c.reader(p).members(class)
+    for i in 0..c.reader(p).list_len(members) { if tx.member_contains_constructor_reference(mut h, mut c, p, c.reader(p).list_at(members, i), class) { return true } }
+    false
+}
+priv fn ClassFields.member_contains_constructor_reference<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, member: ast.Node, class: ast.Node) -> bool {
+    let (class_original, class_name) = (c.most_original(class), c.reader(p).get_name_of_declaration(class))
+    let body = c.reader(p).body(member)
+    if body.id != 0 && tx.refers_to_class(mut h, mut c, p, body, class_original, class_name) { return true }
+    let initializer = if c.reader(p).is_property_declaration(member) { c.reader(p).initializer(member) } else { NONE }
+    initializer.id != 0 && tx.refers_to_class(mut h, mut c, p, initializer, class_original, class_name)
+}
+priv fn ClassFields.refers_to_class<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, class_original: ast.Node, class_name: ast.Node) -> bool {
+    let kind = c.reader(p).kind(n)
+    if kind is .Identifier { return n != class_name && tx.referenced_value_declaration(mut h, mut c, p, n) == class_original }
+    if kind is .PropertyAccessExpression { return tx.refers_to_class(mut h, mut c, p, c.reader(p).expression(n), class_original, class_name) }
+    let children = c.reader(p).children(n)
+    loop {
+        let child = c.reader(p).next_child(mut children)
+        if child.id == 0 { return false }
+        if tx.refers_to_class(mut h, mut c, p, child, class_original, class_name) { return true }
+    }
+}
+
+fn class_has_class_this_assignment(c: emit.EmitContext, p: ast.Program, class: ast.Node) -> bool {
+    let members = c.reader(p).members(class)
+    for i in 0..c.reader(p).list_len(members) { if is_class_this_assignment_block(c, p, c.reader(p).list_at(members, i)) { return true } }
+    false
+}
+
+priv fn ClassFields.get_class_facts<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> u32 {
+    let facts = 0u32
+    let original = c.most_original(class)
+    if c.reader(p).is_class_like(original) && c.reader(p).class_or_constructor_parameter_is_decorated(tx.legacy_decorators, original) { facts |= FACT_CLASS_WAS_DECORATED }
+    let transform_private = tx.transform_private_elements_or_static_blocks
+    if transform_private && (class_has_class_this_assignment(c, p, class) || class_has_explicitly_assigned_name(c, p, class)) { facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE }
+
+    let public_fields = false
+    let initialized_public_fields = false
+    let private_elements = false
+    let auto_accessors = false
+    let members = c.reader(p).members(class)
+    for i in 0..c.reader(p).list_len(members) {
+        let r = c.reader(p)
+        let member = r.list_at(members, i)
+        let is_auto_accessor = r.is_auto_accessor_property_declaration(member)
+        if r.is_static(member) {
+            let name = r.name(member)
+            if name.id != 0 && (r.is_private_identifier(name) || is_auto_accessor) && transform_private { facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE }
+            else if is_auto_accessor && tx.transform_auto_accessors && r.name(class).id == 0 && c.class_this(class).id == 0 { facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE }
+            if r.is_property_declaration(member) || r.is_class_static_block_declaration(member) {
+                let subtree = r.subtree_facts(member)
+                if tx.transform_this_in_static_initializers && subtree & ast.SUB_CONTAINS_LEXICAL_THIS != 0 {
+                    facts |= FACT_NEEDS_SUBSTITUTION_FOR_THIS_IN_CLASS_STATIC_FIELD
+                    if facts & FACT_CLASS_WAS_DECORATED == 0 { facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE }
+                }
+                if tx.transform_super_in_static_initializers && subtree & ast.SUB_CONTAINS_LEXICAL_SUPER != 0 && facts & FACT_CLASS_WAS_DECORATED == 0 {
+                    facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE | FACT_NEEDS_CLASS_SUPER_REFERENCE
+                }
+            }
+        } else if !r.has_abstract_modifier(c.most_original(member)) {
+            if is_auto_accessor {
+                auto_accessors = true
+                if r.is_private_identifier_class_element_declaration(member) { private_elements = true }
+            } else if r.is_private_identifier_class_element_declaration(member) {
+                private_elements = true
+                if tx.member_contains_constructor_reference(mut h, mut c, p, member, class) { facts |= FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE }
+            } else if r.is_property_declaration(member) {
+                public_fields = true
+                if r.initializer(member).id != 0 { initialized_public_fields = true }
+            }
+        }
+    }
+    if (tx.transform_initializers_using_define && public_fields) || (tx.transform_initializers_using_set && initialized_public_fields) ||
+        (transform_private && private_elements) || (transform_private && auto_accessors && tx.transform_auto_accessors) { facts |= FACT_WILL_HOIST_INITIALIZERS_TO_CONSTRUCTOR }
+    facts
+}
+
+fn ClassFields.visit_expression_with_type_arguments_in_heritage_clause<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.environment().facts & FACT_NEEDS_CLASS_SUPER_REFERENCE == 0 { return tx.each_child_by(mut h, mut c, p, .HeritageClause, n) }
+    let temp = new_reserved_temp(mut c, p)
+    c.add_variable_declaration(temp)
+    let data = tx.class_lexical_environment()
+    data.super_class_reference = temp
+    tx.set_environment(data)
+    let expression = tx.node(mut h, mut c, p, c.reader(p).expression(n))
+    let assignment = c.new_assignment_expression(temp, expression)
+    c.update(p, c.overlay.new_expression_with_type_arguments(assignment, NO_LIST), n)
+}
+/// A variable whose name nothing in nested scopes takes.
+fn new_reserved_temp(mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    c.new_temp_variable_ex(p, emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES })
+}
+
+/// Go: visitInNewClassLexicalEnvironment
+fn ClassFields.visit_class<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> ast.Node {
+    let saved_container = tx.current_class_container
+    let saved_expressions = std.mem.take(mut tx.pending_expressions)
+    tx.current_class_container = class
+    tx.start_class_lexical_environment()
+    let original = c.most_original(class)
+    let _ = tx.enclosing_class_declarations.insert(original.id)
+    if tx.transform_private_elements_or_static_blocks || c.emit_flags(class) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS != 0 {
+        let name = class_name_for_prefix(mut c, p, class)
+        if name.id != 0 { tx.set_class_name(name) }
+    }
+    if tx.transform_private_elements_or_static_blocks && has_private_instance_methods_or_accessors(c.reader(p), class) {
+        let instances = tx.create_hoisted_variable_for_class(mut c, p, "instances", "")
+        let i = (tx.scope - 1).to_u64()
+        tx.scopes[i].weak_set_name = instances
+    }
+    let facts = tx.get_class_facts(mut h, mut c, p, class)
+    if facts != 0 {
+        let data = tx.class_lexical_environment()
+        data.facts = facts
+        tx.set_environment(data)
+    }
+    let result = if c.reader(p).is_class_declaration(class) { tx.visit_class_declaration(mut h, mut c, p, class, facts) } else { tx.visit_class_expression(mut h, mut c, p, class, facts) }
+    let _ = tx.enclosing_class_declarations.remove(original.id)
+    tx.end_class_lexical_environment()
+    tx.current_class_container = saved_container
+    tx.pending_expressions = move saved_expressions
+    result
+}
+/// The name of the class, or the one that it gets from where it stands.
+priv fn class_name_for_prefix(mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let name = r.get_name_of_declaration(class)
+    if name.id != 0 && r.is_identifier(name) { return name }
+    let assigned_name = c.assigned_name(class)
+    if assigned_name.id == 0 || !r.is_string_literal(assigned_name) { return NONE }
+    let text_source = c.text_source(assigned_name)
+    if text_source.id != 0 && r.is_identifier(text_source) { return text_source }
+    let text = r.text_bytes(assigned_name)
+    if syntax.scan.is_identifier_text(text, .Standard) { c.new_identifier(p, text) } else { NONE }
+}
+/// Go: ClassThis of a class, which it also keeps for the static initializers
+priv fn ClassFields.use_class_this(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> ast.Node {
+    let class_this = c.class_this(class)
+    if class_this.id != 0 {
+        let data = tx.class_lexical_environment()
+        data.class_this = class_this
+        tx.set_environment(data)
+    }
+    class_this
+}
+
+priv fn static_properties_and_class_static_blocks(r: ast.Reader, class: ast.Node) -> Vec<ast.Node> {
+    let members = r.members(class)
+    let result: Vec<ast.Node> = []
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if is_static_property_declaration_or_class_static_block(r, member) { result.push(member) }
+    }
+    result
+}
+/// Is there a static block or an initializer that moves out of the class?
+priv fn ClassFields.has_transformable_statics(tx: ClassFields, c: emit.EmitContext, p: ast.Program, class: ast.Node, statics: [ast.Node]) -> bool {
+    if !tx.transform_private_elements_or_static_blocks && c.emit_flags(class) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS == 0 { return false }
+    let r = c.reader(p)
+    for n in statics {
+        if r.is_class_static_block_declaration(n) || r.is_private_identifier_class_element_declaration(n) || (tx.transform_initializers && r.is_initialized_property(n)) { return true }
+    }
+    false
+}
+fn ClassFields.is_anonymous_class_needing_assigned_name(tx: ClassFields, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    let r = c.reader(p)
+    if !r.is_class_expression(n) || r.name(n).id != 0 { return false }
+    let statics = static_properties_and_class_static_blocks(r, n)
+    for s in statics { if is_class_named_evaluation_helper_block(c, p, s) { return false } }
+    tx.has_transformable_statics(c, p, n, statics)
+}
+
+priv fn ClassFields.visit_class_declaration<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node, facts: u32) -> ast.Node {
+    let class_reference_assignment = NONE
+    if facts & FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE != 0 {
+        // Where static blocks stay, `_classThis` is not for this: the assignment comes after the class, and would undo the one of
+        // a decorator in a static block.
+        let class_this = c.class_this(class)
+        if tx.transform_private_elements_or_static_blocks && class_this.id != 0 {
+            tx.set_class_constructor(class_this)
+            class_reference_assignment = c.new_assignment_expression(class_this, c.get_local_name(p, class))
+        } else {
+            let temp = new_reserved_temp(mut c, p)
+            c.add_variable_declaration(temp)
+            tx.set_class_constructor(c.clone_node(p, temp))
+            class_reference_assignment = c.new_assignment_expression(temp, c.get_local_name(p, class))
+        }
+    }
+    let _ = tx.use_class_this(mut c, p, class)
+    // Go: Strada registers the alias behind the members, as it substitutes while it prints.
+    let has_reference = tx.class_contains_constructor_reference(mut h, mut c, p, class)
+    let alias = tx.class_lexical_environment().class_constructor
+    if has_reference && alias.id != 0 { let _ = tx.class_aliases.put(c.most_original(class).id, alias) }
+
+    let modifiers = tx.nodes_by(mut h, mut c, p, .Modifier, c.reader(p).modifiers(class))
+    let heritage_clauses = tx.nodes_by(mut h, mut c, p, .HeritageClause, c.reader(p).heritage_clauses(class))
+    let (members, prologue) = tx.transform_class_members(mut h, mut c, p, class)
+
+    let statements: Vec<ast.Node> = []
+    let pending: Vec<ast.Node> = []
+    if class_reference_assignment.id != 0 { pending.push(class_reference_assignment) }
+    for expression in tx.pending_expressions { pending.push(expression) }
+    if pending.len() > 0 {
+        let expression = c.inline_expressions(p, pending)
+        statements.push(c.overlay.new_expression_statement(expression))
+    }
+    tx.pending_expressions = move pending
+
+    // Static initializers behind the class need its name.
+    let name = c.reader(p).name(class)
+    if tx.transform_initializers_using_set || tx.transform_private_elements_or_static_blocks {
+        let statics = static_properties_and_class_static_blocks(c.reader(p), class)
+        if statics.len() > 0 {
+            if name.id == 0 { name = c.new_generated_name_for_node(p, class) }
+            let receiver = c.get_local_name(p, class)
+            for property in statics { tx.add_property_statement(mut h, mut c, p, mut statements, property, receiver) }
+        }
+    }
+    let is_export_default = c.reader(p).has_syntactic_modifier(class, ast.MF_EXPORT) && c.reader(p).has_syntactic_modifier(class, ast.MF_DEFAULT)
+    if statements.len() > 0 && is_export_default {
+        modifiers = transform.extract_modifiers(mut c, p, modifiers, ~ast.MF_EXPORT_DEFAULT)
+        let local_name = c.get_local_name(p, class)
+        statements.push(c.overlay.new_export_assignment(NO_LIST, false, NONE, local_name))
+    }
+    let class_node = c.overlay.new_class_declaration(modifiers, name, NO_LIST, heritage_clauses, members)
+    let updated = c.update(p, class_node, class)
+    let result: Vec<ast.Node> = []
+    if prologue.id != 0 { result.push(c.overlay.new_expression_statement(prologue)) }
+    result.push(updated)
+    for statement in statements { result.push(statement) }
+    let list = c.overlay.new_node_list(result)
+    c.overlay.new_syntax_list(list)
+}
+
+priv fn ClassFields.declare_class_temp(mut tx: ClassFields, mut c: emit.EmitContext, p: ast.Program, temp: ast.Node) {
+    if tx.class_expression_needs_block_scoped_temp(c.reader(p)) { c.add_lexical_declaration(temp) } else { c.add_variable_declaration(temp) }
+}
+priv fn ClassFields.visit_class_expression<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node, facts: u32) -> ast.Node {
+    // A class that was a declaration before its decorators were transformed puts statements behind its variable statement, and
+    // not expressions beside the class.
+    let is_decorated_declaration = facts & FACT_CLASS_WAS_DECORATED != 0
+    let class_this = tx.use_class_this(mut c, p, class)
+    let temp = NONE
+    if facts & FACT_NEEDS_CLASS_CONSTRUCTOR_REFERENCE != 0 {
+        if class_this.id != 0 && (tx.transform_private_elements_or_static_blocks || c.emit_flags(class) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS != 0) {
+            tx.set_class_constructor(class_this)
+            temp = class_this
+        } else {
+            temp = new_reserved_temp(mut c, p)
+            tx.declare_class_temp(mut c, p, temp)
+            tx.set_class_constructor(c.clone_node(p, temp))
+        }
+    }
+    let statics = static_properties_and_class_static_blocks(c.reader(p), class)
+    let has_transformable_statics = tx.has_transformable_statics(c, p, class, statics)
+
+    // Go: Strada knows only behind the members whether the class gets a variable. We need its alias in them.
+    let has_reference = false
+    let defer_declaration = false
+    if !is_decorated_declaration {
+        has_reference = tx.class_contains_constructor_reference(mut h, mut c, p, class)
+        let will_need_temp = has_transformable_statics || tx.has_private_instance_elements(c.reader(p), class)
+        let class_constructor = tx.class_lexical_environment().class_constructor
+        if has_reference && will_need_temp {
+            if class_constructor.id == 0 {
+                temp = new_reserved_temp(mut c, p)
+                // Declared behind the members, where Strada does it.
+                defer_declaration = true
+                class_constructor = c.clone_node(p, temp)
+                tx.set_class_constructor(class_constructor)
+            }
+            let _ = tx.class_aliases.put(c.most_original(class).id, class_constructor)
+        }
+    }
+
+    let modifiers = tx.nodes_by(mut h, mut c, p, .Modifier, c.reader(p).modifiers(class))
+    let heritage_clauses = tx.nodes_by(mut h, mut c, p, .HeritageClause, c.reader(p).heritage_clauses(class))
+    let (members, prologue) = tx.transform_class_members(mut h, mut c, p, class)
+    if defer_declaration { tx.declare_class_temp(mut c, p, temp) }
+    let name = c.reader(p).name(class)
+    let class_node = c.overlay.new_class_expression(modifiers, name, NO_LIST, heritage_clauses, members)
+    let class_expression = c.update(p, class_node, class)
+
+    let expressions: Vec<ast.Node> = []
+    if prologue.id != 0 { expressions.push(prologue) }
+    let pending = concat([tx.pending_expressions])
+    if !has_transformable_statics && pending.len() == 0 { expressions.push(class_expression) }
+    else if !is_decorated_declaration {
+        if temp.id == 0 {
+            temp = new_reserved_temp(mut c, p)
+            tx.declare_class_temp(mut c, p, temp)
+            let class_constructor = c.clone_node(p, temp)
+            tx.set_class_constructor(class_constructor)
+            if has_reference { let _ = tx.class_aliases.put(c.most_original(class).id, class_constructor) }
+        }
+        expressions.push(c.new_assignment_expression(temp, class_expression))
+        for expression in pending { expressions.push(expression) }
+        // Go: generateInitializedPropertyExpressionsOrClassStaticBlock
+        for property in statics {
+            let expression = tx.initializer_expression(mut h, mut c, p, property, temp)
+            if expression.id == 0 { continue }
+            c.set_original_ex(expression, property, true)
+            c.assign_comment_and_source_map_ranges(p, expression, property)
+            expressions.push(expression)
+        }
+        expressions.push(c.clone_node(p, temp))
+    } else {
+        for expression in pending { tx.pending_statements.push(c.overlay.new_expression_statement(expression)) }
+        if statics.len() > 0 {
+            let receiver = if class_this.id != 0 { class_this } else { c.get_local_name(p, class) }
+            let statements = std.mem.take(mut tx.pending_statements)
+            for property in statics { tx.add_property_statement(mut h, mut c, p, mut statements, property, receiver) }
+            tx.pending_statements = move statements
+        }
+        expressions.push(if temp.id != 0 { c.new_assignment_expression(temp, class_expression) }
+            else if tx.transform_private_elements_or_static_blocks && class_this.id != 0 { c.new_assignment_expression(class_this, class_expression) }
+            else { class_expression })
+    }
+    if expressions.len() > 1 {
+        c.add_emit_flags(class_expression, emit.EF_INDENTED)
+        for expression in expressions { c.add_emit_flags(expression, emit.EF_START_ON_NEW_LINE) }
+    }
+    c.inline_expressions(p, expressions)
+}
+/// Private elements of instances that will become a WeakMap or WeakSet, which the class expression must initialize.
+priv fn ClassFields.has_private_instance_elements(tx: ClassFields, r: ast.Reader, class: ast.Node) -> bool {
+    if !tx.transform_private_elements_or_static_blocks { return false }
+    let members = r.members(class)
+    for i in 0..r.list_len(members) {
+        let member = r.list_at(members, i)
+        if r.is_private_identifier_class_element_declaration(member) && !r.has_static_modifier(member) { return true }
+    }
+    false
+}
+
+/// The members, and an expression for before the class, or NONE.
+priv fn ClassFields.transform_class_members<H: bind.Hooks>(mut tx: ClassFields, mut h: H, mut c: emit.EmitContext, p: ast.Program, class: ast.Node) -> (ast.List, ast.Node) {
+    let old_members = c.reader(p).members(class)
+    let transform_private = tx.transform_private_elements_or_static_blocks
+    if transform_private || tx.transform_private_static_elements_in_file {
+        let transform_static_in_class = c.emit_flags(class) & emit.EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS != 0
+        let old = c.reader(p).list_items(old_members)
+        for member in old {
+            if !c.reader(p).is_private_identifier_class_element_declaration(member) { continue }
+            if tx.should_transform_class_element_to_weak_map(c, p, member) { tx.add_private_identifier_to_environment(mut c, p, member) }
+            else { tx.set_private_identifier(c, p, c.reader(p).name(member), PrivateIdentifierInfo { kind: .Untransformed }) }
+        }
+        if transform_private && has_private_instance_methods_or_accessors(c.reader(p), class) { tx.create_brand_check_weak_set_for_private_methods(mut c, p) }
+        if tx.should_transform_auto_accessors_in_current_class() {
+            for member in old {
+                if !c.reader(p).is_auto_accessor_property_declaration(member) { continue }
+                let storage_name = accessor_storage_name(mut c, p, c.reader(p).name(member))
+                if transform_private || (transform_static_in_class && c.reader(p).has_static_modifier(member)) {
+                    tx.add_private_identifier_property_declaration_to_environment(mut c, p, member, storage_name)
+                } else if tx.get_private_identifier(c, p, storage_name) is .None {
+                    // Unless the ES decorators transformer already made a field with that name.
+                    tx.set_private_identifier(c, p, storage_name, PrivateIdentifierInfo { kind: .Untransformed })
+                }
+            }
+        }
+    }
+    let members = tx.nodes_by(mut h, mut c, p, .ClassElement, old_members)
+    let items = c.reader(p).list_items(members)
+    let has_constructor = false
+    for member in items { if c.reader(p).is_constructor_declaration(member) { has_constructor = true } }
+    let synthetic_constructor = if has_constructor { NONE } else { tx.transform_constructor(mut h, mut c, p, NONE) }
+
+    // Where static blocks stay, one at the beginning of the class evaluates what is left of computed names.
+    let prologue = NONE
+    let synthetic_static_block = NONE
+    if !transform_private && tx.pending_expressions.len() > 0 {
+        let pending = std.mem.take(mut tx.pending_expressions)
+        let expression = c.inline_expressions(p, pending)
+        let statement = c.overlay.new_expression_statement(expression)
+        if c.reader(p).subtree_facts(statement) & ast.SUB_CONTAINS_LEXICAL_THIS_OR_SUPER != 0 {
+            // An arrow function in front of the class keeps `this` and `super` as they were.
+            let temp = new_hoisted_temp(mut c, p)
+            let parameters = c.overlay.new_node_list([])
+            let token = c.overlay.new_token(.EqualsGreaterThanToken)
+            let body = c.overlay.new_block(c.overlay.new_node_list([statement]), false)
+            let arrow = c.overlay.new_arrow_function(NO_LIST, NO_LIST, parameters, NONE, NONE, token, body)
+            prologue = c.new_assignment_expression(temp, arrow)
+            statement = c.overlay.new_expression_statement(c.new_call(temp, []))
+        }
+        let block = c.overlay.new_block(c.overlay.new_node_list([statement]), false)
+        synthetic_static_block = c.overlay.new_class_static_block_declaration(NO_LIST, block)
+    }
+    if synthetic_constructor.id == 0 && synthetic_static_block.id == 0 { return (members, prologue) }
+
+    // The assignment of `_classThis` and the name of the class stay at the top.
+    let class_this_block = NONE
+    let name_block = NONE
+    for member in items {
+        if class_this_block.id == 0 && is_class_this_assignment_block(c, p, member) { class_this_block = member }
+        if name_block.id == 0 && is_class_named_evaluation_helper_block(c, p, member) { name_block = member }
+    }
+    let result: Vec<ast.Node> = []
+    for member in [class_this_block, name_block, synthetic_constructor, synthetic_static_block] { if member.id != 0 { result.push(member) } }
+    for member in items { if member != class_this_block && member != name_block { result.push(member) } }
+    (new_list_like(mut c, p, result, old_members), prologue)
+}
