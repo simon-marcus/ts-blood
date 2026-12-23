@@ -1,0 +1,266 @@
+namespace emit
+
+// Go: ast/visitor.go with the hooks of emitcontext.go. A visitor is a closure `{ mut c, child => ... }` here: it gets a node
+// and returns the same node to keep it, a new one, none to remove it, or a SyntaxList (`c.overlay.new_syntax_list`) for many.
+
+/// Go: VisitNode. Many are only allowed if they are one.
+pub fn EmitContext.visit_node(mut c: EmitContext, p: ast.Program, n: ast.Node, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    let result = visit(mut c, n)
+    if result.id == n.id || result.id == 0 || !c.reader(p).is_syntax_list(result) { return result }
+    let r = c.reader(p)
+    let l = r.syntax_list_children(result)
+    assert r.list_len(l) == 1
+    let only = r.list_at(l, 0)
+    assert only.id == 0 || !r.is_syntax_list(only)
+    only
+}
+
+/// None if nothing changed. Go: VisitSlice.
+pub fn EmitContext.visit_slice(mut c: EmitContext, p: ast.Program, nodes: [ast.Node], visit: (mut EmitContext, ast.Node) -> ast.Node) -> Option<Vec<ast.Node>> {
+    let updated: Vec<ast.Node> = []
+    let changed = false
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let result = visit(mut c, n)
+        if !changed {
+            if result == n { continue }
+            changed = true
+            for j in 0..i { updated.push(nodes[j]) }
+        }
+        c.append_visited(p, result, mut updated)
+    }
+    if changed { .Some(move updated) } else { .None }
+}
+priv fn EmitContext.append_visited(c: EmitContext, p: ast.Program, result: ast.Node, mut out: Vec<ast.Node>) {
+    if result.id == 0 { return }
+    let r = c.reader(p)
+    if r.is_syntax_list(result) {
+        let l = r.syntax_list_children(result)
+        for i in 0..r.list_len(l) { out.push(r.list_at(l, i)) }
+    } else { out.push(result) }
+}
+
+/// Go: VisitNodes and VisitModifiers. A new list has the position of the old one.
+pub fn EmitContext.visit_nodes(mut c: EmitContext, p: ast.Program, l: ast.List, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.List {
+    let updated: Vec<ast.Node> = []
+    let changed = false
+    let count = c.reader(p).list_len(l)
+    for i in 0..count {
+        let n = c.reader(p).list_at(l, i)
+        let result = visit(mut c, n)
+        if !changed {
+            if result == n { continue }
+            changed = true
+            for j in 0..i { updated.push(c.reader(p).list_at(l, j)) }
+        }
+        c.append_visited(p, result, mut updated)
+    }
+    if !changed { return l }
+    let span = c.reader(p).list_span(l)
+    c.overlay.new_list(updated, span, false)
+}
+priv fn EmitContext.visit_fixed_nodes(mut c: EmitContext, p: ast.Program, l: ast.List, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.List {
+    let items = c.reader(p).list_items(l)
+    let changed = false
+    for i in 0..items.len() {
+        let n = items[i]
+        let result = c.visit_node(p, n, visit)
+        if result != n {
+            items[i] = result
+            changed = true
+        }
+    }
+    if !changed { return l }
+    let span = c.reader(p).list_span(l)
+    c.overlay.new_list(items, span, false)
+}
+
+/// Statements at the top of a file or namespace. Go: VisitVariableEnvironment.
+pub fn EmitContext.visit_variable_environment(mut c: EmitContext, p: ast.Program, l: ast.List, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.List {
+    c.start_variable_environment()
+    let updated = c.visit_nodes(p, l, visit)
+    c.end_and_merge_variable_environment_list(p, updated)
+}
+
+/// Starts the environment that visit_function_body ends.
+pub fn EmitContext.visit_parameters(mut c: EmitContext, p: ast.Program, l: ast.List, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.List {
+    c.start_variable_environment()
+    let top = c.var_scopes.len() - 1
+    c.var_scopes[top].in_parameters = true
+    let updated = c.visit_nodes(p, l, visit)
+    // Initializers and patterns of parameters have a scope of their own, that can't see a temporary variable of the body.
+    // If one was made, they move to the body.
+    if c.var_scopes[top].hoisted_in_parameters { updated = c.add_default_value_assignments_if_needed(p, updated) }
+    c.var_scopes[top].in_parameters = false
+    c.var_scopes[top].hoisted_in_parameters = false
+    updated
+}
+priv fn EmitContext.add_default_value_assignments_if_needed(mut c: EmitContext, p: ast.Program, l: ast.List) -> ast.List {
+    let items = c.reader(p).list_items(l)
+    let changed = false
+    for i in 0..items.len() {
+        let n = items[i]
+        let updated = c.add_default_value_assignment_if_needed(p, n)
+        if updated != n {
+            items[i] = updated
+            changed = true
+        }
+    }
+    if !changed { return l }
+    let span = c.reader(p).list_span(l)
+    c.overlay.new_list(items, span, false)
+}
+priv fn EmitContext.add_default_value_assignment_if_needed(mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.dot_dot_dot_token(n).id != 0 { return n }
+    let (name, initializer) = (r.name(n), r.initializer(n))
+    let new_name = name
+    if r.is_binding_pattern(name) {
+        c.move_binding_pattern_to_body(p, n, name, initializer)
+        new_name = c.new_generated_name_for_node(p, n)
+    } else if initializer.id != 0 { c.move_initializer_to_body(p, n, name, initializer) } else { return n }
+    let r = c.reader(p)
+    let (modifiers, question, type_node) = (r.modifiers(n), r.question_token(n), r.type_node(n))
+    c.update(p, c.overlay.new_parameter(modifiers, NONE, new_name, question, type_node, NONE), n)
+}
+priv fn EmitContext.move_binding_pattern_to_body(mut c: EmitContext, p: ast.Program, n: ast.Node, name: ast.Node, initializer: ast.Node) {
+    let value = if initializer.id != 0 {
+        let test_name = c.new_generated_name_for_node(p, n)
+        let condition = c.new_strict_equality_expression(test_name, c.new_void_zero_expression(p))
+        let other = c.new_generated_name_for_node(p, n)
+        c.new_conditional(condition, initializer, other)
+    } else { c.new_generated_name_for_node(p, n) }
+    let type_node = c.reader(p).type_node(n)
+    let declaration = c.overlay.new_variable_declaration(name, NONE, type_node, value)
+    let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([declaration]), ast.NF_NONE)
+    c.add_initialization_statement(c.overlay.new_variable_statement(NO_LIST, list))
+}
+/// `if (name === void 0) { name = initializer; }`
+priv fn EmitContext.move_initializer_to_body(mut c: EmitContext, p: ast.Program, n: ast.Node, name: ast.Node, initializer: ast.Node) {
+    let span = c.reader(p).span(n)
+    c.add_emit_flags(initializer, EF_NO_SOURCE_MAP | EF_NO_COMMENTS)
+    let target = c.clone_node(p, name)
+    c.add_emit_flags(target, EF_NO_SOURCE_MAP)
+    let assignment = c.new_assignment_expression(target, initializer)
+    c.overlay.set_span(assignment, span)
+    c.add_emit_flags(assignment, EF_NO_COMMENTS)
+    let statement = c.overlay.new_expression_statement(assignment)
+    let block = c.overlay.new_block(c.overlay.new_node_list([statement]), false)
+    c.overlay.set_span(block, span)
+    c.add_emit_flags(block, EF_SINGLE_LINE | EF_NO_TRAILING_SOURCE_MAP | EF_NO_TOKEN_SOURCE_MAPS | EF_NO_COMMENTS)
+    let check = c.new_type_check(p, c.clone_node(p, name), "undefined")
+    c.add_initialization_statement(c.overlay.new_if_statement(check, block, NONE))
+}
+
+/// `{ return node; }` around an expression.
+pub fn EmitContext.convert_to_function_block(mut c: EmitContext, p: ast.Program, n: ast.Node, multi_line: bool) -> ast.Node {
+    if c.reader(p).is_block(n) { return n }
+    let span = c.reader(p).span(n)
+    let statement = c.overlay.new_return_statement(n)
+    c.overlay.set_span(statement, span)
+    let block = c.overlay.new_block(c.overlay.new_list([statement], span, false), multi_line)
+    c.overlay.set_span(block, span)
+    block
+}
+priv fn EmitContext.update_block(mut c: EmitContext, p: ast.Program, block: ast.Node, statements: ast.List) -> ast.Node {
+    let multi_line = c.reader(p).block_multi_line(block)
+    c.update(p, c.overlay.new_block(statements, multi_line), block)
+}
+
+/// Ends the environment that visit_parameters started, also if there is no body.
+pub fn EmitContext.visit_function_body(mut c: EmitContext, p: ast.Program, n: ast.Node, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+    let updated = c.visit_node(p, n, visit)
+    let declarations = c.end_variable_environment()
+    if declarations.len() == 0 { return updated }
+    if updated.id == 0 { return c.overlay.new_block(c.overlay.new_node_list(declarations), true) }
+    let block = updated
+    if !c.reader(p).is_block(updated) {
+        c.add_emit_flags(updated, EF_NO_COMMENTS)
+        block = c.convert_to_function_block(p, updated, false)
+    }
+    let old = c.reader(p).block_statements(block)
+    let statements = c.merge_environment_list(p, old, declarations)
+    c.update_block(p, block, statements)
+}
+
+/// The body of a loop, with a lexical environment.
+pub fn EmitContext.visit_iteration_body(mut c: EmitContext, p: ast.Program, n: ast.Node, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    c.start_lexical_environment()
+    let updated = c.visit_embedded_statement(p, n, visit)
+    assert updated.id != 0
+    let statements = c.end_lexical_environment()
+    if statements.len() == 0 { return updated }
+    if c.reader(p).is_block(updated) {
+        let old = c.reader(p).block_statements(updated)
+        for s in c.reader(p).list_items(old) { statements.push(s) }
+        let span = c.reader(p).list_span(old)
+        return c.update_block(p, updated, c.overlay.new_list(statements, span, false))
+    }
+    statements.push(updated)
+    c.overlay.new_block(c.overlay.new_node_list(statements), true)
+}
+
+/// The statement of an `if`, `with` or loop: many become a block, none an empty statement.
+pub fn EmitContext.visit_embedded_statement(mut c: EmitContext, p: ast.Program, n: ast.Node, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    let result = visit(mut c, n)
+    if result.id != 0 { result = c.lift_to_block(p, result) }
+    if result.id == 0 || c.reader(p).is_not_emitted_statement(result) {
+        let span = c.reader(p).span(n)
+        let empty = c.overlay.new_empty_statement()
+        c.overlay.set_span(empty, span)
+        c.set_original(empty, n)
+        c.assign_comment_range(p, empty, n)
+        return empty
+    }
+    result
+}
+/// One statement for a SyntaxList: its only one, or a block.
+pub fn EmitContext.lift_to_block(mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if n.id != 0 && !c.reader(p).is_syntax_list(n) { return n }
+    let items: Vec<ast.Node> = if n.id == 0 { [] } else { c.reader(p).list_items(c.reader(p).syntax_list_children(n)) }
+    if items.len() == 1 {
+        assert !c.reader(p).is_syntax_list(items[0])
+        return items[0]
+    }
+    c.overlay.new_block(c.overlay.new_node_list(items), true)
+}
+
+/// Visits what is directly below a node and returns the node if nothing changed there, else a copy with the changes, which has
+/// the node as its original. Parameters, bodies and embedded statements get what Go's hooks do.
+pub fn EmitContext.visit_each_child(mut c: EmitContext, p: ast.Program, n: ast.Node, visit: (mut EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    let children = c.reader(p).children(n)
+    let layout = children.layout
+    let result = n
+    for index in 0..layout.syntax {
+        let i = if children.swap && (index == 1 || index == 3) { 4 - index } else { index }
+        let info = layout.visit_info(i)
+        if info.role is .None { continue }
+        let old = c.reader(p).slot(n, i)
+        let (node, list) = (ast.Node { id: old }, ast.List { id: old })
+        // Without a node most have nothing to do, but the environments go in pairs.
+        if old == 0 && !(info.role is .Parameters | .FunctionBody | .TopLevelStatements) { continue }
+        let new = match info.role {
+            .Node | .Token => c.visit_node(p, node, visit).id,
+            .Nodes | .Modifiers => c.visit_nodes(p, list, visit).id,
+            .FixedNodes => c.visit_fixed_nodes(p, list, visit).id,
+            .Parameters => c.visit_parameters(p, list, visit).id,
+            .FunctionBody => c.visit_function_body(p, node, visit).id,
+            .TopLevelStatements => c.visit_variable_environment(p, list, visit).id,
+            .EmbeddedStatement => c.visit_embedded_statement(p, node, visit).id,
+            .IterationBody => c.visit_iteration_body(p, node, visit).id,
+            .None => old
+        }
+        if new == old { continue }
+        assert !info.required || new != 0
+        if result == n {
+            result = c.overlay.clone_node(p, n)
+            c.set_original(result, n)
+        }
+        c.overlay.set_slot(result, i, new)
+    }
+    result
+}

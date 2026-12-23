@@ -1,0 +1,652 @@
+namespace emit
+
+/// Go: emitcontext.go. New nodes, and what the printer has to know about nodes besides the tree.
+/// Transformers take `p: ast.Program` beside `mut c: EmitContext`. Build nodes with `c.overlay.new_...`.
+pub struct EmitContext {
+    pub overlay: ast.Overlay
+    /// By the overlay's index of a node, as far as something was set.
+    priv links: Vec<Link>
+    /// The same for nodes of the program: few have an entry.
+    priv program_links: Map<u32, Link>
+    priv emit_nodes: Vec<EmitNode>
+    priv rare: Vec<Rare>
+    priv auto: Vec<AutoGenerateInfo>
+    priv var_scopes: Vec<VarScope>
+    priv let_scopes: Vec<VarScope>
+    priv helpers: Vec<EmitHelper>
+    priv next_auto_generate_id: u32
+}
+
+@derive(Copy)
+priv struct Link { original: ast.Node = ast.Node {}, data: u32 = 0 }
+
+/// Go: emitNode, and the small maps of EmitContext.
+@derive(Copy)
+priv struct EmitNode {
+    /// False if only fields that aren't in Go's emitNode are set.
+    exists: bool = false
+    has_comment_range: bool = false
+    has_source_map_range: bool = false
+    emit_flags: u32 = 0
+    comment_range: ast.Span = ast.SYNTHETIC
+    source_map_range: ast.Span = ast.SYNTHETIC
+    external_helpers_module_name: ast.Node = ast.Node {}
+    type_node: ast.Node = ast.Node {}
+    rare: u32 = 0
+    auto: u32 = 0
+    text_source: ast.Node = ast.Node {}
+    assigned_name: ast.Node = ast.Node {}
+    class_this: ast.Node = ast.Node {}
+    display: ast.List = ast.List {}
+}
+
+@derive(Copy)
+priv struct TokenRange { kind: ast.Kind, span: ast.Span }
+
+priv struct Rare {
+    token_ranges: Vec<TokenRange> = []
+    helpers: Vec<EmitHelper> = []
+    leading: Vec<SynthesizedComment> = []
+    trailing: Vec<SynthesizedComment> = []
+    /// The order of a tab stop.
+    snippet: Option<i32> = .None
+}
+
+@derive(Copy)
+pub struct SynthesizedComment {
+    pub kind: ast.Kind
+    pub text: ast.Atom
+    pub span: ast.Span = ast.SYNTHETIC
+    pub has_leading_new_line: bool = false
+    pub has_trailing_new_line: bool = false
+}
+
+@derive(Copy)
+pub struct AutoGenerateOptions {
+    pub flags: u32 = 0
+    pub prefix: ast.Atom = ast.Atom {}
+    pub suffix: ast.Atom = ast.Atom {}
+}
+
+@derive(Copy)
+pub struct AutoGenerateInfo {
+    pub flags: u32
+    /// Different names have different ids. Clones have the same one.
+    pub id: u32
+    pub prefix: ast.Atom
+    pub suffix: ast.Atom
+    /// For GEN_NODE: what the name is made from.
+    pub node: ast.Node
+}
+pub fn AutoGenerateInfo.kind(a: AutoGenerateInfo) -> u32 { a.flags & GEN_KIND_MASK }
+
+priv struct VarScope {
+    variables: Vec<ast.Node> = []
+    functions: Vec<ast.Node> = []
+    initialization: Vec<ast.Node> = []
+    in_parameters: bool = false
+    hoisted_in_parameters: bool = false
+}
+
+pub fn EmitContext.new(p: ast.Program) -> EmitContext {
+    EmitContext {
+        overlay: ast.Overlay.new(p), links: [Link {}], program_links: Map.new(), emit_nodes: [EmitNode {}],
+        rare: [Rare {}], auto: [], var_scopes: [], let_scopes: [], helpers: [], next_auto_generate_id: 0
+    }
+}
+
+pub fn EmitContext.reader(c: EmitContext, p: ast.Program) -> ast.Reader from { c, p } { ast.Reader.new(p, c.overlay) }
+
+@inline
+priv fn EmitContext.link(c: EmitContext, n: ast.Node) -> Link {
+    let i = c.overlay.index_of(n).to_u64()
+    if i != 0 {
+        if i < c.links.len() { c.links[i] } else { Link {} }
+    } else if c.program_links.is_empty() { Link {} } else { c.program_link(n) }
+}
+priv fn EmitContext.program_link(c: EmitContext, n: ast.Node) -> Link {
+    match c.program_links.index_of_opt(n.id) { .Some(i) => c.program_links.values_view()[i], .None => Link {} }
+}
+priv fn EmitContext.set_link(mut c: EmitContext, n: ast.Node, l: Link) {
+    assert n.id != 0
+    let i = c.overlay.index_of(n).to_u64()
+    if i == 0 { let _ = c.program_links.put(n.id, l) } else {
+        if c.links.len() <= i {
+            c.links.reserve(i + 1 - c.links.len())
+            for _ in c.links.len()..=i { c.links.push(Link {}) }
+        }
+        c.links[i] = l
+    }
+}
+@inline
+priv fn EmitContext.emit_node(c: EmitContext, n: ast.Node) -> EmitNode { c.emit_nodes[c.link(n).data.to_u64()] }
+priv fn EmitContext.data_of(mut c: EmitContext, n: ast.Node) -> u64 {
+    let l = c.link(n)
+    if l.data == 0 {
+        l.data = c.emit_nodes.len().to_u32()
+        c.emit_nodes.push(EmitNode {})
+        c.set_link(n, l)
+    }
+    l.data.to_u64()
+}
+/// Go: emitNodes.Get(node), which creates it.
+priv fn EmitContext.get(mut c: EmitContext, n: ast.Node) -> u64 {
+    let i = c.data_of(n)
+    c.emit_nodes[i].exists = true
+    i
+}
+priv fn EmitContext.rare_of(mut c: EmitContext, n: ast.Node) -> u64 {
+    let i = c.get(n)
+    if c.emit_nodes[i].rare == 0 {
+        let id = c.rare.len().to_u32()
+        c.rare.push(Rare {})
+        c.emit_nodes[i].rare = id
+    }
+    c.emit_nodes[i].rare.to_u64()
+}
+priv fn EmitContext.rare_at(c: EmitContext, n: ast.Node) -> u64 { c.emit_node(n).rare.to_u64() }
+
+/// Text for names and comments. The atoms of the program come first.
+pub fn EmitContext.intern(mut c: EmitContext, p: ast.Program, text: [u8]) -> ast.Atom { c.overlay.intern(p, text) }
+
+//
+// Original nodes
+//
+
+pub fn EmitContext.set_original(mut c: EmitContext, n: ast.Node, original: ast.Node) { c.set_original_ex(n, original, false) }
+pub fn EmitContext.unset_original(mut c: EmitContext, n: ast.Node) {
+    let l = c.link(n)
+    l.original = ast.Node {}
+    c.set_link(n, l)
+}
+pub fn EmitContext.set_original_ex(mut c: EmitContext, n: ast.Node, original: ast.Node, allow_overwrite: bool) {
+    assert original.id != 0
+    let l = c.link(n)
+    if l.original.id == 0 {
+        l.original = original
+        c.set_link(n, l)
+        let from = c.emit_node(original)
+        if from.exists {
+            // Everything but the synthetic comments and the type.
+            let i = c.get(n)
+            let to = c.emit_nodes[i]
+            to.has_comment_range = from.has_comment_range
+            to.has_source_map_range = from.has_source_map_range
+            to.emit_flags = from.emit_flags
+            to.comment_range = from.comment_range
+            to.source_map_range = from.source_map_range
+            to.external_helpers_module_name = from.external_helpers_module_name
+            c.emit_nodes[i] = to
+            if from.rare != 0 || to.rare != 0 {
+                let r = c.rare_of(n)
+                let source = from.rare.to_u64()
+                c.rare[r].token_ranges = c.rare[source].token_ranges.clone()
+                c.rare[r].helpers = c.rare[source].helpers.clone()
+                if c.rare[source].snippet is .Some(order) { c.rare[r].snippet = .Some(order) }
+            }
+        }
+        if from.display.id != 0 { c.set_display_type_arguments(n, from.display) }
+    } else if !allow_overwrite {
+        assert l.original == original
+    } else {
+        l.original = original
+        c.set_link(n, l)
+    }
+}
+@inline
+pub fn EmitContext.original(c: EmitContext, n: ast.Node) -> ast.Node { c.link(n).original }
+pub fn EmitContext.most_original(c: EmitContext, n: ast.Node) -> ast.Node {
+    let result = n
+    while true {
+        let next = c.original(result)
+        if next.id == 0 { break }
+        result = next
+    }
+    result
+}
+/// Go: ParseNode. An updated node has the flags of its original, so this can be a node of the overlay without one.
+pub fn EmitContext.parse_node(c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let node = c.most_original(n)
+    if node.id != 0 && (c.reader(p).flags(node) & ast.NF_SYNTHESIZED) == 0 { node } else { ast.Node {} }
+}
+
+/// A new node in place of an old one: its flags and position, and the old one as the original.
+/// Go: updateNode, which the Update functions of the factory call. Those return the old node if nothing differs, and so does this.
+pub fn EmitContext.update(mut c: EmitContext, p: ast.Program, new: ast.Node, old: ast.Node) -> ast.Node {
+    if new == old { return old }
+    let (kind, flags, span, same) = {
+        let r = c.reader(p)
+        let kind = r.kind(old)
+        let same = r.kind(new) == kind
+        for i in 0..kind.layout().syntax { if same && r.slot(new, i) != r.slot(old, i) { same = false } }
+        if kind == ast.Kind.Identifier && r.text(new) != r.text(old) { same = false }
+        (kind, r.flags(old), r.span(old), same)
+    }
+    if same { return old }
+    c.overlay.set_flags(new, flags)
+    c.overlay.set_span(new, span)
+    c.set_original(new, old)
+    new
+}
+
+/// Go: node.Clone(factory). A clone of a generated name is the same name.
+pub fn EmitContext.clone_node(mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    let new = c.overlay.clone_node(p, n)
+    c.set_original(new, n)
+    let auto = c.emit_node(n).auto
+    if auto != 0 && c.reader(p).is_member_name(n) {
+        let i = c.data_of(new)
+        c.emit_nodes[i].auto = auto
+    }
+    new
+}
+
+/// Clones everything below too, without positions.
+pub fn EmitContext.deep_clone_node(mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if n.id == 0 { return n }
+    let new = c.clone_node(p, n)
+    let layout = c.reader(p).kind(n).layout()
+    for i in 0..layout.syntax {
+        let slot = layout.slot(i)
+        if !slot.child { continue }
+        let old = c.reader(p).slot(n, i)
+        if old == 0 { continue }
+        let id = if slot.tag is .List { c.deep_clone_list(p, ast.List { id: old }).id } else { c.deep_clone_node(p, ast.Node { id: old }).id }
+        c.overlay.set_slot(new, i, id)
+    }
+    c.overlay.set_span(new, ast.SYNTHETIC)
+    new
+}
+priv fn EmitContext.deep_clone_list(mut c: EmitContext, p: ast.Program, l: ast.List) -> ast.List {
+    let items = c.reader(p).list_items(l)
+    let trailing = c.reader(p).has_trailing_comma(l)
+    let count = items.len()
+    for i in 0..count {
+        let item = items[i]
+        items[i] = c.deep_clone_node(p, item)
+    }
+    // Go marks the comma this way: the last element ends before the list.
+    if trailing { c.overlay.set_span(items[count - 1], ast.Span { pos: 0xfffffffe, end: 0xfffffffe }) }
+    c.overlay.new_list(items, ast.SYNTHETIC, trailing)
+}
+
+//
+// Environments
+//
+
+/// For hoisted `var` statements and functions.
+pub fn EmitContext.start_variable_environment(mut c: EmitContext) {
+    c.var_scopes.push(VarScope {})
+    c.start_lexical_environment()
+}
+
+priv fn EmitContext.declare(mut c: EmitContext, variables: [ast.Node], flags: u32) -> ast.Node {
+    let list = c.overlay.new_node_list(variables)
+    let declarations = c.overlay.new_variable_declaration_list(list, flags)
+    let statement = c.overlay.new_variable_statement(ast.List {}, declarations)
+    c.set_emit_flags(statement, EF_CUSTOM_PROLOGUE)
+    statement
+}
+
+/// What has to be written at the start of the scope that ends here.
+pub fn EmitContext.end_variable_environment(mut c: EmitContext) -> Vec<ast.Node> {
+    let scope = c.var_scopes.try_pop() ?? VarScope {}
+    let statements = scope.functions.clone()
+    if scope.variables.len() > 0 { statements.push(c.declare(scope.variables, ast.NF_NONE)) }
+    for n in scope.initialization { statements.push(n) }
+    for n in c.end_lexical_environment() { statements.push(n) }
+    move statements
+}
+/// None if there is nothing to add.
+pub fn EmitContext.end_and_merge_variable_environment(mut c: EmitContext, p: ast.Program, statements: [ast.Node]) -> Option<Vec<ast.Node>> {
+    let declarations = c.end_variable_environment()
+    c.merge_environment(p, statements, declarations)
+}
+pub fn EmitContext.end_and_merge_variable_environment_list(mut c: EmitContext, p: ast.Program, statements: ast.List) -> ast.List {
+    let declarations = c.end_variable_environment()
+    c.merge_environment_list(p, statements, declarations)
+}
+/// Go: transformContext.hoistVariableDeclaration.
+pub fn EmitContext.add_variable_declaration(mut c: EmitContext, name: ast.Node) {
+    let declaration = c.overlay.new_variable_declaration(name, ast.Node {}, ast.Node {}, ast.Node {})
+    c.set_emit_flags(declaration, EF_NO_NESTED_SOURCE_MAPS)
+    let top = c.var_scopes.len() - 1
+    c.var_scopes[top].variables.push(declaration)
+    if c.var_scopes[top].in_parameters { c.var_scopes[top].hoisted_in_parameters = true }
+}
+pub fn EmitContext.add_hoisted_function_declaration(mut c: EmitContext, n: ast.Node) {
+    c.set_emit_flags(n, EF_CUSTOM_PROLOGUE)
+    let top = c.var_scopes.len() - 1
+    c.var_scopes[top].functions.push(n)
+}
+pub fn EmitContext.add_initialization_statement(mut c: EmitContext, n: ast.Node) {
+    c.add_emit_flags(n, EF_CUSTOM_PROLOGUE)
+    let top = c.var_scopes.len() - 1
+    c.var_scopes[top].initialization.push(n)
+}
+/// For `let`, `const` and `using`.
+pub fn EmitContext.start_lexical_environment(mut c: EmitContext) { c.let_scopes.push(VarScope {}) }
+pub fn EmitContext.end_lexical_environment(mut c: EmitContext) -> Vec<ast.Node> {
+    let scope = c.let_scopes.try_pop() ?? VarScope {}
+    if scope.variables.len() == 0 { return [] }
+    [c.declare(scope.variables, ast.NF_LET)]
+}
+pub fn EmitContext.end_and_merge_lexical_environment(mut c: EmitContext, p: ast.Program, statements: [ast.Node]) -> Option<Vec<ast.Node>> {
+    let declarations = c.end_lexical_environment()
+    c.merge_environment(p, statements, declarations)
+}
+pub fn EmitContext.end_and_merge_lexical_environment_list(mut c: EmitContext, p: ast.Program, statements: ast.List) -> ast.List {
+    let declarations = c.end_lexical_environment()
+    c.merge_environment_list(p, statements, declarations)
+}
+pub fn EmitContext.add_lexical_declaration(mut c: EmitContext, name: ast.Node) {
+    let declaration = c.overlay.new_variable_declaration(name, ast.Node {}, ast.Node {}, ast.Node {})
+    c.set_emit_flags(declaration, EF_NO_NESTED_SOURCE_MAPS)
+    let top = c.let_scopes.len() - 1
+    c.let_scopes[top].variables.push(declaration)
+}
+
+pub fn EmitContext.merge_environment_list(mut c: EmitContext, p: ast.Program, statements: ast.List, declarations: [ast.Node]) -> ast.List {
+    let items = c.reader(p).list_items(statements)
+    match c.merge_environment(p, items, declarations) {
+        .Some(merged) => {
+            let span = c.reader(p).list_span(statements)
+            c.overlay.new_list(merged, span, false)
+        },
+        .None => statements
+    }
+}
+
+/// Prologues, hoisted functions, hoisted variables and other custom prologues, each kind of the declarations before the same
+/// kind of the statements, since what was there may depend on what is new. None if there is nothing to add.
+pub fn EmitContext.merge_environment(c: EmitContext, p: ast.Program, statements: [ast.Node], declarations: [ast.Node]) -> Option<Vec<ast.Node>> {
+    if declarations.len() == 0 { return .None }
+    let r = c.reader(p)
+    let left_standard = span_end(statements, 0) { n => r.is_prologue_directive(n) }
+    let left_functions = span_end(statements, left_standard) { n => c.is_hoisted_function(p, n) }
+    let left_variables = span_end(statements, left_functions) { n => c.is_hoisted_variable_statement(p, n) }
+    let standard = span_end(declarations, 0) { n => r.is_prologue_directive(n) }
+    let functions = span_end(declarations, standard) { n => c.is_hoisted_function(p, n) }
+    let variables = span_end(declarations, functions) { n => c.is_hoisted_variable_statement(p, n) }
+    let custom = span_end(declarations, variables) { n => c.is_custom_prologue(n) }
+    assert custom == declarations.len()
+
+    let changed = custom > standard
+    let result: Vec<ast.Node> = Vec.with_capacity(statements.len() + custom)
+    for i in 0..standard {
+        let known = false
+        for j in 0..left_standard {
+            if r.text(r.expression(statements[j])) == r.text(r.expression(declarations[i])) { known = true }
+        }
+        if !known {
+            result.push(declarations[i])
+            changed = true
+        }
+    }
+    if !changed { return .None }
+    for n in statements[0..left_standard] { result.push(n) }
+    for n in declarations[standard..functions] { result.push(n) }
+    for n in statements[left_standard..left_functions] { result.push(n) }
+    for n in declarations[functions..variables] { result.push(n) }
+    for n in statements[left_functions..left_variables] { result.push(n) }
+    for n in declarations[variables..custom] { result.push(n) }
+    for n in statements[left_variables..statements.len()] { result.push(n) }
+    .Some(move result)
+}
+priv fn span_end(nodes: [ast.Node], start: u64, test_node: ast.Node -> bool) -> u64 {
+    let i = start
+    while i < nodes.len() && test_node(nodes[i]) { i += 1 }
+    i
+}
+priv fn EmitContext.is_custom_prologue(c: EmitContext, n: ast.Node) -> bool { (c.emit_flags(n) & EF_CUSTOM_PROLOGUE) != 0 }
+priv fn EmitContext.is_hoisted_function(c: EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    c.is_custom_prologue(n) && c.reader(p).is_function_declaration(n)
+}
+priv fn EmitContext.is_hoisted_variable_statement(c: EmitContext, p: ast.Program, n: ast.Node) -> bool {
+    let r = c.reader(p)
+    if !c.is_custom_prologue(n) || !r.is_variable_statement(n) { return false }
+    let l = r.variable_declaration_list_declarations(r.variable_statement_declaration_list(n))
+    for i in 0..r.list_len(l) {
+        let d = r.list_at(l, i)
+        if !r.is_identifier(r.name(d)) || r.initializer(d).id != 0 { return false }
+    }
+    true
+}
+
+//
+// Generated names
+//
+
+pub fn EmitContext.has_auto_generate_info(c: EmitContext, name: ast.Node) -> bool { name.id != 0 && c.emit_node(name).auto != 0 }
+pub fn EmitContext.get_auto_generate_info(c: EmitContext, name: ast.Node) -> Option<AutoGenerateInfo> {
+    if name.id == 0 { return .None }
+    let i = c.emit_node(name).auto
+    if i == 0 { .None } else { .Some(c.auto[i.to_u64() - 1]) }
+}
+/// The node at the root of a chain of names that are made from each other.
+pub fn EmitContext.get_node_for_generated_name(c: EmitContext, p: ast.Program, name: ast.Node) -> ast.Node {
+    if c.get_auto_generate_info(name) is .Some(a) {
+        if a.kind() == GEN_NODE { return c.get_node_for_generated_name_worker(p, a.node, a.id) }
+    }
+    name
+}
+fn EmitContext.get_node_for_generated_name_worker(c: EmitContext, p: ast.Program, n: ast.Node, id: u32) -> ast.Node {
+    let r = c.reader(p)
+    let node = n
+    let original = c.original(node)
+    while original.id != 0 {
+        node = original
+        if r.is_member_name(node) {
+            match c.get_auto_generate_info(node) {
+                .None => { break },
+                .Some(a) => {
+                    // A different generated name: use it.
+                    if a.kind() == GEN_NODE {
+                        if a.id != id { break }
+                        original = a.node
+                        continue
+                    }
+                }
+            }
+        }
+        original = c.original(node)
+    }
+    node
+}
+fn EmitContext.set_auto_generate_info(mut c: EmitContext, name: ast.Node, info: AutoGenerateInfo) {
+    c.auto.push(info)
+    let at = c.auto.len().to_u32()
+    let i = c.data_of(name)
+    c.emit_nodes[i].auto = at
+}
+fn EmitContext.next_id(mut c: EmitContext) -> u32 {
+    c.next_auto_generate_id += 1
+    c.next_auto_generate_id
+}
+
+//
+// Data for the printer
+//
+
+/// Type arguments to show after a name in an entity name, or in place of a signature's type parameters.
+pub fn EmitContext.display_type_arguments(c: EmitContext, n: ast.Node) -> ast.List { c.emit_node(n).display }
+pub fn EmitContext.set_display_type_arguments(mut c: EmitContext, n: ast.Node, l: ast.List) {
+    let i = c.data_of(n)
+    c.emit_nodes[i].display = l
+}
+pub fn EmitContext.clear_display_type_arguments(mut c: EmitContext) { for e in mut c.emit_nodes { e.display = ast.List {} } }
+
+@inline
+pub fn EmitContext.emit_flags(c: EmitContext, n: ast.Node) -> u32 { c.emit_node(n).emit_flags }
+pub fn EmitContext.set_emit_flags(mut c: EmitContext, n: ast.Node, flags: u32) {
+    let i = c.get(n)
+    c.emit_nodes[i].emit_flags = flags
+}
+pub fn EmitContext.add_emit_flags(mut c: EmitContext, n: ast.Node, flags: u32) {
+    let i = c.get(n)
+    c.emit_nodes[i].emit_flags |= flags
+}
+pub fn EmitContext.snippet_element(c: EmitContext, n: ast.Node) -> Option<i32> {
+    match c.rare[c.rare_at(n)].snippet { .Some(order) => .Some(order), .None => .None }
+}
+/// A tab stop. There is no other kind yet.
+pub fn EmitContext.set_snippet_element(mut c: EmitContext, n: ast.Node, order: i32) {
+    let i = c.rare_of(n)
+    c.rare[i].snippet = .Some(order)
+}
+pub fn EmitContext.comment_range(c: EmitContext, r: ast.Reader, n: ast.Node) -> ast.Span {
+    let e = c.emit_node(n)
+    if e.has_comment_range { e.comment_range } else { r.span(n) }
+}
+pub fn EmitContext.set_comment_range(mut c: EmitContext, n: ast.Node, span: ast.Span) {
+    let i = c.get(n)
+    c.emit_nodes[i].comment_range = span
+    c.emit_nodes[i].has_comment_range = true
+}
+pub fn EmitContext.assign_comment_range(mut c: EmitContext, p: ast.Program, to: ast.Node, from_node: ast.Node) {
+    let span = c.comment_range(c.reader(p), from_node)
+    c.set_comment_range(to, span)
+}
+pub fn EmitContext.source_map_range(c: EmitContext, r: ast.Reader, n: ast.Node) -> ast.Span {
+    let e = c.emit_node(n)
+    if e.has_source_map_range { e.source_map_range } else { r.span(n) }
+}
+pub fn EmitContext.set_source_map_range(mut c: EmitContext, n: ast.Node, span: ast.Span) {
+    let i = c.get(n)
+    c.emit_nodes[i].source_map_range = span
+    c.emit_nodes[i].has_source_map_range = true
+}
+pub fn EmitContext.assign_source_map_range(mut c: EmitContext, p: ast.Program, to: ast.Node, from_node: ast.Node) {
+    let span = c.source_map_range(c.reader(p), from_node)
+    c.set_source_map_range(to, span)
+}
+pub fn EmitContext.assign_comment_and_source_map_ranges(mut c: EmitContext, p: ast.Program, to: ast.Node, from_node: ast.Node) {
+    c.assign_comment_range(p, to, from_node)
+    c.assign_source_map_range(p, to, from_node)
+}
+pub fn EmitContext.token_source_map_range(c: EmitContext, n: ast.Node, kind: ast.Kind) -> Option<ast.Span> {
+    let i = c.rare_at(n)
+    if i == 0 { return .None }
+    for t in c.rare[i].token_ranges { if t.kind == kind { return .Some(t.span) } }
+    .None
+}
+pub fn EmitContext.set_token_source_map_range(mut c: EmitContext, n: ast.Node, kind: ast.Kind, span: ast.Span) {
+    let i = c.rare_of(n)
+    for t in mut c.rare[i].token_ranges {
+        if t.kind == kind {
+            t.span = span
+            return
+        }
+    }
+    c.rare[i].token_ranges.push(TokenRange { kind, span })
+}
+pub fn EmitContext.assigned_name(c: EmitContext, n: ast.Node) -> ast.Node { c.emit_node(n).assigned_name }
+pub fn EmitContext.set_assigned_name(mut c: EmitContext, n: ast.Node, name: ast.Node) {
+    let i = c.data_of(n)
+    c.emit_nodes[i].assigned_name = name
+}
+/// Where the text of a string literal comes from, if from another node.
+pub fn EmitContext.text_source(c: EmitContext, n: ast.Node) -> ast.Node { c.emit_node(n).text_source }
+fn EmitContext.set_text_source(mut c: EmitContext, n: ast.Node, source: ast.Node) {
+    let i = c.data_of(n)
+    c.emit_nodes[i].text_source = source
+}
+pub fn EmitContext.class_this(c: EmitContext, n: ast.Node) -> ast.Node { c.emit_node(n).class_this }
+pub fn EmitContext.set_class_this(mut c: EmitContext, n: ast.Node, class_this: ast.Node) {
+    let i = c.data_of(n)
+    c.emit_nodes[i].class_this = class_this
+}
+/// The type that was erased after a name: its comments may have to stay.
+pub fn EmitContext.get_type_node(c: EmitContext, n: ast.Node) -> ast.Node { c.emit_node(n).type_node }
+pub fn EmitContext.set_type_node(mut c: EmitContext, n: ast.Node, type_node: ast.Node) {
+    let i = c.get(n)
+    c.emit_nodes[i].type_node = type_node
+}
+
+priv fn append_if_unique(mut helpers: Vec<EmitHelper>, h: EmitHelper) {
+    for x in helpers { if x == h { return } }
+    helpers.push(h)
+}
+pub fn EmitContext.request_emit_helper(mut c: EmitContext, h: EmitHelper) {
+    assert !h.scoped()
+    h.for_each_dependency() { d => c.request_emit_helper(d) }
+    append_if_unique(mut c.helpers, h)
+}
+/// In the order they were asked for. Forgets them.
+pub fn EmitContext.read_emit_helpers(mut c: EmitContext) -> Vec<EmitHelper> {
+    std.mem.take(mut c.helpers)
+}
+pub fn EmitContext.add_emit_helper(mut c: EmitContext, n: ast.Node, helpers: [EmitHelper]) {
+    let i = c.rare_of(n)
+    for h in helpers { append_if_unique(mut c.rare[i].helpers, h) }
+}
+pub fn EmitContext.move_emit_helpers(mut c: EmitContext, source: ast.Node, target: ast.Node, predicate: EmitHelper -> bool) {
+    let i = c.rare_at(source)
+    if c.rare[i].helpers.len() == 0 { return }
+    let kept: Vec<EmitHelper> = []
+    let moved: Vec<EmitHelper> = []
+    for h in c.rare[i].helpers { if predicate(h) { moved.push(h) } else { kept.push(h) } }
+    let _ = c.get(target)
+    if moved.len() == 0 { return }
+    c.rare[i].helpers = move kept
+    c.add_emit_helper(target, moved)
+}
+pub fn EmitContext.get_emit_helpers(c: EmitContext, n: ast.Node) -> [EmitHelper] from { c } { c.rare[c.rare_at(n)].helpers }
+
+pub fn EmitContext.get_external_helpers_module_name(c: EmitContext, p: ast.Program, file: ast.Node) -> ast.Node {
+    let node = c.parse_node(p, file)
+    if node.id == 0 { node } else { c.emit_node(node).external_helpers_module_name }
+}
+pub fn EmitContext.set_external_helpers_module_name(mut c: EmitContext, p: ast.Program, file: ast.Node, name: ast.Node) {
+    let node = c.parse_node(p, file)
+    let i = c.get(node)
+    c.emit_nodes[i].external_helpers_module_name = name
+}
+pub fn EmitContext.has_recorded_external_helpers(c: EmitContext, p: ast.Program, file: ast.Node) -> bool {
+    let node = c.parse_node(p, file)
+    if node.id == 0 { return false }
+    let e = c.emit_node(node)
+    e.external_helpers_module_name.id != 0 || (e.emit_flags & EF_EXTERNAL_HELPERS) != 0
+}
+pub fn EmitContext.is_call_to_helper(c: EmitContext, p: ast.Program, first_segment: ast.Node, helper_name: [u8]) -> bool {
+    let r = c.reader(p)
+    if !r.is_call_expression(first_segment) { return false }
+    let e = r.expression(first_segment)
+    r.is_identifier(e) && (c.emit_flags(e) & EF_HELPER_NAME) != 0 && r.atom_text(r.text(e)) == helper_name
+}
+
+pub fn EmitContext.set_synthetic_leading_comments(mut c: EmitContext, n: ast.Node, comments: [SynthesizedComment]) -> ast.Node {
+    let i = c.rare_of(n)
+    c.rare[i].leading = [x for x in comments]
+    n
+}
+/// The kind is that of a comment, the text is what stands between the marks.
+pub fn EmitContext.add_synthetic_leading_comment(mut c: EmitContext, p: ast.Program, n: ast.Node, kind: ast.Kind, text: [u8], has_trailing_new_line: bool) -> ast.Node {
+    let atom = c.intern(p, text)
+    let i = c.rare_of(n)
+    c.rare[i].leading.push(SynthesizedComment { kind, text: atom, has_trailing_new_line })
+    n
+}
+pub fn EmitContext.get_synthetic_leading_comments(c: EmitContext, n: ast.Node) -> [SynthesizedComment] from { c } { c.rare[c.rare_at(n)].leading }
+pub fn EmitContext.set_synthetic_trailing_comments(mut c: EmitContext, n: ast.Node, comments: [SynthesizedComment]) -> ast.Node {
+    let i = c.rare_of(n)
+    c.rare[i].trailing = [x for x in comments]
+    n
+}
+pub fn EmitContext.add_synthetic_trailing_comment(mut c: EmitContext, p: ast.Program, n: ast.Node, kind: ast.Kind, text: [u8], has_trailing_new_line: bool) -> ast.Node {
+    let atom = c.intern(p, text)
+    let i = c.rare_of(n)
+    c.rare[i].trailing.push(SynthesizedComment { kind, text: atom, has_trailing_new_line })
+    n
+}
+pub fn EmitContext.get_synthetic_trailing_comments(c: EmitContext, n: ast.Node) -> [SynthesizedComment] from { c } { c.rare[c.rare_at(n)].trailing }
+
+pub fn EmitContext.new_not_emitted_statement(mut c: EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let statement = c.overlay.new_not_emitted_statement()
+    let span = c.reader(p).span(n)
+    c.overlay.set_span(statement, span)
+    c.set_original(statement, n)
+    c.assign_comment_range(p, statement, n)
+    statement
+}
