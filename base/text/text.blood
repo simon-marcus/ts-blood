@@ -1,0 +1,754 @@
+/// Text primitives ported from Go's `internal/stringutil` and `internal/core/text.go`.
+namespace base.text
+
+/// Sentinel for an undefined `TextPos` (mirrors Go's `TextPos(-1)`).
+pub const UNDEFINED_POS: u32 = 0xFFFF_FFFFu32
+
+/// Byte offset range `[pos, end)` in source text (Go: `core.TextRange`).
+@derive(Copy, Eq, Show)
+pub struct TextRange {
+    pub pos: u32
+    pub end: u32
+}
+
+pub fn TextRange.new(pos: u32, end: u32) -> TextRange {
+    TextRange { pos, end }
+}
+
+pub fn TextRange.undefined() -> TextRange {
+    TextRange { pos: UNDEFINED_POS, end: UNDEFINED_POS }
+}
+
+pub fn TextRange.len(t: TextRange) -> u32 {
+    t.end - t.pos
+}
+
+pub fn TextRange.is_valid(t: TextRange) -> bool {
+    t.pos != UNDEFINED_POS || t.end != UNDEFINED_POS
+}
+
+pub fn TextRange.contains(t: TextRange, pos: u32) -> bool {
+    pos.cast_signed() >= t.pos.cast_signed() && pos.cast_signed() < t.end.cast_signed()
+}
+
+pub fn TextRange.contains_inclusive(t: TextRange, pos: u32) -> bool {
+    pos.cast_signed() >= t.pos.cast_signed() && pos.cast_signed() <= t.end.cast_signed()
+}
+
+pub fn TextRange.contains_exclusive(t: TextRange, pos: u32) -> bool {
+    t.pos.cast_signed() < pos.cast_signed() && pos.cast_signed() < t.end.cast_signed()
+}
+
+pub fn TextRange.with_pos(t: TextRange, pos: u32) -> TextRange {
+    TextRange { pos, end: t.end }
+}
+
+pub fn TextRange.with_end(t: TextRange, end: u32) -> TextRange {
+    TextRange { pos: t.pos, end }
+}
+
+pub fn TextRange.contained_by(t: TextRange, outer: TextRange) -> bool {
+    outer.pos.cast_signed() <= t.pos.cast_signed() && outer.end.cast_signed() >= t.end.cast_signed()
+}
+
+pub fn TextRange.overlaps(t: TextRange, other: TextRange) -> bool {
+    let s: i32 = std.num.max(t.pos.cast_signed(), other.pos.cast_signed())
+    let e: i32 = std.num.min(t.end.cast_signed(), other.end.cast_signed())
+    s < e
+}
+
+/// Similar to `overlaps`, but treats touching ranges (e.g. `[0, 5)` and `[5, 10)`) as intersecting.
+pub fn TextRange.intersects(t: TextRange, other: TextRange) -> bool {
+    let s: i32 = std.num.max(t.pos.cast_signed(), other.pos.cast_signed())
+    let e: i32 = std.num.min(t.end.cast_signed(), other.end.cast_signed())
+    s <= e
+}
+
+pub fn compare_text_ranges(r1: TextRange, r2: TextRange) -> Ordering {
+    let p1: i32 = r1.pos.cast_signed()
+    let p2: i32 = r2.pos.cast_signed()
+    if p1 < p2 { return .Less }
+    if p1 > p2 { return .Greater }
+    let e1: i32 = r1.end.cast_signed()
+    let e2: i32 = r2.end.cast_signed()
+    if e1 < e2 { return .Less }
+    if e1 > e2 { return .Greater }
+    .Equal
+}
+
+// --- Whitespace, line breaks, character classes ---
+
+pub fn is_white_space_like(ch: u32) -> bool {
+    is_white_space_single_line(ch) || is_line_break(ch)
+}
+
+pub fn is_white_space_single_line(ch: u32) -> bool {
+    if ch <= 0x20 {
+        return ch == ' ' || ch == '\t' || ch == 0x0B || ch == 0x0C
+    }
+    if ch < 0x85 {
+        return false
+    }
+    match ch {
+        0x0085 | 0x00A0 | 0x1680
+        | 0x2000 | 0x2001 | 0x2002 | 0x2003 | 0x2004 | 0x2005
+        | 0x2006 | 0x2007 | 0x2008 | 0x2009 | 0x200A | 0x200B
+        | 0x202F | 0x205F | 0x3000 | 0xFEFF => true,
+        _ => false,
+    }
+}
+
+pub fn is_line_break(ch: u32) -> bool {
+    ch == '\n' || ch == '\r' || ch == 0x2028 || ch == 0x2029
+}
+
+/// ECMAScript StringToNumber whitespace (LineTerminator | WhiteSpace including Unicode Zs).
+pub fn is_str_white_space(ch: u32) -> bool {
+    if ch <= 0x20 {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == 0x0B || ch == 0x0C || ch == '\r'
+    }
+    if ch < 0xA0 {
+        return false
+    }
+    ch == 0x2028 || ch == 0x2029 || ch == 0xFEFF || is_unicode_zs(ch)
+}
+
+pub fn contains_line_break(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    let lf_v: simd<u8, 16> = std.simd.u8x16.splat('\n')
+    let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+    let e2_v: simd<u8, 16> = std.simd.u8x16.splat(0xE2u8)
+    while i + 16 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load_slice(bytes, i)
+        let m: simd<bool, 16> = (v == lf_v) | (v == cr_v) | (v == e2_v)
+        let mask: u32 = std.simd.boolx16.bitmask(m)
+        if mask != 0 {
+            let bits: u32 = mask
+            while bits != 0 {
+                let lane: u64 = bits.trailing_zeros().to_u64()
+                bits = bits & (bits - 1)
+                let pos: u64 = i + lane
+                let b: u8 = bytes[pos]
+                if b == '\n' || b == '\r' {
+                    return true
+                }
+                if pos + 2 < n && bytes[pos + 1] == 0x80 && (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9) {
+                    return true
+                }
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '\n' || b == '\r' {
+            return true
+        }
+        if b == 0xE2 && i + 2 < n && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_digit(ch: u32) -> bool {
+    ch >= '0' && ch <= '9'
+}
+
+pub fn is_octal_digit(ch: u32) -> bool {
+    ch >= '0' && ch <= '7'
+}
+
+pub fn is_hex_digit(ch: u32) -> bool {
+    (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f')
+}
+
+pub fn is_ascii_letter(ch: u32) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+// --- SIMD line starts (Go: core.ComputeECMALineStarts) ---
+
+/// Computes byte offsets of the start of every line in `text` using 16-byte SIMD scanning,
+/// matching Go's `core.ComputeECMALineStarts` (`\n`, `\r`, `\r\n`, U+2028, U+2029).
+pub fn compute_ecma_line_starts(text: [u8]) -> Vec<u32> {
+    let n: u64 = text.len()
+    let starts: Vec<u32> = Vec.with_capacity(n / 40 + 4)
+    starts.push(0u32)
+
+    let lf_v: simd<u8, 16> = std.simd.u8x16.splat('\n')
+    let cr_v: simd<u8, 16> = std.simd.u8x16.splat('\r')
+    let e2_v: simd<u8, 16> = std.simd.u8x16.splat(0xE2u8)
+
+    let i: u64 = 0
+    // If a `\r` landed at the last byte of the previous SIMD chunk and was paired with `\n`
+    // at index `i`, skip that `\n`.
+    let skip_first_lf: bool = false
+
+    while i + 16 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load_slice(text, i)
+        let m: simd<bool, 16> = (v == lf_v) | (v == cr_v) | (v == e2_v)
+        let bits: u32 = std.simd.boolx16.bitmask(m)
+        if skip_first_lf {
+            bits = bits & 0xFFFF_FFFEu32
+            skip_first_lf = false
+        }
+        while bits != 0 {
+            let lane: u64 = bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            let pos: u64 = i + lane
+            let b: u8 = text[pos]
+            if b == '\n' {
+                starts.push((pos + 1).to_u32())
+            } else if b == '\r' {
+                if pos + 1 < n && text[pos + 1] == '\n' {
+                    starts.push((pos + 2).to_u32())
+                    if lane < 15 {
+                        bits = bits & ~(1u32 << (lane + 1).to_u32())
+                    } else {
+                        skip_first_lf = true
+                    }
+                } else {
+                    starts.push((pos + 1).to_u32())
+                }
+            } else {
+                // b == 0xE2: check for U+2028 (E2 80 A8) or U+2029 (E2 80 A9)
+                if pos + 2 < n && text[pos + 1] == 0x80 && (text[pos + 2] == 0xA8 || text[pos + 2] == 0xA9) {
+                    starts.push((pos + 3).to_u32())
+                }
+            }
+        }
+        i += 16
+    }
+
+    if skip_first_lf && i < n && text[i] == '\n' {
+        i += 1
+    }
+
+    while i < n {
+        let b: u8 = text[i]
+        if b == '\n' {
+            i += 1
+            starts.push(i.to_u32())
+        } else if b == '\r' {
+            i += 1
+            if i < n && text[i] == '\n' {
+                i += 1
+            }
+            starts.push(i.to_u32())
+        } else if b == 0xE2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xA8 || text[i + 2] == 0xA9) {
+            i += 3
+            starts.push(i.to_u32())
+        } else {
+            i += 1
+        }
+    }
+
+    starts
+}
+
+/// Returns `(line, byte_offset)` (0-based) for `position` given `line_starts`,
+/// matching Go's `core.PositionToLineAndByteOffset`.
+pub fn position_to_line_and_byte_offset(position: u32, line_starts: [u32]) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi: u64 = line_starts.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if line_starts[mid] > position {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let line: u64 = if lo > 0 { lo - 1 } else { 0 }
+    (line.to_u32(), position - line_starts[line])
+}
+
+// --- Line splitting and indentation ---
+
+/// Splits `text` on `\r\n`, `\r`, and `\n` (omitting a trailing empty line),
+/// matching Go's `stringutil.SplitLines`. Returns ranges into `text` to avoid copying.
+pub fn split_line_ranges(text: [u8]) -> Vec<TextRange> {
+    let n: u64 = text.len()
+    let ranges: Vec<TextRange> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let b: u8 = text[pos]
+        if b == '\r' {
+            ranges.push(TextRange.new(start.to_u32(), pos.to_u32()))
+            if pos + 1 < n && text[pos + 1] == '\n' {
+                pos += 2
+            } else {
+                pos += 1
+            }
+            start = pos
+        } else if b == '\n' {
+            ranges.push(TextRange.new(start.to_u32(), pos.to_u32()))
+            pos += 1
+            start = pos
+        } else {
+            pos += 1
+        }
+    }
+    if start < n {
+        ranges.push(TextRange.new(start.to_u32(), n.to_u32()))
+    }
+    ranges
+}
+
+/// Owned-byte version of `split_line_ranges` matching Go's `stringutil.SplitLines`.
+pub fn split_lines(text: [u8]) -> Vec<Vec<u8>> {
+    let ranges: Vec<TextRange> = split_line_ranges(text)
+    let out: Vec<Vec<u8>> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.len().to_u64())
+        b.push_bytes(text[r.pos.to_u64()..r.end.to_u64()])
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+/// Guesses the minimum leading whitespace byte length across non-empty lines,
+/// matching Go's `stringutil.GuessIndentation`.
+pub fn guess_indentation(lines: [Vec<u8>]) -> u64 {
+    let max_smi: u64 = 0x3FFF_FFFFu64
+    let indentation: u64 = max_smi
+    for idx in 0..lines.len() {
+        let line: [u8] = lines[idx].view_of()
+        let ln: u64 = line.len()
+        if ln == 0 {
+            continue
+        }
+        let i: u64 = 0
+        while i < ln && i < indentation {
+            let d: DecodedRune = decode_rune(line, i)
+            if !is_white_space_like(d.ch) {
+                break
+            }
+            i += d.size
+        }
+        if i < indentation {
+            indentation = i
+        }
+        if indentation == 0 {
+            return 0
+        }
+    }
+    if indentation == max_smi { 0 } else { indentation }
+}
+
+// --- Escaping, BOM, quoting, truncation ---
+
+priv const UPPER_HEX: [u8; 16] = b"0123456789ABCDEF"
+
+priv fn should_escape_for_encode_uri(b: u8) -> bool {
+    if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+        return false
+    }
+    match b {
+        ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#'
+        | '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' => false,
+        _ => true,
+    }
+}
+
+/// Percent-encodes bytes not unescaped by ECMAScript `encodeURI`, matching Go's `stringutil.EncodeURI`.
+pub fn encode_uri(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if !should_escape_for_encode_uri(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(UPPER_HEX[(b >> 4).to_u64()])
+            out.push_byte(UPPER_HEX[(b & 0x0F).to_u64()])
+        }
+    }
+    // Every emitted byte is ASCII (< 128), so UTF-8 validation always succeeds.
+    out.to_str() ?? ""
+}
+
+pub fn get_byte_order_mark_length(text: [u8]) -> u64 {
+    let n: u64 = text.len()
+    if n >= 1 {
+        let ch0: u8 = text[0]
+        if ch0 == 0xFE {
+            if n >= 2 && text[1] == 0xFF { return 2 }
+            return 0
+        }
+        if ch0 == 0xFF {
+            if n >= 2 && text[1] == 0xFE { return 2 }
+            return 0
+        }
+        if ch0 == 0xEF {
+            if n >= 3 && text[1] == 0xBB && text[2] == 0xBF { return 3 }
+            return 0
+        }
+    }
+    0
+}
+
+pub fn remove_byte_order_mark(text: [u8]) -> [u8] from { text } {
+    let bom_len: u64 = get_byte_order_mark_length(text)
+    if bom_len > 0 { text[bom_len..] } else { text }
+}
+
+pub fn add_utf8_byte_order_mark(text: [u8]) -> Vec<u8> {
+    if get_byte_order_mark_length(text) == 0 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 3)
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBBu8)
+        out.push_byte(0xBFu8)
+        out.push_bytes(text)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    out.push_bytes(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn strip_quotes(name: [u8]) -> [u8] from { name } {
+    let n: u64 = name.len()
+    if n < 2 {
+        return name
+    }
+    let first: DecodedRune = decode_rune(name, 0)
+    let last: DecodedRune = decode_last_rune(name)
+    if first.ch == last.ch && (first.ch == '\'' || first.ch == '"' || first.ch == '`') {
+        return name[1..n - 1]
+    }
+    name
+}
+
+/// Strips matching surrounding quotes and replaces `\\.` (any rune except `\n`) with `.`,
+/// matching Go's `stringutil.UnquoteString`.
+pub fn unquote_string(text: [u8]) -> Vec<u8> {
+    let inner: [u8] = strip_quotes(text)
+    let n: u64 = inner.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if inner[i] == '\\' && i + 1 < n && inner[i + 1] != '\n' {
+            let d: DecodedRune = decode_rune(inner, i + 1)
+            out.push_bytes(inner[i + 1..i + 1 + d.size])
+            i += 1 + d.size
+        } else {
+            out.push_byte(inner[i])
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lowercases the first rune using Go's `unicode.ToLower`, matching Go's `stringutil.LowerFirstChar`.
+pub fn lower_first_char(text: [u8]) -> Vec<u8> {
+    let n: u64 = text.len()
+    if n == 0 {
+        return []
+    }
+    let d: DecodedRune = decode_rune(text, 0)
+    let lo: u32 = go_to_lower_rune(d.ch)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    push_utf8_rune(mut out, lo)
+    if d.size < n {
+        out.push_bytes(text[d.size..])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Truncates `text` to at most `max_length` runes, matching Go's `stringutil.TruncateByRunes`.
+pub fn truncate_by_runes(text: [u8], max_length: i64) -> [u8] from { text } {
+    let n: u64 = text.len()
+    if max_length <= 0 {
+        return text[0..0]
+    }
+    let max_u: u64 = max_length.to_u64()
+    if n < max_u {
+        return text
+    }
+    let rune_count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        rune_count += 1
+        if rune_count > max_u {
+            return text[0..i]
+        }
+        let d: DecodedRune = decode_rune(text, i)
+        i += d.size
+    }
+    text
+}
+
+// --- JS Case Mapping (Go: stringutil.ToLowerJS / ToUpperJS) ---
+
+priv fn push_js_case_target(mut out: std.bytes.Bytes, encoded: u32) {
+    if (encoded & 0x8000_0000u32) == 0 {
+        push_utf8_rune(mut out, encoded)
+    } else {
+        let off: u64 = ((encoded >> 8) & 0x7F_FFFFu32).to_u64()
+        let len: u64 = (encoded & 0xFFu32).to_u64()
+        out.push_bytes(JS_CASE_MULTI[off..off + len])
+    }
+}
+
+priv fn has_sigma_cased_after(bytes: [u8], start: u64) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    while i < n {
+        let d: DecodedRune = decode_js_string_rune(bytes, i)
+        i += d.size
+        if is_unicode_case_ignorable(d.ch) {
+            continue
+        }
+        return is_sigma_cased(d.ch)
+    }
+    false
+}
+
+/// ECMAScript `String.prototype.toLowerCase()` over UTF-8/WTF-8 bytes, matching Go's `ToLowerJS`.
+pub fn to_lower_js(bytes: [u8]) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    // ASCII fast path
+    let ascii: bool = true
+    let needs_map: bool = false
+    for i in 0..n {
+        let ch: u8 = bytes[i]
+        if ch >= RUNE_SELF {
+            ascii = false
+            break
+        }
+        if ch >= 'A' && ch <= 'Z' {
+            needs_map = true
+        }
+    }
+    if ascii {
+        if !needs_map {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            b.push_bytes(bytes)
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let ch: u8 = bytes[i]
+            if ch >= 'A' && ch <= 'Z' {
+                out.push(ch + 32)
+            } else {
+                out.push(ch)
+            }
+        }
+        return out
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let cased_before: bool = false
+    let i: u64 = 0
+    while i < n {
+        let d: DecodedRune = decode_js_string_rune(bytes, i)
+        i += d.size
+        let r: u32 = d.ch
+        if is_surrogate(r) {
+            push_js_string_rune(mut out, r)
+        } else if r == 0x03A3 && cased_before && !has_sigma_cased_after(bytes, i) {
+            // Final_Sigma -> U+03C2 (ς)
+            push_utf8_rune(mut out, 0x03C2u32)
+        } else {
+            let idx: u64 = find_u32_key(r, JS_CASE_KEYS)
+            if idx < JS_CASE_KEYS.len() {
+                push_js_case_target(mut out, JS_CASE_LOWER[idx])
+            } else {
+                push_utf8_rune(mut out, r)
+            }
+        }
+        if !is_unicode_case_ignorable(r) {
+            cased_before = is_sigma_cased(r)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// ECMAScript `String.prototype.toUpperCase()` over UTF-8/WTF-8 bytes, matching Go's `ToUpperJS`.
+pub fn to_upper_js(bytes: [u8]) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    // ASCII fast path
+    let ascii: bool = true
+    let needs_map: bool = false
+    for i in 0..n {
+        let ch: u8 = bytes[i]
+        if ch >= RUNE_SELF {
+            ascii = false
+            break
+        }
+        if ch >= 'a' && ch <= 'z' {
+            needs_map = true
+        }
+    }
+    if ascii {
+        if !needs_map {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            b.push_bytes(bytes)
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n {
+            let ch: u8 = bytes[i]
+            if ch >= 'a' && ch <= 'z' {
+                out.push(ch - 32)
+            } else {
+                out.push(ch)
+            }
+        }
+        return out
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let d: DecodedRune = decode_js_string_rune(bytes, i)
+        let r: u32 = d.ch
+        if is_surrogate(r) {
+            out.push_bytes(bytes[i..i + d.size])
+        } else {
+            let idx: u64 = find_u32_key(r, JS_CASE_KEYS)
+            if idx < JS_CASE_KEYS.len() {
+                push_js_case_target(mut out, JS_CASE_UPPER[idx])
+            } else {
+                push_utf8_rune(mut out, r)
+            }
+        }
+        i += d.size
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Comparisons (Go: stringutil/compare.go) ---
+
+pub fn equate_string_case_sensitive(a: [u8], b: [u8]) -> bool {
+    a.eq(b)
+}
+
+/// Unicode case-folding equality matching Go's `strings.EqualFold` (including invalid UTF-8 as U+FFFD).
+pub fn equate_string_case_insensitive(a: [u8], b: [u8]) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+    // Fast path while both bytes are ASCII.
+    while ia < na && ib < nb {
+        let ca: u8 = a[ia]
+        let cb: u8 = b[ib]
+        if ca >= RUNE_SELF || cb >= RUNE_SELF {
+            break
+        }
+        if ca != cb {
+            let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+            let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+            if la != lb {
+                return false
+            }
+        }
+        ia += 1
+        ib += 1
+    }
+    while ia < na && ib < nb {
+        let da: DecodedRune = decode_rune(a, ia)
+        let db: DecodedRune = decode_rune(b, ib)
+        if da.ch != db.ch && go_fold_rune(da.ch) != go_fold_rune(db.ch) {
+            return false
+        }
+        ia += da.size
+        ib += db.size
+    }
+    ia == na && ib == nb
+}
+
+pub fn compare_strings_case_sensitive(a: [u8], b: [u8]) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = std.num.min(na, nb)
+    for i in 0..lim {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if na < nb { return .Less }
+    if na > nb { return .Greater }
+    .Equal
+}
+
+/// Case-insensitive comparison using Go's `unicode.ToLower` per decoded rune,
+/// matching Go's `stringutil.CompareStringsCaseInsensitive`.
+pub fn compare_strings_case_insensitive(a: [u8], b: [u8]) -> Ordering {
+    if a.eq(b) {
+        return .Equal
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while true {
+        let da: DecodedRune = decode_rune(a, ia)
+        let db: DecodedRune = decode_rune(b, ib)
+        if da.size == 0 {
+            if db.size == 0 { return .Equal }
+            return .Less
+        }
+        if db.size == 0 {
+            return .Greater
+        }
+        let lca: u32 = go_to_lower_rune(da.ch)
+        let lcb: u32 = go_to_lower_rune(db.ch)
+        if lca < lcb { return .Less }
+        if lca > lcb { return .Greater }
+        ia += da.size
+        ib += db.size
+    }
+    .Equal
+}
+
+pub fn compare_strings_case_insensitive_then_sensitive(a: [u8], b: [u8]) -> Ordering {
+    let c: Ordering = compare_strings_case_insensitive(a, b)
+    if c != .Equal { return c }
+    compare_strings_case_sensitive(a, b)
+}
+
+/// ESLint-compatible case-insensitive comparison (`strings.Compare(strings.ToLower(a), strings.ToLower(b))`).
+pub fn compare_strings_case_insensitive_eslint_compatible(a: [u8], b: [u8]) -> Ordering {
+    // Because Go's `strings.ToLower` decodes runes (mapping invalid bytes to U+FFFD) and UTF-8
+    // preserves code point ordering on valid UTF-8, rune-wise comparison of `go_to_lower_rune`
+    // matches `strings.Compare(strings.ToLower(a), strings.ToLower(b))` identically.
+    compare_strings_case_insensitive(a, b)
+}
+
+pub fn has_prefix(s: [u8], prefix: [u8], case_sensitive: bool) -> bool {
+    let pn: u64 = prefix.len()
+    if pn > s.len() {
+        return false
+    }
+    if case_sensitive {
+        return s[0..pn].eq(prefix)
+    }
+    equate_string_case_insensitive(s[0..pn], prefix)
+}
+
+pub fn has_suffix(s: [u8], suffix: [u8], case_sensitive: bool) -> bool {
+    let sn: u64 = s.len()
+    let xn: u64 = suffix.len()
+    if xn > sn {
+        return false
+    }
+    if case_sensitive {
+        return s[sn - xn..].eq(suffix)
+    }
+    equate_string_case_insensitive(s[sn - xn..], suffix)
+}
+
+pub fn has_prefix_and_suffix_without_overlap(s: [u8], prefix: [u8], suffix: [u8], case_sensitive: bool) -> bool {
+    if prefix.len() + suffix.len() > s.len() {
+        return false
+    }
+    has_prefix(s, prefix, case_sensitive) && has_suffix(s, suffix, case_sensitive)
+}
