@@ -1,6 +1,8 @@
 /// Flow analysis: walking the flow graph and narrowing.
 namespace check
 
+priv const SHARED_FLOW_INDEX_THRESHOLD: u64 = 32
+
 // flow.go:69
 pub fn Checker.get_flow_node_of_node(c: Checker, p: ast.Program, node: ast.Node) -> ast.Flow {
     c.read(p).flow_node(node)
@@ -54,10 +56,21 @@ pub fn Checker.get_type_at_flow_node(mut c: Checker, p: ast.Program, f: FlowStat
         let r = c.flow(p, current)
         let flags = r.flags
         if (flags & ast.FF_SHARED) != 0 {
-            for i in c.flow_states[at].shared_flow_start.to_u64()..c.shared_flows.len() {
-                if c.shared_flows[i].flow == current {
+            // Go scans this reference's slice from its start. Repeated
+            // scans dominate deep branches, so index long slices by flow id.
+            let start = c.flow_states[at].shared_flow_start.to_u64()
+            if c.shared_flows.len() - start < SHARED_FLOW_INDEX_THRESHOLD {
+                for i in start..c.shared_flows.len() {
+                    if c.shared_flows[i].flow.id == current.id {
+                        c.flow_states[at].depth -= 1
+                        return c.shared_flows[i].flow_type
+                    }
+                }
+            } else {
+                let found = c.flow_states[at].shared_index.get(id_key(current.id))
+                if found != 0 {
                     c.flow_states[at].depth -= 1
-                    return c.shared_flows[i].flow_type
+                    return c.shared_flows[found.to_u64()-1].flow_type
                 }
             }
             shared = current
@@ -99,7 +112,18 @@ pub fn Checker.get_type_at_flow_node(mut c: Checker, p: ast.Program, f: FlowStat
         } else {
             result = FlowType { t: c.convert_auto_to_any(p, c.flow_states[at].declared_type) }
         }
-        if shared.id != 0 { c.shared_flows.push(SharedFlow { flow: shared, flow_type: result }) }
+        if shared.id != 0 {
+            c.shared_flows.push(SharedFlow { flow: shared, flow_type: result })
+            let start = c.flow_states[at].shared_flow_start.to_u64()
+            let end = c.shared_flows.len()
+            if end - start >= SHARED_FLOW_INDEX_THRESHOLD {
+                let from = if end - start == SHARED_FLOW_INDEX_THRESHOLD { start } else { end - 1 }
+                for i in from..end {
+                    let key = id_key(c.shared_flows[i].flow.id)
+                    if c.flow_states[at].shared_index.get(key) == 0 { c.flow_states[at].shared_index.set(key, (i+1).to_u32()) }
+                }
+            }
+        }
         c.flow_states[at].depth -= 1
         return result
     }
