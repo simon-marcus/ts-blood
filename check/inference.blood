@@ -17,67 +17,312 @@ pub fn Checker.infer_types(mut c: Checker, p: ast.Program, inferences: Inference
 
 // inference.go:68
 pub fn Checker.infer_from_types(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty) {
-    base.todo("check: inferFromTypes")
+    if !c.could_contain_type_variables_worker(p, target) || c.is_no_infer_type(p, target) { return }
+    let at = n.id.to_u64()
+    let s = source
+    let t = target
+    if s == c.wildcard_type || s == c.blocked_string_type {
+        let saved = c.inference_states[at].propagation_type
+        c.inference_states[at].propagation_type = s
+        c.infer_from_types(p, n, t, t)
+        c.inference_states[at].propagation_type = saved
+        return
+    }
+    let sa = c.type_alias(s)
+    let ta = c.type_alias(t)
+    if sa.id != 0 && ta.id != 0 && c.alias(sa).symbol == c.alias(ta).symbol {
+        if c.alias(sa).type_arguments.len() != 0 || c.alias(ta).type_arguments.len() != 0 {
+            c.invoke_once(p, n, s, t, { c, p, n, s, t => c.infer_from_alias_type_arguments(p, n, s, t) })
+        }
+        return
+    }
+    if s == t && (c.flags(s) & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let types = c.types_of(s)
+        for i in 0..types.len() { let u = types.at(c, i); c.infer_from_types(p, n, u, u) }
+        return
+    }
+    if (c.flags(t) & ast.TF_UNION) != 0 {
+        let source_types = if (c.flags(s) & ast.TF_UNION) != 0 { c.types_of(s) } else { c.tys([s]) }
+        let target_types = c.types_of(t)
+        let (ss, tt) = c.infer_from_matching_types(p, n, source_types, target_types, { c, p, a, b => c.is_type_or_base_identical_to(p, a, b) }, false)
+        let (sources, targets) = c.infer_from_matching_types(p, n, ss, tt, { c, p, a, b => c.is_type_closely_matched_by(p, a, b) }, true)
+        if targets.len() == 0 { return }
+        t = c.get_union_type(p, targets.to_vec(c))
+        if sources.len() == 0 {
+            c.infer_with_priority(p, n, s, t, ast.PRIORITY_NAKED_TYPE_VARIABLE)
+            return
+        }
+        s = c.get_union_type(p, sources.to_vec(c))
+    } else if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let target_types = c.types_of(t)
+        let generic = for i in 0..target_types.len() {
+            if !c.is_non_generic_object_type(p, target_types.at(c, i)) { break true }
+        } else { false }
+        if generic && (c.flags(s) & ast.TF_UNION) == 0 {
+            let source_types = if (c.flags(s) & ast.TF_INTERSECTION) != 0 { c.types_of(s) } else { c.tys([s]) }
+            let (sources, targets) = c.infer_from_matching_types(p, n, source_types, target_types, { c, p, a, b => c.is_type_identical_to(p, a, b) }, false)
+            if sources.len() == 0 || targets.len() == 0 { return }
+            s = c.get_intersection_type(p, sources.to_vec(c))
+            t = c.get_intersection_type(p, targets.to_vec(c))
+        }
+    }
+    if (c.flags(t) & (ast.TF_INDEXED_ACCESS | ast.TF_SUBSTITUTION)) != 0 {
+        if c.is_no_infer_type(p, t) { return }
+        t = c.get_actual_type_variable(p, t)
+    }
+    if (c.flags(t) & ast.TF_TYPE_VARIABLE) != 0 {
+        if c.is_from_inference_blocked_source(p, s) { return }
+        let info = c.get_inference_info_for_type(p, n, t)
+        if info.id != 0 {
+            if (c.object_flags(s) & ast.OF_NON_INFERRABLE_TYPE) != 0 || s == c.non_inferrable_any_type { return }
+            let k = info.id.to_u64()
+            let priority = c.inference_states[at].priority
+            if !c.inference_info_records[k].is_fixed {
+                let candidate = c.inference_states[at].propagation_type
+                if candidate.id == 0 { candidate = s }
+                if candidate == c.blocked_string_type { return }
+                if priority < c.inference_info_records[k].priority {
+                    c.inference_info_records[k].candidates = Tys {}
+                    c.inference_info_records[k].contra_candidates = Tys {}
+                    c.inference_info_records[k].top_level = true
+                    c.inference_info_records[k].priority = priority
+                }
+                let infos = c.inference_states[at].inferences
+                if priority == c.inference_info_records[k].priority {
+                    let contra = c.inference_states[at].contravariant && !c.inference_states[at].bivariant
+                    let candidates = if contra { c.inference_info_records[k].contra_candidates } else { c.inference_info_records[k].candidates }
+                    if !candidates.contains(c, candidate) {
+                        let appended = c.append_tys(candidates, candidate)
+                        if contra { c.inference_info_records[k].contra_candidates = appended }
+                        else { c.inference_info_records[k].candidates = appended }
+                        c.clear_cached_inferences(p, infos)
+                    }
+                }
+                let original = c.inference_states[at].original_target
+                if (priority & ast.PRIORITY_RETURN_TYPE.to_i32()) == 0 && (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 && c.inference_info_records[k].top_level && !c.is_type_parameter_at_top_level(p, original, t, 0) {
+                    c.inference_info_records[k].top_level = false
+                    c.clear_cached_inferences(p, infos)
+                }
+            }
+            c.inference_states[at].inference_priority = std.num.min(c.inference_states[at].inference_priority, priority)
+            return
+        }
+        let simplified = c.get_simplified_type(p, t, false)
+        if simplified != t { c.infer_from_types(p, n, s, simplified) }
+        else if (c.flags(t) & ast.TF_INDEXED_ACCESS) != 0 {
+            let index = c.get_simplified_type(p, c.indexed_access(t).index_type, false)
+            if (c.flags(index) & ast.TF_INSTANTIABLE) != 0 {
+                let distributed = c.distribute_index_over_object_type(p, c.get_simplified_type(p, c.indexed_access(t).object_type, false), index, false)
+                if distributed.id != 0 && distributed != t { c.infer_from_types(p, n, s, distributed) }
+            }
+        }
+    }
+    let sf = c.flags(s)
+    let tf = c.flags(t)
+    if (c.object_flags(s) & ast.OF_REFERENCE) != 0 && (c.object_flags(t) & ast.OF_REFERENCE) != 0 &&
+        (c.target(s) == c.target(t) || (c.is_array_type(p, s) && c.is_array_type(p, t))) && !(c.object(s).node.id != 0 && c.object(t).node.id != 0) {
+        c.invoke_once(p, n, s, t, { c, p, n, s, t => c.infer_from_reference_type_arguments(p, n, s, t) })
+    } else if (sf & tf & ast.TF_INDEX) != 0 {
+        c.infer_from_contravariant_types(p, n, c.index_type(s).target, c.index_type(t).target)
+    } else if (c.is_literal_type(p, s) || (sf & ast.TF_STRING) != 0) && (tf & ast.TF_INDEX) != 0 {
+        let empty = c.create_empty_object_type_from_string_literal(p, s)
+        c.infer_from_contravariant_types_with_priority(p, n, empty, c.index_type(t).target, ast.PRIORITY_LITERAL_KEYOF)
+    } else if (sf & tf & ast.TF_INDEXED_ACCESS) != 0 {
+        c.infer_from_types(p, n, c.indexed_access(s).object_type, c.indexed_access(t).object_type)
+        c.infer_from_types(p, n, c.indexed_access(s).index_type, c.indexed_access(t).index_type)
+    } else if (sf & tf & ast.TF_STRING_MAPPING) != 0 {
+        if c.type_symbol(s) == c.type_symbol(t) { c.infer_from_types(p, n, c.string_mapping(s).target, c.string_mapping(t).target) }
+    } else if (sf & ast.TF_SUBSTITUTION) != 0 {
+        c.infer_from_types(p, n, c.substitution(s).base_type, t)
+        c.infer_with_priority(p, n, c.get_substitution_intersection(p, s), t, ast.PRIORITY_SUBSTITUTE_SOURCE)
+    } else if (tf & ast.TF_CONDITIONAL) != 0 {
+        c.invoke_once(p, n, s, t, { c, p, n, s, t => c.infer_to_conditional_type(p, n, s, t) })
+    } else if (tf & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        c.infer_to_multiple_types(p, n, s, c.types_of(t), tf)
+    } else if (sf & ast.TF_UNION) != 0 {
+        let types = c.types_of(s)
+        for i in 0..types.len() { c.infer_from_types(p, n, types.at(c, i), t) }
+    } else if (tf & ast.TF_TEMPLATE_LITERAL) != 0 {
+        c.infer_to_template_literal_type(p, n, s, t)
+    } else {
+        s = c.get_reduced_type(p, s)
+        if c.is_generic_mapped_type(p, s) && c.is_generic_mapped_type(p, t) {
+            c.invoke_once(p, n, s, t, { c, p, n, s, t => c.infer_from_generic_mapped_types(p, n, s, t) })
+        }
+        if !((c.inference_states[at].priority & ast.PRIORITY_NO_CONSTRAINTS.to_i32()) != 0 && (c.flags(s) & (ast.TF_INTERSECTION | ast.TF_INSTANTIABLE)) != 0) {
+            let apparent = c.get_apparent_type(p, s)
+            if apparent != s && (c.flags(apparent) & (ast.TF_OBJECT | ast.TF_INTERSECTION)) == 0 {
+                c.infer_from_types(p, n, apparent, t)
+                return
+            }
+            s = apparent
+        }
+        if (c.flags(s) & (ast.TF_OBJECT | ast.TF_INTERSECTION)) != 0 {
+            c.invoke_once(p, n, s, t, { c, p, n, s, t => c.infer_from_object_types(p, n, s, t) })
+        }
+    }
 }
 
 // inference.go:280
 pub fn Checker.infer_from_alias_type_arguments(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty) {
-    base.todo("check: inferFromAliasTypeArguments")
+    let alias = c.alias(c.type_alias(source))
+    let params = c.type_alias_links.get(alias.symbol.id).type_parameters
+    let minimum = c.get_min_type_argument_count(p, params)
+    let js = c.read(p).is_in_js_file(c.sym_value_declaration(p, alias.symbol))
+    let sources = c.fill_missing_type_arguments(p, alias.type_arguments, params, minimum, js)
+    let targets = c.fill_missing_type_arguments(p, c.alias(c.type_alias(target)).type_arguments, params, minimum, js)
+    c.infer_from_type_arguments(p, n, sources, targets, c.get_alias_variances(p, alias.symbol))
 }
 
 // inference.go:291
 pub fn Checker.infer_from_reference_type_arguments(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty) {
-    base.todo("check: inferFromReferenceTypeArguments")
+    let sources = c.get_type_arguments(p, source)
+    let targets = c.get_type_arguments(p, target)
+    c.infer_from_type_arguments(p, n, sources, targets, c.get_variances(p, c.target(source)))
 }
 
 // inference.go:295
 pub fn Checker.infer_from_type_arguments(mut c: Checker, p: ast.Program, n: InferenceState, source_types: Tys, target_types: Tys, variances: Variances) {
-    base.todo("check: inferFromTypeArguments")
+    for i in 0..std.num.min(source_types.len(), target_types.len()) {
+        let s = source_types.at(c, i)
+        let t = target_types.at(c, i)
+        if i < variances.count && (variances.at(c, i) & ast.VAR_VARIANCE_MASK) == ast.VAR_CONTRAVARIANT {
+            c.infer_from_contravariant_types(p, n, s, t)
+        } else { c.infer_from_types(p, n, s, t) }
+    }
 }
 
 // inference.go:305
 pub fn Checker.infer_with_priority(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty, new_priority: u32) {
-    base.todo("check: inferWithPriority")
+    let at = n.id.to_u64()
+    let saved = c.inference_states[at].priority
+    c.inference_states[at].priority |= new_priority.to_i32()
+    c.infer_from_types(p, n, source, target)
+    c.inference_states[at].priority = saved
 }
 
 // inference.go:312
 pub fn Checker.infer_from_contravariant_types_with_priority(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty, new_priority: u32) {
-    base.todo("check: inferFromContravariantTypesWithPriority")
+    let at = n.id.to_u64()
+    let saved = c.inference_states[at].priority
+    c.inference_states[at].priority |= new_priority.to_i32()
+    c.infer_from_contravariant_types(p, n, source, target)
+    c.inference_states[at].priority = saved
 }
 
 // inference.go:319
 pub fn Checker.infer_from_contravariant_types(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty) {
-    base.todo("check: inferFromContravariantTypes")
+    let at = n.id.to_u64()
+    c.inference_states[at].contravariant = !c.inference_states[at].contravariant
+    c.infer_from_types(p, n, source, target)
+    c.inference_states[at].contravariant = !c.inference_states[at].contravariant
 }
 
 // inference.go:325
 pub fn Checker.infer_from_contravariant_types_if_strict_function_types(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty) {
-    base.todo("check: inferFromContravariantTypesIfStrictFunctionTypes")
+    if c.strict_function_types || (c.inference_states[n.id.to_u64()].priority & ast.PRIORITY_ALWAYS_STRICT.to_i32()) != 0 {
+        c.infer_from_contravariant_types(p, n, source, target)
+    } else { c.infer_from_types(p, n, source, target) }
 }
 
 // inference.go:346
 pub fn Checker.invoke_once(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty, action: (mut Checker, ast.Program, InferenceState, ast.Ty, ast.Ty) -> ()) {
-    base.todo("check: invokeOnce")
+    let at = n.id.to_u64()
+    let lo = (source.id.to_u64() << 32) | target.id.to_u64()
+    let hi = c.inference_states[at].priority.to_u64() << 2
+    if c.inference_states[at].contravariant { hi |= 2 }
+    if c.inference_states[at].bivariant { hi |= 1 }
+    let key = Key { lo, hi }
+    let saved = c.inference_states[at].inference_priority
+    if c.inference_states[at].visited.has(key) {
+        c.inference_states[at].inference_priority = std.num.min(saved, c.inference_states[at].visited.get(key))
+        return
+    }
+    c.inference_states[at].visited.set(key, -1)
+    c.inference_states[at].inference_priority = ast.PRIORITY_MAX_VALUE.to_i32()
+    let flags = c.inference_states[at].expanding_flags
+    c.inference_states[at].source_stack.push(source)
+    c.inference_states[at].target_stack.push(target)
+    if c.is_deeply_nested_type(p, source, .InferenceSource(n), 2) { c.inference_states[at].expanding_flags |= ast.EXP_SOURCE }
+    if c.is_deeply_nested_type(p, target, .InferenceTarget(n), 2) { c.inference_states[at].expanding_flags |= ast.EXP_TARGET }
+    if c.inference_states[at].expanding_flags != ast.EXP_BOTH { action(mut c, p, n, source, target) }
+    else { c.inference_states[at].inference_priority = -1 }
+    let depth = c.inference_states[at].target_stack.len() - 1
+    c.inference_states[at].target_stack.truncate(depth)
+    c.inference_states[at].source_stack.truncate(depth)
+    c.inference_states[at].expanding_flags = flags
+    let priority = c.inference_states[at].inference_priority
+    c.inference_states[at].visited.set(key, priority)
+    c.inference_states[at].inference_priority = std.num.min(priority, saved)
 }
 
 // inference.go:381
 pub fn Checker.infer_from_matching_types(mut c: Checker, p: ast.Program, n: InferenceState, sources: Tys, targets: Tys, matches: (mut Checker, ast.Program, ast.Ty, ast.Ty) -> bool, sort: bool) -> (Tys, Tys) {
-    base.todo("check: inferFromMatchingTypes")
+    let ms: Vec<ast.Ty> = []
+    let mt: Vec<ast.Ty> = []
+    for i in 0..targets.len() {
+        let t = targets.at(c, i)
+        for j in 0..sources.len() {
+            let s = sources.at(c, j)
+            if matches(mut c, p, s, t) {
+                if !sort { c.infer_from_types(p, n, s, t) }
+                if !ms.contains(s) { ms.push(s) }
+                if !mt.contains(t) { mt.push(t) }
+            }
+        }
+    }
+    if sort {
+        base.sort_func(mut mt, { a, b => c.compare_types_and_depth(p, a, b) })
+        for t in mt {
+            for s in ms {
+                if matches(mut c, p, s, t) { c.infer_from_types(p, n, s, t) }
+            }
+        }
+    }
+    let ss = sources
+    let tt = targets
+    if ms.len() != 0 {
+        let rest: Vec<ast.Ty> = []
+        for i in 0..sources.len() { let s = sources.at(c, i); if !ms.contains(s) { rest.push(s) } }
+        ss = c.tys(rest)
+    }
+    if mt.len() != 0 {
+        let rest: Vec<ast.Ty> = []
+        for i in 0..targets.len() { let t = targets.at(c, i); if !mt.contains(t) { rest.push(t) } }
+        tt = c.tys(rest)
+    }
+    (ss, tt)
 }
 
 // inference.go:421
 pub fn Checker.compare_types_and_depth(mut c: Checker, p: ast.Program, t1: ast.Ty, t2: ast.Ty) -> Ordering {
-    base.todo("check: compareTypesAndDepth")
+    let d1 = c.get_type_depth(p, t1, 3)
+    let d2 = c.get_type_depth(p, t2, 3)
+    if d1 > d2 { return .Less }
+    if d1 < d2 { return .Greater }
+    c.compare_types(p, t1, t2)
 }
 
 // inference.go:434
 pub fn Checker.get_type_depth(mut c: Checker, p: ast.Program, t: ast.Ty, max_depth: u32) -> u32 {
-    base.todo("check: getTypeDepth")
+    if max_depth == 0 { return 0 }
+    let alias = c.type_alias(t)
+    if alias.id != 0 && c.alias(alias).type_arguments.len() != 0 {
+        return c.get_type_list_depth(p, c.alias(alias).type_arguments, max_depth - 1) + 1
+    }
+    if (c.object_flags(t) & ast.OF_REFERENCE) != 0 {
+        let args = c.get_type_arguments(p, t)
+        if args.len() != 0 { return c.get_type_list_depth(p, args, max_depth - 1) + 1 }
+    }
+    if (c.flags(t) & ast.TF_UNION_OR_INTERSECTION) != 0 { return c.get_type_list_depth(p, c.types_of(t), max_depth) }
+    0
 }
 
 // inference.go:451
 pub fn Checker.get_type_list_depth(mut c: Checker, p: ast.Program, types: Tys, max_depth: u32) -> u32 {
-    base.todo("check: getTypeListDepth")
+    let depth: u32 = 0
+    for i in 0..types.len() { depth = std.num.max(depth, c.get_type_depth(p, types.at(c, i), max_depth)) }
+    depth
 }
 
 // inference.go:459
