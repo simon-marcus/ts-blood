@@ -1,0 +1,395 @@
+/// Runs the pseudo checker on every node of every file of out/ast.pack that the Go oracle runs it on, and compares the
+/// dumped pseudo types with out/pseudo_compare/go.txt (written by tools/pseudo_oracle/run.sh).
+namespace pseudo_bench
+
+@derive(Copy)
+struct Range { start: u64, end: u64 }
+
+priv fn Range.of(r: Range, data: [u8]) -> [u8] from { data } { data[r.start..r.end] }
+
+priv fn number(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+@derive(Copy)
+struct Entry { name: Range, value: Range, next: u64 }
+
+priv fn read_field(data: [u8], pos: u64) -> Entry {
+    let start = pos + 7
+    let space = std.bytes.find_byte(data, start, data.len(), ' ')
+    let line = std.bytes.find_byte(data, space, data.len(), '\n')
+    let end = line + 1 + number(data[space + 1..line])
+    assert data[end] == '\n'
+    Entry { name: Range { start, end: space }, value: Range { start: line + 1, end }, next: end + 1 }
+}
+
+priv fn script_kind(name: [u8]) -> u32 {
+    if name.eq("ScriptKindJS") { return syntax.parse.JS }
+    if name.eq("ScriptKindJSX") { return syntax.parse.JSX }
+    if name.eq("ScriptKindTS") { return syntax.parse.TS }
+    if name.eq("ScriptKindTSX") { return syntax.parse.TSX }
+    assert name.eq("ScriptKindJSON")
+    syntax.parse.JSON
+}
+
+priv fn b2i(v: bool) -> u64 { if v { 1 } else { 0 } }
+
+priv fn node_index(idx: Map<u32, u32>, n: ast.Node) -> u32 {
+    if n.id == 0 { return 0 }
+    if idx.lookup(n.id) is .Some(v) { return v }
+    0xffffffffu32
+}
+
+priv fn index_walk(p: ast.Program, n: ast.Node, mut idx: Map<u32, u32>, mut order: Vec<ast.Node>) {
+    if n.id == 0 { return }
+    idx.insert(n.id, order.len().to_u32())
+    order.push(n)
+    let children = p.tree.children(n)
+    loop {
+        let child = p.tree.next_child(mut children)
+        if child.id == 0 { break }
+        index_walk(p, child, mut idx, mut order)
+    }
+}
+
+priv fn index_nodes(p: ast.Program, root: ast.Node) -> (Map<u32, u32>, Vec<ast.Node>) {
+    let idx: Map<u32, u32> = Map.new<u32, u32>()
+    let order: Vec<ast.Node> = []
+    index_walk(p, root, mut idx, mut order)
+    (idx, order)
+}
+
+priv fn dump_nodes(mut b: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, ns: check.Nodes) {
+    for i in 0..ns.len() {
+        if i > 0 { b.push_byte(';') }
+        b.push_u64(node_index(idx, ns.at(c, p, i)).to_u64())
+    }
+}
+
+priv fn dump_params(mut b: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, ps: check.PseudoParameters) {
+    for i in 0..ps.len() {
+        if i > 0 { b.push_byte(';') }
+        let param = ps.at(c, i)
+        b.push_byte('r')
+        b.push_u64(b2i(param.rest))
+        b.push_bytes(",n")
+        b.push_u64(node_index(idx, param.name).to_u64())
+        b.push_bytes(",o")
+        b.push_u64(b2i(param.optional))
+        b.push_byte(',')
+        dump_type(mut b, c, p, idx, param.t)
+    }
+}
+
+priv fn dump_elements(mut b: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, es: check.PseudoObjectElements) {
+    for i in 0..es.len() {
+        if i > 0 { b.push_byte(';') }
+        let e = es.at(c, i)
+        match e.kind {
+            .Method => {
+                b.push_bytes("M(n")
+                b.push_u64(node_index(idx, e.name).to_u64())
+                b.push_bytes(",o")
+                b.push_u64(b2i(e.optional))
+                b.push_bytes(",s")
+                b.push_u64(node_index(idx, e.signature).to_u64())
+                b.push_bytes(",[")
+                dump_nodes(mut b, c, p, idx, e.type_parameters)
+                b.push_bytes("],[")
+                dump_params(mut b, c, p, idx, e.parameters)
+                b.push_bytes("],")
+                dump_type(mut b, c, p, idx, e.t)
+                b.push_byte(')')
+            },
+            .PropertyAssignment => {
+                b.push_bytes("P(n")
+                b.push_u64(node_index(idx, e.name).to_u64())
+                b.push_bytes(",o")
+                b.push_u64(b2i(e.optional))
+                b.push_bytes(",r")
+                b.push_u64(b2i(e.readonly_))
+                b.push_byte(',')
+                dump_type(mut b, c, p, idx, e.t)
+                b.push_byte(')')
+            },
+            .SetAccessor => {
+                b.push_bytes("S(n")
+                b.push_u64(node_index(idx, e.name).to_u64())
+                b.push_bytes(",o")
+                b.push_u64(b2i(e.optional))
+                b.push_bytes(",s")
+                b.push_u64(node_index(idx, e.signature).to_u64())
+                b.push_byte(',')
+                dump_params(mut b, c, p, idx, e.parameters)
+                b.push_byte(')')
+            },
+            .GetAccessor => {
+                b.push_bytes("G(n")
+                b.push_u64(node_index(idx, e.name).to_u64())
+                b.push_bytes(",o")
+                b.push_u64(b2i(e.optional))
+                b.push_bytes(",s")
+                b.push_u64(node_index(idx, e.signature).to_u64())
+                b.push_byte(',')
+                dump_type(mut b, c, p, idx, e.t)
+                b.push_byte(')')
+            }
+        }
+    }
+}
+
+priv fn dump_types(mut b: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, ts: check.PseudoTypes) {
+    for i in 0..ts.len() {
+        if i > 0 { b.push_byte(',') }
+        dump_type(mut b, c, p, idx, ts.at(c, i))
+    }
+}
+
+priv fn dump_type(mut b: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, t: check.PseudoType) {
+    if t.id == 0 {
+        b.push_bytes("nil")
+        return
+    }
+    let rec = c.pseudo_type(t)
+    match rec.kind {
+        .Direct => {
+            b.push_bytes("D(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(')')
+        },
+        .Inferred => {
+            b.push_bytes("I(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(',')
+            b.push_u64(b2i(rec.is_signature_return))
+            b.push_bytes(",[")
+            dump_nodes(mut b, c, p, idx, rec.error_nodes)
+            b.push_bytes("])")
+        },
+        .NoResult => {
+            b.push_bytes("N(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(')')
+        },
+        .MaybeConstLocation => {
+            b.push_bytes("M(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(',')
+            dump_type(mut b, c, p, idx, rec.const_type)
+            b.push_byte(',')
+            dump_type(mut b, c, p, idx, rec.regular_type)
+            b.push_byte(')')
+        },
+        .Union => {
+            b.push_bytes("U(")
+            dump_types(mut b, c, p, idx, rec.types)
+            b.push_byte(')')
+        },
+        .Undefined => b.push_bytes("Undef"),
+        .Null => b.push_bytes("Null"),
+        .Any => b.push_bytes("Any"),
+        .String => b.push_bytes("Str"),
+        .Number => b.push_bytes("Num"),
+        .BigInt => b.push_bytes("BigInt"),
+        .Boolean => b.push_bytes("Bool"),
+        .False => b.push_bytes("False"),
+        .True => b.push_bytes("True"),
+        .SingleCallSignature => {
+            b.push_bytes("S(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_bytes(",[")
+            dump_nodes(mut b, c, p, idx, rec.type_parameters)
+            b.push_bytes("],[")
+            dump_params(mut b, c, p, idx, rec.parameters)
+            b.push_bytes("],")
+            dump_type(mut b, c, p, idx, rec.return_type)
+            b.push_byte(')')
+        },
+        .Tuple => {
+            b.push_bytes("T(")
+            dump_types(mut b, c, p, idx, rec.types)
+            b.push_byte(')')
+        },
+        .ObjectLiteral => {
+            b.push_bytes("O(")
+            dump_elements(mut b, c, p, idx, rec.elements)
+            b.push_byte(')')
+        },
+        .StringLiteral => {
+            b.push_bytes("SL(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(')')
+        },
+        .NumericLiteral => {
+            b.push_bytes("NL(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(')')
+        },
+        .BigIntLiteral => {
+            b.push_bytes("BL(")
+            b.push_u64(node_index(idx, rec.node).to_u64())
+            b.push_byte(')')
+        }
+    }
+}
+
+priv fn add_line(mut got: std.bytes.Bytes, c: check.Checker, p: ast.Program, idx: Map<u32, u32>, n: ast.Node, tag: [u8], t: check.PseudoType) {
+    got.push_u64(node_index(idx, n).to_u64())
+    got.push_byte('|')
+    got.push_bytes(tag)
+    got.push_byte('|')
+    dump_type(mut got, c, p, idx, t)
+    got.push_byte('\n')
+}
+
+priv fn is_expression_kind(k: ast.Kind) -> bool {
+    k is .OmittedExpression | .ParenthesizedExpression | .ArrowFunction | .FunctionExpression |
+        .TypeAssertionExpression | .AsExpression | .PrefixUnaryExpression | .ArrayLiteralExpression |
+        .ObjectLiteralExpression | .ClassExpression | .TemplateExpression | .NumericLiteral |
+        .NoSubstitutionTemplateLiteral | .StringLiteral | .BigIntLiteral | .TrueKeyword | .FalseKeyword
+}
+
+priv fn is_declaration_kind(k: ast.Kind) -> bool {
+    k is .Parameter | .VariableDeclaration | .PropertySignature | .PropertyDeclaration |
+        .JSDocPropertyTag | .BindingElement | .ExportAssignment | .PropertyAccessExpression |
+        .ElementAccessExpression | .BinaryExpression | .PropertyAssignment | .ShorthandPropertyAssignment |
+        .CallExpression
+}
+
+priv fn is_signature_kind(k: ast.Kind) -> bool {
+    k is .GetAccessor | .MethodDeclaration | .FunctionDeclaration | .Constructor |
+        .MethodSignature | .CallSignature | .ConstructSignature | .SetAccessor |
+        .IndexSignature | .FunctionType | .ConstructorType | .FunctionExpression |
+        .ArrowFunction | .JSDocSignature
+}
+
+priv fn drive(mut c: check.Checker, p: ast.Program, idx: Map<u32, u32>, order: Vec<ast.Node>, mut got: std.bytes.Bytes) {
+    for n in order {
+        let k = p.kind(n)
+        if is_expression_kind(k) {
+            let t = c.pseudo_type_from_expression(p, n)
+            add_line(mut got, c, p, idx, n, [69u8], t)
+        } else if k == .Identifier && p.text(n) == p.atoms.lookup("undefined") {
+            let t = c.pseudo_type_from_expression(p, n)
+            add_line(mut got, c, p, idx, n, [69u8], t)
+        }
+        if is_declaration_kind(k) {
+            if !(k == .CallExpression && p.kind(p.tree.call_expression_expression(n)) == .ImportKeyword) {
+                let t = c.pseudo_get_type_of_declaration(p, n)
+                add_line(mut got, c, p, idx, n, [68u8], t)
+            }
+        }
+        if is_signature_kind(k) {
+            if k == .GetAccessor || k == .SetAccessor {
+                if p.tree.symbol(n).id != 0 {
+                    let r = c.pseudo_get_return_type_of_signature(p, n)
+                    add_line(mut got, c, p, idx, n, [82u8], r)
+                    let a = c.pseudo_get_type_of_accessor(p, n)
+                    add_line(mut got, c, p, idx, n, [65u8], a)
+                }
+            } else {
+                let r = c.pseudo_get_return_type_of_signature(p, n)
+                add_line(mut got, c, p, idx, n, [82u8], r)
+            }
+        }
+    }
+}
+
+priv fn next_section(data: [u8], pos: u64) -> (Range, Range, u64) {
+    assert pos < data.len()
+    let line_end = std.bytes.find_byte(data, pos, data.len(), '\n')
+    assert data[pos] == '@' && data[pos + 1] == ' '
+    let key = Range { start: pos + 2, end: line_end }
+    let body_start = line_end + 1
+    let at = body_start
+    let end = data.len()
+    while at < data.len() {
+        if data[at] == '@' && at + 1 < data.len() && data[at + 1] == ' ' { end = at; break }
+        at = std.bytes.find_byte(data, at, data.len(), '\n') + 1
+    }
+    (key, Range { start: body_start, end }, end)
+}
+
+priv fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn shown(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data).replace("\n", "|")
+}
+
+priv fn first_difference(want: [u8], got: [u8]) -> str {
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < want.len() && i < got.len() {
+        if want[i] != got[i] {
+            let ws = std.bytes.find_byte(want, 0, i, '\n')
+            let _ = ws
+            return "line $line: want `${shown(want[i..min(want.len(), i + 90)])}` got `${shown(got[i..min(got.len(), i + 90)])}`"
+        }
+        if want[i] == '\n' { line += 1 }
+        i += 1
+    }
+    if want.len() != got.len() {
+        return "line $line: want ${want.len()} bytes, got ${got.len()} bytes"
+    }
+    "same"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let show: u64 = if args.len() > 0 { number(std.bytes.of_str(args[0])) } else { 5 }
+    let filter = if args.len() > 1 { args[1].clone() } else { "".clone() }
+    let out_path = if args.len() > 2 { args[2].clone() } else { "out/pseudo_compare/go.txt" }
+    let data = std.sys.Fs.read("out/ast.pack")?
+    let expected = std.sys.Fs.read(out_path)?
+    let stage = read_field(data, 0)
+    let index = read_field(data, stage.next)
+    let at = index.value.start
+    let exp_at: u64 = 0
+    let files: u64 = 0
+    let diffs: u64 = 0
+    let items: u64 = 0
+    while at < index.value.end {
+        let line = std.bytes.find_byte(data, at, data.len(), '\n')
+        let tab = std.bytes.find_byte(data, at, line, '\t')
+        let tab2 = std.bytes.find_byte(data, tab + 1, line, '\t')
+        let key = data[at..tab]
+        at = line + 1
+        if !(key.len() > 5 && key[0..5].eq("file ")) { continue }
+        let start = index.next + number(data[tab + 1..tab2])
+        let end = start + number(data[tab2 + 1..line])
+        let path_field = read_field(data, start)
+        let options = read_field(data, path_field.next)
+        let kind = read_field(data, options.next)
+        let text = read_field(data, kind.next)
+        let path = std.text.from_utf8_lossy(path_field.value.of(data))
+        if filter.len() > 0 && !path.contains(filter) { continue }
+        let options_text = std.text.from_utf8_lossy(options.value.of(data))
+        let parse_options = ast.ParseOptions {
+            script_kind: script_kind(kind.value.of(data)),
+            jsx: options_text.contains("\"JSX\":true"),
+            force: options_text.contains("\"Force\":true")
+        }
+        let source = syntax.parse.parse_source_file(text.value.of(data), parse_options, path, path)
+        bind.bind_file(mut source, bind.Options {})
+        let p = provide { std.tasks.PoolTasks } { ast.Program.freeze([move source]) }
+        let c = check.Checker.new_without_globals(p, check.Options {}, check.Host { files: [check.HostFile {}] })
+        let root = p.files[0].root
+        let (idx, order) = index_nodes(p, root)
+        let got = std.bytes.Bytes.new()
+        drive(mut c, p, idx, order, mut got)
+        let (want_key, want_body, next) = next_section(expected, exp_at)
+        exp_at = next
+        assert expected[want_key.start..want_key.end] == key[5..]
+        files += 1
+        items += order.len()
+        if want_body.of(expected) != got.view_of() {
+            diffs += 1
+            if diffs <= show {
+                std.sys.Stdio.write_out("$path (${std.text.from_utf8_lossy(key[5..])}) differs at ${first_difference(want_body.of(expected), got.view_of())}\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$diffs of $files files differ ($items nodes)\n")?
+}
