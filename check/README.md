@@ -111,7 +111,7 @@ evaluated then. If you change a variable that it uses, keep the old value in a `
 
 ## Traps
 
-- `c.f(p, c.g(p))` works, `f(mut c, c.g())` doesn't. That is why everything is a method. Beside a closure, no other argument may read `c`:
+- `c.f(p, c.any_type, c.g(p))` works to any depth. But beside a closure, and in a call of a closure, no other argument may be a field of `c`:
   `let never = c.never_type`, then `c.map_type(p, never, { ... })`.
 - A view (`ts.view_of(c)`, `c.atom_text(p, a)`) can't live across a call that changes `c`. Read by index, or `.to_vec(c)`.
 - Don't hold a copy of a record over a call that may change it: Go's `links := ...Get(s)` is a pointer. After the call, read again.

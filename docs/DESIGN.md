@@ -98,8 +98,8 @@ program's table first and keeps new names in its own. The order of atoms means n
 - One package: `check/core/` owns the state, `check/*` are the functions. How to write one is in `check/README.md`, who writes what in `check/PLAN.md`.
 - `TypeRec`: 24 bytes: flags, object flags, symbol, alias, data, kind. Data is an index into the array for that kind.
 - Every function is a method, `c.get_type_of_symbol(p, s)`: `c` is all that changes, `p` the frozen program. What Go does with pointers to a relater, an
-  inference context, a flow state or a node builder is done with an id into an array of `c`, because stored callbacks must find them, and because
-  `f(mut c, g(mut c))` isn't allowed in Blood but `c.f(p, c.g(p))` is.
+  inference context, a flow state or a node builder is done with an id into an array of `c`: what Go stores (a mapper of an inference context, the
+  comparison of a running relater) must find them again while they run, and with a `mut` parameter it couldn't.
 - Lists are runs, 8 bytes, in append-only arrays of `c`: a list stays valid while types are made. A function that Go stores is an enum.
 - Links of nodes and symbols: a paged column per field that is common, a small map for rare ones.
 - Relations: one packed table per relation, `source 26 bits | target 26 bits | state | result`, with a map for what doesn't fit. Counts and limits are Go's.
