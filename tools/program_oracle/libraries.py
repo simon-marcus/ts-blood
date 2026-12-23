@@ -27,6 +27,10 @@ with (root / "program/libs_gen.blood").open("w") as out:
     for target, name in targets:
         line(f'        .{target} => "{name}",')
     line('        _ => "lib.d.ts"\n    }\n}\n')
+    line(f"priv const LIBRARY_NAMES: [str; {len(mapping)}] = [")
+    for key, _ in mapping:
+        line(f'    "{key}",')
+    line("]\n")
     line("priv fn library_alias(name: view str) -> str {\n    match name {")
     for key, name in mapping:
         line(f'        "{key}" => "{name}",')
