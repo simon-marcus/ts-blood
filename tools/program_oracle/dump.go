@@ -82,3 +82,38 @@ func dumpProgram(r *record, p *compiler.Program) {
 		diagnostics(r, "include", p.GetIncludeProcessorDiagnostics(f))
 	}
 }
+
+// dumpMapperInputs supplies the missing checker side of the interface only.
+// No formatted text, projected locations, program diagnostics or baseline
+// data are exported. The program snapshot never enters this code.
+func dumpMapperInputs(r *record, p *compiler.Program) bool {
+	ctx := context.Background()
+	mapped := false
+	for _, f := range p.GetSourceFiles() {
+		if p.GetContentMapper(f) == nil {
+			continue
+		}
+		mapped = true
+		if p.SkipTypeChecking(f, false) {
+			continue
+		}
+		c, done := p.GetTypeCheckerForFileExclusive(ctx, f)
+		for _, d := range c.GetDiagnostics(ctx, f) {
+			if d.File() != f {
+				panic("unexpected checker file")
+			}
+			if len(d.MessageChain()) != 0 || len(d.RelatedInformation()) != 0 || d.Source() != "" {
+				panic("unsupported checker fixture")
+			}
+			var v record
+			v.field("file", f.FileName().AsString())
+			v.field("key", string(d.MessageKey()))
+			v.json("pos", d.Pos())
+			v.json("end", d.End())
+			v.json("args", d.MessageArgs())
+			r.field("check", v.String())
+		}
+		done()
+	}
+	return mapped
+}

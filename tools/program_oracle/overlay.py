@@ -26,14 +26,16 @@ func Oracle() {
         project(os.Args[2], os.Args[3])
         return
     }
-    if len(os.Args)!=3 || os.Args[1]!="program" {
-        panic("usage: oracle program OUT | project TSCONFIG PREFIX")
+    if len(os.Args)!=3 || (os.Args[1]!="program" && os.Args[1]!="mapper") {
+        panic("usage: oracle program|mapper OUT | project TSCONFIG PREFIX")
     }
-    stage = "program"
+    stage = os.Args[1]
     runPack(os.Args[2])
 }
 """ + cases[b:]
-cases = cases.replace('dumpCase(&r, c, payload)', 'dumpProgram(&r, c.result.Program.Program())')
+cases = cases.replace('dumpCase(&r, c, payload)', '''if stage == "mapper" {
+        if !dumpMapperInputs(&r, c.result.Program.Program()) { return }
+    } else { dumpProgram(&r, c.result.Program.Program()) }''')
 (tmp / "cases.go").write_text(cases)
 overlay[str(Path("internal/testrunner/oracle_cases.go").absolute())] = str(tmp / "cases.go")
 for package, file in [("testrunner", "dump.go"), ("testrunner", "project.go"), ("compiler", "probe.go")]:

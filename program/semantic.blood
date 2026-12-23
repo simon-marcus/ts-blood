@@ -1,0 +1,90 @@
+namespace program
+
+priv fn mapper_directives(mut s: diag.Diagnostics, f: ast.FileRec, file: u32, move items: Vec<diag.Diag>) -> Vec<diag.Diag> {
+    let .Some(info) = f.content_mapper_info else { return items }
+    let used = Vec.filled(info.diagnostic_directives.len(), false)
+    let out: Vec<diag.Diag> = []
+    for d in items {
+        let suppress = false
+        if s.file(d) == file && s.source_bytes(d).is_empty() {
+            for i in 0..info.diagnostic_directives.len() {
+                let r = info.diagnostic_directives[i].virtual_range
+                if s.pos(d) >= r.pos && s.pos(d) < r.end {
+                    used[i] = true
+                    suppress = true
+                    break
+                }
+            }
+            if !suppress && !s.message(d).is_none() && s.message(d).reports_unnecessary() &&
+                info.span_map is .Some(map) && s.original_span(d,map).fidelity is .None { suppress = true }
+        }
+        if !suppress { out.push(d) }
+    }
+    for i in 0..info.diagnostic_directives.len() {
+        let item = info.diagnostic_directives[i]
+        if !used[i] && item.policy is .Expect {
+            let r = item.original_range
+            out.push(s.new_external(file, r.pos, r.end-r.pos, item.source, .Error, item.unused_code, item.unused_message_text))
+        }
+    }
+    out
+}
+
+/// Checker output is in virtual byte offsets and excludes binder diagnostics.
+/// File handles in the sink are one-based. Groups always use zero-based ordinals.
+pub fn Diagnostics.semantic(mut ds: Diagnostics, p: ast.Program, cfg: Config, g: Graph, checked: [Vec<ast.FileDiagnostic>]) -> Vec<diag.Diag> {
+    assert checked.len() == p.files.len()
+    let result = ds.include.clone()
+    let js = match cfg.resolution.check_js { .Unknown => 0u32, .False => 1u32, .True => 2u32 }
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        let file = i.to_u32()+1
+        let .Some(index) = g.by_path.lookup_str(f.path_key) else { continue }
+        if g.files[index.to_u64()].skip { continue }
+        let items: Vec<diag.Diag> = []
+        for d in f.bind_diagnostics { items.push(add_file_diagnostic(mut ds.sink,file,d)) }
+        for d in checked[i] { items.push(add_file_diagnostic(mut ds.sink,file,d)) }
+        if f.is_plain_js_file(js) {
+            for d in items { if plain_js_error(ds.sink.code(d)) { result.push(d) } }
+            continue
+        }
+        if f.is_source_file_js() && f.is_check_js_enabled_for_file(js) {
+            for d in f.jsdoc_diagnostics { items.push(add_file_diagnostic(mut ds.sink,file,d)) }
+        }
+        let kept = preceding_directives(mut ds.sink, f, file, items, true)
+        result.append_move(mapper_directives(mut ds.sink, f, file, move kept))
+    }
+    ds.sink.sort_and_deduplicate(Sources { p, config: cfg.syntax }, result)
+}
+
+pub struct CheckerDiagnostics {
+    pub globals: Vec<ast.FileDiagnostic> = []
+    pub files: Vec<Vec<ast.FileDiagnostic>> = []
+    pub deferred_globals: Vec<ast.FileDiagnostic> = []
+    pub declarations: Vec<Vec<ast.FileDiagnostic>> = []
+}
+
+/// Mirrors the command-line diagnostic gates. The test runner can instead
+/// request syntactic, program and semantic diagnostics independently.
+pub fn Diagnostics.collect(mut ds: Diagnostics, p: ast.Program, g: Graph, cfg: Config, checks: CheckerDiagnostics) -> Vec<diag.Diag> {
+    let out = ds.config.clone()
+    let initial = out.len()
+    if !ds.syntactic.is_empty() {
+        for d in ds.syntactic { out.push(d) }
+    } else {
+        for d in ds.program_errors { out.push(d) }
+        if !cfg.list_files_only.is_true() {
+            for d in checks.globals { out.push(add_file_diagnostic(mut ds.sink,0,d)) }
+            if out.len() == initial && !cfg.no_check {
+                out.append_move(ds.semantic(p,cfg,g,checks.files))
+                for d in checks.deferred_globals { out.push(add_file_diagnostic(mut ds.sink,0,d)) }
+            }
+            if out.len() == initial && cfg.no_emit.is_true() && cfg.resolution.get_emit_declarations() {
+                for i in 0..checks.declarations.len() {
+                    for d in checks.declarations[i] { out.push(add_file_diagnostic(mut ds.sink,i.to_u32()+1,d)) }
+                }
+            }
+        }
+    }
+    ds.sink.sort_and_deduplicate(Sources { p, config: cfg.syntax }, out)
+}

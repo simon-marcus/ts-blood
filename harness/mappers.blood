@@ -13,8 +13,7 @@ priv fn manifest(package: str, directory: str) -> base.json.Value needs { base.v
         let path = base.path.rooted_directory_path_resolve_file(dir, "node_modules/$package/package.json")
         if base.vfs.Files.read_file(path) is .Some(bytes) {
             let root = base.json.parse(bytes) ?? { return .Null }
-            if root.get_view("typescript") is .Some(ts) && ts.get_view("contentMapper") is .Some(mapper) { return mapper.to_owned() }
-            return .Null
+            return root
         }
         let parent = base.path.get_directory_path(dir)
         if parent == dir { return .Null }
@@ -31,12 +30,16 @@ fn mapper_fixtures(mut cfg: program.Config, target: i64, jsx: i64) -> MapperFixt
     for i in 0..items.len() {
         let .Some(item) = items.get_view(i) else { continue }
         let name = tjson_str(item, "package")
-        let spec = manifest(name, cfg.base_directory)
+        let package = manifest(name, cfg.base_directory)
+        let version = tjson_str(package,"version")
+        let spec = if package.get_view("typescript") is .Some(ts) && ts.get_view("contentMapper") is .Some(mapper) { mapper.to_owned() } else { base.json.Value.Null }
+        cfg.mapper_ids.push(if version == "" { name.clone() } else { "$name@$version" })
         cfg.mapper_names.push(move name)
         let cmd = tjson_str_list(spec, "exec")
         h.commands.push(if cmd.is_empty() { "" } else { cmd[0].clone() })
         let values: Map<str, str> = Map.new()
-        for key in tjson_str_list(spec, "compilerOptions") {
+        let declared: Vec<str> = if spec.get_view("compilerOptions").is_none() { ["target","jsx"] } else { tjson_str_list(spec,"compilerOptions") }
+        for key in declared {
             if key == "target" && target != 0 { values.insert("target","$target") }
             if key == "jsx" && jsx != 0 { values.insert("jsx","$jsx") }
         }
@@ -102,6 +105,7 @@ priv fn compiler_test_mapper(text: [u8], values: Map<str, str>) -> program.Trans
         out.output.segments.push(segment(at,v.len(),token,pos,1))
     }
     out.output.text = std.bytes.Bytes.into_vec(move v)
+    directives(mut out.output, text)
     let end = 0u64
     while end < text.len() && text[end] != 10 { end += 1 }
     let line = std.bytes.to_str(text[0..end]) ?? ""
@@ -145,5 +149,39 @@ impl program.MapperHost for MapperFixtures {
             return program.Transform { output: program.MappedOutput { text: bytes(main) }, supplemental: [move extra] }
         }
         failed(diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST, [])
+    }
+}
+
+priv fn directives(mut out: program.MappedOutput, original: [u8]) {
+    let at = 0u64
+    let prefix = "// @box-expect-error: "
+    while at < original.len() {
+        let end = at + 0
+        while end < original.len() && original[end] != 10 { end += 1 }
+        if end == original.len() { break }
+        let line = std.bytes.to_str(original[at..end]) ?? ""
+        if line == "// @box-ignore" || line.starts_with(prefix) {
+            let start = end+1
+            let limit = start+0
+            while limit < original.len() && original[limit] != 10 { limit += 1 }
+            let left = std.u32.MAX
+            let right = 0u32
+            for seg in out.segments {
+                let r = seg.original_span
+                if r.end.to_u64() <= start || r.pos.to_u64() >= limit { continue }
+                let v = seg.virtual_span
+                left = std.num.min(left, if seg.kind == 0 && start.to_u32() > r.pos { v.pos + (start.to_u32()-r.pos) } else { v.pos })
+                right = std.num.max(right, if seg.kind == 0 && limit.to_u32() < r.end { v.end - (r.end-limit.to_u32()) } else { v.end })
+            }
+            if left <= right {
+                let expect = line.starts_with(prefix)
+                out.directives.push(ast.MappedDiagnosticDirective {
+                    original_range: ast.Span { pos: at.to_u32(), end: end.to_u32() },
+                    virtual_range: ast.Span { pos: left, end: right }, source: "box", unused_code: 2578,
+                    policy: if expect { .Expect } else { .Ignore }, unused_message_text: if expect { line[prefix.len()..].clone() } else { "" }
+                })
+            }
+        }
+        at = end+1
     }
 }

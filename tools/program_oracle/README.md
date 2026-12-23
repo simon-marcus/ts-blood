@@ -57,3 +57,20 @@ assigning checkers. Go runs with --noCheck --noEmit --incremental false
 available, otherwise sum Parse and Bind from the pinned compiler. The script
 reports medians of five runs for one and all hardware threads. Project paths,
 options and resolution records stay in the ignored output directory.
+
+## Mapper snapshots
+
+```sh
+out/program/oracle mapper out/program/mapper.pack
+out/program/harness mapper out/cases.pack out/program/mapper.pack
+```
+
+This separate stage tests all 45 contentmapper baselines. It feeds the raw Go
+checker output for mapped files into the Blood semantic diagnostic interface.
+There are eight raw inputs, each a file, virtual range, message key and arguments.
+The fixture exporter fails on unrepresentable diagnostics. No rendered text,
+mapped ranges, program diagnostics or expected bytes enter that interface.
+Blood supplies transformations and failures, directives, filtering, aliases,
+projection, context formatting and byte comparison. This is a test of the
+program and diagnostic writer. The checker itself is outside this proof.
+The program stage never invokes a Go checker to populate the snapshot.

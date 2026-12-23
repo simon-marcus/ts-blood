@@ -1,0 +1,84 @@
+namespace harness
+
+priv fn trailing_newline(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_bytes(text)
+    if !text.is_empty() && text[text.len()-1] != 10 { out.push_byte(10) }
+}
+
+priv fn number_value(data: [u8]) -> u32 fails { std.Malformed } {
+    let v = base.json.parse(data) ?? { fail std.Malformed { at: 0 } }
+    (v.as_i64() ?? { fail std.Malformed { at: 0 } }).to_u32()
+}
+
+priv fn checked_files(p: ast.Program, data: [u8]) -> Vec<Vec<ast.FileDiagnostic>> fails { std.Malformed } {
+    let batch: Vec<Vec<ast.FileDiagnostic>> = [[] for _ in 0..p.files.len()]
+    let pos = 0u64
+    let _ = read_value(data,mut pos,"name")?
+    let _ = read_value(data,mut pos,"suite")?
+    while pos < data.len() {
+        let input = read_value(data,mut pos,"check")?.bytes(data)
+        let i = 0u64
+        let file = read_value(input,mut i,"file")?.string(input)
+        let key = read_value(input,mut i,"key")?.string(input)
+        let start = number_value(read_value(input,mut i,"pos")?.bytes(input))?
+        let end = number_value(read_value(input,mut i,"end")?.bytes(input))?
+        let args = base.json.parse(read_value(input,mut i,"args")?.bytes(input)) ?? { fail std.Malformed { at: i } }
+        let message = diag.message_by_key(key) ?? { fail std.Malformed { at: i } }
+        let index = p.files.find_index({ f => f.file_name == file }) ?? { fail std.Malformed { at: i } }
+        batch[index].push(ast.FileDiagnostic { span: ast.Span { pos: start, end }, message, args: strings(args) })
+    }
+    batch
+}
+
+priv fn without_color(mut out: std.bytes.Bytes, input: [u8]) {
+    let i = 0u64
+    while i < input.len() {
+        if input[i] == 27 && i+1 < input.len() && input[i+1] == 91 {
+            let j = i+2
+            while j < input.len() && ((input[j] >= 48 && input[j] <= 57) || input[j] == 59) { j += 1 }
+            if j < input.len() && input[j] == 109 { i = j+1; continue }
+        }
+        out.push_byte(input[i])
+        i += 1
+    }
+}
+
+fn mapper_dump(mut out: std.bytes.Bytes, cfg: program.Config, g: program.Graph, p: ast.Program, raw: [u8]) fails { std.Malformed } {
+    let checked = checked_files(p,raw)?
+    let mapped = Vec.filled(p.files.len(),false)
+    let .Some(m) = cfg.mappers else { return }
+    let .Some(matcher) = m.file_matcher else { return }
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        if !f.is_content_mapped() { continue }
+        let .Some(idx) = matcher.get_mapper_index(f.file_name) else { continue }
+        mapped[i] = true
+        let kind = match f.options.script_kind { 1 => "JS", 2 => "JSX", 3 => "TS", 4 => "TSX", 6 => "JSON", _ => "Unknown" }
+        out.push_str("//// [${f.file_name}] (ScriptKind: ScriptKind$kind, ContentMapper: [")
+        let extensions = matcher.mappers[idx].extensions
+        for j in 0..extensions.len() {
+            if j != 0 { out.push_byte(32) }
+            out.push_str(extensions[j])
+        }
+        out.push_str("])\n--- Original ---\n")
+        trailing_newline(mut out, f.original_text())
+        out.push_str("--- Transformed ---\n")
+        trailing_newline(mut out, f.text)
+        out.push_byte(10)
+    }
+    if out.len() == 0 { return }
+    out.push_str("=== Diagnostics ===\n\n")
+    let ds = program.before_checking(p,g,cfg)
+    let items = ds.semantic(p,cfg,g,checked)
+    for d in ds.syntactic { items.push(d) }
+    let selected: Vec<diag.Diag> = []
+    for d in items {
+        let file = ds.sink.file(d)
+        if file != 0 && file != program.CONFIG_FILE && mapped[file.to_u64()-1] { selected.push(d) }
+    }
+    if selected.is_empty() { out.push_str("<no content>\n"); return }
+    let sorted = ds.sink.sort_and_deduplicate(program.Sources { p, config: cfg.syntax },selected)
+    let formatted = std.bytes.Bytes.new()
+    program.render_diagnostics(mut formatted,p,cfg,ds.sink,sorted,diag.FormattingOptions.new())
+    without_color(mut out,formatted.view_of())
+}
