@@ -394,7 +394,7 @@ def facts(layouts):
             terms = [f"binding_facts(t, t.elements(n), {str(k == 'ObjectBindingPattern').lower()})"]
         elif name == "MetaProperty":
             terms[0] += " & ~SUB_CONTAINS_IDENTIFIER"
-        elif "if " not in body or name in ("EnumDeclaration", "ModuleDeclaration"):
+        elif name != "HeritageClause" and ("if " not in body or name in ("EnumDeclaration", "ModuleDeclaration")):
             terms.extend(dict.fromkeys("SUB_CONTAINS_" + snake(f).upper()
                                        for f in re.findall(r"SubtreeContains(\w+)", body)))
         out += ["            " + " |\n                ".join(terms or ["0"]), "        },"]

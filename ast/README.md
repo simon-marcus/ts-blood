@@ -58,3 +58,6 @@ nodes. Return a zero Node for elision or a SyntaxList for expansion. Use
 Build name and declaration indexes in the id space where they will be used.
 `t.get_name_table(info, atoms)` and `t.get_declaration_map(root, atoms)` return
 caller-owned indexes. Content mapper file references are zero-based file indices.
+
+Run `python3 tools/astbench/verify.py` for Go differential tests on clone fixtures
+and `out/ast.pack` inputs. Run `blood run --release astbench.main` to benchmark.

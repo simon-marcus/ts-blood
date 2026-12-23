@@ -1,0 +1,138 @@
+namespace astbench
+
+priv struct Tape { bytes: Vec<u8>, at: u64 = 0 }
+priv fn Tape.read(mut b: Tape) -> u32 {
+    let i = b.at
+    b.at += 4
+    b.bytes[i].to_u32() | (b.bytes[i+1].to_u32() << 8) | (b.bytes[i+2].to_u32() << 16) | (b.bytes[i+3].to_u32() << 24)
+}
+priv fn Tape.atom(mut b: Tape, mut a: ast.Atoms) -> ast.Atom {
+    let len = b.read().to_u64()
+    b.at += len
+    a.intern(b.bytes[b.at-len..b.at])
+}
+priv fn Tape.decode(mut b: Tape, mut t: ast.Tree, mut a: ast.Atoms, k: ast.Kind, flags: u32) -> ast.Node {
+    if k is .Identifier {
+        let id = t.new_identifier(b.atom(mut a))
+        t.set_flags(id, flags)
+        return id
+    }
+    let l = k.layout()
+    let start = t.slots.len().to_u32()
+    for _ in 0..l.count { t.slots.push(0) }
+    let n = t.add_node(k, flags, start)
+    for j in 0..l.syntax {
+        let v = match l.slot(j).tag {
+            .Atom => b.atom(mut a).id,
+            .List => {
+                let len = b.read()
+                if len == 0xffffffff { 0u32 } else {
+                    let items: Vec<ast.Node> = []
+                    for _ in 0..len { items.push(ast.Node { id: b.read() }) }
+                    t.new_node_list(items).id
+                }
+            },
+            _ => b.read()
+        }
+        t.set_slot(n, j, v)
+    }
+    n
+}
+priv fn compare_clone(t: ast.Tree, n: ast.Node, copy: ast.Node) {
+    assert n != copy && t.kind(n) == t.kind(copy) && t.flags(n) == t.flags(copy)
+    let orig = t.children(n)
+    let dup = t.children(copy)
+    loop {
+        let x = t.next_child(mut orig)
+        let y = t.next_child(mut dup)
+        if x.id == 0 { assert y.id == 0; return }
+        assert y.id != 0
+        compare_clone(t, x, y)
+    }
+}
+priv fn predicates(t: ast.Tree, n: ast.Node) -> u32 {
+    let mask: u32 = 0
+    if t.is_expression(n) { mask |= 1 << 0 }
+    if t.is_type_node(n) { mask |= 1 << 1 }
+    if t.is_declaration(n) { mask |= 1 << 2 }
+    if t.is_statement(n) { mask |= 1 << 3 }
+    if t.is_in_js_file(n) { mask |= 1 << 4 }
+    if t.is_write_access(n) { mask |= 1 << 5 }
+    if t.is_const_assertion(n) { mask |= 1 << 6 }
+    if t.is_left_hand_side_expression(n) { mask |= 1 << 7 }
+    if t.is_declaration_name(n) { mask |= 1 << 8 }
+    if t.is_part_of_type_node(n) { mask |= 1 << 9 }
+    if t.is_function_like(n) { mask |= 1 << 10 }
+    if t.is_type_declaration(n) { mask |= 1 << 11 }
+    if t.is_declaration_statement(n) { mask |= 1 << 12 }
+    if t.is_expression_node(n) { mask |= 1 << 13 }
+    if t.is_type_only_import_or_export_declaration(n) { mask |= 1 << 14 }
+    if t.is_declaration_node(n) { mask |= 1 << 15 }
+    if t.is_locals_container(n) { mask |= 1 << 16 }
+    if t.is_class_like(n) { mask |= 1 << 17 }
+    if t.has_decorators(n) { mask |= 1 << 18 }
+    if t.is_ambient_module(n) { mask |= 1 << 19 }
+    if t.is_binding_pattern(n) { mask |= 1 << 20 }
+    if t.is_external_module_indicator(n) { mask |= 1 << 21 }
+    if t.parent(n).id != 0 && t.is_assignment_target(n) { mask |= 1 << 22 }
+    if t.is_literal_import_type_node(n) { mask |= 1 << 23 }
+    mask
+}
+
+priv fn verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let b = Tape { bytes: std.sys.Fs.read(path)? }
+    let files: u64 = 0
+    let total: u64 = 0
+    let errors: u64 = 0
+    while b.at < b.bytes.len() {
+        let t = ast.Tree.new()
+        let a = ast.Atoms.new()
+        let count = b.read()
+        let children: Vec<u32> = []
+        let expected: Vec<[u32; 5]> = []
+        for i in 1..=count {
+            let k = ast.Kind.from_value(b.read())
+            let flags = b.read()
+            let facts = b.read()
+            let parent = ast.Node { id: b.read() }
+            expected.push([facts, b.read(), b.read(), b.read(), b.read()])
+            loop {
+                let child = b.read()
+                children.push(child)
+                if child == 0 { break }
+            }
+            let n = b.decode(mut t, mut a, k, flags)
+            t.set_parent(n, parent)
+            assert n.id == i
+        }
+        let root = ast.Node { id: 1 }
+        let _ = t.aggregate_subtree_facts(root)
+        let at: u64 = 0
+        for i in 1..=count {
+            let n = ast.Node { id: i }
+            let c = t.children(n)
+            loop {
+                let child = t.next_child(mut c)
+                assert child.id == children[at]
+                at += 1
+                if child.id == 0 { break }
+            }
+            let want = expected[i.to_u64()-1]
+            let got: [u32; 5] = [t.subtree_facts(n), t.get_function_flags(n), t.get_combined_node_flags(n), t.get_combined_modifier_flags(n), predicates(t, n)]
+            for j in 0..5 {
+                if want[j] != got[j] {
+                    if errors < 20 {
+                        std.sys.Stdio.write_out("file=$files id=$i ${t.kind(n).name()} field=$j want=${want[j]} got=${got[j]}\n")?
+                    }
+                    errors += 1
+                }
+            }
+        }
+        let clone = t.deep_clone_node(root)
+        compare_clone(t, root, clone)
+        files += 1
+        total += count.to_u64()
+    }
+    std.sys.Stdio.write_out("files=$files nodes=$total mismatches=$errors\n")?
+    if errors == 0 { 0 } else { 1 }
+}
