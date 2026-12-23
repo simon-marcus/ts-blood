@@ -1,109 +1,247 @@
 /// What the emitter asks the checker.
 namespace check
 
+/// Go: ast.IsParseTreeNode, only for nodes of this program. The checker's overlay nodes and the emit
+/// overlay's nodes are not parse tree nodes; reading their flags here would leave the program tree.
+priv fn emit_is_parse_tree_node(c: Checker, p: ast.Program, node: ast.Node) -> bool {
+    node.id != 0 && node.id <= c.node_base && p.tree.is_parse_tree_node(node)
+}
+
+priv fn Checker.emit_add_visible_alias(mut c: Checker, declaration: ast.Node, aliasing_statement: ast.Node, should_compute: bool, mut alias_declarations: Vec<ast.Node>, mut alias_statements: Vec<ast.Node>) {
+    if !should_compute { return }
+    c.declaration_links.set(declaration.id, .True)
+    for i in 0..alias_declarations.len() {
+        if alias_declarations[i] == declaration {
+            alias_statements[i] = aliasing_statement
+            return
+        }
+    }
+    alias_declarations.push(declaration)
+    alias_statements.push(aliasing_statement)
+}
+
 // emitresolver.go:64 EmitResolver.nodeBuilder
 pub fn Checker.resolver_node_builder(mut c: Checker, p: ast.Program) -> NodeBuilder {
-    base.todo("check: EmitResolver.nodeBuilder")
+    while c.node_builders.len() < 3 { c.node_builders.push(NodeBuilderRec {}) }
+    NodeBuilder { id: 2 }
 }
 
 // emitresolver.go:71 EmitResolver.GetJsxFactoryEntity
 pub fn Checker.resolver_get_jsx_factory_entity(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetJsxFactoryEntity")
+    c.get_jsx_factory_entity(p, location)
 }
 
 // emitresolver.go:77 EmitResolver.GetJsxFragmentFactoryEntity
 pub fn Checker.resolver_get_jsx_fragment_factory_entity(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetJsxFragmentFactoryEntity")
+    c.get_jsx_fragment_factory_entity(p, location)
 }
 
 // emitresolver.go:83 EmitResolver.IsOptionalParameter
 pub fn Checker.resolver_is_optional_parameter(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsOptionalParameter")
+    c.is_optional_parameter(p, node)
 }
 
 // emitresolver.go:89 EmitResolver.IsLateBound
 pub fn Checker.resolver_is_late_bound(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsLateBound")
+    if !emit_is_parse_tree_node(c, p, node) { return false }
+    let symbol = c.get_symbol_of_declaration(p, node)
+    if symbol.id == 0 { return false }
+    (c.sym_check_flags(symbol) & ast.CF_LATE) != 0
 }
 
 // emitresolver.go:107 EmitResolver.GetEnumMemberValue
 pub fn Checker.resolver_get_enum_member_value(mut c: Checker, p: ast.Program, node: ast.Node) -> EvalResult {
-    base.todo("check: EmitResolver.GetEnumMemberValue")
+    if !emit_is_parse_tree_node(c, p, node) { return EvalResult {} }
+    c.compute_enum_member_values(p, p.parent(node))
+    if !c.enum_member_links.has(node.id) { return EvalResult {} }
+    c.enum_member_links.get(node.id)
 }
 
 // emitresolver.go:122 EmitResolver.IsDeclarationVisible
 pub fn Checker.resolver_is_declaration_visible(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsDeclarationVisible")
+    c.is_declaration_visible(p, node)
 }
 
 // emitresolver.go:129 EmitResolver.PrecalculateDeclarationEmitVisibility
 pub fn Checker.resolver_precalculate_declaration_emit_visibility(mut c: Checker, p: ast.Program, file: ast.Node) {
-    base.todo("check: EmitResolver.PrecalculateDeclarationEmitVisibility")
+    if c.declaration_file_links.get(file.id) { return }
+    c.declaration_file_links.set(file.id, true)
+    let _ = p.tree.for_each_child(file) { n => c.resolver_alias_marking_visitor_worker(p, n) }
 }
 
 // emitresolver.go:142
 pub fn is_common_js_module_exports(p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isCommonJSModuleExports")
+    if p.tree.is_binary_expression(node) {
+        let parent = p.parent(node)
+        let grand_parent = p.parent(parent)
+        if p.tree.is_expression_statement(parent) && p.tree.is_source_file(grand_parent) &&
+            p.file_of(grand_parent).common_js_module_indicator.id != 0 {
+            let kind = p.tree.get_assignment_declaration_kind(node)
+            return kind is .ModuleExports | .ExportsProperty
+        }
+    }
+    false
 }
 
 // emitresolver.go:153 EmitResolver.aliasMarkingVisitorWorker
 pub fn Checker.resolver_alias_marking_visitor_worker(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.aliasMarkingVisitorWorker")
+    match p.tree.kind(node) {
+        .BinaryExpression => {
+            if is_common_js_module_exports(p, node) && p.tree.is_identifier(p.binary_expression_right(node)) {
+                c.resolver_mark_linked_aliases(p, p.binary_expression_right(node))
+            }
+        },
+        .ExportAssignment => {
+            let expression = p.expression(node)
+            if p.tree.is_identifier(expression) { c.resolver_mark_linked_aliases(p, expression) }
+        },
+        .ExportSpecifier => c.resolver_mark_linked_aliases(p, p.tree.property_name_or_name(node)),
+        _ => {}
+    }
+    p.tree.for_each_child(node) { child => c.resolver_alias_marking_visitor_worker(p, child) }
 }
 
 // emitresolver.go:171 EmitResolver.markLinkedAliases
 pub fn Checker.resolver_mark_linked_aliases(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: EmitResolver.markLinkedAliases")
+    let export_symbol = ast.Sym {}
+    let parent = p.parent(node)
+    if p.tree.kind(node) != .StringLiteral && parent.id != 0 &&
+        (p.tree.is_export_assignment(parent) || is_common_js_module_exports(p, parent)) {
+        export_symbol = c.resolve_name(p, node, p.text(node), ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE | ast.SF_ALIAS, diag.Message.none(), false, false)
+    } else if parent.id != 0 && p.tree.kind(parent) == .ExportSpecifier {
+        export_symbol = c.get_target_of_export_specifier(p, parent, ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE | ast.SF_ALIAS, false)
+    }
+    let visited = KeySet.new()
+    while export_symbol.id != 0 {
+        let key = id_key(export_symbol.id)
+        if visited.has(key) { break }
+        visited.add(key)
+        let next_symbol = ast.Sym {}
+        let declarations = c.sym_declarations(p, export_symbol)
+        for i in 0..declarations.len() {
+            let declaration = declarations.at(c, p, i)
+            c.declaration_links.set(declaration.id, .True)
+            if p.tree.is_internal_module_import_equals_declaration(declaration) {
+                let internal_module_reference = p.import_equals_declaration_module_reference(declaration)
+                let first_identifier = p.tree.get_first_identifier(internal_module_reference)
+                next_symbol = c.resolve_name(p, declaration, p.text(first_identifier), ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE | ast.SF_ALIAS, diag.Message.none(), false, false)
+            }
+        }
+        export_symbol = next_symbol
+    }
 }
 
 // emitresolver.go:204 EmitResolver.IsEntityNameVisible
 pub fn Checker.resolver_is_entity_name_visible(mut c: Checker, p: ast.Program, entity_name: ast.Node, enclosing_declaration: ast.Node) -> SymbolAccessibilityResult {
-    base.todo("check: EmitResolver.IsEntityNameVisible")
+    c.is_entity_name_visible(p, entity_name, enclosing_declaration, true)
 }
 
 // emitresolver.go:210 EmitResolver.IsImplementationOfOverload
 pub fn Checker.resolver_is_implementation_of_overload(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsImplementationOfOverload")
+    if !emit_is_parse_tree_node(c, p, node) { return false }
+    if p.tree.node_is_present(p.body(node)) {
+        if p.tree.is_get_accessor_declaration(node) || p.tree.is_set_accessor_declaration(node) { return false }
+        let symbol = c.get_symbol_of_declaration(p, node)
+        let signatures = c.get_signatures_of_symbol(p, symbol)
+        if signatures.len() > 1 { return true }
+        if signatures.len() == 1 {
+            let signature = signatures.at(c, 0)
+            if signature == c.get_signature_of_full_signature_type(p, node) { return false }
+            let declaration = c.signature(signature).declaration
+            if declaration != node && (p.flags(declaration) & ast.NF_JSDOC) == 0 { return true }
+        }
+    }
+    false
 }
 
 // emitresolver.go:251 EmitResolver.IsImportRequiredByAugmentation
 pub fn Checker.resolver_is_import_required_by_augmentation(mut c: Checker, p: ast.Program, decl: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsImportRequiredByAugmentation")
+    if !emit_is_parse_tree_node(c, p, decl) { return false }
+    let file = c.read(p).get_source_file_of_node(decl)
+    let file_symbol = c.read(p).symbol(file)
+    if file_symbol.id == 0 { return false }
+    let import_target = c.resolver_get_external_module_file_from_declaration(p, decl)
+    if import_target.id == 0 { return false }
+    if import_target == file { return false }
+    let exports = c.get_exports_of_module(p, file_symbol)
+    for i in 0..c.table_len(p, exports) {
+        let s = c.table_entry(p, exports, i).symbol
+        let merged = c.get_merged_symbol(p, s)
+        if merged != s {
+            let declarations = c.sym_declarations(p, merged)
+            if declarations.len() > 0 {
+                for j in 0..declarations.len() {
+                    let d = declarations.at(c, p, j)
+                    let decl_file = c.read(p).get_source_file_of_node(d)
+                    if decl_file == import_target { return true }
+                }
+            }
+        }
+    }
+    false
 }
 
 // emitresolver.go:287 EmitResolver.IsDefinitelyReferenceToGlobalSymbolObject
 pub fn Checker.resolver_is_definitely_reference_to_global_symbol_object(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsDefinitelyReferenceToGlobalSymbolObject")
+    if !p.tree.is_property_access_expression(node) || !p.tree.is_identifier(p.name(node)) { return false }
+    let expression = p.expression(node)
+    if !p.tree.is_property_access_expression(expression) && !p.tree.is_identifier(expression) { return false }
+    if p.tree.kind(expression) == .Identifier {
+        if !std.bytes.eq(c.atom_text(p, p.text(expression)), "Symbol") { return false }
+        let resolved = c.get_resolved_symbol(p, expression)
+        let global = c.get_global_symbol(p, c.atom(p, "Symbol"), ast.SF_VALUE | ast.SF_EXPORT_VALUE, diag.Message.none())
+        return resolved == global
+    }
+    let inner = p.expression(expression)
+    if p.tree.kind(inner) != .Identifier || !std.bytes.eq(c.atom_text(p, p.text(inner)), "globalThis") ||
+        !std.bytes.eq(c.atom_text(p, p.text(p.name(expression))), "Symbol") {
+        return false
+    }
+    c.get_resolved_symbol(p, inner) == c.global_this_symbol
 }
 
 // emitresolver.go:311 EmitResolver.RequiresAddingImplicitUndefined
 pub fn Checker.resolver_requires_adding_implicit_undefined(mut c: Checker, p: ast.Program, declaration: ast.Node, symbol: ast.Sym, enclosing_declaration: ast.Node) -> bool {
-    base.todo("check: EmitResolver.RequiresAddingImplicitUndefined")
+    if !emit_is_parse_tree_node(c, p, declaration) { return false }
+    c.requires_adding_implicit_undefined(p, declaration, symbol, enclosing_declaration)
 }
 
 // emitresolver.go:320 EmitResolver.RequiresAddingImplicitUndefinedUnsafe
 pub fn Checker.resolver_requires_adding_implicit_undefined_unsafe(mut c: Checker, p: ast.Program, declaration: ast.Node, symbol: ast.Sym, enclosing_declaration: ast.Node) -> bool {
-    base.todo("check: EmitResolver.RequiresAddingImplicitUndefinedUnsafe")
+    if !emit_is_parse_tree_node(c, p, declaration) { return false }
+    c.requires_adding_implicit_undefined(p, declaration, symbol, enclosing_declaration)
 }
 
 // emitresolver.go:332 EmitResolver.IsLiteralConstDeclaration
 pub fn Checker.resolver_is_literal_const_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsLiteralConstDeclaration")
+    if !emit_is_parse_tree_node(c, p, node) { return false }
+    if is_declaration_readonly(p, node) || (p.tree.is_variable_declaration(node) && p.tree.is_var_const(node)) {
+        let s = c.get_symbol_of_declaration(p, node)
+        if s.id == 0 { return false }
+        return c.is_fresh_literal_type(p, c.get_type_of_symbol(p, s))
+    }
+    false
 }
 
 // emitresolver.go:349 EmitResolver.IsExpandoFunctionDeclarationUnsafe
 pub fn Checker.resolver_is_expando_function_declaration_unsafe(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsExpandoFunctionDeclarationUnsafe")
+    if !emit_is_parse_tree_node(c, p, node) { return false }
+    let props = c.resolver_get_properties_of_container_function(p, node)
+    for i in 0..props.len() {
+        let d = c.sym_value_declaration(p, props.at(c, i))
+        if p.tree.is_expando_property_declaration(d) { return true }
+    }
+    false
 }
 
 // emitresolver.go:364 EmitResolver.IsExpandoFunctionDeclaration
 pub fn Checker.resolver_is_expando_function_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsExpandoFunctionDeclaration")
+    c.resolver_is_expando_function_declaration_unsafe(p, node)
 }
 
 // emitresolver.go:370 EmitResolver.isSymbolAccessible
 pub fn Checker.resolver_is_symbol_accessible(mut c: Checker, p: ast.Program, symbol: ast.Sym, enclosing_declaration: ast.Node, meaning: u32, should_compute_alias_to_mark_visible: bool) -> SymbolAccessibilityResult {
-    base.todo("check: EmitResolver.isSymbolAccessible")
+    c.is_symbol_accessible(p, symbol, enclosing_declaration, meaning, should_compute_alias_to_mark_visible)
 }
 
 // emitresolver.go:382
@@ -113,195 +251,706 @@ pub fn Checker.is_const_enum_or_const_enum_only_module(c: Checker, p: ast.Progra
 
 // emitresolver.go:386 EmitResolver.IsReferencedAliasDeclaration
 pub fn Checker.resolver_is_referenced_alias_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsReferencedAliasDeclaration")
+    if !c.can_collect_symbol_alias_accessibility_data || !emit_is_parse_tree_node(c, p, node) { return true }
+    if p.tree.is_alias_symbol_declaration(node) {
+        let symbol = c.get_symbol_of_declaration(p, node)
+        if symbol.id != 0 {
+            let links = c.alias_symbol_links.get(symbol.id)
+            if links.referenced { return true }
+            let target = links.alias_target
+            if target.id != 0 && (p.tree.modifier_flags(node) & ast.MF_EXPORT) != 0 &&
+                (c.get_symbol_flags(p, target) & ast.SF_VALUE) != 0 &&
+                (c.options.should_preserve_const_enums || !c.is_const_enum_or_const_enum_only_module(p, target)) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 // emitresolver.go:412 EmitResolver.IsValueAliasDeclaration
 pub fn Checker.resolver_is_value_alias_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsValueAliasDeclaration")
+    if !c.can_collect_symbol_alias_accessibility_data || !emit_is_parse_tree_node(c, p, node) { return true }
+    c.resolver_is_value_alias_declaration_worker(p, node)
 }
 
 // emitresolver.go:424 EmitResolver.isValueAliasDeclarationWorker
 pub fn Checker.resolver_is_value_alias_declaration_worker(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.isValueAliasDeclarationWorker")
+    match p.tree.kind(node) {
+        .ImportEqualsDeclaration => return c.resolver_is_alias_resolved_to_value(p, c.get_symbol_of_declaration(p, node), false),
+        .ImportClause | .NamespaceImport | .ImportSpecifier | .ExportSpecifier => {
+            let symbol = c.get_symbol_of_declaration(p, node)
+            return symbol.id != 0 && c.resolver_is_alias_resolved_to_value(p, symbol, true)
+        },
+        .ExportDeclaration => {
+            let export_clause = p.tree.export_declaration_export_clause(node)
+            if export_clause.id == 0 { return false }
+            if p.tree.is_namespace_export(export_clause) { return true }
+            let elements = p.elements(export_clause)
+            for i in 0..p.list_len(elements) {
+                if c.resolver_is_value_alias_declaration_worker(p, p.list_at(elements, i)) { return true }
+            }
+            return false
+        },
+        .ExportAssignment => {
+            let expression = p.expression(node)
+            if expression.id != 0 && p.tree.kind(expression) == .Identifier {
+                return c.resolver_is_alias_resolved_to_value(p, c.get_symbol_of_declaration(p, node), true)
+            }
+            return true
+        },
+        .BinaryExpression => {
+            if is_common_js_module_exports(p, node) && p.tree.is_identifier(p.binary_expression_right(node)) {
+                return c.resolver_is_alias_resolved_to_value(p, c.get_symbol_of_declaration(p, node), true)
+            }
+        },
+        _ => {}
+    }
+    false
 }
 
 // emitresolver.go:453 EmitResolver.isAliasResolvedToValue
 pub fn Checker.resolver_is_alias_resolved_to_value(mut c: Checker, p: ast.Program, symbol: ast.Sym, exclude_type_only_values: bool) -> bool {
-    base.todo("check: EmitResolver.isAliasResolvedToValue")
+    if symbol.id == 0 { return false }
+    let value_declaration = c.sym_value_declaration(p, symbol)
+    if value_declaration.id != 0 {
+        let container = c.read(p).get_source_file_of_node(value_declaration)
+        if container.id != 0 {
+            let file_symbol = c.get_symbol_of_declaration(p, container)
+            let _ = c.resolve_external_module_symbol(p, file_symbol, false)
+        }
+    }
+    let target = c.get_export_symbol_of_value_symbol_if_exported(p, c.resolve_alias(p, symbol))
+    if target == c.unknown_symbol {
+        return !exclude_type_only_values || c.get_type_only_alias_declaration(p, symbol).id == 0
+    }
+    (c.get_symbol_flags_ex(p, symbol, exclude_type_only_values, true) & ast.SF_VALUE) != 0 &&
+        (c.options.should_preserve_const_enums || !c.is_const_enum_or_const_enum_only_module(p, target))
 }
 
 // emitresolver.go:478 EmitResolver.IsTopLevelValueImportEqualsWithEntityName
 pub fn Checker.resolver_is_top_level_value_import_equals_with_entity_name(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsTopLevelValueImportEqualsWithEntityName")
+    if !c.can_collect_symbol_alias_accessibility_data { return true }
+    if !emit_is_parse_tree_node(c, p, node) || p.tree.kind(node) != .ImportEqualsDeclaration || p.tree.kind(p.parent(node)) != .SourceFile { return false }
+    if p.tree.is_import_equals_declaration(node) {
+        let module_reference = p.import_equals_declaration_module_reference(node)
+        if p.tree.node_is_missing(module_reference) || p.tree.kind(module_reference) == .ExternalModuleReference { return false }
+    }
+    c.resolver_is_alias_resolved_to_value(p, c.get_symbol_of_declaration(p, node), false)
+}
+
+priv fn Checker.resolver_mark_linked_references_visitor(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
+    if p.tree.is_import_equals_declaration(node) && (p.tree.modifier_flags(node) & ast.MF_EXPORT) == 0 { return false }
+    if p.tree.is_import_declaration(node) { return false }
+    c.mark_linked_references(p, node, .Unspecified, ast.Sym {}, ast.Ty {})
+    p.tree.for_each_child(node) { child => c.resolver_mark_linked_references_visitor(p, child) }
+    false
 }
 
 // emitresolver.go:497 EmitResolver.MarkLinkedReferencesRecursively
 pub fn Checker.resolver_mark_linked_references_recursively(mut c: Checker, p: ast.Program, file: ast.Node) {
-    base.todo("check: EmitResolver.MarkLinkedReferencesRecursively")
+    if !emit_is_parse_tree_node(c, p, file) { return }
+    let _ = p.tree.for_each_child(file) { n => c.resolver_mark_linked_references_visitor(p, n) }
 }
 
 // emitresolver.go:521 EmitResolver.GetExternalModuleFileFromDeclaration
 pub fn Checker.resolver_get_external_module_file_from_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetExternalModuleFileFromDeclaration")
+    if !emit_is_parse_tree_node(c, p, declaration) { return ast.Node {} }
+    c.get_external_module_file_from_declaration(p, declaration)
 }
 
 // emitresolver.go:547 EmitResolver.GetReferencedExportContainer
 pub fn Checker.resolver_get_referenced_export_container(mut c: Checker, p: ast.Program, node: ast.Node, prefix_locals: bool) -> ast.Node {
-    base.todo("check: EmitResolver.GetReferencedExportContainer")
+    if !emit_is_parse_tree_node(c, p, node) { return ast.Node {} }
+    let r = c.reference_resolver()
+    r.get_referenced_export_container(mut c, p, node, prefix_locals)
 }
 
 // emitresolver.go:558 EmitResolver.SetReferencedImportDeclaration
 pub fn Checker.resolver_set_referenced_import_declaration(mut c: Checker, p: ast.Program, node: ast.Node, ref_: ast.Node) {
-    base.todo("check: EmitResolver.SetReferencedImportDeclaration")
+    let at = c.jsx_links.place(node.id)
+    c.jsx_links.rows[at] = ref_
 }
 
 // emitresolver.go:564 EmitResolver.GetReferencedImportDeclaration
 pub fn Checker.resolver_get_referenced_import_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetReferencedImportDeclaration")
+    if !emit_is_parse_tree_node(c, p, node) {
+        if node.id == 0 { return ast.Node {} }
+        return c.jsx_links.get(node.id)
+    }
+    let symbol = c.get_referenced_value_or_alias_symbol(p, node)
+    if c.is_non_local_alias(p, symbol, ast.SF_VALUE) && c.get_type_only_alias_declaration_ex(p, symbol, ast.SF_VALUE).id == 0 {
+        return c.get_declaration_of_alias_symbol(p, symbol)
+    }
+    ast.Node {}
 }
 
 // emitresolver.go:578 EmitResolver.GetReferencedValueDeclaration
 pub fn Checker.resolver_get_referenced_value_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetReferencedValueDeclaration")
+    if !emit_is_parse_tree_node(c, p, node) { return ast.Node {} }
+    let r = c.reference_resolver()
+    r.get_referenced_value_declaration(mut c, p, node)
 }
 
 // emitresolver.go:589 EmitResolver.GetReferencedValueDeclarationUnsafe
 pub fn Checker.resolver_get_referenced_value_declaration_unsafe(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetReferencedValueDeclarationUnsafe")
+    let r = c.reference_resolver()
+    r.get_referenced_value_declaration(mut c, p, node)
 }
 
 // emitresolver.go:593 EmitResolver.GetReferencedValueDeclarations
 pub fn Checker.resolver_get_referenced_value_declarations(mut c: Checker, p: ast.Program, node: ast.Node) -> Nodes {
-    base.todo("check: EmitResolver.GetReferencedValueDeclarations")
+    if !emit_is_parse_tree_node(c, p, node) { return Nodes {} }
+    let r = c.reference_resolver()
+    let declarations = r.get_referenced_value_declarations(mut c, p, node)
+    if declarations.len() == 0 { return Nodes {} }
+    c.nodes(declarations)
 }
 
 // emitresolver.go:605 EmitResolver.IsNameResolvable
 pub fn Checker.resolver_is_name_resolvable(mut c: Checker, p: ast.Program, location: ast.Node, name: ast.Atom) -> bool {
-    base.todo("check: EmitResolver.IsNameResolvable")
+    let symbol = c.resolve_name(p, location, name, ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE, diag.Message.none(), false, false)
+    symbol.id != 0
 }
 
 // emitresolver.go:613 EmitResolver.GetElementAccessExpressionName
 pub fn Checker.resolver_get_element_access_expression_name(mut c: Checker, p: ast.Program, expression: ast.Node) -> ast.Atom {
-    base.todo("check: EmitResolver.GetElementAccessExpressionName")
+    if !emit_is_parse_tree_node(c, p, expression) { return ast.Atom {} }
+    let r = c.reference_resolver()
+    r.get_element_access_expression_name(mut c, p, expression)
 }
 
 // emitresolver.go:624 EmitResolver.GetReferencedMemberValueDeclaration
 pub fn Checker.resolver_get_referenced_member_value_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: EmitResolver.GetReferencedMemberValueDeclaration")
+    if !emit_is_parse_tree_node(c, p, node) { return ast.Node {} }
+    let r = c.reference_resolver()
+    r.get_referenced_member_value_declaration(mut c, p, node)
 }
 
 // emitresolver.go:639 EmitResolver.CreateReturnTypeOfSignatureDeclaration
-pub fn Checker.resolver_create_return_type_of_signature_declaration(mut c: Checker, p: ast.Program, signature_declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
-    base.todo("check: EmitResolver.CreateReturnTypeOfSignatureDeclaration")
+pub fn Checker.resolver_create_return_type_of_signature_declaration(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, signature_declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
+    let original = o.parse_node(p, signature_declaration)
+    if original.id == 0 { return o.overlay.new_token(.AnyKeyword) }
+    let b = c.resolver_node_builder(p)
+    c.node_builder_serialize_return_type_for_signature(p, b, mut o, original, enclosing_declaration, flags, internal_flags, tracker)
 }
 
 // emitresolver.go:650 EmitResolver.CreateTypeParametersOfSignatureDeclaration
-pub fn Checker.resolver_create_type_parameters_of_signature_declaration(mut c: Checker, p: ast.Program, signature_declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> Nodes {
-    base.todo("check: EmitResolver.CreateTypeParametersOfSignatureDeclaration")
+pub fn Checker.resolver_create_type_parameters_of_signature_declaration(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, signature_declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> Nodes {
+    let original = o.parse_node(p, signature_declaration)
+    if original.id == 0 { return Nodes {} }
+    let b = c.resolver_node_builder(p)
+    c.node_builder_serialize_type_parameters_for_signature(p, b, mut o, original, enclosing_declaration, flags, internal_flags, tracker)
 }
 
 // emitresolver.go:661 EmitResolver.CreateTypeOfDeclaration
-pub fn Checker.resolver_create_type_of_declaration(mut c: Checker, p: ast.Program, declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
-    base.todo("check: EmitResolver.CreateTypeOfDeclaration")
+pub fn Checker.resolver_create_type_of_declaration(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, declaration: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
+    let original = o.parse_node(p, declaration)
+    if original.id == 0 { return o.overlay.new_token(.AnyKeyword) }
+    let symbol = c.get_symbol_of_declaration(p, declaration)
+    let b = c.resolver_node_builder(p)
+    c.node_builder_serialize_type_for_declaration(p, b, mut o, declaration, symbol, enclosing_declaration, flags | NB_MULTILINE_OBJECT_LITERALS, internal_flags, tracker)
 }
 
 // emitresolver.go:674 EmitResolver.CreateLiteralConstValue
-pub fn Checker.resolver_create_literal_const_value(mut c: Checker, p: ast.Program, node: ast.Node, tracker: SymbolTracker) -> ast.Node {
-    base.todo("check: EmitResolver.CreateLiteralConstValue")
+pub fn Checker.resolver_create_literal_const_value(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, node: ast.Node, tracker: SymbolTracker) -> ast.Node {
+    let at = o.parse_node(p, node)
+    if at.id == 0 { return ast.Node {} }
+    let symbol = c.get_symbol_of_declaration(p, at)
+    if symbol.id == 0 { return ast.Node {} }
+    let t = c.get_type_of_symbol(p, symbol)
+    if t.id == 0 { return ast.Node {} }
+    let enum_result = ast.Node {}
+    if (c.flags(t) & ast.TF_ENUM_LIKE) != 0 {
+        let b = c.resolver_node_builder(p)
+        enum_result = c.node_builder_symbol_to_expression(p, b, mut o, c.type_symbol(t), ast.SF_VALUE, at, NB_NONE, NBI_NONE, tracker)
+    } else if t == c.true_type {
+        enum_result = o.new_true_expression()
+    } else if t == c.false_type {
+        enum_result = o.new_false_expression()
+    }
+    if enum_result.id != 0 { return enum_result }
+    if (c.flags(t) & ast.TF_LITERAL) == 0 { return ast.Node {} }
+    let value = c.literal(t).value
+    match value {
+        .Str(a) => {
+            let bytes = c.atom_text(p, a)
+            return o.new_string_literal(p, bytes)
+        },
+        .Num(x) => {
+            let number = base.jsnum.Number.new(x)
+            if number.is_inf() {
+                if x > 0.0 { return o.new_identifier(p, "Infinity") }
+                let inf = o.new_identifier(p, "Infinity")
+                return o.overlay.new_prefix_unary_expression(.MinusToken, inf)
+            }
+            if number.is_nan() { return o.new_identifier(p, "NaN") }
+            let text = number.to_str()
+            if number.abs() != number {
+                let bytes = std.bytes.of_str(text)
+                let numeric = o.new_numeric_literal(p, bytes[1..])
+                return o.overlay.new_prefix_unary_expression(.MinusToken, numeric)
+            }
+            return o.new_numeric_literal(p, text)
+        },
+        .BigInt { .. } => {
+            let digits = c.pseudo_big_int_to_string(p, value)
+            digits.push(110)
+            let atom = o.intern(p, digits.view_of())
+            return o.overlay.new_big_int_literal(atom, 0)
+        },
+        .Bool(b) => {
+            if b { return o.overlay.new_true_keyword() }
+            return o.overlay.new_false_keyword()
+        },
+        _ => { assert false; ast.Node {} }
+    }
 }
 
 // emitresolver.go:734 EmitResolver.CreateTypeOfExpression
-pub fn Checker.resolver_create_type_of_expression(mut c: Checker, p: ast.Program, expression: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
-    base.todo("check: EmitResolver.CreateTypeOfExpression")
+pub fn Checker.resolver_create_type_of_expression(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, expression: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
+    let original = o.parse_node(p, expression)
+    if original.id == 0 { return o.overlay.new_token(.AnyKeyword) }
+    let b = c.resolver_node_builder(p)
+    c.node_builder_serialize_type_for_expression(p, b, mut o, original, enclosing_declaration, flags | NB_MULTILINE_OBJECT_LITERALS, internal_flags, tracker)
+}
+
+priv fn Checker.resolver_add_late_bound_index_signatures(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker, info_list: IndexInfos, is_static: bool, mut result: Vec<ast.Node>) {
+    for i in 0..info_list.len() {
+        let info = info_list.at(c, i)
+        let rec = c.index_info(info)
+        if rec.declaration.id != 0 { continue }
+        if info == c.any_base_type_index_info { continue }
+        if rec.components.len() != 0 {
+            let all_serializable = enclosing_declaration.id != 0
+            if all_serializable {
+                for j in 0..rec.components.len() {
+                    let component = rec.components.at(c, p, j)
+                    let name_node = c.read(p).name(component)
+                    let expression = if name_node.id != 0 { c.read(p).expression(name_node) } else { ast.Node {} }
+                    let ok = name_node.id != 0 && c.read(p).is_computed_property_name(name_node) &&
+                        expression.id != 0 && c.read(p).is_entity_name_expression(expression) &&
+                        c.is_entity_name_visible(p, expression, enclosing_declaration, false).accessibility == .Accessible
+                    if !ok {
+                        all_serializable = false
+                        break
+                    }
+                }
+            }
+            if all_serializable {
+                for j in 0..rec.components.len() {
+                    let component = rec.components.at(c, p, j)
+                    if c.has_late_bindable_name(p, component) { continue }
+                    let name_node = c.read(p).name(component)
+                    let expression = c.read(p).expression(name_node)
+                    let first_identifier = c.read(p).get_first_identifier(expression)
+                    let name = c.resolve_name(p, first_identifier, c.read(p).text(first_identifier), ast.SF_VALUE | ast.SF_EXPORT_VALUE, diag.Message.none(), true, false)
+                    if name.id != 0 {
+                        let _ = c.symbol_tracker_track_symbol(p, tracker, name, enclosing_declaration, ast.SF_VALUE)
+                    }
+                    let modifier_nodes: Vec<ast.Node> = []
+                    if is_static { modifier_nodes.push(o.overlay.new_token(.StaticKeyword)) }
+                    if rec.is_readonly { modifier_nodes.push(o.overlay.new_token(.ReadonlyKeyword)) }
+                    let modifiers = if modifier_nodes.len() == 0 { ast.List {} } else { o.overlay.new_node_list(modifier_nodes) }
+                    let component_symbol = c.read(p).symbol(component)
+                    let prop_type = c.get_type_of_symbol(p, component_symbol)
+                    let type_node = c.node_builder_type_to_type_node(p, b, mut o, prop_type, enclosing_declaration, flags, internal_flags, tracker)
+                    let declaration = o.overlay.new_property_declaration(modifiers, c.read(p).name(component), c.read(p).question_token(component), type_node, ast.Node {})
+                    result.push(declaration)
+                }
+                continue
+            }
+        }
+        let node = c.node_builder_index_info_to_index_signature_declaration(p, b, mut o, info, enclosing_declaration, flags, internal_flags, tracker)
+        let final_node = if node.id != 0 && is_static {
+            let modifier_nodes: Vec<ast.Node> = [o.overlay.new_token(.StaticKeyword)]
+            let existing = o.reader(p).modifiers(node)
+            for k in 0..o.reader(p).list_len(existing) { modifier_nodes.push(o.reader(p).list_at(existing, k)) }
+            let modifiers = o.overlay.new_node_list(modifier_nodes)
+            let updated = o.overlay.clone_node(p, node)
+            o.overlay.set_index_signature_modifiers(updated, modifiers)
+            o.update(p, updated, node)
+        } else { node }
+        if final_node.id != 0 { result.push(final_node) }
+    }
 }
 
 // emitresolver.go:745 EmitResolver.CreateLateBoundIndexSignatures
-pub fn Checker.resolver_create_late_bound_index_signatures(mut c: Checker, p: ast.Program, container: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> Nodes {
-    base.todo("check: EmitResolver.CreateLateBoundIndexSignatures")
+pub fn Checker.resolver_create_late_bound_index_signatures(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, container: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> Nodes {
+    let parsed_container = o.parse_node(p, container)
+    let sym = c.read(p).symbol(parsed_container)
+    let static_infos = c.get_index_infos_of_type(p, c.get_type_of_symbol(p, sym))
+    let instance_index_symbol = c.get_index_symbol(p, sym)
+    let instance_infos = IndexInfos {}
+    if instance_index_symbol.id != 0 {
+        instance_infos = c.get_index_infos_of_index_symbol(p, instance_index_symbol, c.get_members_of_symbol(p, sym))
+    }
+    let b = c.resolver_node_builder(p)
+    let result: Vec<ast.Node> = []
+    if static_infos.len() != 0 {
+        c.resolver_add_late_bound_index_signatures(p, b, mut o, enclosing_declaration, flags, internal_flags, tracker, static_infos, true, mut result)
+    }
+    if instance_infos.len() != 0 {
+        c.resolver_add_late_bound_index_signatures(p, b, mut o, enclosing_declaration, flags, internal_flags, tracker, instance_infos, false, mut result)
+    }
+    if result.len() == 0 { return Nodes {} }
+    c.nodes(result)
 }
 
 // emitresolver.go:835 EmitResolver.GetEffectiveDeclarationFlags
 pub fn Checker.resolver_get_effective_declaration_flags(mut c: Checker, p: ast.Program, node: ast.Node, flags: u32) -> u32 {
-    base.todo("check: EmitResolver.GetEffectiveDeclarationFlags")
+    c.get_effective_declaration_flags(p, node, flags)
 }
 
 // emitresolver.go:842 EmitResolver.GetConstantValue
 pub fn Checker.resolver_get_constant_value(mut c: Checker, p: ast.Program, node: ast.Node) -> Value {
-    base.todo("check: EmitResolver.GetConstantValue")
+    c.get_constant_value(p, node)
 }
 
 // emitresolver.go:849 EmitResolver.GetTypeReferenceSerializationKind
 pub fn Checker.resolver_get_type_reference_serialization_kind(mut c: Checker, p: ast.Program, type_name: ast.Node, location: ast.Node) -> TypeReferenceSerializationKind {
-    base.todo("check: EmitResolver.GetTypeReferenceSerializationKind")
+    if type_name.id == 0 || location.id == 0 { return .Unknown }
+    let is_type_only = false
+    if p.tree.is_qualified_name(type_name) {
+        let root_value_symbol = c.resolve_entity_name(p, p.tree.get_first_identifier(type_name), ast.SF_VALUE, true, true, location)
+        if root_value_symbol.id != 0 {
+            let declarations = c.sym_declarations(p, root_value_symbol)
+            if declarations.len() > 0 {
+                let every = true
+                for i in 0..declarations.len() {
+                    if !p.tree.is_type_only_import_or_export_declaration(declarations.at(c, p, i)) {
+                        every = false
+                        break
+                    }
+                }
+                is_type_only = every
+            }
+        }
+    }
+    let value_symbol = c.resolve_entity_name(p, type_name, ast.SF_VALUE, true, true, location)
+    let resolved_value_symbol = if value_symbol.id != 0 && (c.sym_flags(p, value_symbol) & ast.SF_ALIAS) != 0 {
+        c.resolve_alias(p, value_symbol)
+    } else { value_symbol }
+    if value_symbol.id != 0 && c.get_type_only_alias_declaration_ex(p, value_symbol, ast.SF_VALUE).id != 0 {
+        is_type_only = true
+    }
+    let type_symbol = c.resolve_entity_name(p, type_name, ast.SF_TYPE, true, true, location)
+    let resolved_type_symbol = if type_symbol.id != 0 && (c.sym_flags(p, type_symbol) & ast.SF_ALIAS) != 0 {
+        c.resolve_alias(p, type_symbol)
+    } else { type_symbol }
+    if type_symbol.id != 0 && c.get_type_only_alias_declaration_ex(p, type_symbol, ast.SF_TYPE).id != 0 {
+        is_type_only = true
+    }
+    if resolved_value_symbol.id != 0 && resolved_value_symbol == resolved_type_symbol {
+        let global_promise_symbol = c.global_symbol(p, .PromiseConstructor)
+        if global_promise_symbol.id != 0 && resolved_value_symbol == global_promise_symbol { return .Promise }
+        let constructor_type = c.get_type_of_symbol(p, resolved_value_symbol)
+        if constructor_type.id != 0 && c.is_constructor_type(p, constructor_type) {
+            if is_type_only { return .TypeWithCallSignature }
+            return .TypeWithConstructSignatureAndValue
+        }
+    }
+    if resolved_type_symbol.id == 0 {
+        if is_type_only { return .ObjectType }
+        return .Unknown
+    }
+    let t = c.get_declared_type_of_symbol(p, resolved_type_symbol)
+    if c.is_error_type(p, t) {
+        if is_type_only { return .ObjectType }
+        return .Unknown
+    }
+    if (c.flags(t) & ast.TF_ANY_OR_UNKNOWN) != 0 {
+        return .ObjectType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_VOID | ast.TF_NULLABLE | ast.TF_NEVER) {
+        return .VoidNullableOrNeverType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_BOOLEAN_LIKE) {
+        return .BooleanType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_NUMBER_LIKE) {
+        return .NumberLikeType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_BIG_INT_LIKE) {
+        return .BigIntLikeType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_STRING_LIKE) {
+        return .StringLikeType
+    } else if c.is_tuple_type(p, t) {
+        return .ArrayLikeType
+    } else if c.is_type_assignable_to_kind(p, t, ast.TF_ES_SYMBOL_LIKE) {
+        return .ESSymbolType
+    } else if c.is_function_type(p, t) {
+        return .TypeWithCallSignature
+    } else if c.is_array_type(p, t) {
+        return .ArrayLikeType
+    } else {
+        return .ObjectType
+    }
 }
 
 // emitresolver.go:941 EmitResolver.GetPropertiesOfContainerFunction
 pub fn Checker.resolver_get_properties_of_container_function(mut c: Checker, p: ast.Program, node: ast.Node) -> Syms {
-    base.todo("check: EmitResolver.GetPropertiesOfContainerFunction")
+    if node.id == 0 { return Syms {} }
+    let s = c.get_symbol_of_declaration(p, node)
+    if s.id == 0 { return Syms {} }
+    let t = c.get_type_of_symbol(p, s)
+    c.get_properties_of_type(p, t)
 }
 
 // emitresolver.go:956 EmitResolver.TryJSTypeNodeToTypeNode
-pub fn Checker.resolver_try_js_type_node_to_type_node(mut c: Checker, p: ast.Program, type_node: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
-    base.todo("check: EmitResolver.TryJSTypeNodeToTypeNode")
+pub fn Checker.resolver_try_js_type_node_to_type_node(mut c: Checker, p: ast.Program, mut o: emit.EmitContext, type_node: ast.Node, enclosing_declaration: ast.Node, flags: u32, internal_flags: u32, tracker: SymbolTracker) -> ast.Node {
+    let original = o.parse_node(p, type_node)
+    let b = c.resolver_node_builder(p)
+    c.node_builder_try_js_type_node_to_type_node(p, b, mut o, original, enclosing_declaration, flags, internal_flags, tracker)
 }
 
 // emitresolver.go:975 EmitResolver.IsThisPropertyAssignmentDeclarationRedundant
 pub fn Checker.resolver_is_this_property_assignment_declaration_redundant(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: EmitResolver.IsThisPropertyAssignmentDeclarationRedundant")
+    if node.id == 0 { return false }
+    let s = c.get_symbol_of_declaration(p, node)
+    if s.id == 0 { return false }
+    let parent = c.sym_parent(p, s)
+    if parent.id == 0 { return false }
+    let parent_type = c.get_declared_type_of_symbol(p, parent)
+    if parent_type.id == 0 { return false }
+    let bases = c.get_base_types(p, parent_type)
+    for i in 0..bases.len() {
+        let base = bases.at(c, i)
+        let base_prop = c.get_property_of_type(p, base, c.sym_name(p, s))
+        if base_prop.id == 0 { continue }
+        let base_flags = c.sym_flags(p, base_prop)
+        if (base_flags & (ast.SF_ACCESSOR | ast.SF_METHOD | ast.SF_FUNCTION)) != 0 { return true }
+        if c.is_readonly_symbol(p, base_prop) == c.is_readonly_symbol(p, s) &&
+            (c.sym_flags(p, s) & ast.SF_OPTIONAL) == (base_flags & ast.SF_OPTIONAL) &&
+            c.is_type_identical_to(p, c.get_type_of_symbol(p, s), c.get_type_of_symbol(p, base_prop)) {
+            return true
+        }
+    }
+    false
 }
 
 // emitsupport.go:12
 pub fn Checker.is_declaration_visible(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isDeclarationVisible")
+    if !emit_is_parse_tree_node(c, p, node) { return false }
+    let visible = c.declaration_links.get(node.id)
+    if visible is .Unknown {
+        if c.determine_if_declaration_is_visible(p, node) {
+            c.declaration_links.set(node.id, .True)
+            return true
+        }
+        c.declaration_links.set(node.id, .False)
+        return false
+    }
+    visible is .True
 }
 
 // emitsupport.go:31
 pub fn Checker.determine_if_declaration_is_visible(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: determineIfDeclarationIsVisible")
+    match p.tree.kind(node) {
+        .JSDocCallbackTag | .JSDocTypedefTag => {
+            let parent = p.parent(node)
+            let grand_parent = p.parent(parent)
+            let great_grand_parent = p.parent(grand_parent)
+            return parent.id != 0 && grand_parent.id != 0 && great_grand_parent.id != 0 &&
+                p.tree.is_source_file(great_grand_parent)
+        },
+        .BindingElement => return c.is_declaration_visible(p, p.parent(p.parent(node))),
+        .VariableDeclaration | .ModuleDeclaration | .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration |
+        .JSTypeAliasDeclaration | .FunctionDeclaration | .EnumDeclaration | .ImportEqualsDeclaration => {
+            if p.tree.is_variable_declaration(node) {
+                let name = p.name(node)
+                if p.tree.is_binding_pattern(name) && p.list_len(p.elements(name)) == 0 { return false }
+            }
+            if p.is_external_module_augmentation(node) || p.is_implicitly_exported_jsdoc_declaration(node) { return true }
+            let parent = p.tree.get_declaration_container(node)
+            if (c.get_combined_modifier_flags_cached(p, node) & ast.MF_EXPORT) == 0 &&
+                !(p.tree.kind(node) != .ImportEqualsDeclaration && p.tree.kind(parent) != .SourceFile && (p.flags(parent) & ast.NF_AMBIENT) != 0) {
+                return p.is_global_source_file(parent)
+            }
+            return c.is_declaration_visible(p, parent)
+        },
+        .PropertyDeclaration | .PropertySignature | .GetAccessor | .SetAccessor | .MethodDeclaration | .MethodSignature => {
+            if c.get_effective_declaration_flags(p, node, ast.MF_PRIVATE | ast.MF_PROTECTED) != 0 { return false }
+            return c.is_declaration_visible(p, p.parent(node))
+        },
+        .Constructor | .ConstructSignature | .CallSignature | .IndexSignature | .Parameter | .ModuleBlock | .FunctionType |
+        .ConstructorType | .TypeLiteral | .TypeReference | .ArrayType | .TupleType | .UnionType | .IntersectionType |
+        .ParenthesizedType | .NamedTupleMember => return c.is_declaration_visible(p, p.parent(node)),
+        .ImportClause | .NamespaceImport | .ImportSpecifier => return false,
+        .TypeParameter => return true,
+        .SourceFile | .NamespaceExportDeclaration => return true,
+        .ExportAssignment => return false,
+        .ExportSpecifier => {
+            let export_decl = p.parent(p.parent(node))
+            if p.tree.is_export_declaration(export_decl) && p.tree.export_declaration_module_specifier(export_decl).id == 0 {
+                return c.is_declaration_visible(p, p.parent(export_decl))
+            }
+            return false
+        },
+        _ => return false
+    }
 }
 
 // emitsupport.go:136
 pub fn get_meaning_of_entity_name_reference(p: ast.Program, entity_name: ast.Node) -> u32 {
-    base.todo("check: getMeaningOfEntityNameReference")
+    let parent = p.parent(entity_name)
+    let parent_kind = p.tree.kind(parent)
+    if parent_kind == .TypeQuery ||
+        (parent_kind == .ExpressionWithTypeArguments && !p.tree.is_part_of_type_node(parent)) ||
+        parent_kind == .ComputedPropertyName ||
+        (parent_kind == .TypePredicate && p.type_predicate_parameter_name(parent) == entity_name) ||
+        parent_kind == .BinaryExpression {
+        return ast.SF_VALUE | ast.SF_EXPORT_VALUE
+    }
+    let kind = p.tree.kind(entity_name)
+    if kind == .QualifiedName || kind == .PropertyAccessExpression ||
+        parent_kind == .ImportEqualsDeclaration ||
+        (parent_kind == .QualifiedName && p.qualified_name_left(parent) == entity_name) ||
+        (parent_kind == .PropertyAccessExpression && p.expression(parent) == entity_name) ||
+        (parent_kind == .ElementAccessExpression && p.expression(parent) == entity_name) {
+        return ast.SF_NAMESPACE
+    }
+    ast.SF_TYPE
 }
 
 // emitsupport.go:159
 pub fn Checker.is_entity_name_visible(mut c: Checker, p: ast.Program, entity_name: ast.Node, enclosing_declaration: ast.Node, should_compute_alias_to_make_visible: bool) -> SymbolAccessibilityResult {
-    base.todo("check: isEntityNameVisible")
+    if !emit_is_parse_tree_node(c, p, entity_name) { return SymbolAccessibilityResult { accessibility: .NotAccessible } }
+    let meaning = get_meaning_of_entity_name_reference(p, entity_name)
+    let first_identifier = p.tree.get_first_identifier(entity_name)
+    let first_text_atom = p.text(first_identifier)
+    let symbol = c.resolve_name(p, enclosing_declaration, first_text_atom, meaning, diag.Message.none(), false, false)
+    if symbol.id != 0 && (c.sym_flags(p, symbol) & ast.SF_TYPE_PARAMETER) != 0 && (meaning & ast.SF_TYPE) != 0 {
+        return SymbolAccessibilityResult { accessibility: .Accessible }
+    }
+    if symbol.id == 0 && p.tree.is_this_identifier(first_identifier) {
+        let sym = c.get_symbol_of_declaration(p, c.get_this_container(p, first_identifier, false, false))
+        if c.is_symbol_accessible(p, sym, enclosing_declaration, meaning, false).accessibility == .Accessible {
+            return SymbolAccessibilityResult { accessibility: .Accessible }
+        }
+    }
+    if symbol.id == 0 {
+        let bytes = c.atom_text(p, first_text_atom).to_vec()
+        return SymbolAccessibilityResult {
+            accessibility: .NotResolved, error_symbol_name: c.text(bytes.view_of()), error_node: first_identifier
+        }
+    }
+    let visible = c.has_visible_declarations(p, symbol, should_compute_alias_to_make_visible)
+    if visible is .Some(result) { return result }
+    let bytes = c.atom_text(p, first_text_atom).to_vec()
+    SymbolAccessibilityResult {
+        accessibility: .NotAccessible, error_symbol_name: c.text(bytes.view_of()), error_node: first_identifier
+    }
 }
 
 // emitsupport.go:200
 pub fn noop_add_visible_alias(p: ast.Program, declaration: ast.Node, aliasing_statement: ast.Node) {
-    base.todo("check: noopAddVisibleAlias")
 }
 
 // emitsupport.go:202
 pub fn Checker.has_visible_declarations(mut c: Checker, p: ast.Program, symbol: ast.Sym, should_compute_alias_to_make_visible: bool) -> Option<SymbolAccessibilityResult> {
-    base.todo("check: hasVisibleDeclarations")
+    let alias_declarations: Vec<ast.Node> = []
+    let alias_statements: Vec<ast.Node> = []
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let declaration = declarations.at(c, p, i)
+        if p.tree.is_identifier(declaration) { continue }
+        if !c.is_declaration_visible(p, declaration) {
+            let any_import_syntax = get_any_import_syntax(p, declaration)
+            if any_import_syntax.id != 0 &&
+                !p.tree.has_syntactic_modifier(any_import_syntax, ast.MF_EXPORT) &&
+                c.is_declaration_visible(p, p.parent(any_import_syntax)) {
+                c.emit_add_visible_alias(declaration, any_import_syntax, should_compute_alias_to_make_visible, mut alias_declarations, mut alias_statements)
+                continue
+            }
+            let parent = p.parent(declaration)
+            let grand_parent = p.parent(parent)
+            if p.tree.is_variable_declaration(declaration) && p.tree.is_variable_statement(grand_parent) &&
+                !p.tree.has_syntactic_modifier(grand_parent, ast.MF_EXPORT) &&
+                c.is_declaration_visible(p, p.parent(grand_parent)) {
+                c.emit_add_visible_alias(declaration, grand_parent, should_compute_alias_to_make_visible, mut alias_declarations, mut alias_statements)
+                continue
+            }
+            if p.tree.is_late_visibility_painted_statement(declaration) &&
+                !p.tree.has_syntactic_modifier(declaration, ast.MF_EXPORT) &&
+                c.is_declaration_visible(p, p.parent(declaration)) {
+                c.emit_add_visible_alias(declaration, declaration, should_compute_alias_to_make_visible, mut alias_declarations, mut alias_statements)
+                continue
+            }
+            if p.tree.is_binding_element(declaration) {
+                let p1 = p.parent(declaration)
+                let p2 = p.parent(p1)
+                let p3 = p.parent(p2)
+                let p4 = p.parent(p3)
+                let p5 = p.parent(p4)
+                if (c.sym_flags(p, symbol) & ast.SF_ALIAS) != 0 && p.tree.is_in_js_file(declaration) &&
+                    p1.id != 0 && p2.id != 0 && p.tree.is_variable_declaration(p2) &&
+                    p4.id != 0 && p.tree.is_variable_statement(p4) &&
+                    !p.tree.has_syntactic_modifier(p4, ast.MF_EXPORT) &&
+                    p5.id != 0 && c.is_declaration_visible(p, p5) {
+                    c.emit_add_visible_alias(declaration, p4, should_compute_alias_to_make_visible, mut alias_declarations, mut alias_statements)
+                    continue
+                }
+                if (c.sym_flags(p, symbol) & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 {
+                    let root_declaration = p.tree.walk_up_binding_elements_and_patterns(declaration)
+                    if p.tree.is_parameter_declaration(root_declaration) { return .None }
+                    let variable_statement = p.parent(p.parent(root_declaration))
+                    if !p.tree.is_variable_statement(variable_statement) { return .None }
+                    if p.tree.has_syntactic_modifier(variable_statement, ast.MF_EXPORT) { continue }
+                    if !c.is_declaration_visible(p, p.parent(variable_statement)) { return .None }
+                    c.emit_add_visible_alias(declaration, variable_statement, should_compute_alias_to_make_visible, mut alias_declarations, mut alias_statements)
+                    continue
+                }
+            }
+            return .None
+        }
+    }
+    let aliases = if alias_statements.len() == 0 { Nodes {} } else { c.nodes(alias_statements) }
+    .Some(SymbolAccessibilityResult { accessibility: .Accessible, aliases_to_make_visible: aliases })
 }
 
 // emitsupport.go:285
 pub fn Checker.requires_adding_implicit_undefined(mut c: Checker, p: ast.Program, declaration: ast.Node, symbol: ast.Sym, enclosing_declaration: ast.Node) -> bool {
-    base.todo("check: requiresAddingImplicitUndefined")
+    if !emit_is_parse_tree_node(c, p, declaration) { return false }
+    match p.tree.kind(declaration) {
+        .PropertyDeclaration | .PropertySignature | .JSDocPropertyTag => {
+            let sym = symbol
+            if sym.id == 0 { sym = c.get_symbol_of_declaration(p, declaration) }
+            let t = c.get_type_of_symbol(p, sym)
+            let _ = c.mapped_symbol_links.has(sym.id)
+            return (c.sym_flags(p, sym) & ast.SF_PROPERTY) != 0 &&
+                (c.sym_flags(p, sym) & ast.SF_OPTIONAL) != 0 &&
+                is_optional_declaration(p, declaration) &&
+                c.reverse_mapped_symbol_links.has(sym.id) &&
+                c.reverse_mapped_symbol_links.get(sym.id).mapped_type.id != 0 &&
+                c.contains_non_missing_undefined_type(p, t)
+        },
+        .Parameter | .JSDocParameterTag => return c.requires_adding_implicit_undefined_worker(p, declaration, enclosing_declaration),
+        _ => { assert false; return false }
+    }
 }
 
 // emitsupport.go:304
 pub fn Checker.requires_adding_implicit_undefined_worker(mut c: Checker, p: ast.Program, parameter: ast.Node, enclosing_declaration: ast.Node) -> bool {
-    base.todo("check: requiresAddingImplicitUndefinedWorker")
+    (c.is_required_initialized_parameter(p, parameter, enclosing_declaration) || c.is_optional_uninitialized_parameter_property(p, parameter)) &&
+        !c.declared_parameter_type_contains_undefined(p, parameter)
 }
 
 // emitsupport.go:308
 pub fn Checker.declared_parameter_type_contains_undefined(mut c: Checker, p: ast.Program, parameter: ast.Node) -> bool {
-    base.todo("check: declaredParameterTypeContainsUndefined")
+    let type_node = p.type_node(parameter)
+    if type_node.id == 0 { return false }
+    let t = c.get_type_from_type_node(p, type_node)
+    c.is_error_type(p, t) || c.contains_undefined_type(p, t)
 }
 
 // emitsupport.go:321
 pub fn Checker.is_optional_uninitialized_parameter_property(mut c: Checker, p: ast.Program, parameter: ast.Node) -> bool {
-    base.todo("check: isOptionalUninitializedParameterProperty")
+    c.strict_null_checks && c.is_optional_parameter(p, parameter) && p.initializer(parameter).id == 0 &&
+        p.tree.has_syntactic_modifier(parameter, ast.MF_PARAMETER_PROPERTY_MODIFIER)
 }
 
 // emitsupport.go:328
 pub fn Checker.is_required_initialized_parameter(mut c: Checker, p: ast.Program, parameter: ast.Node, enclosing_declaration: ast.Node) -> bool {
-    base.todo("check: isRequiredInitializedParameter")
+    if !c.strict_null_checks || c.is_optional_parameter(p, parameter) || p.initializer(parameter).id == 0 { return false }
+    if p.tree.has_syntactic_modifier(parameter, ast.MF_PARAMETER_PROPERTY_MODIFIER) {
+        return enclosing_declaration.id != 0 && p.tree.is_function_like_declaration(enclosing_declaration)
+    }
+    true
 }
