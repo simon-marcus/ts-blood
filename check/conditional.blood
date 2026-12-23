@@ -3,85 +3,270 @@ namespace check
 
 // checker.go:25307
 pub fn Checker.get_conditional_type(mut c: Checker, p: ast.Program, root: ConditionalRoot, move mapper: ast.Mapper, for_constraint: bool, alias: TypeAlias) -> ast.Ty {
-    base.todo("check: getConditionalType")
+    let result = ast.Ty {}
+    let extra: Vec<ast.Ty> = []
+    let tail_count = 0u32
+    let current = root
+    let m = mapper
+    let current_alias = alias
+    loop {
+        if tail_count == 1000 {
+            let _ = c.error(p, c.current_node, diag.TYPE_INSTANTIATION_IS_EXCESSIVELY_DEEP_AND_POSSIBLY_INFINITE, [])
+            return c.error_type
+        }
+        let r = c.conditional_root(current)
+        let check_type = c.instantiate_type(p, c.get_actual_type_variable(p, r.check_type), m)
+        let extends_type = c.instantiate_type(p, r.extends_type, m)
+        if check_type == c.error_type || extends_type == c.error_type { return c.error_type }
+        if check_type == c.wildcard_type || extends_type == c.wildcard_type { return c.wildcard_type }
+        let left = p.tree.skip_type_parentheses(p.conditional_type_check_type(r.node))
+        let right = p.tree.skip_type_parentheses(p.conditional_type_extends_type(r.node))
+        let tuples = c.is_simple_tuple_type(p, left) && c.is_simple_tuple_type(p, right) &&
+            p.list_len(p.tuple_type_elements(left)) == p.list_len(p.tuple_type_elements(right))
+        let deferred = c.is_deferred_type(p, check_type, tuples)
+        let combined = ast.Mapper {}
+        if r.infer_type_parameters.len() != 0 {
+            let context = c.new_inference_context(p, r.infer_type_parameters, ast.Sig {}, 0, .Assignable)
+            let i = context.id.to_u64()
+            if m.id != 0 {
+                let before = c.inference_contexts[i].non_fixing_mapper
+                let after = c.combine_type_mappers(before, m)
+                c.inference_contexts[i].non_fixing_mapper = after
+            }
+            if !deferred {
+                let inferences = c.inference_contexts[i].inferences
+                c.infer_types(p, inferences, check_type, extends_type, ast.PRIORITY_NO_CONSTRAINTS | ast.PRIORITY_ALWAYS_STRICT, false)
+            }
+            let fixing = c.inference_contexts[i].mapper
+            combined = if m.id != 0 { c.combine_type_mappers(fixing, m) } else { fixing }
+        }
+        let inferred = if combined.id != 0 { c.instantiate_type(p, r.extends_type, combined) } else { extends_type }
+        if !deferred && !c.is_deferred_type(p, inferred, tuples) {
+            let true_mapper = if combined.id != 0 { combined } else { m }
+            if (c.flags(inferred) & ast.TF_ANY_OR_UNKNOWN) == 0 && ((c.flags(check_type) & ast.TF_ANY) != 0 ||
+                !c.is_type_assignable_to(p, c.get_permissive_instantiation(p, check_type), c.get_permissive_instantiation(p, inferred))) {
+                if (c.flags(check_type) & ast.TF_ANY) != 0 || for_constraint && (c.flags(inferred) & ast.TF_NEVER) == 0 &&
+                    c.some_type(p, c.get_permissive_instantiation(p, inferred), { c, p, u =>
+                        c.is_type_assignable_to(p, u, c.get_permissive_instantiation(p, check_type))
+                    }) {
+                    extra.push(c.instantiate_type(p, c.get_type_from_type_node(p, p.conditional_type_true_type(r.node)), true_mapper))
+                }
+                let no = c.get_type_from_type_node(p, p.conditional_type_false_type(r.node))
+                if (c.flags(no) & ast.TF_CONDITIONAL) != 0 {
+                    let next = c.conditional(no).root
+                    let d = c.conditional_root(next)
+                    if p.parent(d.node) == r.node && (!d.is_distributive || d.check_type == r.check_type) {
+                        current = next
+                        continue
+                    }
+                    let tail = c.get_tail_recursion_root(p, no, m)
+                    if tail.0.id != 0 {
+                        current = tail.0
+                        m = tail.1
+                        current_alias = TypeAlias {}
+                        if c.conditional_root(current).alias.id != 0 { tail_count += 1 }
+                        continue
+                    }
+                }
+                result = c.instantiate_type(p, no, m)
+                break
+            }
+            if (c.flags(inferred) & ast.TF_ANY_OR_UNKNOWN) != 0 ||
+                c.is_type_assignable_to(p, c.get_restrictive_instantiation(p, check_type), c.get_restrictive_instantiation(p, inferred)) {
+                let yes = c.get_type_from_type_node(p, p.conditional_type_true_type(r.node))
+                let tail = c.get_tail_recursion_root(p, yes, true_mapper)
+                if tail.0.id != 0 {
+                    current = tail.0
+                    m = tail.1
+                    current_alias = TypeAlias {}
+                    if c.conditional_root(current).alias.id != 0 { tail_count += 1 }
+                    continue
+                }
+                result = c.instantiate_type(p, yes, true_mapper)
+                break
+            }
+        }
+        result = c.new_conditional_type(p, current, m, combined)
+        if current_alias.id == 0 { current_alias = c.instantiate_type_alias(p, r.alias, m) }
+        c.set_type_alias(result, current_alias)
+        break
+    }
+    if extra.len() != 0 { extra.push(result); return c.get_union_type(p, extra) }
+    result
 }
 
 // checker.go:25457
 pub fn Checker.get_tail_recursion_root(mut c: Checker, p: ast.Program, move new_type: ast.Ty, move new_mapper: ast.Mapper) -> (ConditionalRoot, ast.Mapper) {
-    base.todo("check: getTailRecursionRoot")
+    if (c.flags(new_type) & ast.TF_CONDITIONAL) != 0 && new_mapper.id != 0 {
+        let d = c.conditional(new_type)
+        let root = c.conditional_root(d.root)
+        let params = root.outer_type_parameters
+        if params.len() != 0 {
+            let combined = c.combine_type_mappers(d.mapper, new_mapper)
+            let args: Vec<ast.Ty> = Vec.with_capacity(params.len().to_u64())
+            for i in 0..params.len() { args.push(c.map(p, combined, params.at(c, i))) }
+            let mapper = c.new_type_mapper(params, c.tys(args))
+            let check_type = if root.is_distributive { c.get_mapped_type(p, root.check_type, mapper) } else { ast.Ty {} }
+            if check_type.id == 0 || check_type == root.check_type || (c.flags(check_type) & (ast.TF_UNION | ast.TF_NEVER)) == 0 {
+                return (d.root, mapper)
+            }
+        }
+    }
+    (ConditionalRoot {}, ast.Mapper {})
 }
 
 // checker.go:25476
 pub fn Checker.is_simple_tuple_type(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isSimpleTupleType")
+    if p.kind(node) != .TupleType { return false }
+    let elements = p.tuple_type_elements(node)
+    for i in 0..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        if p.kind(e) is .OptionalType | .RestType || p.kind(e) == .NamedTupleMember &&
+            (p.named_tuple_member_question_token(e).id != 0 || p.named_tuple_member_dot_dot_dot_token(e).id != 0) { return false }
+    }
+    p.list_len(elements) > 0
 }
 
 // checker.go:25482
 pub fn Checker.is_deferred_type(mut c: Checker, p: ast.Program, move t: ast.Ty, check_tuples: bool) -> bool {
-    base.todo("check: isDeferredType")
+    if c.is_generic_type(p, t) { return true }
+    if check_tuples && c.is_tuple_type(p, t) {
+        let elements = c.get_element_types(p, t)
+        for i in 0..elements.len() { if c.is_generic_type(p, elements.at(c, i)) { return true } }
+    }
+    false
 }
 
 // checker.go:25486
 pub fn Checker.get_permissive_instantiation(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getPermissiveInstantiation")
+    if (c.flags(t) & (ast.TF_PRIMITIVE | ast.TF_ANY_OR_UNKNOWN | ast.TF_NEVER)) != 0 { return t }
+    let cached = c.cached_type(.PermissiveInstantiation, t)
+    if cached.id != 0 { return cached }
+    let mapper = c.permissive_mapper
+    let result = c.instantiate_type(p, t, mapper)
+    c.set_cached_type(.PermissiveInstantiation, t, result)
+    result
 }
 
 // checker.go:25499
 pub fn Checker.get_restrictive_instantiation(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getRestrictiveInstantiation")
+    if (c.flags(t) & (ast.TF_PRIMITIVE | ast.TF_ANY_OR_UNKNOWN | ast.TF_NEVER)) != 0 { return t }
+    let cached = c.cached_type(.RestrictiveInstantiation, t)
+    if cached.id != 0 { return cached }
+    let mapper = c.restrictive_mapper
+    let result = c.instantiate_type(p, t, mapper)
+    c.set_cached_type(.RestrictiveInstantiation, t, result)
+    c.set_cached_type(.RestrictiveInstantiation, result, result)
+    result
 }
 
 // checker.go:25518
 pub fn Checker.get_restrictive_type_parameter(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getRestrictiveTypeParameter")
+    let constraint = c.type_parameter(t).constraint
+    if constraint.id == 0 && c.get_constraint_declaration(p, t).id == 0 || constraint == c.no_constraint_type { return t }
+    let cached = c.cached_type(.RestrictiveTypeParameter, t)
+    if cached.id != 0 { return cached }
+    let result = c.new_type_parameter(c.type_symbol(t))
+    c.type_parameters[c.as_type_parameter(result)].constraint = c.no_constraint_type
+    c.set_cached_type(.RestrictiveTypeParameter, t, result)
+    result
 }
 
 // checker.go:25532
 pub fn Checker.restrictive_mapper_worker(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: restrictiveMapperWorker")
+    if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 { c.get_restrictive_type_parameter(p, t) } else { t }
 }
 
 // checker.go:25539
 pub fn Checker.permissive_mapper_worker(c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: permissiveMapperWorker")
+    if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 { c.wildcard_type } else { t }
 }
 
 // checker.go:25546
 pub fn Checker.get_true_type_from_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getTrueTypeFromConditionalType")
+    let d = c.conditional(t)
+    if d.resolved_true_type.id != 0 { return d.resolved_true_type }
+    let node = p.conditional_type_true_type(c.conditional_root(d.root).node)
+    let result = c.instantiate_type(p, c.get_type_from_type_node(p, node), d.mapper)
+    c.conditionals[c.as_conditional(t)].resolved_true_type = result
+    result
 }
 
 // checker.go:25554
 pub fn Checker.get_false_type_from_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getFalseTypeFromConditionalType")
+    let d = c.conditional(t)
+    if d.resolved_false_type.id != 0 { return d.resolved_false_type }
+    let node = p.conditional_type_false_type(c.conditional_root(d.root).node)
+    let result = c.instantiate_type(p, c.get_type_from_type_node(p, node), d.mapper)
+    c.conditionals[c.as_conditional(t)].resolved_false_type = result
+    result
 }
 
 // checker.go:25562
 pub fn Checker.get_inferred_true_type_from_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getInferredTrueTypeFromConditionalType")
+    let d = c.conditional(t)
+    if d.resolved_inferred_true_type.id != 0 { return d.resolved_inferred_true_type }
+    let result = if d.combined_mapper.id != 0 {
+        let node = p.conditional_type_true_type(c.conditional_root(d.root).node)
+        c.instantiate_type(p, c.get_type_from_type_node(p, node), d.combined_mapper)
+    } else { c.get_true_type_from_conditional_type(p, t) }
+    c.conditionals[c.as_conditional(t)].resolved_inferred_true_type = result
+    result
 }
 
 // checker.go:25952
 pub fn Checker.get_unique_literal_type_for_type_parameter(c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getUniqueLiteralTypeForTypeParameter")
+    if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 { c.unique_literal_type } else { t }
 }
 
 // checker.go:25959
 pub fn Checker.get_conditional_flow_type_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move node: ast.Node) -> ast.Ty {
-    base.todo("check: getConditionalFlowTypeOfType")
+    let constraints: Vec<ast.Ty> = []
+    let covariant = true
+    let n = node
+    while n.id != 0 && !p.tree.is_statement(n) && p.kind(n) != .JSDoc {
+        let parent = p.parent(n)
+        if parent.id == 0 { break }
+        if p.kind(parent) == .Parameter { covariant = !covariant }
+        if (covariant || (c.flags(t) & ast.TF_TYPE_VARIABLE) != 0) && p.kind(parent) == .ConditionalType && n == p.conditional_type_true_type(parent) {
+            let constraint = c.get_implied_constraint(p, t, p.conditional_type_check_type(parent), p.conditional_type_extends_type(parent))
+            if constraint.id != 0 { constraints.push(constraint) }
+        } else if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 && p.kind(parent) == .MappedType &&
+            p.mapped_type_name_type(parent).id == 0 && n == p.mapped_type_type(parent) {
+            let mapped = c.get_type_from_type_node(p, parent)
+            if c.get_type_parameter_from_mapped_type(p, mapped) == c.get_actual_type_variable(p, t) {
+                let param = c.get_homomorphic_type_variable(p, mapped)
+                if param.id != 0 {
+                    let constraint = c.get_constraint_of_type_parameter(p, param)
+                    if constraint.id != 0 && c.every_type(p, constraint, { c, p, u => c.is_array_or_tuple_type(p, u) }) {
+                        constraints.push(c.get_union_type(p, [c.number_type, c.numeric_string_type]))
+                    }
+                }
+            }
+        }
+        n = parent
+    }
+    if constraints.len() != 0 { return c.get_substitution_type(p, t, c.get_intersection_type(p, constraints)) }
+    t
 }
 
 // checker.go:25996
 pub fn Checker.get_implied_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, move check_node: ast.Node, move extends_node: ast.Node) -> ast.Ty {
-    base.todo("check: getImpliedConstraint")
+    if is_unary_tuple_type_node(p, check_node) && is_unary_tuple_type_node(p, extends_node) {
+        return c.get_implied_constraint(p, t, p.list_at(p.tuple_type_elements(check_node), 0), p.list_at(p.tuple_type_elements(extends_node), 0))
+    }
+    if c.get_actual_type_variable(p, c.get_type_from_type_node(p, check_node)) == c.get_actual_type_variable(p, t) {
+        return c.get_type_from_type_node(p, extends_node)
+    }
+    ast.Ty {}
 }
 
 // checker.go:26006
 pub fn is_unary_tuple_type_node(p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isUnaryTupleTypeNode")
+    p.kind(node) == .TupleType && p.list_len(p.tuple_type_elements(node)) == 1
 }
 
 // checker.go:26042
 pub fn Checker.create_unknown_union_type(mut c: Checker, p: ast.Program) -> ast.Ty {
-    base.todo("check: createUnknownUnionType")
+    if c.strict_null_checks { c.get_union_type(p, [c.undefined_type, c.null_type, c.unknown_empty_object_type]) } else { c.unknown_type }
 }
