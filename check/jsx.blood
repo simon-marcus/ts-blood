@@ -1,297 +1,1781 @@
 /// JSX.
 namespace check
 
+priv fn Checker.text_str(mut c: Checker, s: str) -> Text {
+    c.text(std.bytes.of_str(s))
+}
+
+priv fn Checker.node_text(mut c: Checker, p: ast.Program, node: ast.Node) -> Text {
+    let bytes = syntax.scan.get_text_of_node_from_source_file(p.tree, p.atoms, p.file_of(node).text, node, false)
+    c.text(bytes)
+}
+
+/// Go: Node.Text() for a name of a property or an attribute, where a JSX namespace is `ns:name`.
+priv fn Checker.property_name_atom(mut c: Checker, p: ast.Program, name: ast.Node) -> ast.Atom {
+    if p.tree.is_identifier(name) { return p.identifier_text(name) }
+    let bytes = p.tree.text_bytes(name, p.atoms)
+    c.atom(p, bytes)
+}
+
+priv fn jsx_children_list(p: ast.Program, node: ast.Node) -> ast.List {
+    if p.tree.is_jsx_fragment(node) { p.jsx_fragment_children(node) } else { p.jsx_element_children(node) }
+}
+
+priv fn has_pragma(p: ast.Program, file: ast.Node, name: str) -> bool {
+    match p.file_of(file).get_pragma_from_source_file(name) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn find_first_jsx_tag(p: ast.Program, node: ast.Node) -> ast.Node {
+    if p.tree.is_jsx_element(node) || p.tree.is_jsx_self_closing_element(node) {
+        return node
+    }
+    if p.tree.is_jsx_fragment(node) {
+        return p.jsx_fragment_opening_fragment(node)
+    }
+    let cursor = p.tree.children(node)
+    loop {
+        let child = p.tree.next_child(mut cursor)
+        if child.id == 0 { return ast.Node {} }
+        let found = find_first_jsx_tag(p, child)
+        if found.id != 0 { return found }
+    }
+}
+
+/// Go: the closure createJsxAttributesType of createJsxAttributesTypeFromAttributesProperty.
+priv fn Checker.create_jsx_attributes_type(mut c: Checker, p: ast.Program, attributes_symbol: ast.Sym, attributes_table: ast.Table, object_flags: u32) -> ast.Ty {
+    let result = c.new_anonymous_type(p, attributes_symbol, attributes_table, Sigs {}, Sigs {}, IndexInfos {})
+    c.set_object_flags(result, c.object_flags(result) | object_flags | ast.OF_OBJECT_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    result
+}
+
 // jsx.go:72
 pub fn Checker.check_jsx_element(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkJsxElement")
+    c.check_node_deferred(p, node)
+    c.get_jsx_element_type_at(p, node)
 }
 
 // jsx.go:77
 pub fn Checker.check_jsx_element_deferred(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkJsxElementDeferred")
+    let opening_element = p.jsx_element_opening_element(node)
+    c.check_jsx_opening_like_element_or_opening_fragment(p, opening_element)
+    // Perform resolution on the closing tag so that rename/go to definition/etc work
+    let closing_element = p.jsx_element_closing_element(node)
+    let tag_name = p.tag_name(closing_element)
+    if is_jsx_intrinsic_tag_name(p, tag_name) {
+        let _ = c.get_intrinsic_tag_symbol(p, closing_element)
+    } else {
+        let tag_type = c.check_expression(p, tag_name)
+        let _ = tag_type
+    }
+    let _ = c.check_jsx_children(p, node, ast.MODE_NORMAL)
 }
 
 // jsx.go:89
 pub fn Checker.check_jsx_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkJsxExpression")
+    let _ = c.check_grammar_jsx_expression(p, node)
+    let expression = p.expression(node)
+    if expression.id == 0 {
+        return c.error_type
+    }
+    let t = c.check_expression_ex(p, expression, check_mode)
+    if p.jsx_expression_dot_dot_dot_token(node).id != 0 && t != c.any_type && !c.is_array_type(p, t) {
+        let _ = c.error(p, node, diag.JSX_SPREAD_CHILD_MUST_BE_AN_ARRAY_TYPE, [])
+    }
+    t
 }
 
 // jsx.go:101
 pub fn Checker.check_jsx_self_closing_element(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkJsxSelfClosingElement")
+    c.check_node_deferred(p, node)
+    c.get_jsx_element_type_at(p, node)
 }
 
 // jsx.go:106
 pub fn Checker.check_jsx_self_closing_element_deferred(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkJsxSelfClosingElementDeferred")
+    c.check_jsx_opening_like_element_or_opening_fragment(p, node)
 }
 
 // jsx.go:110
 pub fn Checker.check_jsx_fragment(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: checkJsxFragment")
+    c.check_jsx_opening_like_element_or_opening_fragment(p, p.jsx_fragment_opening_fragment(node))
+    // by default, jsx:'react' will use jsxFactory = React.createElement and jsxFragmentFactory = React.Fragment
+    // if jsxFactory compiler option is provided, ensure jsxFragmentFactory compiler option or @jsxFrag pragma is provided too
+    let node_source_file = p.get_source_file_of_node(node)
+    if c.options.jsx_transform_enabled
+        && (c.options.jsx_factory != "" || has_pragma(p, node_source_file, "jsx"))
+        && c.options.jsx_fragment_factory == ""
+        && !has_pragma(p, node_source_file, "jsxfrag") {
+        let message = if c.options.jsx_factory != "" {
+            diag.THE_JSXFRAGMENTFACTORY_COMPILER_OPTION_MUST_BE_PROVIDED_TO_USE_JSX_FRAGMENTS_WITH_THE_JSXFACTORY_COMPILER_OPTION
+        } else {
+            diag.AN_JSXFRAG_PRAGMA_IS_REQUIRED_WHEN_USING_AN_JSX_PRAGMA_WITH_JSX_FRAGMENTS
+        }
+        let _ = c.error(p, node, message, [])
+    }
+    let _ = c.check_jsx_children(p, node, ast.MODE_NORMAL)
+    let t = c.get_jsx_element_type_at(p, node)
+    if c.is_error_type(p, t) { c.any_type } else { t }
 }
 
 // jsx.go:126
 pub fn Checker.check_jsx_attributes(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkJsxAttributes")
+    c.check_node_deferred(p, node)
+    c.create_jsx_attributes_type_from_attributes_property(p, p.parent(node), check_mode)
 }
 
 // jsx.go:131
 pub fn Checker.check_jsx_opening_like_element_or_opening_fragment(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkJsxOpeningLikeElementOrOpeningFragment")
+    let is_node_opening_like_element = p.tree.is_jsx_opening_like_element(node)
+    if is_node_opening_like_element {
+        let _ = c.check_grammar_jsx_element(p, node)
+    }
+    c.check_jsx_preconditions(p, node)
+    c.mark_jsx_alias_referenced(p, node)
+    let sig = c.get_resolved_signature(p, node, ast.MODE_NORMAL)
+    c.check_deprecated_signature(p, sig, node)
+    if is_node_opening_like_element {
+        let element_type_constraint = c.get_jsx_element_type_type_at(p, node)
+        if element_type_constraint.id != 0 {
+            let tag_name = p.tag_name(node)
+            let tag_type = ast.Ty {}
+            if is_jsx_intrinsic_tag_name(p, tag_name) {
+                tag_type = c.get_string_literal_type(p.text(tag_name))
+            } else {
+                tag_type = c.check_expression(p, tag_name)
+            }
+            let output = c.open_output()
+            let ok = c.check_type_related_to_ex(p, tag_type, element_type_constraint, .Assignable, tag_name, diag.ITS_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT_TYPE, output)
+            let diags = c.close_output(output)
+            if !ok && diags.len() != 0 {
+                let text = c.node_text(p, tag_name)
+                let chain = c.new_diagnostic_chain(diags[0], diag.X_0_CANNOT_BE_USED_AS_A_JSX_COMPONENT, [.Text(text)])
+                let _ = c.add_diagnostic(p, chain)
+            }
+        } else {
+            let ref_kind = c.get_jsx_reference_kind(p, node)
+            let return_type = c.get_return_type_of_signature(p, sig)
+            c.check_jsx_return_assignable_to_appropriate_bound(p, ref_kind, return_type, node)
+        }
+    }
 }
 
 // jsx.go:160
 pub fn Checker.check_jsx_preconditions(mut c: Checker, p: ast.Program, error_node: ast.Node) {
-    base.todo("check: checkJsxPreconditions")
+    // Preconditions for using JSX
+    if c.options.jsx == JsxEmit.None {
+        let _ = c.error(p, error_node, diag.CANNOT_USE_JSX_UNLESS_THE_JSX_FLAG_IS_PROVIDED, [])
+    }
+    if c.no_implicit_any && c.get_jsx_element_type_at(p, error_node).id == 0 {
+        let _ = c.error(p, error_node, diag.JSX_ELEMENT_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_THE_GLOBAL_TYPE_JSX_ELEMENT_DOES_NOT_EXIST, [])
+    }
 }
 
 // jsx.go:170
 pub fn Checker.check_jsx_return_assignable_to_appropriate_bound(mut c: Checker, p: ast.Program, ref_kind: JsxReferenceKind, elem_instance_type: ast.Ty, opening_like_element: ast.Node) {
-    base.todo("check: checkJsxReturnAssignableToAppropriateBound")
+    let output = c.open_output()
+    match ref_kind {
+        .Function => {
+            let sfc_return_constraint = c.get_jsx_stateless_element_type_at(p, opening_like_element)
+            if sfc_return_constraint.id != 0 {
+                let tag_name = p.tag_name(opening_like_element)
+                let _ = c.check_type_related_to_ex(p, elem_instance_type, sfc_return_constraint, .Assignable, tag_name, diag.ITS_RETURN_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT, output)
+            }
+        }
+        .Component => {
+            let class_constraint = c.get_jsx_element_class_type_at(p, opening_like_element)
+            if class_constraint.id != 0 {
+                // Issue an error if this return type isn't assignable to JSX.ElementClass, failing that
+                let tag_name = p.tag_name(opening_like_element)
+                let _ = c.check_type_related_to_ex(p, elem_instance_type, class_constraint, .Assignable, tag_name, diag.ITS_INSTANCE_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT, output)
+            }
+        }
+        .Mixed => {
+            let sfc_return_constraint = c.get_jsx_stateless_element_type_at(p, opening_like_element)
+            let class_constraint = c.get_jsx_element_class_type_at(p, opening_like_element)
+            if sfc_return_constraint.id == 0 || class_constraint.id == 0 {
+                let _ = c.close_output(output)
+                return
+            }
+            let combined = c.get_union_type(p, [sfc_return_constraint, class_constraint])
+            let tag_name = p.tag_name(opening_like_element)
+            let _ = c.check_type_related_to_ex(p, elem_instance_type, combined, .Assignable, tag_name, diag.ITS_ELEMENT_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT, output)
+        }
+    }
+    let diags = c.close_output(output)
+    if diags.len() != 0 {
+        let tag_name = p.tag_name(opening_like_element)
+        let text = c.node_text(p, tag_name)
+        let chain = c.new_diagnostic_chain(diags[0], diag.X_0_CANNOT_BE_USED_AS_A_JSX_COMPONENT, [.Text(text)])
+        let _ = c.add_diagnostic(p, chain)
+    }
 }
 
 // jsx.go:198
 pub fn Checker.infer_jsx_type_arguments(mut c: Checker, p: ast.Program, node: ast.Node, signature: ast.Sig, check_mode: u32, context: InferenceContext) -> Tys {
-    base.todo("check: inferJsxTypeArguments")
+    let param_type = c.get_effective_first_argument_for_jsx_signature(p, signature, node)
+    let attributes = p.attributes(node)
+    let check_attr_type = c.check_expression_with_contextual_type(p, attributes, param_type, context, check_mode)
+    let inferences = c.inference_contexts[context.id.to_u64()].inferences
+    c.infer_types(p, inferences, check_attr_type, param_type, ast.PRIORITY_NONE, false)
+    c.get_inferred_types(p, context)
 }
 
 // jsx.go:205
 pub fn Checker.get_contextual_type_for_jsx_expression(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForJsxExpression")
+    let parent = p.parent(node)
+    let kind = p.kind(parent)
+    if kind == .JsxAttribute || kind == .JsxSpreadAttribute {
+        return c.get_contextual_type(p, node, context_flags)
+    }
+    if kind == .JsxElement {
+        return c.get_contextual_type_for_child_jsx_expression(p, parent, node, context_flags)
+    }
+    ast.Ty {}
 }
 
 // jsx.go:215
 pub fn Checker.get_contextual_type_for_jsx_attribute(mut c: Checker, p: ast.Program, attribute: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForJsxAttribute")
+    // When we trying to resolve JsxOpeningLikeElement as a stateless function element, we will already give its attributes a contextual type
+    // which is a type of the parameter of the signature we are trying out.
+    // If there is no contextual type (e.g. we are trying to resolve stateful component), get attributes type from resolving element's tagName
+    if p.tree.is_jsx_attribute(attribute) {
+        let attributes_type = c.get_apparent_type_of_contextual_type(p, p.parent(attribute), context_flags)
+        if attributes_type.id == 0 || c.is_type_any(p, attributes_type) {
+            return ast.Ty {}
+        }
+        let name = c.property_name_atom(p, p.name(attribute))
+        return c.get_type_of_property_of_contextual_type(p, attributes_type, name)
+    }
+    c.get_contextual_type(p, p.parent(attribute), context_flags)
 }
 
 // jsx.go:229
 pub fn Checker.get_contextual_jsx_element_attributes_type(mut c: Checker, p: ast.Program, node: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualJsxElementAttributesType")
+    if p.tree.is_jsx_opening_element(node) && context_flags != ast.CTX_IGNORE_NODE_INFERENCES {
+        let index = c.find_contextual_node(p, p.parent(node), context_flags == ast.CTX_NONE)
+        if index >= 0 {
+            // Contextually applied type is moved from attributes up to the outer jsx attributes so when walking up from the children they get hit
+            // _However_ to hit them from the _attributes_ we must look for them here; otherwise we'll used the declared type
+            // (as below) instead!
+            return c.contextual_infos[index.to_u64()].t
+        }
+    }
+    c.get_contextual_type_for_argument_at_index(p, node, 0)
 }
 
 // jsx.go:242
 pub fn Checker.get_contextual_type_for_child_jsx_expression(mut c: Checker, p: ast.Program, node: ast.Node, child: ast.Node, context_flags: u32) -> ast.Ty {
-    base.todo("check: getContextualTypeForChildJsxExpression")
+    let opening_element = p.jsx_element_opening_element(node)
+    let attributes = p.attributes(opening_element)
+    let attributes_type = c.get_apparent_type_of_contextual_type(p, attributes, context_flags)
+    // JSX expression is in children of JSX Element, we will look for an "children" attribute (we get the name from JSX.ElementAttributesProperty)
+    let ns = c.get_jsx_namespace_at(p, node)
+    let jsx_children_property_name = c.get_jsx_element_children_property_name(p, ns)
+    if !(attributes_type.id != 0 && !c.is_type_any(p, attributes_type)
+        && jsx_children_property_name != ast.ATOM_INTERNAL_MISSING
+        && c.atom_text(p, jsx_children_property_name).len() != 0) {
+        return ast.Ty {}
+    }
+    let children = p.jsx_element_children(node)
+    let real_children = p.tree.get_semantic_jsx_children(children)
+    let child_index: i64 = -1
+    for i in 0..real_children.len() {
+        if real_children[i] == child {
+            child_index = i.to_i64()
+            break
+        }
+    }
+    let child_field_type = c.get_type_of_property_of_contextual_type(p, attributes_type, jsx_children_property_name)
+    if child_field_type.id == 0 {
+        return ast.Ty {}
+    }
+    if real_children.len() == 1 {
+        return child_field_type
+    }
+    let cft = child_field_type
+    let number_literal = c.get_number_literal_type(child_index.to_f64())
+    c.map_type_ex(p, cft, { c, p, u => {
+        if c.is_array_like_type(p, u) {
+            return c.get_indexed_access_type(p, u, number_literal)
+        }
+        u
+    } }, true)
 }
 
 // jsx.go:266
 pub fn Checker.discriminate_contextual_type_by_jsx_attributes(mut c: Checker, p: ast.Program, node: ast.Node, contextual_type: ast.Ty) -> ast.Ty {
-    base.todo("check: discriminateContextualTypeByJSXAttributes")
+    let key = pair_key(node.id, contextual_type.id, 1)
+    let discriminated = c.discriminated_contextual_types.get(key)
+    if discriminated.id != 0 {
+        return discriminated
+    }
+    let ns = c.get_jsx_namespace_at(p, node)
+    let jsx_children_property_name = c.get_jsx_element_children_property_name(p, ns)
+    let properties = p.properties(node)
+    let discriminant_properties: Vec<ast.Node> = []
+    for i in 0..p.list_len(properties) {
+        let prop = p.list_at(properties, i)
+        let symbol = p.symbol(prop)
+        if symbol.id == 0 || !p.tree.is_jsx_attribute(prop) {
+            continue
+        }
+        let initializer = p.initializer(prop)
+        if (initializer.id == 0 || c.is_possibly_discriminant_value(p, initializer))
+            && c.is_discriminant_property(p, contextual_type, c.sym_name(p, symbol)) {
+            discriminant_properties.push(prop)
+        }
+    }
+    let all_properties = c.get_properties_of_type(p, contextual_type)
+    let discriminant_members: Vec<ast.Sym> = []
+    let node_symbol = p.symbol(node)
+    for i in 0..all_properties.len() {
+        let s = all_properties.at(c, i)
+        let name = c.sym_name(p, s)
+        if (c.sym_flags(p, s) & ast.SF_OPTIONAL) == 0 || node_symbol.id == 0 {
+            continue
+        }
+        let element = p.parent(p.parent(node))
+        if name == jsx_children_property_name && p.tree.is_jsx_element(element) {
+            let children = p.jsx_element_children(element)
+            if p.tree.get_semantic_jsx_children(children).len() != 0 {
+                continue
+            }
+        }
+        if c.table_get(p, c.sym_members(p, node_symbol), name).id == 0
+            && c.is_discriminant_property(p, contextual_type, name) {
+            discriminant_members.push(s)
+        }
+    }
+    let props = c.nodes(discriminant_properties)
+    let members = c.syms(discriminant_members)
+    let discriminator = Discriminator.ObjectLiteral { props, members }
+    let dd = c.discriminate_type_by_discriminable_items(p, contextual_type, discriminator)
+    c.discriminated_contextual_types.set(key, dd)
+    dd
 }
 
 // jsx.go:296
 pub fn Checker.elaborate_jsx_components(mut c: Checker, p: ast.Program, node: ast.Node, source: ast.Ty, target: ast.Ty, relation: RelationKind, diagnostic_output: DiagnosticOutput) -> bool {
-    base.todo("check: elaborateJsxComponents")
+    let reported_error = false
+    let properties = p.properties(node)
+    for i in 0..p.list_len(properties) {
+        let prop = p.list_at(properties, i)
+        if !p.tree.is_jsx_spread_attribute(prop) {
+            let name_node = p.name(prop)
+            let name_bytes = p.tree.text_bytes(name_node, p.atoms)
+            if !is_hyphenated_jsx_name(p, name_bytes) {
+                let name_atom = c.atom(p, name_bytes)
+                let name_type = c.get_string_literal_type(name_atom)
+                if (c.flags(name_type) & ast.TF_NEVER) == 0 {
+                    let initializer = p.initializer(prop)
+                    let result = c.elaborate_element(p, source, target, relation, name_node, initializer, name_type, diag.Message.none(), { _, _, _ => Diagnostic {} }, diagnostic_output)
+                    if result { reported_error = true }
+                }
+            }
+        }
+    }
+    let parent = p.parent(node)
+    if p.tree.is_jsx_opening_element(parent) && p.tree.is_jsx_element(p.parent(parent)) {
+        let containing_element = p.parent(parent) // Containing JSXElement
+        let ns = c.get_jsx_namespace_at(p, node)
+        let children_prop_name = c.get_jsx_element_children_property_name(p, ns)
+        if children_prop_name == ast.ATOM_INTERNAL_MISSING {
+            children_prop_name = c.atom(p, "children")
+        }
+        let children_name_type = c.get_string_literal_type(children_prop_name)
+        let children_target_type = c.get_indexed_access_type(p, target, children_name_type)
+        let containing_children = p.jsx_element_children(containing_element)
+        let valid_children = p.tree.get_semantic_jsx_children(containing_children)
+        if valid_children.len() == 0 {
+            return reported_error
+        }
+        let more_than_one_real_child = valid_children.len() > 1
+        let array_like_target_parts = ast.Ty {}
+        let non_array_like_target_parts = ast.Ty {}
+        let iterable_type = c.global_type(p, .Iterable)
+        if iterable_type != c.empty_generic_type {
+            let any_type = c.any_type
+            let any_iterable = c.create_iterable_type(p, any_type)
+            array_like_target_parts = c.filter_type(p, children_target_type, { c, p, u => c.is_type_assignable_to(p, u, any_iterable) })
+            non_array_like_target_parts = c.filter_type(p, children_target_type, { c, p, u => !c.is_type_assignable_to(p, u, any_iterable) })
+        } else {
+            array_like_target_parts = c.filter_type(p, children_target_type, { c, p, u => c.is_array_or_tuple_like_type(p, u) })
+            non_array_like_target_parts = c.filter_type(p, children_target_type, { c, p, u => !c.is_array_or_tuple_like_type(p, u) })
+        }
+        let tag_name = p.tag_name(parent)
+        if more_than_one_real_child {
+            if array_like_target_parts != c.never_type {
+                let check_children_types = c.check_jsx_children(p, containing_element, ast.MODE_NORMAL)
+                let real_source = c.create_tuple_type(p, check_children_types)
+                let children = c.generate_jsx_children(p, containing_element)
+                let result = c.elaborate_iterable_or_array_like_target_elementwise(p, children, real_source, array_like_target_parts, relation, diagnostic_output, tag_name, children_prop_name, children_target_type)
+                if result { reported_error = true }
+            } else {
+                let source_children = c.get_indexed_access_type(p, source, children_name_type)
+                if !c.is_type_related_to(p, source_children, children_target_type, relation) {
+                    // arity mismatch
+                    let target_text = c.type_to_string(p, children_target_type, ast.Node {})
+                    let d = c.error(p, tag_name, diag.THIS_JSX_TAG_S_0_PROP_EXPECTS_A_SINGLE_CHILD_OF_TYPE_1_BUT_MULTIPLE_CHILDREN_WERE_PROVIDED, [.Atom(children_prop_name), .Text(target_text)])
+                    c.report_diagnostic(p, d, diagnostic_output)
+                    reported_error = true
+                }
+            }
+        } else {
+            if non_array_like_target_parts != c.never_type {
+                let child = valid_children[0]
+                let e = c.get_elaboration_element_for_jsx_child(p, child, children_name_type)
+                if e.error_node.id != 0 {
+                    let result = if e.is_invalid_text {
+                        let cp = children_prop_name
+                        let ctt = children_target_type
+                        let tn = tag_name
+                        c.elaborate_element(p, source, target, relation, e.error_node, e.inner_expression, e.name_type, diag.Message.none(), { c, p, prop => {
+                            let tag_text = c.node_text(p, tn)
+                            let type_text = c.type_to_string(p, ctt, ast.Node {})
+                            c.new_diagnostic_for_node(p, prop, diag.X_0_COMPONENTS_DON_T_ACCEPT_TEXT_AS_CHILD_ELEMENTS_TEXT_IN_JSX_HAS_THE_TYPE_STRING_BUT_THE_EXPECTED_TYPE_OF_1_IS_2, [.Text(tag_text), .Atom(cp), .Text(type_text)])
+                        } }, diagnostic_output)
+                    } else {
+                        c.elaborate_element(p, source, target, relation, e.error_node, e.inner_expression, e.name_type, diag.Message.none(), { _, _, _ => Diagnostic {} }, diagnostic_output)
+                    }
+                    if result { reported_error = true }
+                }
+            } else {
+                let source_children = c.get_indexed_access_type(p, source, children_name_type)
+                if !c.is_type_related_to(p, source_children, children_target_type, relation) {
+                    // arity mismatch
+                    let target_text = c.type_to_string(p, children_target_type, ast.Node {})
+                    let d = c.error(p, tag_name, diag.THIS_JSX_TAG_S_0_PROP_EXPECTS_TYPE_1_WHICH_REQUIRES_MULTIPLE_CHILDREN_BUT_ONLY_A_SINGLE_CHILD_WAS_PROVIDED, [.Atom(children_prop_name), .Text(target_text)])
+                    c.report_diagnostic(p, d, diagnostic_output)
+                    reported_error = true
+                }
+            }
+        }
+    }
+    reported_error
 }
 
 // jsx.go:376
 pub fn Checker.generate_jsx_children(mut c: Checker, p: ast.Program, node: ast.Node) -> Vec<JsxElaborationElement> {
-    base.todo("check: generateJsxChildren")
+    let result: Vec<JsxElaborationElement> = []
+    let member_offset: i32 = 0
+    let children = jsx_children_list(p, node)
+    for i in 0..p.list_len(children) {
+        let child = p.list_at(children, i)
+        let name_type = c.get_number_literal_type((i.to_i32() - member_offset).to_f64())
+        let e = c.get_elaboration_element_for_jsx_child(p, child, name_type)
+        if e.error_node.id != 0 {
+            result.push(e)
+        } else {
+            member_offset += 1
+        }
+    }
+    result
 }
 
 // jsx.go:393
 pub fn Checker.get_elaboration_element_for_jsx_child(mut c: Checker, p: ast.Program, child: ast.Node, name_type: ast.Ty) -> JsxElaborationElement {
-    base.todo("check: getElaborationElementForJsxChild")
+    match p.kind(child) {
+        .JsxExpression => JsxElaborationElement { error_node: child, inner_expression: p.expression(child), name_type, is_invalid_text: false },
+        .JsxText => {
+            if p.tree.jsx_text_contains_only_trivia_white_spaces(child) {
+                // Whitespace only jsx text isn't real jsx text
+                return JsxElaborationElement {}
+            }
+            // child is a string
+            JsxElaborationElement { error_node: child, inner_expression: ast.Node {}, name_type, is_invalid_text: true }
+        }
+        .JsxElement | .JsxSelfClosingElement | .JsxFragment => JsxElaborationElement { error_node: child, inner_expression: child, name_type, is_invalid_text: false },
+        _ => {
+            assert false
+            JsxElaborationElement {}
+        }
+    }
 }
 
 // jsx.go:420
-pub fn Checker.elaborate_iterable_or_array_like_target_elementwise(mut c: Checker, p: ast.Program, iterator: Vec<JsxElaborationElement>, source: ast.Ty, target: ast.Ty, relation: RelationKind, diagnostic_output: DiagnosticOutput) -> bool {
-    base.todo("check: elaborateIterableOrArrayLikeTargetElementwise")
+pub fn Checker.elaborate_iterable_or_array_like_target_elementwise(mut c: Checker, p: ast.Program, iterator: Vec<JsxElaborationElement>, source: ast.Ty, target: ast.Ty, relation: RelationKind, diagnostic_output: DiagnosticOutput, tag_name: ast.Node, children_prop_name: ast.Atom, children_target_type: ast.Ty) -> bool {
+    let tuple_or_array_like_target_parts = c.filter_type(p, target, { c, p, u => c.is_array_or_tuple_like_type(p, u) })
+    let non_tuple_or_array_like_target_parts = c.filter_type(p, target, { c, p, u => !c.is_array_or_tuple_like_type(p, u) })
+    // If `nonTupleOrArrayLikeTargetParts` is not `never`, then that should mean `Iterable` is defined.
+    let iteration_type = ast.Ty {}
+    if non_tuple_or_array_like_target_parts != c.never_type {
+        iteration_type = c.get_iteration_type_of_iterable(p, ast.ITER_FOR_OF, .Yield, non_tuple_or_array_like_target_parts, ast.Node {})
+    }
+    let reported_error = false
+    let has_invalid_text_cache = false
+    let invalid_text_tag_text = Text {}
+    let invalid_text_type_text = Text {}
+    for index in 0..iterator.len() {
+        let e = iterator[index]
+        let prop = e.error_node
+        let next = e.inner_expression
+        let name_type = e.name_type
+        let target_prop_type = iteration_type
+        let target_indexed_prop_type = ast.Ty {}
+        if tuple_or_array_like_target_parts != c.never_type {
+            target_indexed_prop_type = c.get_best_match_indexed_access_type_or_undefined(p, source, tuple_or_array_like_target_parts, name_type)
+        }
+        let target_prop = target_prop_type
+        if target_indexed_prop_type.id != 0 && (c.flags(target_indexed_prop_type) & ast.TF_INDEXED_ACCESS) == 0 {
+            if iteration_type.id != 0 {
+                target_prop = c.get_union_type(p, [iteration_type, target_indexed_prop_type])
+            } else {
+                target_prop = target_indexed_prop_type
+            }
+        }
+        let tp = target_prop
+        if tp.id == 0 {
+            continue
+        }
+        let source_prop_type = c.get_indexed_access_type_or_undefined(p, source, name_type, ast.ACCESS_NONE, ast.Node {}, TypeAlias {})
+        if source_prop_type.id == 0 {
+            continue
+        }
+        let prop_name = c.get_property_name_from_index(p, name_type, ast.Node {})
+        if !c.check_type_related_to(p, source_prop_type, tp, relation, ast.Node {}) {
+            let elaborated = next.id != 0 && c.elaborate_error(p, next, source_prop_type, tp, relation, diag.Message.none(), diagnostic_output)
+            reported_error = true
+            if !elaborated {
+                // Issue error on the prop itself, since the prop couldn't elaborate the error. Use the expression type, if available.
+                let specific_source = source_prop_type
+                if next.id != 0 {
+                    specific_source = c.check_expression_for_mutable_location_with_contextual_type(p, next, source_prop_type)
+                }
+                if e.is_invalid_text {
+                    // Use the custom diagnostic factory if provided (e.g., for JSX text children with dynamic error messages)
+                    if !has_invalid_text_cache {
+                        invalid_text_tag_text = c.node_text(p, tag_name)
+                        invalid_text_type_text = c.type_to_string(p, children_target_type, ast.Node {})
+                        has_invalid_text_cache = true
+                    }
+                    let d = c.new_diagnostic_for_node(p, prop, diag.X_0_COMPONENTS_DON_T_ACCEPT_TEXT_AS_CHILD_ELEMENTS_TEXT_IN_JSX_HAS_THE_TYPE_STRING_BUT_THE_EXPECTED_TYPE_OF_1_IS_2, [.Text(invalid_text_tag_text), .Atom(children_prop_name), .Text(invalid_text_type_text)])
+                    c.report_diagnostic(p, d, diagnostic_output)
+                } else if c.exact_optional_property_types && c.is_exact_optional_property_mismatch(p, specific_source, tp) {
+                    let source_text = c.type_to_string(p, specific_source, ast.Node {})
+                    let target_text = c.type_to_string(p, tp, ast.Node {})
+                    let d = c.new_diagnostic_for_node(p, prop, diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_WITH_EXACTOPTIONALPROPERTYTYPES_COLON_TRUE_CONSIDER_ADDING_UNDEFINED_TO_THE_TYPE_OF_a2e648500, [.Text(source_text), .Text(target_text)])
+                    c.report_diagnostic(p, d, diagnostic_output)
+                } else {
+                    let target_is_optional = false
+                    if prop_name != ast.ATOM_INTERNAL_MISSING {
+                        let prop_sym = c.get_property_of_type(p, tuple_or_array_like_target_parts, prop_name)
+                        let s = if prop_sym.id != 0 { prop_sym } else { c.unknown_symbol }
+                        target_is_optional = (c.sym_flags(p, s) & ast.SF_OPTIONAL) != 0
+                    }
+                    let source_is_optional = false
+                    if prop_name != ast.ATOM_INTERNAL_MISSING {
+                        let prop_sym = c.get_property_of_type(p, source, prop_name)
+                        let s = if prop_sym.id != 0 { prop_sym } else { c.unknown_symbol }
+                        source_is_optional = (c.sym_flags(p, s) & ast.SF_OPTIONAL) != 0
+                    }
+                    let target_type = c.remove_missing_type(p, tp, target_is_optional)
+                    let source_type = c.remove_missing_type(p, source_prop_type, target_is_optional && source_is_optional)
+                    let result = c.check_type_related_to_ex(p, specific_source, target_type, relation, prop, diag.Message.none(), diagnostic_output)
+                    if result && specific_source != source_type {
+                        // If for whatever reason the expression type doesn't yield an error, make sure we still issue an error on the sourcePropType
+                        let _ = c.check_type_related_to_ex(p, source_type, target_type, relation, prop, diag.Message.none(), diagnostic_output)
+                    }
+                }
+            }
+        }
+    }
+    reported_error
 }
 
 // jsx.go:485
 pub fn Checker.get_suggested_symbol_for_nonexistent_jsx_attribute(mut c: Checker, p: ast.Program, name: ast.Atom, containing_type: ast.Ty) -> ast.Sym {
-    base.todo("check: getSuggestedSymbolForNonexistentJSXAttribute")
+    let properties = c.get_properties_of_type(p, containing_type)
+    let jsx_specific = ast.Sym {}
+    if std.bytes.eq(c.atom_text(p, name), "for") {
+        for i in 0..properties.len() {
+            let x = properties.at(c, i)
+            if std.bytes.eq(c.atom_text(p, c.symbol_name(p, x)), "htmlFor") { jsx_specific = x; break }
+        }
+    } else if std.bytes.eq(c.atom_text(p, name), "class") {
+        for i in 0..properties.len() {
+            let x = properties.at(c, i)
+            if std.bytes.eq(c.atom_text(p, c.symbol_name(p, x)), "className") { jsx_specific = x; break }
+        }
+    }
+    if jsx_specific.id != 0 {
+        return jsx_specific
+    }
+    c.get_spelling_suggestion_for_name(p, name, properties, ast.SF_VALUE)
 }
 
 // jsx.go:500
 pub fn Checker.get_jsx_fragment_type(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getJSXFragmentType")
+    // An opening fragment is required in order for `getJsxNamespace` to give the fragment factory
+    let file = p.get_source_file_of_node(node)
+    let at = p.file_index(file).to_u64()
+    if c.source_file_links[at].jsx_fragment_type.id != 0 {
+        return c.source_file_links[at].jsx_fragment_type
+    }
+    let jsx_fragment_factory_name = c.get_jsx_namespace(p, node)
+    // #38720/60122, allow null as jsxFragmentFactory
+    let should_resolve_factory_reference = (c.options.jsx == JsxEmit.React || c.options.jsx_fragment_factory != "")
+        && !std.bytes.eq(c.atom_text(p, jsx_fragment_factory_name), "null")
+    if !should_resolve_factory_reference {
+        let any_type = c.any_type
+        c.source_file_links[at].jsx_fragment_type = any_type
+        return any_type
+    }
+    let jsx_factory_symbol = c.get_jsx_namespace_container_for_implicit_import(p, node)
+    let factory_symbol = jsx_factory_symbol
+    if factory_symbol.id == 0 {
+        let should_module_ref_err = c.options.jsx != JsxEmit.Preserve && c.options.jsx != JsxEmit.ReactNative
+        let flags = ast.SF_VALUE
+        if !should_module_ref_err {
+            flags = flags & ~ast.SF_ENUM
+        }
+        factory_symbol = c.resolve_name(p, node, jsx_fragment_factory_name, flags, diag.USING_JSX_FRAGMENTS_REQUIRES_FRAGMENT_FACTORY_0_TO_BE_IN_SCOPE_BUT_IT_COULD_NOT_BE_FOUND, true, false)
+    }
+    if factory_symbol.id == 0 {
+        c.source_file_links[at].jsx_fragment_type = c.error_type
+        return c.error_type
+    }
+    let fragment_atom = c.atom(p, "Fragment")
+    if c.sym_name(p, factory_symbol) == fragment_atom {
+        let t = c.get_type_of_symbol(p, factory_symbol)
+        c.source_file_links[at].jsx_fragment_type = t
+        return t
+    }
+    let resolved_alias = factory_symbol
+    if (c.sym_flags(p, factory_symbol) & ast.SF_ALIAS) != 0 {
+        resolved_alias = c.resolve_alias(p, factory_symbol)
+    }
+
+    let react_exports = c.get_exports_of_symbol(p, resolved_alias)
+    let type_symbol = c.get_symbol(p, react_exports, fragment_atom, ast.SF_BLOCK_SCOPED_VARIABLE)
+    if type_symbol.id != 0 {
+        let t = c.get_type_of_symbol(p, type_symbol)
+        c.source_file_links[at].jsx_fragment_type = t
+        t
+    } else {
+        c.source_file_links[at].jsx_fragment_type = c.error_type
+        c.error_type
+    }
 }
 
 // jsx.go:545
 pub fn Checker.resolve_jsx_opening_like_element(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveJsxOpeningLikeElement")
+    let is_jsx_open_fragment = p.tree.is_jsx_opening_fragment(node)
+    let expr_types = ast.Ty {}
+    if !is_jsx_open_fragment {
+        let tag_name = p.tag_name(node)
+        if is_jsx_intrinsic_tag_name(p, tag_name) {
+            let result = c.get_intrinsic_attributes_type_from_jsx_opening_like_element(p, node)
+            let fake_signature = c.create_signature_for_jsx_intrinsic(p, node, result)
+            let attributes = p.attributes(node)
+            let param_type = c.get_effective_first_argument_for_jsx_signature(p, fake_signature, node)
+            let attributes_type = c.check_expression_with_contextual_type(p, attributes, param_type, InferenceContext {}, ast.MODE_NORMAL)
+            let _ = c.check_type_assignable_to_and_optionally_elaborate(p, attributes_type, result, tag_name, attributes, diag.Message.none(), DiagnosticOutput {})
+            let type_arguments = p.type_arguments(node)
+            let type_argument_count = p.list_len(type_arguments)
+            if type_argument_count != 0 {
+                c.check_source_elements(p, nodes_of(p, type_arguments))
+                let source_file = p.get_source_file_of_node(node)
+                let list_span = p.list_span(type_arguments)
+                let span = ast.Span { pos: syntax.scan.skip_trivia(p.file_of(source_file).text, list_span.pos), end: list_span.end }
+                let d = c.new_diagnostic(source_file, span, diag.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [.Int(0), .Int(type_argument_count.to_i64())])
+                let _ = c.add_diagnostic(p, d)
+            }
+            return fake_signature
+        }
+        expr_types = c.check_expression(p, tag_name)
+    } else {
+        expr_types = c.get_jsx_fragment_type(p, node)
+    }
+    let apparent_type = c.get_apparent_type(p, expr_types)
+    if c.is_error_type(p, apparent_type) {
+        return c.resolve_error_call(p, node)
+    }
+    let signatures = c.get_uninstantiated_jsx_signatures_of_type(p, expr_types, node)
+    if c.is_untyped_function_call(p, expr_types, apparent_type, signatures.len(), 0) {
+        return c.resolve_untyped_call(p, node)
+    }
+    if signatures.len() == 0 {
+        // We found no signatures at all, which is an error
+        if is_jsx_open_fragment {
+            let node_text = c.node_text(p, node)
+            let _ = c.error(p, node, diag.JSX_ELEMENT_TYPE_0_DOES_NOT_HAVE_ANY_CONSTRUCT_OR_CALL_SIGNATURES, [.Text(node_text)])
+        } else {
+            let tag_name = p.tag_name(node)
+            let tag_text = c.node_text(p, tag_name)
+            let _ = c.error(p, tag_name, diag.JSX_ELEMENT_TYPE_0_DOES_NOT_HAVE_ANY_CONSTRUCT_OR_CALL_SIGNATURES, [.Text(tag_text)])
+        }
+        return c.resolve_error_call(p, node)
+    }
+    c.resolve_call(p, node, signatures, check_mode, 0, diag.Message.none())
 }
 
 // jsx.go:591
 pub fn Checker.check_applicable_signature_for_jsx_call_like_element(mut c: Checker, p: ast.Program, node: ast.Node, signature: ast.Sig, relation: RelationKind, check_mode: u32, report_errors: bool, diagnostic_output: DiagnosticOutput) -> bool {
-    base.todo("check: checkApplicableSignatureForJsxCallLikeElement")
+    // Stateless function components can have maximum of three arguments: "props", "context", and "updater".
+    // However "context" and "updater" are implicit and can't be specify by users. Only the first parameter, props,
+    // can be specified by users through attributes property.
+    let param_type = c.get_effective_first_argument_for_jsx_signature(p, signature, node)
+    let attributes_type = ast.Ty {}
+    if p.tree.is_jsx_opening_fragment(node) {
+        attributes_type = c.create_jsx_attributes_type_from_attributes_property(p, node, ast.MODE_NORMAL)
+    } else {
+        let node_attributes = p.attributes(node)
+        attributes_type = c.check_expression_with_contextual_type(p, node_attributes, param_type, InferenceContext {}, check_mode)
+    }
+    let check_attributes_type = if (check_mode & ast.MODE_SKIP_CONTEXT_SENSITIVE) != 0 {
+        c.get_regular_type_of_object_literal(p, attributes_type)
+    } else {
+        attributes_type
+    }
+    // checkTagNameDoesNotExpectTooManyArguments
+    let check_ok = true
+    if c.get_jsx_namespace_container_for_implicit_import(p, node).id != 0 {
+        // factory is implicitly jsx/jsxdev - assume it fits the bill, since we don't strongly look for the jsx/jsxs/jsxDEV factory APIs anywhere else (at least not yet)
+    } else {
+        // We assume fragments have the correct arity since the node does not have attributes
+        let tag_type = ast.Ty {}
+        let tag_name = p.tag_name(node)
+        if (p.tree.is_jsx_opening_element(node) || p.tree.is_jsx_self_closing_element(node))
+            && !(is_jsx_intrinsic_tag_name(p, tag_name) || p.tree.is_jsx_namespaced_name(tag_name)) {
+            tag_type = c.check_expression(p, tag_name)
+        }
+        if tag_type.id == 0 {
+            check_ok = true
+        } else {
+            let tag_call_signatures = c.get_signatures_of_type(p, tag_type, .Call)
+            if tag_call_signatures.len() == 0 {
+                check_ok = true
+            } else {
+                let factory = c.get_jsx_factory_entity(p, node)
+                if factory.id == 0 {
+                    check_ok = true
+                } else {
+                    let factory_symbol = c.resolve_entity_name(p, factory, ast.SF_VALUE, true, false, node)
+                    if factory_symbol.id == 0 {
+                        check_ok = true
+                    } else {
+                        let factory_type = c.get_type_of_symbol(p, factory_symbol)
+                        let call_signatures = c.get_signatures_of_type(p, factory_type, .Call)
+                        if call_signatures.len() == 0 {
+                            check_ok = true
+                        } else {
+                            let has_first_param_signatures = false
+                            let max_param_count = 0u32
+                            let has_rest = false
+                            // Check that _some_ first parameter expects a FC-like thing, and that some overload of the SFC expects an acceptable number of arguments
+                            for i in 0..call_signatures.len() {
+                                let sig = call_signatures.at(c, i)
+                                let firstparam = c.get_type_at_position(p, sig, 0)
+                                let signatures_of_param = c.get_signatures_of_type(p, firstparam, .Call)
+                                if signatures_of_param.len() == 0 {
+                                    continue
+                                }
+                                for j in 0..signatures_of_param.len() {
+                                    let param_sig = signatures_of_param.at(c, j)
+                                    has_first_param_signatures = true
+                                    if c.has_effective_rest_parameter(p, param_sig) {
+                                        has_rest = true // some signature has a rest param, so function components can have an arbitrary number of arguments
+                                        break
+                                    }
+                                    let param_count = c.get_parameter_count(p, param_sig)
+                                    if param_count > max_param_count {
+                                        max_param_count = param_count
+                                    }
+                                }
+                                if has_rest { break }
+                            }
+                            if has_rest {
+                                check_ok = true
+                            } else if !has_first_param_signatures {
+                                // Not a single signature had a first parameter which expected a signature - for back compat, and
+                                // to guard against generic factories which won't have signatures directly, do not error
+                                check_ok = true
+                            } else {
+                                let absolute_min_arg_count: i32 = 2147483647
+                                for i in 0..tag_call_signatures.len() {
+                                    let tag_required_arg_count = c.get_min_argument_count(p, tag_call_signatures.at(c, i))
+                                    if tag_required_arg_count < absolute_min_arg_count {
+                                        absolute_min_arg_count = tag_required_arg_count
+                                    }
+                                }
+                                if absolute_min_arg_count <= max_param_count.to_i32() {
+                                    check_ok = true // some signature accepts the number of arguments the function component provides
+                                } else {
+                                    if report_errors {
+                                        let tag_text = c.entity_name_to_string(p, tag_name)
+                                        let factory_text = c.entity_name_to_string(p, factory)
+                                        let diag_ = c.new_diagnostic_for_node(p, tag_name, diag.TAG_0_EXPECTS_AT_LEAST_1_ARGUMENTS_BUT_THE_JSX_FACTORY_2_PROVIDES_AT_MOST_3, [
+                                            .Text(tag_text), .Int(absolute_min_arg_count.to_i64()), .Text(factory_text), .Int(max_param_count.to_i64())])
+                                        let tag_name_symbol = c.get_symbol_at_location(p, tag_name)
+                                        if tag_name_symbol.id != 0 && c.sym_value_declaration(p, tag_name_symbol).id != 0 {
+                                            let vd = c.sym_value_declaration(p, tag_name_symbol)
+                                            let related_text = c.entity_name_to_string(p, tag_name)
+                                            let related = c.new_diagnostic_for_node(p, vd, diag.X_0_IS_DECLARED_HERE, [.Text(related_text)])
+                                            c.add_related_info(diag_, related)
+                                        }
+                                        c.report_diagnostic(p, diag_, diagnostic_output)
+                                    }
+                                    check_ok = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !check_ok {
+        return false
+    }
+    let error_node = ast.Node {}
+    if report_errors {
+        if p.tree.is_jsx_opening_fragment(node) {
+            error_node = node
+        } else {
+            error_node = p.tag_name(node)
+        }
+    }
+    let attributes = ast.Node {}
+    if !p.tree.is_jsx_opening_fragment(node) {
+        attributes = p.attributes(node)
+    }
+    c.check_type_related_to_and_optionally_elaborate(p, check_attributes_type, param_type, relation, error_node, attributes, diag.Message.none(), diagnostic_output)
 }
 
 // jsx.go:710
 pub fn Checker.create_jsx_attributes_type_from_attributes_property(mut c: Checker, p: ast.Program, opening_like_element: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: createJsxAttributesTypeFromAttributesProperty")
+    let all_attributes_table = ast.Table {}
+    if c.strict_null_checks {
+        all_attributes_table = c.new_table()
+    }
+    let attributes_table = c.new_table()
+    let attributes_symbol = ast.Sym {}
+    let attribute_parent = opening_like_element
+    let spread = c.empty_jsx_object_type
+    let has_spread_any_type = false
+    let type_to_intersect = ast.Ty {}
+    let explicitly_specify_children_attribute = false
+    let object_flags = ast.OF_JSX_ATTRIBUTES
+    let ns = c.get_jsx_namespace_at(p, opening_like_element)
+    let jsx_children_property_name = c.get_jsx_element_children_property_name(p, ns)
+    let is_jsx_open_fragment = p.tree.is_jsx_opening_fragment(opening_like_element)
+    let contextual_type = ast.Ty {}
+    if !is_jsx_open_fragment {
+        let attributes = p.attributes(opening_like_element)
+        attributes_symbol = p.symbol(attributes)
+        attribute_parent = attributes
+        contextual_type = c.get_contextual_type(p, attributes, ast.CTX_NONE)
+        // Create anonymous type from given attributes symbol table.
+        // @param symbol a symbol of JsxAttributes containing attributes corresponding to attributesTable
+        // @param attributesTable a symbol table of attributes property
+        let attributes_properties = p.properties(attributes)
+        for i in 0..p.list_len(attributes_properties) {
+            let attribute_decl = p.list_at(attributes_properties, i)
+            let member = p.symbol(attribute_decl)
+            if p.tree.is_jsx_attribute(attribute_decl) {
+                let expr_type = c.check_jsx_attribute(p, attribute_decl, check_mode)
+                object_flags |= c.object_flags(expr_type) & ast.OF_PROPAGATING_FLAGS
+                let member_flags = c.sym_flags(p, member)
+                let member_name = c.sym_name(p, member)
+                let attribute_symbol = c.new_symbol(ast.SF_PROPERTY | member_flags, member_name)
+                c.set_sym_declarations(attribute_symbol, c.sym_declarations(p, member))
+                c.set_sym_parent(attribute_symbol, c.sym_parent(p, member))
+                let member_value_declaration = c.sym_value_declaration(p, member)
+                if member_value_declaration.id != 0 {
+                    c.set_sym_value_declaration(attribute_symbol, member_value_declaration)
+                }
+                let row = c.value_symbol_links.place(attribute_symbol.id)
+                c.value_symbol_links.rows[row].resolved_type = expr_type
+                c.value_symbol_links.rows[row].target = member
+                c.table_set(attributes_table, member_name, attribute_symbol)
+                if all_attributes_table.id != 0 {
+                    c.table_set(all_attributes_table, member_name, attribute_symbol)
+                }
+                let attr_decl_name = c.property_name_atom(p, p.name(attribute_decl))
+                if attr_decl_name == jsx_children_property_name {
+                    explicitly_specify_children_attribute = true
+                }
+                if contextual_type.id != 0 && (check_mode & ast.MODE_INFERENTIAL) != 0
+                    && (check_mode & ast.MODE_SKIP_CONTEXT_SENSITIVE) == 0 && c.is_context_sensitive(p, attribute_decl) {
+                    let inference_context = c.get_inference_context(p, attributes)
+                    // In CheckMode.Inferential we should always have an inference context
+                    let initializer = p.initializer(attribute_decl)
+                    let inference_node = p.expression(initializer)
+                    c.add_intra_expression_inference_site(p, inference_context, inference_node, expr_type)
+                }
+            } else {
+                let attributes_len = c.table_len(p, attributes_table)
+                if attributes_len != 0 {
+                    object_flags |= ast.OF_FRESH_LITERAL
+                    let fresh = c.create_jsx_attributes_type(p, attributes_symbol, attributes_table, object_flags)
+                    spread = c.get_spread_type(p, spread, fresh, attributes_symbol, object_flags, false)
+                    attributes_table = c.new_table()
+                }
+                let expr_node = p.expression(attribute_decl)
+                let checked = c.check_expression_ex(p, expr_node, check_mode & ast.MODE_INFERENTIAL)
+                let expr_type = c.get_reduced_type(p, checked)
+                if c.is_type_any(p, expr_type) {
+                    has_spread_any_type = true
+                }
+                if c.is_valid_spread_type(p, expr_type) {
+                    spread = c.get_spread_type(p, spread, expr_type, attributes_symbol, object_flags, false)
+                    if all_attributes_table.id != 0 {
+                        c.check_spread_prop_overrides(p, expr_type, all_attributes_table, attribute_decl)
+                    }
+                } else {
+                    let _ = c.error(p, expr_node, diag.SPREAD_TYPES_MAY_ONLY_BE_CREATED_FROM_OBJECT_TYPES, [])
+                    if type_to_intersect.id != 0 {
+                        type_to_intersect = c.get_intersection_type(p, [type_to_intersect, expr_type])
+                    } else {
+                        type_to_intersect = expr_type
+                    }
+                }
+            }
+        }
+        if !has_spread_any_type {
+            let attributes_len = c.table_len(p, attributes_table)
+            if attributes_len != 0 {
+                object_flags |= ast.OF_FRESH_LITERAL
+                let fresh = c.create_jsx_attributes_type(p, attributes_symbol, attributes_table, object_flags)
+                spread = c.get_spread_type(p, spread, fresh, attributes_symbol, object_flags, false)
+            }
+        }
+    }
+    // parentHasSemanticJsxChildren
+    let jsx_parent = p.parent(opening_like_element)
+    let parent_children = ast.List {}
+    if jsx_parent.id != 0 {
+        if p.tree.is_jsx_element(jsx_parent) {
+            // We have to check that openingElement of the parent is the one we are visiting as this may not be true for selfClosingElement
+            if p.jsx_element_opening_element(jsx_parent) == opening_like_element {
+                parent_children = p.jsx_element_children(jsx_parent)
+            }
+        } else if p.tree.is_jsx_fragment(jsx_parent) {
+            if p.jsx_fragment_opening_fragment(jsx_parent) == opening_like_element {
+                parent_children = p.jsx_fragment_children(jsx_parent)
+            }
+        }
+    }
+    let has_semantic_children = p.tree.get_semantic_jsx_children(parent_children).len() != 0
+    if has_semantic_children {
+        let child_types = c.check_jsx_children(p, jsx_parent, check_mode)
+        if !has_spread_any_type && jsx_children_property_name != ast.ATOM_INTERNAL_MISSING
+            && c.atom_text(p, jsx_children_property_name).len() != 0 {
+            // Error if there is a attribute named "children" explicitly specified and children element.
+            // This is because children element will overwrite the value from attributes.
+            // Note: we will not warn "children" attribute overwritten if "children" attribute is specified in object spread.
+            if explicitly_specify_children_attribute {
+                let _ = c.error(p, attribute_parent, diag.X_0_ARE_SPECIFIED_TWICE_THE_ATTRIBUTE_NAMED_0_WILL_BE_OVERWRITTEN, [.Atom(jsx_children_property_name)])
+            }
+            let children_contextual_type = ast.Ty {}
+            if p.tree.is_jsx_opening_element(opening_like_element) {
+                let ol_attributes = p.attributes(opening_like_element)
+                let contextual = c.get_apparent_type_of_contextual_type(p, ol_attributes, ast.CTX_NONE)
+                if contextual.id != 0 {
+                    children_contextual_type = c.get_type_of_property_of_contextual_type(p, contextual, jsx_children_property_name)
+                }
+            }
+            // If there are children in the body of JSX element, create dummy attribute "children" with the union of children types so that it will pass the attribute checking process
+            let children_prop_symbol = c.new_symbol(ast.SF_PROPERTY, jsx_children_property_name)
+            let row = c.value_symbol_links.place(children_prop_symbol.id)
+            if child_types.len() == 1 {
+                c.value_symbol_links.rows[row].resolved_type = child_types.at(c, 0)
+            } else if children_contextual_type.id != 0
+                && c.some_type(p, children_contextual_type, { c, p, u => c.is_tuple_like_type(p, u) }) {
+                let tuple_type = c.create_tuple_type(p, child_types)
+                c.value_symbol_links.rows[row].resolved_type = tuple_type
+            } else {
+                let child_vec = child_types.to_vec(c)
+                let union_type = c.get_union_type(p, child_vec)
+                let array_type = c.create_array_type(p, union_type)
+                c.value_symbol_links.rows[row].resolved_type = array_type
+            }
+            // Fake up a property declaration for the children
+            let children_identifier = c.made_nodes.new_identifier(jsx_children_property_name)
+            let decl = c.made_nodes.new_property_signature(ast.List {}, children_identifier, ast.Node {}, ast.Node {}, ast.Node {})
+            c.set_sym_value_declaration(children_prop_symbol, decl)
+            c.made_nodes.set_parent(decl, attribute_parent)
+            c.made_nodes.set_symbol(decl, children_prop_symbol)
+            let child_prop_map = c.new_table()
+            c.table_set(child_prop_map, jsx_children_property_name, children_prop_symbol)
+            let child_types_vec = child_types.to_vec(c)
+            let propagating = c.get_propagating_flags_of_types(child_types_vec, ast.TF_NONE)
+            let child_anon = c.new_anonymous_type(p, attributes_symbol, child_prop_map, Sigs {}, Sigs {}, IndexInfos {})
+            spread = c.get_spread_type(p, spread, child_anon, attributes_symbol, object_flags | propagating, false)
+        }
+    }
+    if has_spread_any_type {
+        return c.any_type
+    }
+    if type_to_intersect.id != 0 {
+        if spread != c.empty_jsx_object_type {
+            return c.get_intersection_type(p, [type_to_intersect, spread])
+        }
+        return type_to_intersect
+    }
+    if spread == c.empty_jsx_object_type {
+        object_flags |= ast.OF_FRESH_LITERAL
+        return c.create_jsx_attributes_type(p, attributes_symbol, attributes_table, object_flags)
+    }
+    spread
 }
 
 // jsx.go:869
 pub fn Checker.check_jsx_attribute(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkJsxAttribute")
+    let initializer = p.initializer(node)
+    if initializer.id != 0 {
+        return c.check_expression_for_mutable_location(p, initializer, check_mode)
+    }
+    // <Elem attr /> is sugar for <Elem attr={true} />
+    c.true_type
 }
 
 // jsx.go:877
 pub fn Checker.check_jsx_children(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> Tys {
-    base.todo("check: checkJsxChildren")
+    let child_types: Vec<ast.Ty> = []
+    let children = jsx_children_list(p, node)
+    for i in 0..p.list_len(children) {
+        let child = p.list_at(children, i)
+        // In React, JSX text that contains only whitespaces will be ignored so we don't want to type-check that
+        // because then type of children property will have constituent of string type.
+        if p.tree.is_jsx_text(child) {
+            if !p.tree.jsx_text_contains_only_trivia_white_spaces(child) {
+                let string_type = c.string_type
+                child_types.push(string_type)
+            }
+        } else if p.tree.is_jsx_expression(child) && p.expression(child).id == 0 {
+            // empty jsx expressions don't *really* count as present children
+            continue
+        } else {
+            let t = c.check_expression_for_mutable_location(p, child, check_mode)
+            child_types.push(t)
+        }
+    }
+    c.tys(child_types)
 }
 
 // jsx.go:896
 pub fn Checker.get_uninstantiated_jsx_signatures_of_type(mut c: Checker, p: ast.Program, element_type: ast.Ty, caller: ast.Node) -> Sigs {
-    base.todo("check: getUninstantiatedJsxSignaturesOfType")
+    if (c.flags(element_type) & ast.TF_STRING) != 0 {
+        let any_signature = c.any_signature
+        return c.sigs([any_signature])
+    }
+    if (c.flags(element_type) & ast.TF_STRING_LITERAL) != 0 {
+        let intrinsic_type = c.get_intrinsic_attributes_type_from_string_literal_type(p, element_type, caller)
+        if intrinsic_type.id == 0 {
+            let value = c.string_literal_value(element_type)
+            let type_name = c.text_str("JSX.IntrinsicElements")
+            let _ = c.error(p, caller, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Atom(value), .Text(type_name)])
+            return Sigs {}
+        }
+        let fake_signature = c.create_signature_for_jsx_intrinsic(p, caller, intrinsic_type)
+        return c.sigs([fake_signature])
+    }
+    let apparent_elem_type = c.get_apparent_type(p, element_type)
+    // Resolve the signatures, preferring constructor
+    let signatures = c.get_signatures_of_type(p, apparent_elem_type, .Construct)
+    let result = signatures
+    if result.len() == 0 {
+        // No construct signatures, try call signatures
+        result = c.get_signatures_of_type(p, apparent_elem_type, .Call)
+    }
+    if result.len() == 0 && (c.flags(apparent_elem_type) & ast.TF_UNION) != 0 {
+        // If each member has some combination of new/call signatures; make a union signature list for those
+        let types = c.types_of(apparent_elem_type)
+        let lists: Vec<Sigs> = Vec.with_capacity(types.len().to_u64())
+        for i in 0..types.len() {
+            lists.push(c.get_uninstantiated_jsx_signatures_of_type(p, types.at(c, i), caller))
+        }
+        result = c.get_union_signatures(p, lists)
+    }
+    result
 }
 
 // jsx.go:925
 pub fn Checker.get_effective_first_argument_for_jsx_signature(mut c: Checker, p: ast.Program, signature: ast.Sig, node: ast.Node) -> ast.Ty {
-    base.todo("check: getEffectiveFirstArgumentForJsxSignature")
+    if p.tree.is_jsx_opening_fragment(node) || c.get_jsx_reference_kind(p, node) != JsxReferenceKind.Component {
+        return c.get_jsx_props_type_from_call_signature(p, signature, node)
+    }
+    c.get_jsx_props_type_from_class_type(p, signature, node)
 }
 
 // jsx.go:932
 pub fn Checker.get_jsx_props_type_from_call_signature(mut c: Checker, p: ast.Program, sig: ast.Sig, context: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxPropsTypeFromCallSignature")
+    let unknown_type = c.unknown_type
+    let props_type0 = c.get_type_of_first_parameter_of_signature_with_fallback(p, sig, unknown_type)
+    let ns = c.get_jsx_namespace_at(p, context)
+    let props_type = c.get_jsx_managed_attributes_from_located_attributes(p, context, ns, props_type0)
+    let intrinsic_attribs = c.get_jsx_type(p, c.atom(p, "IntrinsicAttributes"), context)
+    if !c.is_error_type(p, intrinsic_attribs) {
+        return c.intersect_types(p, intrinsic_attribs, props_type)
+    }
+    props_type
 }
 
 // jsx.go:942
 pub fn Checker.get_jsx_props_type_from_class_type(mut c: Checker, p: ast.Program, sig: ast.Sig, context: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxPropsTypeFromClassType")
+    let ns = c.get_jsx_namespace_at(p, context)
+    let forced_lookup_location = c.get_jsx_element_properties_name(p, ns)
+    let attributes_type = ast.Ty {}
+    if forced_lookup_location == ast.ATOM_INTERNAL_MISSING {
+        let unknown_type = c.unknown_type
+        attributes_type = c.get_type_of_first_parameter_of_signature_with_fallback(p, sig, unknown_type)
+    } else if c.atom_text(p, forced_lookup_location).len() == 0 {
+        attributes_type = c.get_return_type_of_signature(p, sig)
+    } else {
+        attributes_type = c.get_jsx_props_type_for_signature_from_member(p, sig, forced_lookup_location)
+        let context_attributes = p.attributes(context)
+        if attributes_type.id == 0 && p.list_len(p.properties(context_attributes)) != 0 {
+            // There is no property named 'props' on this instance type
+            let _ = c.error(p, context, diag.JSX_ELEMENT_CLASS_DOES_NOT_SUPPORT_ATTRIBUTES_BECAUSE_IT_DOES_NOT_HAVE_A_0_PROPERTY, [.Atom(forced_lookup_location)])
+        }
+    }
+    if attributes_type.id == 0 {
+        return c.unknown_type
+    }
+    let attributes_type2 = c.get_jsx_managed_attributes_from_located_attributes(p, context, ns, attributes_type)
+    if c.is_type_any(p, attributes_type2) {
+        // Props is of type 'any' or unknown
+        return attributes_type2
+    }
+    // Normal case -- add in IntrinsicClassAttributes<T> and IntrinsicAttributes
+    let apparent_attributes_type = attributes_type2
+    let intrinsic_class_attribs = c.get_jsx_type(p, c.atom(p, "IntrinsicClassAttributes"), context)
+    let apparent_attributes_type2 = apparent_attributes_type
+    if !c.is_error_type(p, intrinsic_class_attribs) {
+        let type_params = c.get_local_type_parameters_of_class_or_interface_or_type_alias(p, c.type_symbol(intrinsic_class_attribs))
+        let host_class_type = c.get_return_type_of_signature(p, sig)
+        let library_managed_attribute_type = ast.Ty {}
+        if !type_params.is_nil() {
+            // apply JSX.IntrinsicClassAttributes<hostClassType, ...>
+            let host_types = c.tys([host_class_type])
+            let min_count = c.get_min_type_argument_count(p, type_params)
+            let in_js = p.tree.is_in_js_file(context)
+            let inferred_args = c.fill_missing_type_arguments(p, host_types, type_params, min_count, in_js)
+            let mapper = c.new_type_mapper(type_params, inferred_args)
+            library_managed_attribute_type = c.instantiate_type(p, intrinsic_class_attribs, mapper)
+        } else {
+            library_managed_attribute_type = intrinsic_class_attribs
+        }
+        apparent_attributes_type2 = c.intersect_types(p, library_managed_attribute_type, apparent_attributes_type)
+    }
+    let intrinsic_attribs = c.get_jsx_type(p, c.atom(p, "IntrinsicAttributes"), context)
+    let result = apparent_attributes_type2
+    if !c.is_error_type(p, intrinsic_attribs) {
+        return c.intersect_types(p, intrinsic_attribs, result)
+    }
+    result
 }
 
 // jsx.go:989
 pub fn Checker.get_jsx_props_type_for_signature_from_member(mut c: Checker, p: ast.Program, sig: ast.Sig, forced_lookup_location: ast.Atom) -> ast.Ty {
-    base.todo("check: getJsxPropsTypeForSignatureFromMember")
+    // JSX Elements using the legacy `props`-field based lookup (eg, react class components) need to treat the `props` member as an input
+    // instead of an output position when resolving the signature. We need to go back to the input signatures of the composite signature,
+    // get the type of `props` on each return type individually, and then _intersect them_, rather than union them (as would normally occur
+    // for a union signature). It's an unfortunate quirk of looking in the output of the signature for the type we want to use for the input.
+    // The default behavior of `getTypeOfFirstParameterOfSignatureWithFallback` when no `props` member name is defined is much more sane.
+    let composite = c.sig_extra(sig).composite
+    match composite {
+        .None => {
+            let instance_type = c.get_return_type_of_signature(p, sig)
+            if c.is_type_any(p, instance_type) {
+                return instance_type
+            }
+            c.get_type_of_property_of_type(p, instance_type, forced_lookup_location)
+        }
+        .Union(signatures) | .Intersection(signatures) => {
+            let results: Vec<ast.Ty> = []
+            for i in 0..signatures.len() {
+                let signature = signatures.at(c, i)
+                let instance = c.get_return_type_of_signature(p, signature)
+                if c.is_type_any(p, instance) {
+                    return instance
+                }
+                let prop_type = c.get_type_of_property_of_type(p, instance, forced_lookup_location)
+                if prop_type.id == 0 {
+                    return ast.Ty {}
+                }
+                results.push(prop_type)
+            }
+            c.get_intersection_type(p, results)
+            // Same result for both union and intersection signatures
+        }
+    }
 }
 
 // jsx.go:1018
 pub fn Checker.get_jsx_managed_attributes_from_located_attributes(mut c: Checker, p: ast.Program, context: ast.Node, ns: ast.Sym, attributes_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getJsxManagedAttributesFromLocatedAttributes")
+    let managed_sym = c.get_jsx_library_managed_attributes(p, ns)
+    if managed_sym.id != 0 {
+        let ctor_type = c.get_static_type_of_referenced_jsx_constructor(p, context)
+        let args = c.tys([ctor_type, attributes_type])
+        let in_js = p.tree.is_in_js_file(context)
+        let result = c.instantiate_alias_or_interface_with_defaults(p, managed_sym, args, in_js)
+        if result.id != 0 {
+            return result
+        }
+    }
+    attributes_type
 }
 
 // jsx.go:1030
 pub fn Checker.instantiate_alias_or_interface_with_defaults(mut c: Checker, p: ast.Program, managed_sym: ast.Sym, type_arguments: Tys, in_java_script: bool) -> ast.Ty {
-    base.todo("check: instantiateAliasOrInterfaceWithDefaults")
+    let declared_managed_type = c.get_declared_type_of_symbol(p, managed_sym)
+    // fetches interface type, or initializes symbol links type parameters
+    if (c.sym_flags(p, managed_sym) & ast.SF_TYPE_ALIAS) != 0 {
+        let params = c.type_alias_links.get(managed_sym.id).type_parameters
+        if params.len() >= type_arguments.len() {
+            let args = c.fill_missing_type_arguments(p, type_arguments, params, type_arguments.len(), in_java_script)
+            if args.len() == 0 {
+                return declared_managed_type
+            }
+            return c.get_type_alias_instantiation(p, managed_sym, args, TypeAlias {})
+        }
+    }
+    if (c.object_flags(declared_managed_type) & ast.OF_CLASS_OR_INTERFACE) != 0 {
+        let type_parameters = c.interface_type_parameters(declared_managed_type)
+        if type_parameters.len() >= type_arguments.len() {
+            let args = c.fill_missing_type_arguments(p, type_arguments, type_parameters, type_arguments.len(), in_java_script)
+            return c.create_type_reference(declared_managed_type, args)
+        }
+    }
+    ast.Ty {}
 }
 
 // jsx.go:1050
 pub fn Checker.get_jsx_library_managed_attributes(mut c: Checker, p: ast.Program, jsx_namespace: ast.Sym) -> ast.Sym {
-    base.todo("check: getJsxLibraryManagedAttributes")
+    if jsx_namespace.id != 0 {
+        let name = c.atom(p, "LibraryManagedAttributes")
+        let exports = c.get_exports_of_symbol(p, jsx_namespace)
+        return c.get_symbol(p, exports, name, ast.SF_TYPE)
+    }
+    ast.Sym {}
 }
 
 // jsx.go:1057
 pub fn Checker.get_jsx_element_type_symbol(mut c: Checker, p: ast.Program, jsx_namespace: ast.Sym) -> ast.Sym {
-    base.todo("check: getJsxElementTypeSymbol")
+    // JSX.ElementType [symbol]
+    if jsx_namespace.id != 0 {
+        let name = c.atom(p, "ElementType")
+        let exports = c.get_exports_of_symbol(p, jsx_namespace)
+        return c.get_symbol(p, exports, name, ast.SF_TYPE)
+    }
+    ast.Sym {}
 }
 
 // jsx.go:1073
 pub fn Checker.get_jsx_element_properties_name(mut c: Checker, p: ast.Program, jsx_namespace: ast.Sym) -> ast.Atom {
-    base.todo("check: getJsxElementPropertiesName")
+    let container = c.atom(p, "ElementAttributesProperty")
+    c.get_name_from_jsx_element_attributes_container(p, container, jsx_namespace)
 }
 
 // jsx.go:1077
 pub fn Checker.get_jsx_element_children_property_name(mut c: Checker, p: ast.Program, jsx_namespace: ast.Sym) -> ast.Atom {
-    base.todo("check: getJsxElementChildrenPropertyName")
+    if c.options.jsx == JsxEmit.ReactJSX || c.options.jsx == JsxEmit.ReactJSXDev {
+        // In these JsxEmit modes the children property is fixed to 'children'
+        return c.atom(p, "children")
+    }
+    let container = c.atom(p, "ElementChildrenAttribute")
+    c.get_name_from_jsx_element_attributes_container(p, container, jsx_namespace)
 }
 
 // jsx.go:1091
 pub fn Checker.get_name_from_jsx_element_attributes_container(mut c: Checker, p: ast.Program, name_of_attrib_prop_container: ast.Atom, jsx_namespace: ast.Sym) -> ast.Atom {
-    base.todo("check: getNameFromJsxElementAttributesContainer")
+    // JSX.ElementAttributesProperty | JSX.ElementChildrenAttribute [symbol]
+    if jsx_namespace.id != 0 {
+        let exports = c.get_exports_of_symbol(p, jsx_namespace)
+        let sym = c.get_symbol(p, exports, name_of_attrib_prop_container, ast.SF_TYPE)
+        if sym.id != 0 {
+            let t = c.get_declared_type_of_symbol(p, sym)
+            let properties = c.get_properties_of_type(p, t)
+            // Element Attributes has zero properties, so the element attributes type will be the class instance type
+            if properties.len() == 0 {
+                return c.atom(p, "")
+            }
+            if properties.len() == 1 {
+                return c.sym_name(p, properties.at(c, 0))
+            }
+            let decls = c.sym_declarations(p, sym)
+            if properties.len() > 1 && decls.len() != 0 {
+                // More than one property on ElementAttributesProperty is an error
+                let _ = c.error(p, decls.at(c, p, 0), diag.THE_GLOBAL_TYPE_JSX_0_MAY_NOT_HAVE_MORE_THAN_ONE_PROPERTY, [.Atom(name_of_attrib_prop_container)])
+            }
+        }
+    }
+    ast.ATOM_INTERNAL_MISSING
 }
 
 // jsx.go:1114
 pub fn Checker.get_static_type_of_referenced_jsx_constructor(mut c: Checker, p: ast.Program, context: ast.Node) -> ast.Ty {
-    base.todo("check: getStaticTypeOfReferencedJsxConstructor")
+    if p.tree.is_jsx_opening_fragment(context) {
+        return c.get_jsx_fragment_type(p, context)
+    }
+    let tag_name = p.tag_name(context)
+    if is_jsx_intrinsic_tag_name(p, tag_name) {
+        let result = c.get_intrinsic_attributes_type_from_jsx_opening_like_element(p, context)
+        let fake_signature = c.create_signature_for_jsx_intrinsic(p, context, result)
+        return c.get_or_create_type_from_signature(p, fake_signature)
+    }
+    let tag_type = c.check_expression_cached(p, tag_name)
+    if (c.flags(tag_type) & ast.TF_STRING_LITERAL) != 0 {
+        let result = c.get_intrinsic_attributes_type_from_string_literal_type(p, tag_type, context)
+        if result.id == 0 {
+            return c.error_type
+        }
+        let fake_signature = c.create_signature_for_jsx_intrinsic(p, context, result)
+        return c.get_or_create_type_from_signature(p, fake_signature)
+    }
+    tag_type
 }
 
 // jsx.go:1135
 pub fn Checker.get_intrinsic_attributes_type_from_string_literal_type(mut c: Checker, p: ast.Program, t: ast.Ty, location: ast.Node) -> ast.Ty {
-    base.todo("check: getIntrinsicAttributesTypeFromStringLiteralType")
+    // If the elemType is a stringLiteral type, we can then provide a check to make sure that the string literal type is one of the Jsx intrinsic element type
+    // For example:
+    //      var CustomTag: "h1" = "h1";
+    //      <CustomTag> Hello World </CustomTag>
+    let intrinsic_elements_name = c.atom(p, "IntrinsicElements")
+    let intrinsic_elements_type = c.get_jsx_type(p, intrinsic_elements_name, location)
+    if !c.is_error_type(p, intrinsic_elements_type) {
+        let string_literal_type_name = c.string_literal_value(t)
+        let intrinsic_prop = c.get_property_of_type(p, intrinsic_elements_type, string_literal_type_name)
+        if intrinsic_prop.id != 0 {
+            return c.get_type_of_symbol(p, intrinsic_prop)
+        }
+        let string_type = c.string_type
+        let index_signature_type = c.get_index_type_of_type(p, intrinsic_elements_type, string_type)
+        if index_signature_type.id != 0 {
+            return index_signature_type
+        }
+        return ast.Ty {}
+    }
+    // If we need to report an error, we already done so here. So just return any to prevent any more error downstream
+    c.any_type
 }
 
 // jsx.go:1157
 pub fn Checker.get_jsx_reference_kind(mut c: Checker, p: ast.Program, node: ast.Node) -> JsxReferenceKind {
-    base.todo("check: getJsxReferenceKind")
+    let tag_name = p.tag_name(node)
+    if is_jsx_intrinsic_tag_name(p, tag_name) {
+        return JsxReferenceKind.Mixed
+    }
+    let expr_type = c.check_expression(p, tag_name)
+    let tag_type = c.get_apparent_type(p, expr_type)
+    if c.get_signatures_of_type(p, tag_type, .Construct).len() != 0 {
+        return JsxReferenceKind.Component
+    }
+    if c.get_signatures_of_type(p, tag_type, .Call).len() != 0 {
+        return JsxReferenceKind.Function
+    }
+    JsxReferenceKind.Mixed
 }
 
 // jsx.go:1171
 pub fn Checker.create_signature_for_jsx_intrinsic(mut c: Checker, p: ast.Program, node: ast.Node, result: ast.Ty) -> ast.Sig {
-    base.todo("check: createSignatureForJSXIntrinsic")
+    let element_type = c.error_type
+    let ns = c.get_jsx_namespace_at(p, node)
+    if ns.id != 0 {
+        let exports = c.get_exports_of_symbol(p, ns)
+        let element_name = c.atom(p, "Element")
+        let type_symbol = c.get_symbol(p, exports, element_name, ast.SF_TYPE)
+        if type_symbol.id != 0 {
+            element_type = c.get_declared_type_of_symbol(p, type_symbol)
+        }
+    }
+    let props_name = c.atom(p, "props")
+    let parameter_symbol = c.new_symbol(ast.SF_FUNCTION_SCOPED_VARIABLE, props_name)
+    c.value_symbol_links.rows[c.value_symbol_links.place(parameter_symbol.id)].resolved_type = result
+    let parameters = c.syms([parameter_symbol])
+    c.new_signature(ast.SIG_NONE, ast.Node {}, Tys {}, ast.Sym {}, parameters, element_type, TypePredicate {}, 1)
 }
 
 // jsx.go:1188
 pub fn Checker.get_intrinsic_attributes_type_from_jsx_opening_like_element(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getIntrinsicAttributesTypeFromJsxOpeningLikeElement")
+    let links = c.jsx_element_links.get(node.id)
+    if links.resolved_jsx_element_attributes_type.id != 0 {
+        return links.resolved_jsx_element_attributes_type
+    }
+    let symbol = c.get_intrinsic_tag_symbol(p, node)
+    let flags = c.jsx_element_links.get(node.id).jsx_flags
+    if (flags & ast.JSX_INTRINSIC_NAMED_ELEMENT) != 0 {
+        let symbol_type = c.get_type_of_symbol(p, symbol)
+        let result = if symbol_type.id != 0 { symbol_type } else { c.error_type }
+        c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].resolved_jsx_element_attributes_type = result
+        return result
+    }
+    if (flags & ast.JSX_INTRINSIC_INDEXED_ELEMENT) != 0 {
+        let name = c.property_name_atom(p, p.tag_name(node))
+        let intrinsic_elements_name = c.atom(p, "IntrinsicElements")
+        let intrinsic_elements = c.get_jsx_type(p, intrinsic_elements_name, node)
+        let index_info = c.get_applicable_index_info_for_name(p, intrinsic_elements, name)
+        if index_info.id != 0 {
+            let value_type = c.index_info(index_info).value_type
+            c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].resolved_jsx_element_attributes_type = value_type
+            return value_type
+        }
+    }
+    let error_type = c.error_type
+    c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].resolved_jsx_element_attributes_type = error_type
+    error_type
 }
 
 // jsx.go:1214
 pub fn Checker.get_intrinsic_tag_symbol(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getIntrinsicTagSymbol")
+    let links = c.symbol_node_links.get(node.id)
+    if links.id != 0 {
+        return links
+    }
+    let intrinsic_elements_name = c.atom(p, "IntrinsicElements")
+    let intrinsic_elements_type = c.get_jsx_type(p, intrinsic_elements_name, node)
+    if !c.is_error_type(p, intrinsic_elements_type) {
+        // Property case
+        let tag_name = p.tag_name(node)
+        if !p.tree.is_identifier(tag_name) && !p.tree.is_jsx_namespaced_name(tag_name) {
+            assert false // Go: panic("Invalid tag name")
+        }
+        let prop_name = c.property_name_atom(p, tag_name)
+        let intrinsic_prop = c.get_property_of_type(p, intrinsic_elements_type, prop_name)
+        if intrinsic_prop.id != 0 {
+            c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].jsx_flags |= ast.JSX_INTRINSIC_NAMED_ELEMENT
+            c.symbol_node_links.set(node.id, intrinsic_prop)
+            return intrinsic_prop
+        }
+        // Intrinsic string indexer case
+        let string_literal = c.get_string_literal_type(prop_name)
+        let index_symbol = c.get_applicable_index_symbol(p, intrinsic_elements_type, string_literal)
+        if index_symbol.id != 0 {
+            c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].jsx_flags |= ast.JSX_INTRINSIC_INDEXED_ELEMENT
+            c.symbol_node_links.set(node.id, index_symbol)
+            return index_symbol
+        }
+        if c.get_type_of_property_or_index_signature_of_type(p, intrinsic_elements_type, prop_name).id != 0 {
+            c.jsx_element_links.rows[c.jsx_element_links.place(node.id)].jsx_flags |= ast.JSX_INTRINSIC_INDEXED_ELEMENT
+            let sym = c.type_symbol(intrinsic_elements_type)
+            c.symbol_node_links.set(node.id, sym)
+            return sym
+        }
+        // Wasn't found
+        let type_name = c.text_str("JSX.IntrinsicElements")
+        let _ = c.error(p, node, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Atom(prop_name), .Text(type_name)])
+        c.symbol_node_links.set(node.id, c.unknown_symbol)
+        return c.unknown_symbol
+    }
+    if c.no_implicit_any {
+        let name_arg = c.atom(p, "IntrinsicElements")
+        let _ = c.error(p, node, diag.JSX_ELEMENT_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_NO_INTERFACE_JSX_0_EXISTS, [.Atom(name_arg)])
+    }
+    c.symbol_node_links.set(node.id, c.unknown_symbol)
+    c.unknown_symbol
 }
 
 // jsx.go:1257
 pub fn Checker.get_jsx_stateless_element_type_at(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxStatelessElementTypeAt")
+    let jsx_element_type = c.get_jsx_element_type_at(p, location)
+    if jsx_element_type.id == 0 {
+        return ast.Ty {}
+    }
+    let null_type = c.null_type
+    c.get_union_type(p, [jsx_element_type, null_type])
 }
 
 // jsx.go:1265
 pub fn Checker.get_jsx_element_class_type_at(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxElementClassTypeAt")
+    let name = c.atom(p, "ElementClass")
+    let t = c.get_jsx_type(p, name, location)
+    if c.is_error_type(p, t) {
+        return ast.Ty {}
+    }
+    t
 }
 
 // jsx.go:1273
 pub fn Checker.get_jsx_element_type_at(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxElementTypeAt")
+    let name = c.atom(p, "Element")
+    c.get_jsx_type(p, name, location)
 }
 
 // jsx.go:1277
 pub fn Checker.get_jsx_element_type_type_at(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxElementTypeTypeAt")
+    let ns = c.get_jsx_namespace_at(p, location)
+    if ns.id == 0 {
+        return ast.Ty {}
+    }
+    let sym = c.get_jsx_element_type_symbol(p, ns)
+    if sym.id == 0 {
+        return ast.Ty {}
+    }
+    let in_js = p.tree.is_in_js_file(location)
+    let t = c.instantiate_alias_or_interface_with_defaults(p, sym, Tys {}, in_js)
+    if t.id == 0 || c.is_error_type(p, t) {
+        return ast.Ty {}
+    }
+    t
 }
 
 // jsx.go:1293
 pub fn Checker.get_jsx_type(mut c: Checker, p: ast.Program, name: ast.Atom, location: ast.Node) -> ast.Ty {
-    base.todo("check: getJsxType")
+    let ns = c.get_jsx_namespace_at(p, location)
+    if ns.id != 0 {
+        let exports = c.get_exports_of_symbol(p, ns)
+        if exports.id != 0 {
+            let type_symbol = c.get_symbol(p, exports, name, ast.SF_TYPE)
+            if type_symbol.id != 0 {
+                return c.get_declared_type_of_symbol(p, type_symbol)
+            }
+        }
+    }
+    c.error_type
 }
 
 // jsx.go:1304
 pub fn Checker.get_jsx_namespace_at(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Sym {
-    base.todo("check: getJsxNamespaceAt")
+    let has_links = location.id != 0
+    if has_links {
+        let cached = c.jsx_element_links.get(location.id).jsx_namespace
+        if cached.id != 0 && cached != c.unknown_symbol {
+            return cached
+        }
+    }
+    if !has_links || c.jsx_element_links.get(location.id).jsx_namespace != c.unknown_symbol {
+        let mut_resolved_namespace = c.get_jsx_namespace_container_for_implicit_import(p, location)
+        if mut_resolved_namespace.id == 0 || mut_resolved_namespace == c.unknown_symbol {
+            let namespace_name = c.get_jsx_namespace(p, location)
+            mut_resolved_namespace = c.resolve_name(p, location, namespace_name, ast.SF_NAMESPACE, diag.Message.none(), false, false)
+        }
+        let resolved_namespace = mut_resolved_namespace
+        if resolved_namespace.id != 0 {
+            let resolved = c.resolve_symbol(p, resolved_namespace)
+            let exports = c.get_exports_of_symbol(p, resolved)
+            let jsx_name = c.atom(p, "JSX")
+            let candidate0 = c.get_symbol(p, exports, jsx_name, ast.SF_NAMESPACE)
+            let candidate = c.resolve_symbol(p, candidate0)
+            if candidate.id != 0 && candidate != c.unknown_symbol {
+                if has_links {
+                    c.jsx_element_links.rows[c.jsx_element_links.place(location.id)].jsx_namespace = candidate
+                }
+                return candidate
+            }
+        }
+        if has_links {
+            let unknown_symbol = c.unknown_symbol
+            c.jsx_element_links.rows[c.jsx_element_links.place(location.id)].jsx_namespace = unknown_symbol
+        }
+    }
+    // JSX global fallback
+    let jsx_name = c.atom(p, "JSX")
+    let global = c.get_global_symbol(p, jsx_name, ast.SF_NAMESPACE, diag.Message.none())
+    let s = c.resolve_symbol(p, global)
+    if s.id == 0 || s == c.unknown_symbol {
+        return ast.Sym {}
+    }
+    s
 }
 
 // jsx.go:1339
 pub fn Checker.get_jsx_namespace(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Atom {
-    base.todo("check: getJsxNamespace")
+    if location.id != 0 {
+        let file = p.get_source_file_of_node(location)
+        if file.id != 0 {
+            let at = p.file_index(file).to_u64()
+            if p.tree.is_jsx_opening_fragment(location) {
+                if c.source_file_links[at].local_jsx_fragment_namespace.id != 0 {
+                    return c.source_file_links[at].local_jsx_fragment_namespace
+                }
+                if p.file_of(file).get_pragma_from_source_file("jsxfrag") is .Some(jsx_fragment_pragma) {
+                    let value = jsx_fragment_pragma.get_pragma_argument("factory")
+                    let entity = if value.len() == 0 { ast.Node {} } else {
+                        let factory_atom = c.atom(p, std.bytes.of_str(value))
+                        c.parse_isolated_entity_name(p, factory_atom)
+                    }
+                    c.source_file_links[at].local_jsx_fragment_factory = entity
+                    if entity.id != 0 {
+                        let first_ident = c.read(p).get_first_identifier(entity)
+                        let local_ns = c.read(p).identifier_text(first_ident)
+                        c.source_file_links[at].local_jsx_fragment_namespace = local_ns
+                        return local_ns
+                    }
+                }
+                let entity = c.get_jsx_fragment_factory_entity(p, location)
+                if entity.id != 0 {
+                    c.source_file_links[at].local_jsx_fragment_factory = entity
+                    let first_ident = c.read(p).get_first_identifier(entity)
+                    let local_ns = c.read(p).identifier_text(first_ident)
+                    c.source_file_links[at].local_jsx_fragment_namespace = local_ns
+                    return local_ns
+                }
+            } else {
+                let local_jsx_namespace = c.get_local_jsx_namespace(p, file)
+                if local_jsx_namespace.id != 0 {
+                    c.source_file_links[at].local_jsx_namespace = local_jsx_namespace
+                    return local_jsx_namespace
+                }
+            }
+        }
+    }
+    if c.jsx_namespace_name.id == 0 {
+        c.jsx_namespace_name = c.atom(p, "React")
+        if c.options.jsx_factory != "" {
+            let factory_atom = c.atom(p, std.bytes.of_str(c.options.jsx_factory))
+            let entity = c.parse_isolated_entity_name(p, factory_atom)
+            c.jsx_factory_entity = entity
+            if entity.id != 0 {
+                let first_ident = c.read(p).get_first_identifier(entity)
+                c.jsx_namespace_name = c.read(p).identifier_text(first_ident)
+            }
+        } else if c.options.react_namespace != "" {
+            c.jsx_namespace_name = c.atom(p, std.bytes.of_str(c.options.react_namespace))
+        }
+    }
+    if c.jsx_factory_entity.id == 0 {
+        let left = c.made_nodes.new_identifier(c.jsx_namespace_name)
+        let create_element = c.atom(p, "createElement")
+        let right = c.made_nodes.new_identifier(create_element)
+        c.jsx_factory_entity = c.made_nodes.new_qualified_name(left, right)
+    }
+    c.jsx_namespace_name
 }
 
 // jsx.go:1388
 pub fn Checker.get_local_jsx_namespace(mut c: Checker, p: ast.Program, file: ast.Node) -> ast.Atom {
-    base.todo("check: getLocalJsxNamespace")
+    let at = p.file_index(file).to_u64()
+    if c.source_file_links[at].local_jsx_namespace.id != 0 {
+        return c.source_file_links[at].local_jsx_namespace
+    }
+    if p.file_of(file).get_pragma_from_source_file("jsx") is .Some(jsx_pragma) {
+        let value = jsx_pragma.get_pragma_argument("factory")
+        let entity = if value.len() == 0 { ast.Node {} } else {
+            let factory_atom = c.atom(p, std.bytes.of_str(value))
+            c.parse_isolated_entity_name(p, factory_atom)
+        }
+        c.source_file_links[at].local_jsx_factory = entity
+        if entity.id != 0 {
+            let first_ident = c.read(p).get_first_identifier(entity)
+            let local_ns = c.read(p).identifier_text(first_ident)
+            c.source_file_links[at].local_jsx_namespace = local_ns
+            return local_ns
+        }
+    }
+    ast.Atom {}
 }
 
 // jsx.go:1404
 pub fn Checker.get_jsx_factory_entity(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Node {
-    base.todo("check: getJsxFactoryEntity")
+    if location.id != 0 {
+        let _ = c.get_jsx_namespace(p, location)
+        let file = p.get_source_file_of_node(location)
+        if file.id != 0 {
+            let at = p.file_index(file).to_u64()
+            if c.source_file_links[at].local_jsx_factory.id != 0 {
+                return c.source_file_links[at].local_jsx_factory
+            }
+        }
+    }
+    c.jsx_factory_entity
 }
 
 // jsx.go:1414
 pub fn Checker.get_jsx_fragment_factory_entity(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Node {
-    base.todo("check: getJsxFragmentFactoryEntity")
+    if location.id != 0 {
+        let file = p.get_source_file_of_node(location)
+        if file.id != 0 {
+            let at = p.file_index(file).to_u64()
+            if c.source_file_links[at].local_jsx_fragment_factory.id != 0 {
+                return c.source_file_links[at].local_jsx_fragment_factory
+            }
+            if p.file_of(file).get_pragma_from_source_file("jsxfrag") is .Some(jsx_frag_pragma) {
+                let value = jsx_frag_pragma.get_pragma_argument("factory")
+                let entity = if value.len() == 0 { ast.Node {} } else {
+                    let factory_atom = c.atom(p, std.bytes.of_str(value))
+                    c.parse_isolated_entity_name(p, factory_atom)
+                }
+                c.source_file_links[at].local_jsx_fragment_factory = entity
+                return entity
+            }
+        }
+    }
+    if c.options.jsx_fragment_factory != "" {
+        let factory_atom = c.atom(p, std.bytes.of_str(c.options.jsx_fragment_factory))
+        return c.parse_isolated_entity_name(p, factory_atom)
+    }
+    ast.Node {}
 }
 
 // jsx.go:1435
 pub fn Checker.parse_isolated_entity_name(mut c: Checker, p: ast.Program, name: ast.Atom) -> ast.Node {
-    base.todo("check: parseIsolatedEntityName")
+    let parsed = syntax.parse.parse_isolated_entity_name(c.atom_text(p, name))
+    let root = parsed.info.root
+    if root.id == 0 {
+        return ast.Node {}
+    }
+    // The nodes are made in the checker's overlay: the entity name is one or more identifiers.
+    let parts: Vec<ast.Atom> = []
+    let stack: Vec<ast.Node> = [root]
+    while stack.len() != 0 {
+        let x = stack.pop() ?? ast.Node {}
+        if parsed.tree.kind(x) == .QualifiedName {
+            stack.push(parsed.tree.qualified_name_right(x))
+            stack.push(parsed.tree.qualified_name_left(x))
+        } else {
+            let atom = parsed.tree.identifier_text(x)
+            let bytes = parsed.atoms.text(atom).to_vec()
+            parts.push(c.atom(p, bytes))
+        }
+    }
+    let node = c.made_nodes.new_identifier(parts[0])
+    for i in 1..parts.len() {
+        let right = c.made_nodes.new_identifier(parts[i])
+        let qualified = c.made_nodes.new_qualified_name(node, right)
+        c.made_nodes.set_parent(node, qualified)
+        c.made_nodes.set_parent(right, qualified)
+        node = qualified
+    }
+    node
 }
 
 // jsx.go:1443
 pub fn mark_as_synthetic(p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: markAsSynthetic")
+    // Nodes of the checker's overlay have synthetic spans already.
+    let _ = p
+    let _ = node
+    false
 }
 
 // jsx.go:1449
 pub fn Checker.get_jsx_namespace_container_for_implicit_import(mut c: Checker, p: ast.Program, location: ast.Node) -> ast.Sym {
-    base.todo("check: getJsxNamespaceContainerForImplicitImport")
+    let file = p.get_source_file_of_node(location)
+    let links = c.jsx_element_links.get(file.id)
+    if links.jsx_implicit_import_container.id != 0 {
+        return if links.jsx_implicit_import_container == c.unknown_symbol { ast.Sym {} } else { links.jsx_implicit_import_container }
+    }
+    let canonical_error_tag = links.first_jsx_tag_in_file
+    let tag = canonical_error_tag
+    if tag.id == 0 {
+        tag = find_first_jsx_tag(p, file)
+        if tag.id != 0 {
+            c.jsx_element_links.rows[c.jsx_element_links.place(file.id)].first_jsx_tag_in_file = tag
+        }
+    }
+    let (module_reference, specifier) = c.get_jsx_runtime_import_specifier(p, file)
+    if module_reference.id == 0 {
+        return ast.Sym {}
+    }
+    let error_location = if specifier.id != 0 { specifier } else { tag }
+    let mod = c.resolve_external_module(p, error_location, module_reference,
+        diag.THIS_JSX_TAG_REQUIRES_THE_MODULE_PATH_0_TO_EXIST_BUT_NONE_COULD_BE_FOUND_MAKE_SURE_YOU_HAVE_TYPES_FOR_THE_APPROPRIATE__f16776f55, tag, false, ast.Ty {})
+    let result = ast.Sym {}
+    if mod.id != 0 && mod != c.unknown_symbol {
+        let resolved_mod = c.resolve_symbol(p, mod)
+        result = c.get_merged_symbol(p, resolved_mod)
+    }
+    c.jsx_element_links.rows[c.jsx_element_links.place(file.id)].jsx_implicit_import_container = if result.id != 0 { result } else { c.unknown_symbol }
+    result
 }
 
 // jsx.go:1486
 pub fn Checker.get_jsx_runtime_import_specifier(c: Checker, p: ast.Program, file: ast.Node) -> (ast.Atom, ast.Node) {
-    base.todo("check: getJSXRuntimeImportSpecifier")
+    let at = p.file_index(file).to_u64()
+    (c.host.files[at].jsx_import_specifier, c.host.files[at].jsx_runtime_import_specifier_node)
 }
