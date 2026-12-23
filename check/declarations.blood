@@ -379,102 +379,410 @@ pub fn Checker.check_accessor_declaration(mut c: Checker, p: ast.Program, node: 
 
 // checker.go:3071
 pub fn Checker.check_type_reference_node(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeReferenceNode")
+    let type_arguments = p.type_arguments(node)
+    let _ = c.check_grammar_type_arguments(p, node, type_arguments)
+    if p.kind(node) == .TypeReference && (p.flags(node) & ast.NF_JSDOC) == 0 {
+        let type_name = p.type_reference_type_name(node)
+        if type_arguments.id != 0 && p.span(type_name).end != p.list_span(type_arguments).pos {
+            let file = p.file_of(node)
+            let variant = if file.options.language_variant == 1 { syntax.scan.LanguageVariant.JSX } else { syntax.scan.LanguageVariant.Standard }
+            if syntax.scan.scan_token_at_position(file.text, p.span(type_name).end, variant) == .DotToken {
+                let start = syntax.scan.skip_trivia(file.text, p.span(type_name).end)
+                let _ = c.grammar_error_at_pos(p, node, start, 1, diag.JSDOC_TYPES_CAN_ONLY_BE_USED_INSIDE_DOCUMENTATION_COMMENTS, [])
+            }
+        }
+    }
+    c.check_source_elements(p, nodes_of(p, type_arguments))
+    if !(is_const_type_reference(p, node) && p.tree.is_assertion_expression(p.parent(node))) {
+        c.check_type_reference_or_import(p, node)
+    }
 }
 
 // checker.go:3089
 pub fn Checker.check_type_reference_or_import(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeReferenceOrImport")
+    let t = c.get_type_from_type_node(p, node)
+    if !c.is_error_type(p, t) {
+        if p.list_len(p.type_arguments(node)) != 0 {
+            let type_parameters = c.get_type_parameters_for_type_reference_or_import(p, node)
+            if type_parameters.len() != 0 {
+                let _ = c.check_type_argument_constraints(p, node, type_parameters)
+            }
+        }
+        let symbol = c.get_resolved_symbol_or_nil(p, node)
+        if symbol.id != 0 {
+            let declarations = c.sym_declarations(p, symbol)
+            for i in 0..declarations.len() {
+                let d = declarations.at(c, p, i)
+                if p.tree.is_type_declaration(d) && c.is_deprecated_declaration(p, d) {
+                    let location = c.get_deprecated_suggestion_node(p, node)
+                    let name = c.sym_name(p, symbol)
+                    let _ = c.add_deprecated_suggestion(p, location, declarations, name)
+                    break
+                }
+            }
+        }
+    }
 }
 
 // checker.go:3107
 pub fn Checker.check_type_argument_constraints(mut c: Checker, p: ast.Program, node: ast.Node, type_parameters: Tys) -> bool {
-    base.todo("check: checkTypeArgumentConstraints")
+    let type_arguments = Tys {}
+    let mapper = ast.Mapper {}
+    let result = true
+    for i in 0..type_parameters.len() {
+        let type_parameter = type_parameters.at(c, i)
+        let constraint = c.get_constraint_of_type_parameter(p, type_parameter)
+        if constraint.id != 0 {
+            if type_arguments.is_nil() {
+                type_arguments = c.get_effective_type_arguments(p, node, type_parameters)
+                mapper = c.new_type_mapper(type_parameters, type_arguments)
+            }
+            if result {
+                let instantiated = c.instantiate_type(p, constraint, mapper)
+                let args = p.type_arguments(node)
+                let error_node = if i < p.list_len(args) { p.list_at(args, i) } else { ast.Node {} }
+                let arg = type_arguments.at(c, i)
+                if !c.check_type_assignable_to(p, arg, instantiated, error_node, diag.TYPE_0_DOES_NOT_SATISFY_THE_CONSTRAINT_1) {
+                    result = false
+                }
+            }
+        }
+    }
+    result
 }
 
 // checker.go:3124
 pub fn Checker.get_deprecated_suggestion_node(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getDeprecatedSuggestionNode")
+    let current = p.tree.skip_parentheses(node)
+    match p.kind(current) {
+        .CallExpression | .Decorator | .NewExpression => c.get_deprecated_suggestion_node(p, p.expression(current)),
+        .TaggedTemplateExpression => c.get_deprecated_suggestion_node(p, p.tree.tagged_template_expression_tag(current)),
+        .JsxOpeningElement | .JsxSelfClosingElement => c.get_deprecated_suggestion_node(p, p.tag_name(current)),
+        .ElementAccessExpression => current,
+        .PropertyAccessExpression => p.name(current),
+        .TypeReference => {
+            let type_name = p.type_reference_type_name(current)
+            if p.tree.is_qualified_name(type_name) { return p.qualified_name_right(type_name) }
+            current
+        }
+        _ => current
+    }
 }
 
 // checker.go:3146
 pub fn Checker.check_type_predicate(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypePredicate")
+    let _ = c.check_source_element(p, p.type_node(node))
+    let parent = c.get_type_predicate_parent(p, node)
+    if parent.id == 0 {
+        let _ = c.error(p, node, diag.A_TYPE_PREDICATE_IS_ONLY_ALLOWED_IN_RETURN_TYPE_POSITION_FOR_FUNCTIONS_AND_METHODS, [])
+        return
+    }
+    let signature = c.get_signature_from_declaration(p, parent)
+    let type_predicate = c.get_type_predicate_of_signature(p, signature)
+    if type_predicate.id == 0 { return }
+    let rec = c.type_predicate(type_predicate)
+    let parameter_name = p.tree.type_predicate_parameter_name(node)
+    if rec.kind != .This && rec.kind != .AssertsThis {
+        if rec.parameter_index >= 0 {
+            let parameters = c.signature(signature).parameters
+            if c.signature_has_rest_parameter(p, signature) && rec.parameter_index == (parameters.len() - 1).to_i32() {
+                let _ = c.error(p, parameter_name, diag.A_TYPE_PREDICATE_CANNOT_REFERENCE_A_REST_PARAMETER, [])
+            } else {
+                if rec.t.id != 0 {
+                    let parameter_symbol = parameters.at(c, rec.parameter_index.to_u32())
+                    let parameter_type = c.get_type_of_symbol(p, parameter_symbol)
+                    let output = c.open_output()
+                    let ok = c.check_type_assignable_to_ex(p, rec.t, parameter_type, p.type_node(node), diag.Message.none(), output)
+                    let diags = c.close_output(output)
+                    if !ok {
+                        if diags.len() != 0 {
+                            let chain = c.new_diagnostic_chain(diags[0], diag.A_TYPE_PREDICATE_S_TYPE_MUST_BE_ASSIGNABLE_TO_ITS_PARAMETER_S_TYPE, [])
+                            let _ = c.add_diagnostic(p, chain)
+                        }
+                    }
+                }
+            }
+        } else if parameter_name.id != 0 {
+            let has_reported_error = false
+            let params = p.parameters(parent)
+            for i in 0..p.list_len(params) {
+                let name = p.name(p.list_at(params, i))
+                if p.tree.is_binding_pattern(name) &&
+                    c.check_if_type_predicate_variable_is_declared_in_binding_pattern(p, name, parameter_name, rec.parameter_name) {
+                    has_reported_error = true
+                    break
+                }
+            }
+            if !has_reported_error {
+                let _ = c.error(p, parameter_name, diag.CANNOT_FIND_PARAMETER_0, [.Atom(rec.parameter_name)])
+            }
+        }
+    }
 }
 
 // checker.go:3190
 pub fn Checker.get_type_predicate_parent(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getTypePredicateParent")
+    let parent = p.parent(node)
+    match p.kind(parent) {
+        .ArrowFunction | .CallSignature | .FunctionDeclaration | .FunctionExpression | .FunctionType |
+        .MethodDeclaration | .MethodSignature => {
+            if p.type_node(parent) == node { return parent }
+        }
+        _ => {}
+    }
+    ast.Node {}
 }
 
 // checker.go:3202
 pub fn Checker.check_if_type_predicate_variable_is_declared_in_binding_pattern(mut c: Checker, p: ast.Program, pattern: ast.Node, predicate_variable_node: ast.Node, predicate_variable_name: ast.Atom) -> bool {
-    base.todo("check: checkIfTypePredicateVariableIsDeclaredInBindingPattern")
+    let elements = p.elements(pattern)
+    for i in 0..p.list_len(elements) {
+        let name = p.name(p.list_at(elements, i))
+        if name.id == 0 { continue }
+        if p.kind(name) == .Identifier && p.text(name) == predicate_variable_name {
+            let _ = c.error(p, predicate_variable_node, diag.A_TYPE_PREDICATE_CANNOT_REFERENCE_ELEMENT_0_IN_A_BINDING_PATTERN, [.Atom(predicate_variable_name)])
+            return true
+        }
+        if p.kind(name) == .ArrayBindingPattern || p.kind(name) == .ObjectBindingPattern {
+            if c.check_if_type_predicate_variable_is_declared_in_binding_pattern(p, name, predicate_variable_node, predicate_variable_name) { return true }
+        }
+    }
+    false
 }
 
 // checker.go:3221
 pub fn Checker.check_type_query(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeQuery")
+    let _ = c.get_type_from_type_query_node(p, node)
 }
 
 // checker.go:3225
 pub fn Checker.check_type_literal(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeLiteral")
+    c.check_source_elements(p, nodes_of(p, p.members(node)))
+    let t = c.get_type_from_type_literal_or_function_or_constructor_type_node(p, node)
+    let symbol = c.type_symbol(t)
+    c.check_index_constraints(p, t, symbol, false)
+    c.check_type_for_duplicate_index_signatures(p, node)
+    c.check_object_type_for_duplicate_declarations(p, node, false)
+}
+
+priv fn Checker.check_duplicate_member_name(mut c: Checker, p: ast.Program, node: ast.Node, symbol: ast.Sym, kind: u32, is_static: bool, mut names: Map<ast.Atom, u32>) {
+    if c.sym_declarations(p, symbol).len() > 1 {
+        let name = c.sym_name(p, symbol)
+        let state = names.lookup(name) ?? 0
+        if state == 0 {
+            names.insert(name, kind)
+        } else if state == 1 || (state == 2 && kind != 2) {
+            c.report_duplicate_member_errors(p, node, name, true, is_static, diag.DUPLICATE_IDENTIFIER_0)
+            names.insert(name, 3)
+        }
+    }
 }
 
 // checker.go:3233
 pub fn Checker.check_object_type_for_duplicate_declarations(mut c: Checker, p: ast.Program, node: ast.Node, check_private_names: bool) {
-    base.todo("check: checkObjectTypeForDuplicateDeclarations")
+    let instance_names = Map.new<ast.Atom, u32>()
+    let static_names = Map.new<ast.Atom, u32>()
+    let private_names = Map.new<ast.Atom, u32>()
+    let node_in_ambient_context = (p.flags(node) & ast.NF_AMBIENT) != 0
+    let members = p.members(node)
+    for i in 0..p.list_len(members) {
+        let member = p.list_at(members, i)
+        if p.kind(member) == .Constructor {
+            let params = p.parameters(member)
+            for j in 0..p.list_len(params) {
+                let param = p.list_at(params, j)
+                if p.tree.is_parameter_property_declaration(param, member) && !p.tree.is_binding_pattern(p.name(param)) {
+                    let symbol = c.get_symbol_of_declaration(p, param)
+                    c.check_duplicate_member_name(p, node, symbol, 1, false, mut instance_names)
+                }
+            }
+        } else {
+            let symbol = c.get_symbol_of_declaration(p, member)
+            let is_static = p.tree.has_static_modifier(member)
+            if !node_in_ambient_context && is_static && symbol.id != 0 && c.sym_name(p, symbol) == ast.ATOM_PROTOTYPE {
+                let node_symbol = c.get_symbol_of_declaration(p, node)
+                let owner = c.symbol_to_string(p, node_symbol)
+                let name = c.sym_name(p, symbol)
+                let _ = c.error(p, p.name(member), diag.STATIC_PROPERTY_0_CONFLICTS_WITH_BUILT_IN_PROPERTY_FUNCTION_0_OF_CONSTRUCTOR_FUNCTION_1, [.Atom(name), .Atom(name), .Text(owner)])
+            }
+            if (p.kind(member) == .PropertyDeclaration && !p.tree.has_accessor_modifier(member)) || p.kind(member) == .PropertySignature {
+                if is_static { c.check_duplicate_member_name(p, node, symbol, 1, true, mut static_names) }
+                else { c.check_duplicate_member_name(p, node, symbol, 1, false, mut instance_names) }
+            } else if p.tree.is_accessor(member) || (p.kind(member) == .PropertyDeclaration && p.tree.has_accessor_modifier(member)) {
+                if is_static { c.check_duplicate_member_name(p, node, symbol, 2, true, mut static_names) }
+                else { c.check_duplicate_member_name(p, node, symbol, 2, false, mut instance_names) }
+            }
+            if check_private_names && p.name(member).id != 0 && p.kind(p.name(member)) == .PrivateIdentifier {
+                let name = c.sym_name(p, symbol)
+                let flags = private_names.lookup(name) ?? 0
+                if flags != 3 {
+                    let next_flags = flags | (if p.tree.is_static(member) { 2 } else { 1 })
+                    private_names.insert(name, next_flags)
+                    if next_flags == 3 {
+                        c.report_duplicate_member_errors(p, node, name, false, false, diag.DUPLICATE_IDENTIFIER_0_STATIC_AND_INSTANCE_ELEMENTS_CANNOT_SHARE_THE_SAME_PRIVATE_NAME)
+                    }
+                }
+            }
+        }
+    }
 }
 
 // checker.go:3304
 pub fn Checker.report_duplicate_member_errors(mut c: Checker, p: ast.Program, node: ast.Node, name: ast.Atom, check_static: bool, is_static: bool, message: diag.Message) {
-    base.todo("check: reportDuplicateMemberErrors")
+    let members = p.members(node)
+    for i in 0..p.list_len(members) {
+        let member = p.list_at(members, i)
+        if p.kind(member) == .Constructor {
+            let params = p.parameters(member)
+            for j in 0..p.list_len(params) {
+                let param = p.list_at(params, j)
+                if p.tree.is_parameter_property_declaration(param, member) && !p.tree.is_binding_pattern(p.name(param)) {
+                    let symbol = c.get_symbol_of_declaration(p, param)
+                    if c.sym_name(p, symbol) == name {
+                        let text = c.symbol_to_string(p, symbol)
+                        let _ = c.error(p, p.name(param), message, [.Text(text)])
+                    }
+                }
+            }
+        } else {
+            let symbol = c.get_symbol_of_declaration(p, member)
+            if symbol.id != 0 && c.sym_name(p, symbol) == name && (!check_static || is_static == p.tree.is_static(member)) {
+                let text = c.symbol_to_string(p, symbol)
+                let _ = c.error(p, p.name(member), message, [.Text(text)])
+            }
+        }
+    }
 }
 
 // checker.go:3320
 pub fn Checker.check_array_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkArrayType")
+    let _ = c.check_source_element(p, p.array_type_element_type(node))
 }
 
 // checker.go:3324
 pub fn Checker.check_tuple_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTupleType")
+    let seen_optional_element = false
+    let seen_rest_element = false
+    let elements = p.elements(node)
+    for i in 0..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        let flags = c.get_tuple_element_flags(p, e)
+        if (flags & ast.EF_VARIADIC) != 0 {
+            let t = c.get_type_from_type_node(p, p.type_node(e))
+            if !c.is_array_like_type(p, t) {
+                let _ = c.error(p, e, diag.A_REST_ELEMENT_TYPE_MUST_BE_AN_ARRAY_TYPE, [])
+                break
+            }
+            if c.is_array_type(p, t) || (c.is_tuple_type(p, t) && (c.target_tuple(t).combined_flags & ast.EF_REST) != 0) {
+                flags |= ast.EF_REST
+            }
+        }
+        if (flags & ast.EF_REST) != 0 {
+            if seen_rest_element {
+                let _ = c.grammar_error_on_node(p, e, diag.A_REST_ELEMENT_CANNOT_FOLLOW_ANOTHER_REST_ELEMENT, [])
+                break
+            }
+            seen_rest_element = true
+        } else if (flags & ast.EF_OPTIONAL) != 0 {
+            if seen_rest_element {
+                let _ = c.grammar_error_on_node(p, e, diag.AN_OPTIONAL_ELEMENT_CANNOT_FOLLOW_A_REST_ELEMENT, [])
+                break
+            }
+            seen_optional_element = true
+        } else if (flags & ast.EF_REQUIRED) != 0 && seen_optional_element {
+            let _ = c.grammar_error_on_node(p, e, diag.A_REQUIRED_ELEMENT_CANNOT_FOLLOW_AN_OPTIONAL_ELEMENT, [])
+            break
+        }
+    }
+    c.check_source_elements(p, nodes_of(p, elements))
+    let _ = c.get_type_from_type_node(p, node)
 }
 
 // checker.go:3361
 pub fn Checker.check_union_or_intersection_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkUnionOrIntersectionType")
+    c.check_child_source_elements_of(p, node)
+    let _ = c.get_type_from_type_node(p, node)
+}
+
+priv fn Checker.check_child_source_elements_of(mut c: Checker, p: ast.Program, node: ast.Node) {
+    let children = p.children(node)
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { break () }
+        let _ = c.check_source_element(p, child)
+    }
 }
 
 // checker.go:3366
 pub fn Checker.check_this_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkThisType")
+    let _ = c.get_type_from_this_type_node(p, node)
 }
 
 // checker.go:3370
 pub fn Checker.check_type_operator(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTypeOperator")
+    let _ = c.check_grammar_type_operator_node(p, node)
+    let _ = c.check_source_element(p, p.type_node(node))
 }
 
 // checker.go:3375
 pub fn Checker.check_conditional_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkConditionalType")
+    c.check_child_source_elements_of(p, node)
 }
 
 // checker.go:3379
 pub fn Checker.check_infer_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkInferType")
+    let found = p.tree.find_ancestor(node) { n =>
+        let parent = p.parent(n)
+        parent.id != 0 && p.kind(parent) == .ConditionalType && p.tree.conditional_type_extends_type(parent) == n
+    }
+    if found.id == 0 {
+        let _ = c.grammar_error_on_node(p, node, diag.X_INFER_DECLARATIONS_ARE_ONLY_PERMITTED_IN_THE_EXTENDS_CLAUSE_OF_A_CONDITIONAL_TYPE, [])
+    }
+    let type_parameter_node = p.tree.infer_type_type_parameter(node)
+    let _ = c.check_source_element(p, type_parameter_node)
+    let symbol = c.get_symbol_of_declaration(p, type_parameter_node)
+    if c.sym_declarations(p, symbol).len() > 1 {
+        if !c.declared_type_links.get(symbol.id).type_parameters_checked {
+            c.declared_type_links.rows[c.declared_type_links.place(symbol.id)].type_parameters_checked = true
+            let type_parameter = c.get_declared_type_of_type_parameter(p, symbol)
+            let declarations = c.get_declarations_of_kind(p, symbol, .TypeParameter)
+            let targets = c.tys([type_parameter])
+            if !c.are_type_parameters_identical(p, declarations, targets, { c, p, decl => c.nodes([decl]) }) {
+                let name = c.symbol_to_string(p, symbol)
+                for i in 0..declarations.len() {
+                    let declaration = declarations.at(c, p, i)
+                    let _ = c.error(p, p.name(declaration), diag.ALL_DECLARATIONS_OF_0_MUST_HAVE_IDENTICAL_CONSTRAINTS, [.Text(name)])
+                }
+            }
+        }
+    }
+    c.register_for_unused_identifiers_check(p, node)
 }
 
 // checker.go:3406
 pub fn Checker.check_template_literal_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTemplateLiteralType")
+    let spans = p.template_literal_type_template_spans(node)
+    for i in 0..p.list_len(spans) {
+        let span = p.list_at(spans, i)
+        let type_node = p.template_literal_type_span_type(span)
+        let _ = c.check_source_element(p, type_node)
+        let t = c.get_type_from_type_node(p, type_node)
+        let constraint = c.template_constraint_type
+        let _ = c.check_type_assignable_to(p, t, constraint, type_node, diag.Message.none())
+    }
+    let _ = c.get_type_from_type_node(p, node)
 }
 
 // checker.go:3415
 pub fn Checker.check_import_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkImportType")
+    let _ = c.check_source_element(p, p.import_type_argument(node))
+    let attributes = p.import_type_attributes(node)
+    if attributes.id != 0 {
+        let _ = c.check_grammar_import_attribute_values(p, attributes)
+        let _ = c.get_resolution_mode_override(p, attributes, true)
+    }
+    c.check_type_reference_or_import(p, node)
+    c.check_import_attributes(p, node)
 }
 
 // checker.go:3426
@@ -491,32 +799,108 @@ pub fn Checker.get_resolution_mode_override(mut c: Checker, p: ast.Program, node
 
 // checker.go:3435
 pub fn Checker.check_named_tuple_member(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkNamedTupleMember")
+    let dot_dot_dot_token = p.tree.dot_dot_dot_token(node)
+    let question_token = p.tree.question_token(node)
+    let type_node = p.type_node(node)
+    if dot_dot_dot_token.id != 0 && question_token.id != 0 {
+        let _ = c.grammar_error_on_node(p, node, diag.A_TUPLE_MEMBER_CANNOT_BE_BOTH_OPTIONAL_AND_REST, [])
+    }
+    if p.kind(type_node) == .OptionalType {
+        let _ = c.grammar_error_on_node(p, type_node, diag.A_LABELED_TUPLE_ELEMENT_IS_DECLARED_AS_OPTIONAL_WITH_A_QUESTION_MARK_AFTER_THE_NAME_AND_BEFORE_THE_COLON_RATHER_THAN_A_6e96f08cf, [])
+    }
+    if p.kind(type_node) == .RestType {
+        let _ = c.grammar_error_on_node(p, type_node, diag.A_LABELED_TUPLE_ELEMENT_IS_DECLARED_AS_REST_WITH_A_BEFORE_THE_NAME_RATHER_THAN_BEFORE_THE_TYPE, [])
+    }
+    let _ = c.check_source_element(p, type_node)
+    let _ = c.get_type_from_type_node(p, node)
 }
 
 // checker.go:3450
 pub fn Checker.check_indexed_access_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkIndexedAccessType")
+    c.check_child_source_elements_of(p, node)
+    let t = c.get_type_from_indexed_access_type_node(p, node)
+    let _ = c.check_indexed_access_index_type(p, t, node)
 }
 
 // checker.go:3455
 pub fn Checker.check_mapped_type(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkMappedType")
+    let _ = c.check_grammar_mapped_type(p, node)
+    let type_parameter = p.tree.mapped_type_type_parameter(node)
+    let name_type_node = p.tree.mapped_type_name_type(node)
+    let type_node = p.type_node(node)
+    let _ = c.check_source_element(p, type_parameter)
+    let _ = c.check_source_element(p, name_type_node)
+    let _ = c.check_source_element(p, type_node)
+    if type_node.id == 0 {
+        c.report_implicit_any(p, node, c.any_type, .Normal)
+    }
+    let t = c.get_type_from_mapped_type_node(p, node)
+    let name_type = c.get_name_type_from_mapped_type(p, t)
+    let string_number_symbol = c.string_number_symbol_type
+    if name_type.id != 0 {
+        let _ = c.check_type_assignable_to(p, name_type, string_number_symbol, name_type_node, diag.Message.none())
+    } else {
+        let constraint_type = c.get_constraint_type_from_mapped_type(p, t)
+        let constraint_node = p.type_parameter_constraint(type_parameter)
+        let _ = c.check_type_assignable_to(p, constraint_type, string_number_symbol, constraint_node, diag.Message.none())
+    }
 }
 
 // checker.go:3474
 pub fn Checker.check_function_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkFunctionDeclaration")
+    c.check_function_or_method_declaration(p, node)
+    let _ = c.check_grammar_for_generator(p, node)
+    c.check_collisions_for_declaration_name(p, node, p.name(node))
 }
 
 // checker.go:3480
 pub fn Checker.check_function_or_method_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkFunctionOrMethodDeclaration")
+    c.check_decorators(p, node)
+    c.check_signature_declaration(p, node)
+    let function_flags = p.tree.get_function_flags(node)
+    if p.name(node).id != 0 && p.kind(p.name(node)) == .ComputedPropertyName {
+        let _ = c.check_computed_property_name(p, p.name(node))
+    }
+    if c.has_bindable_name(p, node) {
+        let symbol = c.get_symbol_of_declaration(p, node)
+        let local_symbol = p.local_symbol(node)
+        let local = if local_symbol.id != 0 { local_symbol } else { symbol }
+        if (p.flags(node) & ast.NF_JAVA_SCRIPT_FILE) == 0 {
+            c.check_function_or_constructor_symbol(p, local)
+        }
+        if c.sym_parent(p, symbol).id != 0 {
+            c.check_function_or_constructor_symbol(p, symbol)
+        }
+    }
+    let body = p.body(node)
+    let _ = c.check_source_element(p, body)
+    let return_annotation = c.get_return_type_from_annotation(p, node)
+    c.check_all_code_paths_in_non_void_function_return_or_throw(p, node, return_annotation)
+    let full = p.full_signature(node)
+    if full.id != 0 {
+        let _ = c.check_source_element(p, full)
+        let full_type = c.get_type_from_type_node(p, full)
+        if c.get_contextual_call_signature(p, full_type, node).id == 0 {
+            let _ = c.error(p, full, diag.A_JSDOC_TYPE_TAG_ON_A_FUNCTION_MUST_HAVE_A_SIGNATURE_WITH_THE_CORRECT_NUMBER_OF_ARGUMENTS, [])
+        }
+    }
+    if p.type_node(node).id == 0 {
+        if p.tree.node_is_missing(body) && !is_private_within_ambient(p, node) {
+            let any_type = c.any_type
+            c.report_implicit_any(p, node, any_type, .Normal)
+        }
+        if (function_flags & ast.FUNC_GENERATOR) != 0 && !p.tree.node_is_missing(body) {
+            let signature = c.get_signature_from_declaration(p, node)
+            let _ = c.get_return_type_of_signature(p, signature)
+        }
+    }
 }
 
 // checker.go:3532
 pub fn Checker.check_function_or_constructor_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) {
-    base.todo("check: checkFunctionOrConstructorSymbol")
+    if c.constructor_or_function_checked.add_if_absent(id_key(symbol.id)) {
+        c.check_function_or_constructor_symbol_worker(p, symbol)
+    }
 }
 
 // checker.go:3539
@@ -526,12 +910,32 @@ pub fn Checker.check_function_or_constructor_symbol_worker(mut c: Checker, p: as
 
 // checker.go:3772
 pub fn Checker.get_effective_declaration_flags(mut c: Checker, p: ast.Program, n: ast.Node, flags_to_check: u32) -> u32 {
-    base.todo("check: getEffectiveDeclarationFlags")
+    let flags = c.get_combined_modifier_flags_cached(p, n)
+    let parent = p.parent(n)
+    if p.kind(parent) != .InterfaceDeclaration && p.kind(parent) != .ClassDeclaration && p.kind(parent) != .ClassExpression &&
+        (p.flags(n) & ast.NF_AMBIENT) != 0 {
+        let container = get_enclosing_container(p, n)
+        if container.id != 0 && (p.flags(container) & ast.NF_EXPORT_CONTEXT) != 0 && (flags & ast.MF_AMBIENT) == 0 &&
+            !(p.kind(parent) == .ModuleBlock && p.tree.is_global_scope_augmentation(p.parent(parent))) {
+            flags |= ast.MF_EXPORT
+        }
+        flags |= ast.MF_AMBIENT
+    }
+    flags & flags_to_check
 }
 
 // checker.go:3787
 pub fn Checker.is_implementation_compatible_with_overload(mut c: Checker, p: ast.Program, implementation: ast.Sig, overload: ast.Sig) -> bool {
-    base.todo("check: isImplementationCompatibleWithOverload")
+    let erased_source = c.get_erased_signature(p, implementation)
+    let erased_target = c.get_erased_signature(p, overload)
+    let source_return_type = c.get_return_type_of_signature(p, erased_source)
+    let target_return_type = c.get_return_type_of_signature(p, erased_target)
+    let void = c.void_type
+    if target_return_type == void || c.is_type_related_to(p, target_return_type, source_return_type, .Assignable) ||
+        c.is_type_related_to(p, source_return_type, target_return_type, .Assignable) {
+        return c.is_signature_assignable_to(p, erased_source, erased_target, true)
+    }
+    false
 }
 
 // checker.go:3799

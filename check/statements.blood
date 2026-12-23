@@ -328,112 +328,501 @@ pub fn Checker.is_unwrapped_return_type_undefined_void_or_any(mut c: Checker, p:
 
 // checker.go:3856
 pub fn Checker.check_block(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkBlock")
+    if p.kind(node) == .Block {
+        let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    }
+    if p.tree.is_function_or_module_block(node) {
+        let save = c.flow_analysis_disabled
+        c.check_source_elements(p, nodes_of(p, p.statements(node)))
+        c.flow_analysis_disabled = save
+    } else {
+        c.check_source_elements(p, nodes_of(p, p.statements(node)))
+    }
+    if p.locals(node).id != 0 {
+        c.register_for_unused_identifiers_check(p, node)
+    }
 }
 
 // checker.go:3873
 pub fn Checker.check_if_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkIfStatement")
+    let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    let expression = p.expression(node)
+    let t = c.check_truthiness_expression(p, expression, ast.MODE_NORMAL)
+    let then_statement = p.if_statement_then_statement(node)
+    c.check_testing_known_truthy_callable_or_awaitable_or_enum_member_type(p, expression, t, then_statement)
+    let _ = c.check_source_element(p, then_statement)
+    if p.kind(then_statement) == .EmptyStatement {
+        let _ = c.error(p, then_statement, diag.THE_BODY_OF_AN_IF_STATEMENT_CANNOT_BE_THE_EMPTY_STATEMENT, [])
+    }
+    let _ = c.check_source_element(p, p.if_statement_else_statement(node))
 }
 
 // checker.go:3885
 pub fn Checker.check_testing_known_truthy_callable_or_awaitable_or_enum_member_type(mut c: Checker, p: ast.Program, cond_expr: ast.Node, cond_type: ast.Ty, body: ast.Node) {
-    base.todo("check: checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType")
+    if !c.strict_null_checks { return }
+    c.check_testing_known_truthy_types(p, cond_expr, cond_type, body)
 }
 
 // checker.go:3892
 pub fn Checker.check_testing_known_truthy_types(mut c: Checker, p: ast.Program, cond_expr: ast.Node, cond_type: ast.Ty, body: ast.Node) {
-    base.todo("check: checkTestingKnownTruthyTypes")
+    let expr = p.tree.skip_parentheses(cond_expr)
+    c.check_testing_known_truthy_type(p, expr, cond_type, body)
+    while p.kind(expr) == .BinaryExpression &&
+        (p.kind(p.tree.binary_expression_operator_token(expr)) == .BarBarToken ||
+         p.kind(p.tree.binary_expression_operator_token(expr)) == .QuestionQuestionToken) {
+        expr = p.tree.skip_parentheses(p.tree.binary_expression_left(expr))
+        c.check_testing_known_truthy_type(p, expr, cond_type, body)
+    }
 }
 
 // checker.go:3901
 pub fn Checker.check_testing_known_truthy_type(mut c: Checker, p: ast.Program, cond_expr: ast.Node, cond_type: ast.Ty, body: ast.Node) {
-    base.todo("check: checkTestingKnownTruthyType")
+    let location = cond_expr
+    if p.tree.is_logical_or_coalescing_binary_expression(cond_expr) {
+        location = p.tree.skip_parentheses(p.tree.binary_expression_right(cond_expr))
+    }
+    if p.tree.is_module_exports_access_expression(location) { return }
+    if p.tree.is_logical_or_coalescing_binary_expression(location) {
+        c.check_testing_known_truthy_types(p, location, cond_type, body)
+        return
+    }
+    let mut_t = cond_type
+    if location != cond_expr { mut_t = c.check_expression(p, location) }
+    let t = mut_t
+    if (c.flags(t) & ast.TF_ENUM_LITERAL) != 0 && p.kind(location) == .PropertyAccessExpression {
+        let resolved = c.get_resolved_symbol_or_nil(p, p.expression(location))
+        let symbol = if resolved.id != 0 { resolved } else { c.unknown_symbol }
+        if (c.sym_flags(p, symbol) & ast.SF_ENUM) != 0 {
+            let value = c.literal(t).value
+            let truthy = c.is_truthy(p, value)
+            let word = c.atom(p, if truthy { "true" } else { "false" })
+            let _ = c.error(p, location, diag.THIS_CONDITION_WILL_ALWAYS_RETURN_0, [.Atom(word)])
+            return
+        }
+    }
+    let is_property_expression_cast = p.kind(location) == .PropertyAccessExpression && p.tree.is_type_assertion(p.expression(location))
+    if !c.has_type_facts(p, t, ast.FACT_TRUTHY) || is_property_expression_cast { return }
+    let call_signatures = c.get_signatures_of_type(p, t, .Call)
+    let is_promise = c.get_awaited_type_of_promise(p, t).id != 0
+    if call_signatures.len() == 0 && !is_promise { return }
+    let tested_node = if p.kind(location) == .Identifier { location }
+        else if p.kind(location) == .PropertyAccessExpression { p.name(location) }
+        else { ast.Node {} }
+    let tested_symbol = if tested_node.id != 0 { c.get_symbol_at_location_ex(p, tested_node, false) } else { ast.Sym {} }
+    if tested_symbol.id == 0 && !is_promise { return }
+    let is_used = (tested_symbol.id != 0 && p.kind(p.parent(cond_expr)) == .BinaryExpression &&
+            c.is_symbol_used_in_binary_expression_chain(p, p.parent(cond_expr), tested_symbol)) ||
+        (tested_symbol.id != 0 && body.id != 0 &&
+            c.is_symbol_used_in_condition_body(p, cond_expr, body, tested_node, tested_symbol))
+    if !is_used {
+        if is_promise {
+            let name = c.get_type_name_for_error_display(p, t)
+            let _ = c.error_and_maybe_suggest_await(p, location, true,
+                diag.THIS_CONDITION_WILL_ALWAYS_RETURN_TRUE_SINCE_THIS_0_IS_ALWAYS_DEFINED, [.Text(name)])
+        } else {
+            let _ = c.error(p, location, diag.THIS_CONDITION_WILL_ALWAYS_RETURN_TRUE_SINCE_THIS_FUNCTION_IS_ALWAYS_DEFINED_DID_YOU_MEAN_TO_CALL_IT_INSTEAD, [])
+        }
+    }
+}
+
+priv fn Checker.symbol_used_in_binary_chain_child(mut c: Checker, p: ast.Program, node: ast.Node, tested_symbol: ast.Sym) -> bool {
+    if p.kind(node) == .Identifier {
+        let symbol = c.get_symbol_at_location_ex(p, node, false)
+        if symbol.id != 0 && symbol == tested_symbol { return true }
+    }
+    let children = p.children(node)
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { return false }
+        if c.symbol_used_in_binary_chain_child(p, child, tested_symbol) { return true }
+    }
 }
 
 // checker.go:3961
 pub fn Checker.is_symbol_used_in_binary_expression_chain(mut c: Checker, p: ast.Program, node: ast.Node, tested_symbol: ast.Sym) -> bool {
-    base.todo("check: isSymbolUsedInBinaryExpressionChain")
+    let current = node
+    while p.kind(current) == .BinaryExpression && p.kind(p.tree.binary_expression_operator_token(current)) == .AmpersandAmpersandToken {
+        if c.symbol_used_in_binary_chain_child(p, p.tree.binary_expression_right(current), tested_symbol) { return true }
+        current = p.parent(current)
+    }
+    false
+}
+
+priv fn Checker.symbol_used_in_condition_body_child(mut c: Checker, p: ast.Program, expr: ast.Node, tested_node: ast.Node, tested_symbol: ast.Sym, child_node: ast.Node) -> bool {
+    if p.kind(child_node) == .Identifier {
+        let child_symbol = c.get_symbol_at_location_ex(p, child_node, false)
+        if child_symbol.id != 0 && child_symbol == tested_symbol {
+            if p.kind(expr) == .Identifier || (p.kind(tested_node) == .Identifier && p.kind(p.parent(tested_node)) == .BinaryExpression) {
+                return true
+            }
+            let tested_expression = p.parent(tested_node)
+            let child_expression = p.parent(child_node)
+            while tested_expression.id != 0 && child_expression.id != 0 {
+                if (p.kind(tested_expression) == .Identifier && p.kind(child_expression) == .Identifier) ||
+                    (p.kind(tested_expression) == .ThisKeyword && p.kind(child_expression) == .ThisKeyword) {
+                    return c.get_symbol_at_location_ex(p, tested_expression, false) == c.get_symbol_at_location_ex(p, child_expression, false)
+                } else if p.kind(tested_expression) == .PropertyAccessExpression && p.kind(child_expression) == .PropertyAccessExpression {
+                    if c.get_symbol_at_location_ex(p, p.name(tested_expression), false) != c.get_symbol_at_location_ex(p, p.name(child_expression), false) {
+                        return false
+                    }
+                    child_expression = p.expression(child_expression)
+                    tested_expression = p.expression(tested_expression)
+                } else if p.kind(tested_expression) == .CallExpression && p.kind(child_expression) == .CallExpression {
+                    child_expression = p.expression(child_expression)
+                    tested_expression = p.expression(tested_expression)
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    let children = p.children(child_node)
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { return false }
+        if c.symbol_used_in_condition_body_child(p, expr, tested_node, tested_symbol, child) { return true }
+    }
 }
 
 // checker.go:3982
 pub fn Checker.is_symbol_used_in_condition_body(mut c: Checker, p: ast.Program, expr: ast.Node, body: ast.Node, tested_node: ast.Node, tested_symbol: ast.Sym) -> bool {
-    base.todo("check: isSymbolUsedInConditionBody")
+    let children = p.children(body)
+    loop {
+        let child = p.next_child(mut children)
+        if child.id == 0 { return false }
+        if c.symbol_used_in_condition_body_child(p, expr, tested_node, tested_symbol, child) { return true }
+    }
 }
 
 // checker.go:4018
 pub fn Checker.check_do_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkDoStatement")
+    let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    let _ = c.check_source_element(p, p.statement(node))
+    let _ = c.check_truthiness_expression(p, p.expression(node), ast.MODE_NORMAL)
 }
 
 // checker.go:4024
 pub fn Checker.check_while_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkWhileStatement")
+    let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    let _ = c.check_truthiness_expression(p, p.expression(node), ast.MODE_NORMAL)
+    let _ = c.check_source_element(p, p.statement(node))
 }
 
 // checker.go:4030
 pub fn Checker.check_for_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkForStatement")
+    if !c.check_grammar_statement_in_ambient_context(p, node) {
+        let init = p.tree.for_statement_initializer(node)
+        if init.id != 0 && p.kind(init) == .VariableDeclarationList {
+            let _ = c.check_grammar_variable_declaration_list(p, init)
+        }
+    }
+    let initializer = p.tree.for_statement_initializer(node)
+    if initializer.id != 0 {
+        if p.kind(initializer) == .VariableDeclarationList {
+            c.check_variable_declaration_list(p, initializer)
+        } else {
+            let _ = c.check_expression(p, initializer)
+        }
+    }
+    let condition = p.tree.for_statement_condition(node)
+    if condition.id != 0 {
+        let _ = c.check_truthiness_expression(p, condition, ast.MODE_NORMAL)
+    }
+    let incrementor = p.tree.for_statement_incrementor(node)
+    if incrementor.id != 0 {
+        let _ = c.check_expression(p, incrementor)
+    }
+    let _ = c.check_source_element(p, p.statement(node))
+    if p.locals(node).id != 0 {
+        c.register_for_unused_identifiers_check(p, node)
+    }
 }
 
 // checker.go:4056
 pub fn Checker.check_for_in_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkForInStatement")
+    let _ = c.check_grammar_for_in_or_for_of_statement(p, node)
+    let expression = p.tree.for_in_statement_expression(node)
+    let mut_right_type = c.check_expression(p, expression)
+    let right_type = c.get_non_nullable_type_if_needed(p, mut_right_type)
+    let initializer = p.tree.for_in_statement_initializer(node)
+    if p.kind(initializer) == .VariableDeclarationList {
+        let declarations = p.tree.variable_declaration_list_declarations(initializer)
+        if p.list_len(declarations) != 0 && p.tree.is_binding_pattern(p.name(p.list_at(declarations, 0))) {
+            let _ = c.error(p, p.name(p.list_at(declarations, 0)), diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_BE_A_DESTRUCTURING_PATTERN, [])
+        }
+        c.check_variable_declaration_list(p, initializer)
+    } else {
+        let var_expr = initializer
+        let left_type = c.check_expression(p, var_expr)
+        if p.kind(var_expr) == .ArrayLiteralExpression || p.kind(var_expr) == .ObjectLiteralExpression {
+            let _ = c.error(p, var_expr, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_BE_A_DESTRUCTURING_PATTERN, [])
+        } else if !c.is_type_assignable_to(p, c.get_index_type_or_string(p, right_type), left_type) {
+            let _ = c.error(p, var_expr, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_MUST_BE_OF_TYPE_STRING_OR_ANY, [])
+        } else {
+            let _ = c.check_reference_expression(p, var_expr, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_MUST_BE_A_VARIABLE_OR_A_PROPERTY_ACCESS, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_MAY_NOT_BE_AN_OPTIONAL_PROPERTY_ACCESS)
+        }
+    }
+    if right_type == c.never_type || !c.is_type_assignable_to_kind(p, right_type, ast.TF_NON_PRIMITIVE | ast.TF_INSTANTIABLE_NON_PRIMITIVE) {
+        let text = c.type_to_string(p, right_type, ast.Node {})
+        let _ = c.error(p, expression, diag.THE_RIGHT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_MUST_BE_OF_TYPE_ANY_AN_OBJECT_TYPE_OR_A_TYPE_PARAMETER_BUT_HERE_HAS_TYPE_0, [.Text(text)])
+    }
+    let _ = c.check_source_element(p, p.statement(node))
+    if p.locals(node).id != 0 {
+        c.register_for_unused_identifiers_check(p, node)
+    }
 }
 
 // checker.go:4098
 pub fn Checker.get_index_type_or_string(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getIndexTypeOrString")
+    let index_type = c.get_index_type(p, t)
+    let extracted = c.get_extract_string_type(p, index_type)
+    if (c.flags(extracted) & ast.TF_NEVER) != 0 { c.string_type } else { extracted }
 }
 
 // checker.go:4103
 pub fn Checker.check_for_of_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkForOfStatement")
+    let _ = c.check_grammar_for_in_or_for_of_statement(p, node)
+    let container = get_containing_function_or_class_static_block(p, node)
+    let await_modifier = p.tree.for_of_statement_await_modifier(node)
+    if await_modifier.id != 0 {
+        if container.id != 0 && p.kind(container) == .ClassStaticBlockDeclaration {
+            let _ = c.grammar_error_on_node(p, await_modifier, diag.X_FOR_AWAIT_LOOPS_CANNOT_BE_USED_INSIDE_A_CLASS_STATIC_BLOCK, [])
+        } else {
+            let function_flags = p.tree.get_function_flags(container)
+            if (function_flags & (ast.FUNC_INVALID | ast.FUNC_ASYNC)) == ast.FUNC_ASYNC && c.language_version < .ES2018 {
+                c.check_external_emit_helpers(p, node, ast.HELPER_FOR_AWAIT_OF_INCLUDES)
+            }
+        }
+    }
+    let initializer = p.tree.for_of_statement_initializer(node)
+    let expression = p.tree.for_of_statement_expression(node)
+    if p.kind(initializer) == .VariableDeclarationList {
+        c.check_variable_declaration_list(p, initializer)
+    } else {
+        let var_expr = initializer
+        let iterated_type = c.check_right_hand_side_of_for_of(p, node)
+        if p.kind(var_expr) == .ArrayLiteralExpression || p.kind(var_expr) == .ObjectLiteralExpression {
+            let error_type = c.error_type
+            let source = if iterated_type.id != 0 { iterated_type } else { error_type }
+            let _ = c.check_destructuring_assignment(p, var_expr, source, ast.MODE_NORMAL, false)
+        } else {
+            let left_type = c.check_expression(p, var_expr)
+            let _ = c.check_reference_expression(p, var_expr, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_OF_STATEMENT_MUST_BE_A_VARIABLE_OR_A_PROPERTY_ACCESS, diag.THE_LEFT_HAND_SIDE_OF_A_FOR_OF_STATEMENT_MAY_NOT_BE_AN_OPTIONAL_PROPERTY_ACCESS)
+            if iterated_type.id != 0 {
+                let _ = c.check_type_assignable_to_and_optionally_elaborate(p, iterated_type, left_type, var_expr, expression, diag.Message.none(), DiagnosticOutput {})
+            }
+        }
+    }
+    let _ = c.check_source_element(p, p.statement(node))
+    if p.locals(node).id != 0 {
+        c.register_for_unused_identifiers_check(p, node)
+    }
 }
 
 // checker.go:4151
 pub fn Checker.check_break_or_continue_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkBreakOrContinueStatement")
+    if !c.check_grammar_statement_in_ambient_context(p, node) {
+        let _ = c.check_grammar_break_or_continue_statement(p, node)
+    }
 }
 
 // checker.go:4157
 pub fn Checker.check_return_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkReturnStatement")
+    let expr_node = p.expression(node)
+    let mut_expr_type = c.undefined_type
+    if expr_node.id != 0 { mut_expr_type = c.check_expression_cached(p, expr_node) }
+    let expr_type = mut_expr_type
+    if c.check_grammar_statement_in_ambient_context(p, node) { return }
+    let container = get_containing_function_or_class_static_block(p, node)
+    if container.id != 0 && p.kind(container) == .ClassStaticBlockDeclaration {
+        let _ = c.grammar_error_on_first_token(p, node, diag.A_RETURN_STATEMENT_CANNOT_BE_USED_INSIDE_A_CLASS_STATIC_BLOCK, [])
+        return
+    }
+    if container.id == 0 {
+        let _ = c.grammar_error_on_first_token(p, node, diag.A_RETURN_STATEMENT_CAN_ONLY_BE_USED_WITHIN_A_FUNCTION_BODY, [])
+        return
+    }
+    let signature = c.get_signature_from_declaration(p, container)
+    let return_type = c.get_return_type_of_signature(p, signature)
+    let function_flags = p.tree.get_function_flags(container)
+    if c.strict_null_checks || expr_node.id != 0 || (c.flags(return_type) & ast.TF_NEVER) != 0 {
+        if p.kind(container) == .SetAccessor {
+            if expr_node.id != 0 {
+                let _ = c.error(p, node, diag.SETTERS_CANNOT_RETURN_A_VALUE, [])
+            }
+        } else if p.kind(container) == .Constructor {
+            if expr_node.id != 0 && !c.check_type_assignable_to_and_optionally_elaborate(p, expr_type, return_type, node, expr_node, diag.Message.none(), DiagnosticOutput {}) {
+                let _ = c.error(p, node, diag.RETURN_TYPE_OF_CONSTRUCTOR_SIGNATURE_MUST_BE_ASSIGNABLE_TO_THE_INSTANCE_TYPE_OF_THE_CLASS, [])
+            }
+        } else if c.get_return_type_from_annotation(p, container).id != 0 {
+            let unwrapped = c.unwrap_return_type(p, return_type, function_flags)
+            let target = if unwrapped.id != 0 { unwrapped } else { return_type }
+            c.check_return_expression(p, container, target, node, expr_node, expr_type, false)
+        }
+    } else if p.kind(container) != .Constructor && c.options.no_implicit_returns &&
+        !c.is_unwrapped_return_type_undefined_void_or_any(p, container, return_type) {
+        let _ = c.error(p, node, diag.NOT_ALL_CODE_PATHS_RETURN_A_VALUE, [])
+    }
 }
 
 // checker.go:4202
 pub fn Checker.check_return_expression(mut c: Checker, p: ast.Program, container: ast.Node, unwrapped_return_type: ast.Ty, node: ast.Node, expr: ast.Node, expr_type: ast.Ty, in_conditional_expression: bool) {
-    base.todo("check: checkReturnExpression")
+    let mut_unwrapped_expr_type = expr_type
+    let function_flags = p.tree.get_function_flags(container)
+    if expr.id != 0 {
+        let unwrapped_expr = p.tree.skip_parentheses(expr)
+        if p.kind(unwrapped_expr) == .ConditionalExpression {
+            let when_true = p.tree.conditional_expression_when_true(unwrapped_expr)
+            let when_false = p.tree.conditional_expression_when_false(unwrapped_expr)
+            let true_type = c.check_expression(p, when_true)
+            c.check_return_expression(p, container, unwrapped_return_type, node, when_true, true_type, true)
+            let false_type = c.check_expression(p, when_false)
+            c.check_return_expression(p, container, unwrapped_return_type, node, when_false, false_type, true)
+            return
+        }
+    }
+    let in_return_statement = p.kind(node) == .ReturnStatement
+    let unwrapped_expr_type = if (function_flags & ast.FUNC_ASYNC) != 0 {
+        c.check_awaited_type(p, mut_unwrapped_expr_type, false, node, diag.THE_RETURN_TYPE_OF_AN_ASYNC_FUNCTION_MUST_EITHER_BE_A_VALID_PROMISE_OR_MUST_NOT_CONTAIN_A_CALLABLE_THEN_MEMBER)
+    } else { mut_unwrapped_expr_type }
+    let mut_effective_expr = expr
+    if expr.id != 0 { mut_effective_expr = c.get_effective_check_node(p, expr) }
+    let effective_expr = mut_effective_expr
+    let error_node = if in_return_statement && !in_conditional_expression { node } else { effective_expr }
+    let _ = c.check_type_assignable_to_and_optionally_elaborate(p, unwrapped_expr_type, unwrapped_return_type, error_node, effective_expr, diag.Message.none(), DiagnosticOutput {})
 }
 
 // checker.go:4227
 pub fn Checker.check_with_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkWithStatement")
+    if !c.check_grammar_statement_in_ambient_context(p, node) {
+        if (p.flags(node) & ast.NF_AWAIT_CONTEXT) != 0 {
+            let _ = c.grammar_error_on_first_token(p, node, diag.X_WITH_STATEMENTS_ARE_NOT_ALLOWED_IN_AN_ASYNC_FUNCTION_BLOCK, [])
+        }
+    }
+    let _ = c.check_expression(p, p.expression(node))
+    let source_file = p.get_source_file_of_node(node)
+    if !c.has_parse_diagnostics(p, source_file) {
+        let start = syntax.scan.skip_trivia(p.file_of(source_file).text, p.span(node).pos)
+        let end = p.span(p.statement(node)).pos
+        let length = if end > start { end - start } else { 0 }
+        let _ = c.grammar_error_at_pos(p, source_file, start, length, diag.THE_WITH_STATEMENT_IS_NOT_SUPPORTED_ALL_SYMBOLS_IN_A_WITH_BLOCK_WILL_HAVE_TYPE_ANY, [])
+    }
 }
 
 // checker.go:4242
 pub fn Checker.check_switch_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkSwitchStatement")
+    let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    let first_default_clause = ast.Node {}
+    let has_duplicate_default_clause = false
+    let expression_type = c.check_expression(p, p.expression(node))
+    let case_block = p.tree.switch_statement_case_block(node)
+    let clauses = p.tree.case_block_clauses(case_block)
+    for i in 0..p.list_len(clauses) {
+        let clause = p.list_at(clauses, i)
+        if p.kind(clause) == .DefaultClause && !has_duplicate_default_clause {
+            if first_default_clause.id == 0 {
+                first_default_clause = clause
+            } else {
+                let _ = c.grammar_error_on_node(p, clause, diag.A_DEFAULT_CLAUSE_CANNOT_APPEAR_MORE_THAN_ONCE_IN_A_SWITCH_STATEMENT, [])
+                has_duplicate_default_clause = true
+            }
+        }
+        if p.kind(clause) == .CaseClause {
+            let case_type = c.check_expression(p, p.expression(clause))
+            if !c.is_type_equality_comparable_to(p, expression_type, case_type) {
+                let _ = c.check_type_comparable_to(p, case_type, expression_type, p.expression(clause), diag.Message.none())
+            }
+        }
+        c.check_source_elements(p, nodes_of(p, p.statements(clause)))
+        if c.options.no_fallthrough_cases_in_switch {
+            let flow_node = if p.kind(clause) == .CaseClause {
+                p.case_clause_fallthrough_flow_node(clause)
+            } else {
+                p.default_clause_fallthrough_flow_node(clause)
+            }
+            if flow_node.id != 0 && c.is_reachable_flow_node(p, flow_node) {
+                let _ = c.error(p, clause, diag.FALLTHROUGH_CASE_IN_SWITCH, [])
+            }
+        }
+    }
+    if p.locals(case_block).id != 0 {
+        c.register_for_unused_identifiers_check(p, case_block)
+    }
 }
 
 // checker.go:4278
 pub fn Checker.check_labeled_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkLabeledStatement")
+    let label_node = p.tree.labeled_statement_label(node)
+    let label_text = p.text(label_node)
+    if !c.check_grammar_statement_in_ambient_context(p, node) {
+        let current = p.parent(node)
+        while current.id != 0 && !p.tree.is_function_like(current) {
+            if p.kind(current) == .LabeledStatement && p.text(p.tree.labeled_statement_label(current)) == label_text {
+                let _ = c.grammar_error_on_node(p, label_node, diag.DUPLICATE_LABEL_0, [.Atom(label_text)])
+                break
+            }
+            current = p.parent(current)
+        }
+    }
+    if (p.flags(label_node) & ast.NF_UNREACHABLE) != 0 && c.options.allow_unused_labels != .True {
+        c.error_or_suggestion(p, c.options.allow_unused_labels == .False, label_node, diag.UNUSED_LABEL, [])
+    }
+    let _ = c.check_source_element(p, p.tree.labeled_statement_statement(node))
 }
 
 // checker.go:4296
 pub fn Checker.check_throw_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkThrowStatement")
+    let throw_expr = p.expression(node)
+    if !c.check_grammar_statement_in_ambient_context(p, node) {
+        if p.kind(throw_expr) == .Identifier && c.atom_text(p, p.text(throw_expr)).len() == 0 {
+            let _ = c.grammar_error_at_pos(p, node, p.span(throw_expr).pos, 0, diag.LINE_BREAK_NOT_PERMITTED_HERE, [])
+        }
+    }
+    let _ = c.check_expression(p, throw_expr)
 }
 
 // checker.go:4306
 pub fn Checker.check_try_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkTryStatement")
+    let _ = c.check_grammar_statement_in_ambient_context(p, node)
+    c.check_block(p, p.tree.try_statement_try_block(node))
+    let catch_clause = p.tree.try_statement_catch_clause(node)
+    if catch_clause.id != 0 { c.check_catch_clause(p, catch_clause) }
+    let finally_block = p.tree.try_statement_finally_block(node)
+    if finally_block.id != 0 { c.check_block(p, finally_block) }
 }
 
 // checker.go:4318
 pub fn Checker.check_catch_clause(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkCatchClause")
+    let declaration = p.tree.catch_clause_variable_declaration(node)
+    if declaration.id != 0 {
+        c.check_variable_like_declaration(p, declaration)
+        let type_node = p.type_node(declaration)
+        if type_node.id != 0 {
+            let t = c.get_type_from_type_node(p, type_node)
+            if t.id != 0 && (c.flags(t) & ast.TF_ANY_OR_UNKNOWN) == 0 {
+                let _ = c.grammar_error_on_first_token(p, type_node, diag.CATCH_CLAUSE_VARIABLE_TYPE_ANNOTATION_MUST_BE_ANY_OR_UNKNOWN_IF_SPECIFIED, [])
+            }
+        } else if p.initializer(declaration).id != 0 {
+            let _ = c.grammar_error_on_first_token(p, p.initializer(declaration), diag.CATCH_CLAUSE_VARIABLE_CANNOT_HAVE_AN_INITIALIZER, [])
+        } else {
+            let block_locals = p.tree.block_locals(p.tree.catch_clause_block(node)).id
+            if block_locals != 0 {
+                let locals = p.locals(node)
+                let count = c.table_len(p, locals)
+                for i in 0..count {
+                    let caught_name = c.table_entry(p, locals, i).key
+                    let block_local = c.table_get(p, ast.Table { id: block_locals }, caught_name)
+                    if block_local.id != 0 {
+                        let value_declaration = c.sym_value_declaration(p, block_local)
+                        if value_declaration.id != 0 && (c.sym_flags(p, block_local) & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 {
+                            let _ = c.grammar_error_on_node(p, value_declaration, diag.CANNOT_REDECLARE_IDENTIFIER_0_IN_CATCH_CLAUSE, [.Atom(caught_name)])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c.check_block(p, p.tree.catch_clause_block(node))
 }
 
 // checker.go:5964
