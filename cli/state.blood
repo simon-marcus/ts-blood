@@ -29,7 +29,7 @@ priv fn snapshot_issue(d: ast.FileDiagnostic, g: program.Graph) -> incremental.S
 }
 
 priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerOptions,
-    s: incremental.Snapshot, signatures: [str]) {
+    s: incremental.Snapshot, signatures: [str], cached: bool) {
     if sys.program_baselines != "" { sys.program_baselines.push("\n") }
     if o.config_file_path != "" {
         let name = p.graph.cs.relative_path_from_directory(sys.cwd,o.config_file_path) ?? o.config_file_path.clone()
@@ -37,6 +37,7 @@ priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerO
     }
     sys.program_baselines.push("SemanticDiagnostics::\n")
     for f in p.graph.files {
+        if cached { continue }
         if s.semantic_diagnostics_per_file.contains(f.key) { sys.program_baselines.push("*refresh*    ${f.name}\n") }
         else { sys.program_baselines.push("*not cached* ${f.name}\n") }
     }
@@ -44,11 +45,23 @@ priv fn program_report(mut sys: System, p: program.Program, o: options.CompilerO
     for name in signatures { sys.program_baselines.push("(stored at emit) $name\n") }
 }
 
-fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Program, cfg: program.Config, ds: program.Diagnostics,
-    checks: program.CheckerDiagnostics, previous: PreviousOutputs, mut result: program.EmitResult) needs { base.vfs.Files } {
+/// An exact match of the current graph against a successful record can
+/// reuse the entire semantic cache. Any difference takes the normal path.
+enum StateAction { Compare, Write }
+
+fn process_state(action: StateAction, mut sys: System, parsed: options.ParsedCommandLine, p: program.Program, cfg: program.Config, ds: program.Diagnostics,
+    checks: program.CheckerDiagnostics, previous: PreviousOutputs, mut result: program.EmitResult) -> bool needs { base.vfs.Files } {
     let o = parsed.compiler_options()
     let path = parsed.get_build_info_file_name()
-    if path == "" && !sys.testing { return }
+    if path == "" && !sys.testing { return false }
+    let comparing = action is .Compare
+    let prior: Vec<u8> = []
+    if comparing {
+        if path == "" || !o.is_incremental() || sys.force || o.no_check.is_true() || o.list_files_only.is_true() ||
+            !cfg.mapper_names.is_empty() || !ds.bind_errors.is_empty() || !ds.config.is_empty() || !ds.include.is_empty() ||
+            !ds.program_errors.is_empty() || !ds.options.is_empty() || !ds.syntactic.is_empty() { return false }
+        prior = base.vfs.Files.read_file(path) ?? { return false }
+    }
     let s = incremental.Snapshot { latest_changed_dts_file: previous.latest.clone(), options: o.to_owned(), check_pending: o.no_check.is_true(), hash_with_text: sys.testing }
     let model = incremental.BuildInfoProgram { case_sensitivity: p.graph.cs, command_line_file_names: parsed.file_names() }
     let errors = !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty() ||
@@ -64,7 +77,9 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
     for i in 0..p.graph.files.len() {
         let f = p.syntax.files[i]
         let meta = p.graph.files[i]
-        if i < checks.files.len() {
+        if comparing {
+            s.semantic_diagnostics_per_file.insert(meta.key.clone(),incremental.SnapshotDiagnostics {})
+        } else if i < checks.files.len() {
             let issues = incremental.SnapshotDiagnostics {}
             for d in checks.files[i] { issues.diagnostics.push(snapshot_issue(d,p.graph)) }
             if !issues.diagnostics.is_empty() && !o.is_incremental() && !s.has_errors.is_true() { s.has_semantic_errors = true }
@@ -129,8 +144,8 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
             s.emit_diagnostics_per_file.insert(key.clone(),move items)
         }
     }
-    if sys.testing { program_report(mut sys,p,o,s,stored) }
-    if path == "" || ds.blocked.contains(p.graph.cs.canonicalize(path)) { return }
+    if sys.testing && !comparing { program_report(mut sys,p,o,s,stored,false) }
+    if path == "" || ds.blocked.contains(p.graph.cs.canonicalize(path)) { return false }
     if o.config_file_path != "" {
         let seen = Set.new<str>()
         let manifests: Vec<str> = []
@@ -147,14 +162,20 @@ fn save_state(mut sys: System, parsed: options.ParsedCommandLine, p: program.Pro
         s.package_jsons = .Some(move manifests)
         s.missing_package_jsons = .Some(move missing)
     }
-    let .Some(info) = incremental.snapshot_to_build_info(s,model,path) else { return }
+    let .Some(info) = incremental.snapshot_to_build_info(s,model,path) else { return false }
     let text = incremental.build_info_to_json(info)
+    if comparing {
+        if !prior.view_of().eq(text) { return false }
+        if sys.testing { program_report(mut sys,p,o,s,[],true) }
+        return true
+    }
     if base.vfs.Files.write_file(path,text) { result.emitted_files.push(path.clone()) }
     else {
         result.diagnostics.push(program.EmitDiagnostic { file: .None, diagnostic: ast.FileDiagnostic {
             span: ast.Span { pos: std.u32.MAX, end: std.u32.MAX }, message: diag.COULD_NOT_WRITE_FILE_0_COLON_1,
             args: [path.clone(),"write failed"] } })
     }
+    false
 }
 
 /// Composite projects can leave a declaration untouched even when their JS

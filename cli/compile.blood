@@ -66,6 +66,8 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
     let checks = program.CheckerDiagnostics {}
     let workers: Vec<check.Checker> = []
     let eo = emit_options(o, cfg)
+    let previous = previous_outputs(sys,parsed,p)
+    let reused = false
     if !o.list_files_only.is_true() {
         trace.event("B","bind","bindSourceFiles","")
         let bind_start = std.perf.now_ns()
@@ -78,12 +80,18 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
             if !cfg.no_check && ds.program_errors.is_empty() && checks.globals.is_empty() {
                 trace.event("B","check","checkSourceFiles","")
                 let check_start = std.perf.now_ns()
-                checks.files = if trace.enabled { trace.check_files(p,mut workers) } else { p.check_files(mut workers,false,false) }
+                if o.is_incremental() && !trace.enabled {
+                    let empty = program.EmitResult {}
+                    reused = process_state(.Compare,mut sys,parsed,p,cfg,ds,checks,previous,mut empty)
+                }
+                if reused { checks.files = [[] for _ in 0..p.syntax.files.len()] }
+                else if trace.enabled { checks.files = trace.check_files(p,mut workers) }
+                else { checks.files = p.check_files(mut workers,false,false) }
                 checks.deferred_globals = p.globals(mut workers)
                 trace.event("E","check","checkSourceFiles","")
                 times.check_ns = std.perf.now_ns() - check_start
             }
-            if (cfg.no_emit.is_true() || o.no_emit_on_error.is_true()) && cfg.resolution.get_emit_declarations() {
+            if !reused && (cfg.no_emit.is_true() || o.no_emit_on_error.is_true()) && cfg.resolution.get_emit_declarations() {
                 let host = program.EmitHost { p, cfg }
                 for i in 0..p.syntax.files.len() {
                     let index = p.assignment.checker[i].to_u64()
@@ -94,9 +102,8 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
     }
     let ids = ds.collect(p.syntax, p.graph, cfg, checks)
     let stateful = sys.watch.active || sys.building || o.is_incremental()
-    let previous = previous_outputs(sys,parsed,p)
-    let result = program.EmitResult { emit_skipped: true }
-    if !o.list_files_only.is_true() {
+    let result = program.EmitResult { emit_skipped: !reused }
+    if !reused && !o.list_files_only.is_true() {
         trace.event("B","emit","emit","")
         let emit_start = std.perf.now_ns()
         if o.no_emit_on_error.is_true() && ids.is_empty() {
@@ -106,7 +113,7 @@ fn compile(mut sys: System, fmt: diag.FormattingOptions, cmd: options.CompilerOp
             result = p.emit_files(cfg,ds.blocked,eo,mut workers,previous)
         }
         trace.outputs(p,cfg,result)
-        if stateful { save_state(mut sys,parsed,p,cfg,ds,checks,previous,mut result) }
+        if stateful { let _ = process_state(.Write,mut sys,parsed,p,cfg,ds,checks,previous,mut result) }
         if sys.testing && result.emitted_files.len() > 1 {
             // TestSys.OnEmittedFiles timestamps writes in program order.
             let host = incremental.Host {}
