@@ -5,6 +5,8 @@ namespace base.semver
 @derive(Eq, Show)
 pub struct SemverParseError {
     pub input: str
+    /// Go returns strconv.NumError instead of SemverParseError for uint32 overflow.
+    pub overflow_component: Option<str> = .None
 }
 
 /// A parsed semantic version (`major.minor.patch[-prerelease][+build]`).
@@ -47,6 +49,25 @@ priv fn is_ascii_alpha_dash(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
 }
 
+// Go's case-insensitive [a-z] also accepts long s and Kelvin sign.
+// Keep the original bytes for formatting and lexical comparisons.
+priv fn scan_identifier(bytes: [u8], start: u64, range_token: bool) -> u64 {
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if is_ascii_alnum_dash(b) || b == '.' || (range_token && (b == '+' || b == '*')) {
+            i += 1
+        } else if b >= 0x80 {
+            let d = base.text.decode_rune(bytes, i)
+            if d.ch != 0x017f && d.ch != 0x212a { break }
+            i += d.size
+        } else {
+            break
+        }
+    }
+    i
+}
+
 priv fn is_numeric_ident(s: [u8]) -> bool {
     let n: u64 = s.len()
     if n == 0 { return false }
@@ -71,23 +92,8 @@ priv fn is_valid_prerelease_part(part: [u8]) -> bool {
         }
         return true
     }
-    if is_ascii_alpha_dash(b0) {
-        for i in 1..n {
-            if !is_ascii_alnum_dash(part[i]) { return false }
-        }
-        return true
-    }
-    false
-}
-
-/// Validates a build part against Go's `buildPartRegExp`: `(?i)^[a-z0-9-]+$`.
-priv fn is_valid_build_part(part: [u8]) -> bool {
-    let n: u64 = part.len()
-    if n == 0 { return false }
-    for i in 0..n {
-        if !is_ascii_alnum_dash(part[i]) { return false }
-    }
-    true
+    // scan_identifier already checked the character class.
+    is_ascii_alpha_dash(b0) || b0 >= 0x80
 }
 
 priv fn parse_u32_component(bytes: [u8]) -> Option<u32> {
@@ -219,99 +225,59 @@ pub fn try_parse_version(text: [u8]) -> Version fails { SemverParseError } {
     let n: u64 = text.len()
     if n == 0 { fail make_parse_error(text) }
 
-    // Major
-    let maj_end: u64 = scan_digits_end(text, 0)
-    let .Some(major) = parse_u32_component(text[0..maj_end]) else {
-        fail make_parse_error(text)
+    // Go checks the outer grammar before converting any component to uint32.
+    let parts: [u32; 3] = [0u32; 3]
+    let overflow: Option<str> = .None
+    let pos: u64 = 0
+    for i in 0..3 {
+        let end = scan_digits_end(text, pos)
+        if end == pos || (end > pos + 1 && text[pos] == '0') { fail make_parse_error(text) }
+        if parse_u32_component(text[pos..end]) is .Some(value) {
+            parts[i] = value
+        } else if overflow is .None {
+            overflow = .Some(std.text.from_utf8_slice(text[pos..end]) ?? "")
+        }
+        pos = end
+        if i == 2 || pos == n { break }
+        if text[pos] != '.' { fail make_parse_error(text) }
+        pos += 1
     }
-    if maj_end == n {
-        return Version { major, minor: 0, patch: 0, prerelease: [], build: [] }
-    }
-    if text[maj_end] != '.' {
-        fail make_parse_error(text)
-    }
-
-    // Minor
-    let min_start: u64 = maj_end + 1
-    let min_end: u64 = scan_digits_end(text, min_start)
-    let .Some(minor) = parse_u32_component(text[min_start..min_end]) else {
-        fail make_parse_error(text)
-    }
-    if min_end == n {
-        return Version { major, minor, patch: 0, prerelease: [], build: [] }
-    }
-    if text[min_end] != '.' {
-        fail make_parse_error(text)
-    }
-
-    // Patch
-    let pat_start: u64 = min_end + 1
-    let pat_end: u64 = scan_digits_end(text, pat_start)
-    let .Some(patch) = parse_u32_component(text[pat_start..pat_end]) else {
-        fail make_parse_error(text)
-    }
-    let pos: u64 = pat_end
-
-    // Optional prerelease: `-([a-z0-9-.]+)` validated by `prereleaseRegexp`
-    let prerelease: Vec<str> = []
+    let pre: [u8] = text[0..0]
+    let meta: [u8] = text[0..0]
     if pos < n && text[pos] == '-' {
-        let pre_start: u64 = pos + 1
-        let pre_end: u64 = pre_start
-        while pre_end < n && (is_ascii_alnum_dash(text[pre_end]) || text[pre_end] == '.') {
-            pre_end += 1
-        }
-        if pre_end == pre_start {
-            fail make_parse_error(text)
-        }
-        let pre_slice: [u8] = text[pre_start..pre_end]
-        let p_start: u64 = 0
-        for i in 0..pre_slice.len() {
-            if pre_slice[i] == '.' {
-                if !is_valid_prerelease_part(pre_slice[p_start..i]) {
-                    fail make_parse_error(text)
-                }
-                p_start = i + 1
-            }
-        }
-        if !is_valid_prerelease_part(pre_slice[p_start..pre_slice.len()]) {
-            fail make_parse_error(text)
-        }
-        prerelease = split_dot_parts(pre_slice)
-        pos = pre_end
+        let start = pos + 1
+        pos = scan_identifier(text, start, false)
+        if pos == start { fail make_parse_error(text) }
+        pre = text[start..pos]
     }
-
-    // Optional build: `\+([a-z0-9-.]+)` validated by `buildRegExp`
-    let build: Vec<str> = []
     if pos < n && text[pos] == '+' {
-        let bld_start: u64 = pos + 1
-        let bld_end: u64 = bld_start
-        while bld_end < n && (is_ascii_alnum_dash(text[bld_end]) || text[bld_end] == '.') {
-            bld_end += 1
-        }
-        if bld_end == bld_start {
-            fail make_parse_error(text)
-        }
-        let bld_slice: [u8] = text[bld_start..bld_end]
-        let b_start: u64 = 0
-        for i in 0..bld_slice.len() {
-            if bld_slice[i] == '.' {
-                if !is_valid_build_part(bld_slice[b_start..i]) {
-                    fail make_parse_error(text)
-                }
-                b_start = i + 1
-            }
-        }
-        if !is_valid_build_part(bld_slice[b_start..bld_slice.len()]) {
-            fail make_parse_error(text)
-        }
-        build = split_dot_parts(bld_slice)
-        pos = bld_end
+        let start = pos + 1
+        pos = scan_identifier(text, start, false)
+        if pos == start { fail make_parse_error(text) }
+        meta = text[start..pos]
+    }
+    if pos != n { fail make_parse_error(text) }
+    if overflow is .Some(component) {
+        fail SemverParseError { input: std.text.from_utf8_lossy(text), overflow_component: .Some(component) }
     }
 
-    if pos != n {
-        fail make_parse_error(text)
+    let prerelease: Vec<str> = []
+    let build: Vec<str> = []
+    if pre.len() != 0 {
+        prerelease = split_dot_parts(pre)
+        for part in prerelease {
+            if !is_valid_prerelease_part(part) { fail make_parse_error(text) }
+        }
     }
-
+    if meta.len() != 0 {
+        build = split_dot_parts(meta)
+        for part in build {
+            if part.len() == 0 { fail make_parse_error(text) }
+        }
+    }
+    let major = parts[0]
+    let minor = parts[1]
+    let patch = parts[2]
     Version { major, minor, patch, prerelease, build }
 }
 
