@@ -478,6 +478,7 @@ func write(root string, dry bool) {
 			if w != "" {
 				goLines[w] += f.to - f.from + 1
 				count[w]++
+				placed[f] = w
 			}
 			continue
 		}
@@ -508,6 +509,9 @@ func write(root string, dry bool) {
 	}
 	if bad > 0 {
 		check(fmt.Errorf("%d problems", bad))
+	}
+	if *plan {
+		return
 	}
 	made := 0
 	for _, w := range order {

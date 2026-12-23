@@ -1,10 +1,11 @@
 // skeleton writes the Blood signatures of Go's checker, with bodies that trap, one file per topic.
 //
-//	cd tools/skeleton && go run . [-n] [-externals] [-review]
+//	cd tools/skeleton && go run . [-n] [-externals] [-review] [-plan]
 //
 // It never touches a file that exists, and leaves out every function that is already written somewhere in check/. So
 // it can run again after topics.txt or overrides.txt changed: delete the file whose bodies nobody has written yet.
 // -n only reports. -externals lists what the checker calls in other Go packages and whether we have it.
+// -plan shows for each parcel of work what is left to do.
 package main
 
 import (
@@ -95,6 +96,8 @@ func lines(path string) []string {
 	return out
 }
 
+var plan = flag.Bool("plan", false, "the parcels of parcels.txt: size, what is left to do, calls into others")
+
 func main() {
 	dry := flag.Bool("n", false, "only report")
 	externals := flag.Bool("externals", false, "list what the checker calls in other packages")
@@ -120,7 +123,10 @@ func main() {
 		listReview()
 		return
 	}
-	write(root, *dry)
+	write(root, *dry || *plan)
+	if *plan {
+		listPlan(root)
+	}
 }
 
 func readTables(root string) {
