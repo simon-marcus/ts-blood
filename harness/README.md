@@ -94,16 +94,19 @@ compare a different build. A filter is a substring of the suite/name.
 A single selected case prints a unified diff. Exit codes are 0 for all
 passed, 1 for any difference, trap or timeout, and 2 for usage or input errors.
 
-Each worker keeps at most one frozen prefix of bundled libraries. It still
+A worker keeps one frozen library prefix for checking and one for the
+compilation of generated declarations. It still
 discovers the graph for each case and compares the exact ordered file names
 and path keys before reusing a prefix. Project files, extra atoms and pages
 are replaced between requests. A partial library hit reloads the whole
 program. Projects using replacement libraries or content mappers take the
 ordinary loader path.
 
-The checker stages run import elision's reference queries before checking
-and use those checkers for types and symbols. Emit starts with fresh
-checkers except when noEmitOnError requires checking first. Reconciliation
-of pre- and post-emit diagnostics and recompilation of generated
-declarations depend on completed transformers. To look for a symbol-only failure behind an earlier type
-trap, run the `symbols` stage separately.
+Before checking, the harness runs the resolver queries used for import
+elision and constant inlining. Types and symbols use the same checkers.
+Emit starts with fresh checkers except when noEmitOnError requires
+checking first. The js baseline includes diagnostics from recompiling
+generated declarations on a separate memory filesystem. Full pre- and
+post-emit diagnostic reconciliation depends on completed transformers.
+To investigate a symbol-only failure behind an earlier type trap, run the
+`symbols` stage separately.

@@ -80,6 +80,24 @@ fn write_stage(name: str, data: [u8]) needs { std.sys.Stdio } fails { std.sys.Io
     std.sys.Stdio.write_out(data)?
 }
 
+// Const-enum inlining also queries element and property accesses before checking.
+priv fn visit_constants(mut worker: check.Checker, p: ast.Program, n: ast.Node, downlevel_private: bool) {
+    if (p.flags(n) & ast.NF_AMBIENT) != 0 || p.tree.is_type_node(n) { return }
+    if p.kind(n) is .PropertyAccessExpression | .ElementAccessExpression {
+        // A downlevel private access has become a helper call by this pass.
+        if !downlevel_private || p.kind(n) != .PropertyAccessExpression || !p.tree.is_private_identifier(p.name(n)) {
+            let value = worker.resolver_get_constant_value(p, n)
+            if !(value is .None) { return }
+        }
+    }
+    let cursor = p.tree.children(n)
+    loop {
+        let child = p.tree.next_child(mut cursor)
+        if child.id == 0 { break }
+        visit_constants(mut worker, p, child, downlevel_private)
+    }
+}
+
 /// The baseline is taken from Go's post-emit program. Import elision
 /// visits uses before semantic checking, which can change the origin of
 /// a circularity. Run that resolver walk even in checker-only runs.
@@ -96,13 +114,14 @@ priv fn mark_emit_references(c: CaseInput, p: program.Program, fixture: Baseline
             let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), c.cfg.output_options(), p.graph, fixture.emit_options.force_paths())
             if blocked.contains(p.graph.cs.canonicalize(paths.js_file_path)) { continue }
         }
-        workers[p.assignment.checker[i].to_u64()].resolver_mark_linked_references_recursively(p.syntax, f.root)
+        let index = p.assignment.checker[i].to_u64()
+        workers[index].resolver_mark_linked_references_recursively(p.syntax, f.root)
+        if !opts.get_isolated_modules() { visit_constants(mut workers[index], p.syntax, f.root, opts.get_emit_script_target() < .ES2022) }
     }
 }
 
-priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, stages: Vec<str>) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
-    let ds = program.before_checking(p.syntax, p.graph, c.cfg)
-    let workers = p.create_checkers(c.cfg)
+fn case_diagnostics(c: CaseInput, p: program.Program, fixture: BaselineCase, mut ds: program.Diagnostics,
+    mut workers: Vec<check.Checker>) -> Vec<diag.Diag> needs { base.vfs.Files, std.tasks.Tasks } {
     let ids = ds.config.clone()
     ids.append_copy(ds.program_errors)
     ids.append_copy(ds.syntactic)
@@ -134,8 +153,14 @@ priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, s
             ds.append_file_check(mut ids, i.to_u32()+1, diags)
         }
     }
+    ds.sink.sort_and_deduplicate(program.Sources { p: p.syntax, config: c.cfg.syntax }, ids)
+}
+
+priv fn compiler_case(mut c: CaseInput, mut declarations: program.CaseCache, mappers: MapperFixtures, p: program.Program, fixture: BaselineCase, stages: Vec<str>) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ds = program.before_checking(p.syntax, p.graph, c.cfg)
+    let workers = p.create_checkers(c.cfg)
+    let errors = case_diagnostics(c, p, fixture, mut ds, mut workers)
     let sources = program.Sources { p: p.syntax, config: c.cfg.syntax }
-    let errors = ds.sink.sort_and_deduplicate(sources, ids)
     let files = units(fixture, p)
     if stages.contains("errors") { write_stage("errors", error_baseline(sources, ds.sink, errors, files, fixture.pretty))? }
     for stage in stages {
@@ -151,13 +176,14 @@ priv fn compiler_case(c: CaseInput, p: program.Program, fixture: BaselineCase, s
             workers = p.create_checkers(c.cfg)
             if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
         }
-        emit_baselines(c.cfg, p, mut workers, fixture, stages, files, ds.blocked, !errors.is_empty())?
+        emit_baselines(mut c, mut declarations, mappers, p, mut workers, fixture, stages, files, ds.blocked, !errors.is_empty())?
     }
 }
 
 /// Exactly one request can be outstanding on a worker's pipe.
 pub fn checker_worker() -> i32 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let cache = program.CaseCache.new()
+    let declarations = program.CaseCache.new()
     let packet = std.bytes.Bytes.new()
     loop {
         packet.clear()
@@ -189,7 +215,7 @@ pub fn checker_worker() -> i32 needs { std.sys.Stdio, std.tasks.Tasks } fails { 
             referenced_projects(mut c.cfg, c.cs)
             let fixtures = mapper_fixtures(mut c.cfg, c.target, c.jsx)
             let p = cache.load(fixtures, c.cfg)
-            compiler_case(c, p, fixture, stages)?
+            compiler_case(mut c, mut declarations, fixtures, p, fixture, stages)?
             cache.recycle(move p)
         }
         std.sys.Stdio.write_out("done\n")?
