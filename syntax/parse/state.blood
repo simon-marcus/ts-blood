@@ -28,6 +28,9 @@ struct Parser {
     has_deprecated_tag: bool = false
     has_parse_error: bool = false
     identifier_count: u32 = 0
+    // Go counts all factory calls, including unreachable speculative nodes.
+    discarded_nodes: u32 = 0
+    discarded_texts: u32 = 0
     not_parenthesized_arrow: std.Set<u32>
     missing_list: ast.List = ast.List {}
     scratch: Vec<ast.Node> = []
@@ -69,6 +72,10 @@ fn Parser.is_java_script(p: Parser) -> bool { p.script_kind == JS || p.script_ki
 
 @derive(Copy)
 struct ParserState {
+    node_len: u64
+    slot_len: u64
+    reparse_len: u64
+    missing_list: ast.List
     scanner_state: syntax.scan.ScannerState
     context_flags: u32
     diagnostics_len: u64
@@ -83,6 +90,8 @@ struct ParserState {
 
 fn Parser.mark(p: Parser) -> ParserState {
     ParserState {
+        node_len: p.tree.nodes.len(), slot_len: p.tree.slots.len(),
+        reparse_len: p.reparse_list.len(), missing_list: p.missing_list,
         scanner_state: p.scanner.mark(), context_flags: p.context_flags,
         diagnostics_len: p.diagnostics.len(), js_diagnostics_len: p.js_diagnostics.len(),
         jsdoc_infos_len: p.jsdoc_infos.len(), reparsed_clones_len: p.reparsed_clones.len(),
@@ -111,7 +120,7 @@ fn Parser.rewind(mut p: Parser, state: ParserState) {
 fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool {
     let state = p.mark()
     let result = callback(mut p)
-    p.rewind(state)
+    p.discard(state)
     result
 }
 
@@ -143,7 +152,7 @@ fn Parser.finish_node_with_end(mut p: Parser, node: ast.Node, pos: u32, end: u32
         p.tree.nodes[node.id.to_u64()].flags |= ast.NF_THIS_NODE_HAS_ERROR
         p.has_parse_error = false
     }
-    p.override_parent_in_immediate_children(node)
+    if !p.tree.kind(node).is_token() { p.override_parent_in_immediate_children(node) }
     node
 }
 
@@ -168,4 +177,28 @@ fn Parser.finish_list(mut p: Parser, start: u64, pos: u32, end: u32) -> ast.List
     let result = p.tree.new_list(p.scratch.view_of()[start..], ast.Span { pos, end }, trailing)
     p.scratch.truncate(start)
     result
+}
+
+/// Only grammar speculation discards nodes. A successful await reparse keeps its
+/// statements after rewinding. JSDoc can also return results outside the scratch list.
+fn Parser.discard(mut p: Parser, state: ParserState) {
+    p.rewind(state)
+    p.missing_list = state.missing_list
+    if p.tree.nodes.len() == state.node_len && p.tree.slots.len() == state.slot_len { return }
+    if p.reparse_list.len() != state.reparse_len { return }
+    p.discarded_nodes += (p.tree.nodes.len() - state.node_len).to_u32()
+    p.discarded_texts += count_text_nodes(p.tree.nodes.view_of()[state.node_len..])
+    p.tree.truncate_suffix(state.node_len, state.slot_len)
+}
+
+fn count_text_nodes(nodes: [ast.NodeRec]) -> u32 {
+    let count: u32 = 0
+    for n in nodes {
+        if n.kind is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral |
+            .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle |
+            .TemplateTail | .JsxText | .JSDocText | .JSDocLink | .JSDocLinkCode | .JSDocLinkPlain {
+            count += 1
+        }
+    }
+    count
 }
