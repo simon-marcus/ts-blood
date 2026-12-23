@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -23,6 +24,7 @@ parser.add_argument("--every", type=int, default=10)
 parser.add_argument("--from", type=int, default=0, dest="start")
 parser.add_argument("--show", type=int, default=5)
 parser.add_argument("--jobs", type=int, default=4)
+parser.add_argument("--timeout", type=int, default=30, help="seconds without output after which a case counts as hanging")
 parser.add_argument("--no-build", action="store_true")
 parser.add_argument("names", nargs="*")
 args = parser.parse_args()
@@ -70,11 +72,21 @@ def run(shard):
     want = sections(subprocess.run([out / "go", lib, listing, errors], capture_output=True, check=True).stdout.decode(errors="replace"))
     got, stopped, at = {}, {}, 0
     while at < len(mine):
-        try:
-            r = subprocess.run([out / "blood", lib, listing, errors, str(at)], capture_output=True, timeout=600)
-            code, stdout, stderr = r.returncode, r.stdout, r.stderr.decode(errors="replace")
-        except subprocess.TimeoutExpired as e:
-            code, stdout, stderr = 1, e.stdout or b"", "timeout"
+        # Watched through files: a case that prints nothing for a while hangs.
+        with open(out / f"stdout{shard}", "wb") as o, open(out / f"stderr{shard}", "wb") as e:
+            process = subprocess.Popen([out / "blood", lib, listing, errors, str(at)], stdout=o, stderr=e)
+        size, since = 0, time.monotonic()
+        while (code := process.poll()) is None:
+            time.sleep(0.02)
+            now = (out / f"stdout{shard}").stat().st_size
+            if now != size: size, since = now, time.monotonic()
+            elif time.monotonic() - since > args.timeout:
+                process.kill()
+                process.wait()
+                code = -9
+                break
+        stdout = (out / f"stdout{shard}").read_bytes()
+        stderr = f"nothing for {args.timeout} s" if code == -9 else (out / f"stderr{shard}").read_text(errors="replace")
         part = sections(stdout.decode(errors="replace"))
         got.update(part)
         if code == 0: break
@@ -82,6 +94,7 @@ def run(shard):
         todo = re.search(r"check: .*", stderr)
         stopped[last] = todo.group() if todo else stderr.strip()[:1500] or f"exit {code}"
         at = last + 1
+        (out / f"progress{shard}").write_text(f"{at} of {len(mine)}\n")
     return mine, want, got, stopped
 
 
