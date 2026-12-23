@@ -83,7 +83,67 @@ pub fn Checker.get_spelling_suggestion_for_name(mut c: Checker, p: ast.Program, 
 
 // checker.go:1902
 pub fn Checker.on_successfully_resolved_symbol(mut c: Checker, p: ast.Program, error_location: ast.Node, result: ast.Sym, meaning: u32, last_location: ast.Node, associated_declaration_for_containing_initializer_or_binding_name: ast.Node, within_deferred_context: bool) {
-    base.todo("check: onSuccessfullyResolvedSymbol")
+    let name = c.sym_name(p, result)
+    let external = last_location.id != 0 && p.kind(last_location) == .SourceFile && p.file_of(last_location).is_external_or_common_js_module()
+    let value = (meaning & ast.SF_VALUE) == ast.SF_VALUE
+    if error_location.id != 0 && ((meaning & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 || (meaning & (ast.SF_CLASS | ast.SF_ENUM)) != 0 && value) {
+        let s = c.get_export_symbol_of_value_symbol_if_exported(p, result)
+        if (c.sym_flags(p, s) & (ast.SF_BLOCK_SCOPED_VARIABLE | ast.SF_CLASS | ast.SF_ENUM)) != 0 {
+            c.check_resolved_block_scoped_variable(p, s, error_location)
+        }
+    }
+    if external && value && (p.tree.flags(error_location) & ast.NF_JSDOC) == 0 {
+        let ds = c.sym_declarations(p, c.get_merged_symbol(p, result))
+        let umd = for i in 0..ds.len() {
+            let d = ds.at(c, p, i)
+            if p.kind(d) != .NamespaceExportDeclaration && !(p.kind(d) == .SourceFile && p.file_of(d).global_exports.id != 0) { break false }
+        } else { true }
+        if ds.len() != 0 && umd {
+            c.error_or_suggestion(p, !c.options.allow_umd_global_access, error_location,
+                diag.X_0_REFERS_TO_A_UMD_GLOBAL_BUT_THE_CURRENT_FILE_IS_A_MODULE_CONSIDER_ADDING_AN_IMPORT_INSTEAD, [.Atom(name)])
+        }
+    }
+    let associated = associated_declaration_for_containing_initializer_or_binding_name
+    if associated.id != 0 && !within_deferred_context && value {
+        let candidate = c.get_merged_symbol(p, c.get_late_bound_symbol(p, result))
+        let root = p.tree.get_root_declaration(associated)
+        if candidate == c.get_symbol_of_declaration(p, associated) {
+            let _ = c.error(p, error_location, diag.PARAMETER_0_CANNOT_REFERENCE_ITSELF, [.Text(c.declaration_name_text(p, p.tree.name(associated)))])
+        } else {
+            let d = c.sym_value_declaration(p, candidate)
+            if d.id != 0 && p.span(d).pos > p.span(associated).pos && p.locals(p.parent(root)).id != 0 &&
+                c.get_symbol(p, p.locals(p.parent(root)), c.sym_name(p, candidate), meaning) == candidate {
+                let _ = c.error(p, error_location, diag.PARAMETER_0_CANNOT_REFERENCE_IDENTIFIER_1_DECLARED_AFTER_IT,
+                    [.Text(c.declaration_name_text(p, p.tree.name(associated))), .Text(c.declaration_name_text(p, error_location))])
+            }
+        }
+    }
+    if error_location.id != 0 && (meaning & ast.SF_VALUE) != 0 && (c.sym_flags(p, result) & (ast.SF_ALIAS | ast.SF_VALUE)) == ast.SF_ALIAS &&
+        !p.tree.is_valid_type_only_alias_use_site(error_location) {
+        let decl = c.get_type_only_alias_declaration_ex(p, result, ast.SF_VALUE)
+        if decl.id != 0 {
+            let message = if p.kind(decl) is .ExportSpecifier | .ExportDeclaration | .NamespaceExport {
+                diag.X_0_CANNOT_BE_USED_AS_A_VALUE_BECAUSE_IT_WAS_EXPORTED_USING_EXPORT_TYPE
+            } else { diag.X_0_CANNOT_BE_USED_AS_A_VALUE_BECAUSE_IT_WAS_IMPORTED_USING_IMPORT_TYPE }
+            let _ = c.add_type_only_declaration_related_info(p, c.error(p, error_location, message, [.Atom(name)]), decl, name)
+        }
+    }
+    let globals = c.globals
+    if c.options.isolated_modules == .True && result.id != 0 && external && value && c.get_symbol(p, globals, name, meaning) == result {
+        let non_value = c.get_symbol(p, p.locals(last_location), name, ~ast.SF_VALUE)
+        if non_value.id != 0 {
+            let ds = c.sym_declarations(p, non_value)
+            for i in 0..ds.len() {
+                let d = ds.at(c, p, i)
+                if p.kind(d) is .ImportSpecifier | .ImportClause | .NamespaceImport | .ImportEqualsDeclaration {
+                    if !p.tree.is_type_only_import_declaration(d) {
+                        let _ = c.error(p, d, diag.IMPORT_0_CONFLICTS_WITH_GLOBAL_VALUE_USED_IN_THIS_FILE_SO_MUST_BE_DECLARED_WITH_A_TYPE_ONLY_IMPORT_WHEN_ISOLATEDMODULE_2af1741d8, [.Atom(name)])
+                    }
+                    break
+                }
+            }
+        }
+    }
 }
 
 // checker.go:1970
@@ -259,4 +319,8 @@ pub fn Checker.get_late_bound_symbol(mut c: Checker, p: ast.Program, symbol: ast
     }
     if c.late_bound_links.get(symbol.id).id == 0 { c.late_bound_links.set(symbol.id, symbol) }
     c.late_bound_links.get(symbol.id)
+}
+
+fn Checker.declaration_name_text(mut c: Checker, p: ast.Program, name: ast.Node) -> Text {
+    c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(name).text, name))
 }
