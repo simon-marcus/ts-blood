@@ -1,0 +1,758 @@
+/// In a JavaScript file the types that JSDoc comments declare become real nodes: types, parameters, modifiers and heritage
+/// of the node after the comment, and statements of their own for `@typedef`, `@callback`, `@import` and `@overload`.
+/// They are clones, marked NF_REPARSED, since the comment keeps its own nodes. `reparsed_clones` has every clone, so that
+/// `Tree.get_reparsed_node_for_node` finds the one of a node in a comment.
+namespace syntax.parse
+
+priv fn Parser.set_reparsed(mut p: Parser, node: ast.Node, at: ast.Span) {
+    p.tree.set_flags(node, p.context_flags | ast.NF_REPARSED)
+    p.tree.set_span(node, at)
+}
+
+priv fn Parser.finish_reparsed_node(mut p: Parser, node: ast.Node, location: ast.Node) {
+    p.set_reparsed(node, p.tree.span(location))
+    p.override_parent_in_immediate_children(node)
+}
+
+priv fn Parser.finish_mutated_node(mut p: Parser, node: ast.Node) {
+    p.override_parent_in_immediate_children(node)
+    // A cast around the right side of an assignment can make it a CommonJS export.
+    let _ = p.check_common_js_module_indicator(node)
+}
+
+priv fn Parser.add_deep_clone_reparse(mut p: Parser, node: ast.Node) -> ast.Node {
+    let clone = p.tree.deep_clone_reparse(node)
+    if clone.id != 0 { p.reparsed_clones.push(clone) }
+    clone
+}
+
+/// The clone of the type in a JSDocTypeExpression.
+priv fn Parser.clone_type_of(mut p: Parser, type_expression: ast.Node) -> ast.Node {
+    let t = p.tree.jsdoc_type_expression_type(type_expression)
+    p.add_deep_clone_reparse(t)
+}
+
+/// For a node with another text than the original.
+priv fn Parser.add_transformed_reparse(mut p: Parser, node: ast.Node, old: ast.Node) -> ast.Node {
+    p.finish_reparsed_node(node, old)
+    p.add_flags(node, ast.NF_REPARSER_TRANSFORMED_LITERAL)
+    p.reparsed_clones.push(node)
+    node
+}
+
+priv fn Parser.is_invalid_name(p: Parser, name: ast.Node) -> bool {
+    p.tree.is_identifier(name) && !syntax.scan.is_valid_identifier(p.name_of(name))
+}
+
+/// A function without a name has a missing one, or none.
+priv fn Parser.check_non_identifier_name(mut p: Parser, name: ast.Node) -> ast.Node {
+    if name.id != 0 && p.is_invalid_name(name) {
+        let at = p.tree.span(name)
+        // For a missing name the error is on the character before it.
+        if at.pos == at.end { at.pos -= 1 }
+        let _ = p.parse_error_at_range(at, diag.IDENTIFIER_EXPECTED, [])
+    }
+    name
+}
+
+/// Hosted tags change the node after the comment. Only those of the last comment count. The others become nodes that wait
+/// on `reparse_list` for the next list of statements.
+fn Parser.reparse_tags(mut p: Parser, _: [u8], parent: ast.Node, jsdoc: ast.List) {
+    let len = p.tree.list_len(jsdoc)
+    for i in 0..len {
+        let doc = p.tree.list_at(jsdoc, i)
+        let tags = p.tree.jsdoc_tags(doc)
+        for j in 0..p.tree.list_len(tags) {
+            let tag = p.tree.list_at(tags, j)
+            p.reparse_unhosted(tag, parent, doc)
+            if i + 1 == len { p.reparse_hosted(tag, parent, doc) }
+        }
+    }
+}
+
+priv fn Parser.add_jsdoc_info(mut p: Parser, node: ast.Node, doc: ast.Node) {
+    let docs = p.tree.new_node_list([doc])
+    p.jsdoc_infos.push(ast.JsDocEntry { node, docs })
+    p.add_flags(node, ast.NF_HAS_JSDOC)
+}
+
+/// Finishes the type alias of a `@typedef` or `@callback`.
+priv fn Parser.add_type_alias(mut p: Parser, alias: ast.Node, tag: ast.Node, full_name: ast.Node, doc: ast.Node) {
+    p.finish_reparsed_node(alias, tag)
+    p.add_jsdoc_info(alias, doc)
+    let result = p.wrap_in_jsdoc_namespace(full_name, alias, false)
+    p.reparse_list.push(result)
+}
+
+priv fn Parser.reparse_unhosted(mut p: Parser, tag: ast.Node, parent: ast.Node, doc: ast.Node) {
+    match p.tree.kind(tag) {
+        .JSDocTypedefTag => {
+            let type_expression = p.tree.jsdoc_typedef_tag_type_expression(tag)
+            if type_expression.id == 0 { return }
+            let full_name = p.tree.jsdoc_typedef_tag_name(tag)
+            let modifiers = if p.tree.is_module_declaration(full_name) { p.create_export_modifier(tag) } else { ast.List {} }
+            let innermost = p.get_innermost_name_of_jsdoc_namespace(full_name)
+            let checked = p.check_non_identifier_name(innermost)
+            let name = p.add_deep_clone_reparse(checked)
+            let type_parameters = p.gather_type_parameters(doc, true)
+            let t = if p.tree.kind(type_expression) is .JSDocTypeExpression {
+                p.clone_type_of(type_expression)
+            } else {
+                assert p.tree.kind(type_expression) is .JSDocTypeLiteral
+                p.reparse_jsdoc_type_literal(type_expression)
+            }
+            let alias = p.tree.new_js_type_alias_declaration(modifiers, name, type_parameters, t)
+            p.add_type_alias(alias, tag, full_name, doc)
+        },
+        .JSDocCallbackTag => {
+            let type_expression = p.tree.jsdoc_callback_tag_type_expression(tag)
+            if type_expression.id == 0 { return }
+            let full_name = p.tree.jsdoc_callback_tag_name(tag)
+            let modifiers = if p.tree.is_module_declaration(full_name) { p.create_export_modifier(tag) } else { ast.List {} }
+            let function_type = p.reparse_jsdoc_signature(type_expression, tag, doc, tag, ast.List {})
+            let innermost = p.get_innermost_name_of_jsdoc_namespace(full_name)
+            let name = p.add_deep_clone_reparse(innermost)
+            let type_parameters = p.gather_type_parameters(doc, true)
+            let alias = p.tree.new_js_type_alias_declaration(modifiers, name, type_parameters, function_type)
+            p.add_type_alias(alias, tag, full_name, doc)
+        },
+        .JSDocImportTag => {
+            let clause = p.tree.jsdoc_import_tag_import_clause(tag)
+            if clause.id == 0 { return }
+            let import_clause = p.add_deep_clone_reparse(clause)
+            p.tree.set_import_clause_phase_modifier(import_clause, .TypeKeyword)
+            let module_specifier = p.add_deep_clone_reparse(p.tree.jsdoc_import_tag_module_specifier(tag))
+            let attributes = p.add_deep_clone_reparse(p.tree.jsdoc_import_tag_attributes(tag))
+            let node = p.tree.new_js_import_declaration(ast.List {}, import_clause, module_specifier, attributes)
+            p.finish_reparsed_node(node, tag)
+            p.reparse_list.push(node)
+        },
+        .JSDocOverloadTag => {
+            // Not in object literals.
+            if (p.tree.kind(parent) is .FunctionDeclaration | .MethodDeclaration | .Constructor) &&
+                (p.parsing_contexts & (1u32 << PC_OBJECT_LITERAL_MEMBERS)) == 0 {
+                let signature = p.reparse_jsdoc_signature(p.tree.jsdoc_overload_tag_type_expression(tag), parent, doc, tag, p.tree.modifiers(parent))
+                p.reparse_list.push(signature)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn Parser.reparse_jsdoc_signature(mut p: Parser, js_signature: ast.Node, fun: ast.Node, doc: ast.Node, tag: ast.Node, modifiers: ast.List) -> ast.Node {
+    let none = ast.Node {}
+    let no_list = ast.List {}
+    let clones = p.tree.deep_clone_reparse_modifiers(modifiers)
+    let is_callback = p.tree.kind(tag) is .JSDocCallbackTag
+    let signature = match p.tree.kind(fun) {
+        .FunctionDeclaration => {
+            let checked = p.check_non_identifier_name(p.tree.name(fun))
+            let name = p.tree.deep_clone_reparse(checked)
+            p.tree.new_function_declaration(clones, none, name, no_list, no_list, none, none, none)
+        },
+        .MethodDeclaration => {
+            let checked = p.check_non_identifier_name(p.tree.name(fun))
+            let name = p.tree.deep_clone_reparse(checked)
+            p.tree.new_method_declaration(clones, none, name, none, no_list, no_list, none, none, none)
+        },
+        .Constructor => p.tree.new_constructor(clones, no_list, no_list, none, none, none),
+        _ => {
+            assert is_callback
+            let any = p.tree.new_token(.AnyKeyword)
+            p.tree.new_function_type(no_list, no_list, any)
+        },
+    }
+    if !is_callback {
+        let type_parameters = p.gather_type_parameters(doc, false)
+        p.tree.set_type_parameters(signature, type_parameters)
+    }
+    let start = p.scratch.len()
+    let tags = p.tree.jsdoc_signature_parameters(js_signature)
+    for i in 0..p.tree.list_len(tags) {
+        let param = p.tree.list_at(tags, i)
+        let parameter = none
+        if p.tree.kind(param) is .JSDocThisTag {
+            let this = p.tree.new_identifier(ast.ATOM_THIS)
+            p.set_reparsed(this, p.tree.span(param))
+            let type_expression = p.tree.jsdoc_this_tag_type_expression(param)
+            let t = if type_expression.id != 0 { p.clone_type_of(type_expression) } else { none }
+            parameter = p.tree.new_parameter(no_list, none, this, none, t, none)
+        } else {
+            assert p.tree.kind(param) is .JSDocParameterTag | .JSDocPropertyTag
+            let original = p.tree.jsdoc_parameter_tag_name(param)
+            // `@param x.y` describes a property of a parameter.
+            if p.tree.is_qualified_name(original) { continue }
+            let dots = none
+            let t = none
+            let type_expression = p.tree.jsdoc_parameter_tag_type_expression(param)
+            if type_expression.id != 0 {
+                let declared = p.tree.jsdoc_type_expression_type(type_expression)
+                if p.tree.kind(declared) is .JSDocVariadicType {
+                    dots = p.tree.new_token(.DotDotDotToken)
+                    p.set_reparsed(dots, p.tree.span(param))
+                    declared = p.tree.jsdoc_variadic_type_type(declared)
+                }
+                t = p.reparse_jsdoc_type_literal(declared)
+            }
+            let name = if p.is_invalid_name(original) {
+                let valid = p.valid_parameter_name(original, i)
+                p.add_transformed_reparse(valid, original)
+            } else {
+                p.add_deep_clone_reparse(original)
+            }
+            let question = p.make_question_if_optional(param)
+            parameter = p.tree.new_parameter(no_list, dots, name, question, t, none)
+        }
+        p.finish_reparsed_node(parameter, param)
+        p.scratch.push(parameter)
+        p.reparse_jsdoc_comment(parameter, param)
+    }
+    let parameters = p.pop_node_list(p.tree.list_span(tags), start)
+    p.tree.set_parameters(signature, parameters)
+    let return_tag = p.tree.jsdoc_signature_type(js_signature)
+    if return_tag.id != 0 {
+        let type_expression = p.tree.type_expression(return_tag)
+        if type_expression.id != 0 {
+            let t = p.clone_type_of(type_expression)
+            p.tree.set_type_node(signature, t)
+        }
+    }
+    let location = if p.tree.kind(tag) is .JSDocOverloadTag { p.tree.jsdoc_overload_tag_tag_name(tag) } else { js_signature }
+    p.finish_reparsed_node(signature, location)
+    signature
+}
+
+priv fn push_bytes(mut to: Vec<u8>, from: [u8]) {
+    for b in from { to.push(b) }
+}
+
+/// What can't stand in a name becomes `_`, and a missing name `_` with the index of the parameter.
+priv fn Parser.valid_parameter_name(mut p: Parser, original: ast.Node, index: u32) -> ast.Node {
+    let bytes: Vec<u8> = []
+    let old = p.name_of(original)
+    let at: u64 = 0
+    while at < old.len() {
+        let d = base.text.decode_rune(old, at)
+        let valid = if at == 0 { syntax.scan.is_identifier_start(d.ch) } else { syntax.scan.is_identifier_part(d.ch) }
+        if valid { push_bytes(mut bytes, old[at..at + d.size]) } else { bytes.push('_') }
+        at += d.size
+    }
+    if bytes.len() == 0 {
+        bytes.push('_')
+        push_bytes(mut bytes, "{index}")
+    }
+    let atom = p.atoms.intern(bytes)
+    p.tree.new_identifier(atom)
+}
+
+priv fn Parser.reparse_jsdoc_type_literal(mut p: Parser, t: ast.Node) -> ast.Node {
+    if !(p.tree.kind(t) is .JSDocTypeLiteral) { return p.add_deep_clone_reparse(t) }
+    let none = ast.Node {}
+    let start = p.scratch.len()
+    let tags = p.tree.jsdoc_type_literal_jsdoc_property_tags(t)
+    for i in 0..p.tree.list_len(tags) {
+        let tag = p.tree.list_at(tags, i)
+        if !(p.tree.kind(tag) is .JSDocPropertyTag | .JSDocParameterTag) { continue }
+        let original = p.tree.jsdoc_parameter_tag_name(tag)
+        if p.tree.is_qualified_name(original) { original = p.tree.qualified_name_right(original) }
+        let name = if p.is_invalid_name(original) {
+            let literal = p.tree.new_string_literal(p.tree.identifier_text(original), ast.TOK_NONE)
+            p.add_transformed_reparse(literal, original)
+        } else {
+            p.add_deep_clone_reparse(original)
+        }
+        let question = p.make_question_if_optional(tag)
+        let type_expression = p.tree.jsdoc_parameter_tag_type_expression(tag)
+        let declared = none
+        if type_expression.id != 0 {
+            declared = p.reparse_jsdoc_type_literal(p.tree.jsdoc_type_expression_type(type_expression))
+        }
+        let property = p.tree.new_property_signature(ast.List {}, name, question, declared, none)
+        p.finish_reparsed_node(property, tag)
+        p.scratch.push(property)
+        p.reparse_jsdoc_comment(property, tag)
+    }
+    let members = p.pop_node_list(p.tree.span(t), start)
+    let result = p.tree.new_type_literal(members)
+    p.finish_reparsed_node(result, t)
+    if p.tree.jsdoc_type_literal_is_array_type(t) {
+        result = p.tree.new_array_type(result)
+        p.finish_reparsed_node(result, t)
+    }
+    result
+}
+
+/// The comment of a tag becomes a JSDoc comment of the node made from the tag.
+priv fn Parser.reparse_jsdoc_comment(mut p: Parser, node: ast.Node, tag: ast.Node) {
+    let comment = p.tree.comment(tag)
+    if comment.id == 0 { return }
+    let start = p.scratch.len()
+    for i in 0..p.tree.list_len(comment) {
+        let part = p.tree.deep_clone_reparse(p.tree.list_at(comment, i))
+        p.scratch.push(part)
+    }
+    let parts = p.pop_node_list(p.tree.list_span(comment), start)
+    let doc = p.tree.new_jsdoc(parts, ast.List {})
+    p.finish_reparsed_node(doc, tag)
+    p.tree.set_parent(doc, node)
+    p.add_jsdoc_info(node, doc)
+}
+
+/// The `@template` tags of a comment. If it defines a type too, they belong to the type.
+priv fn Parser.gather_type_parameters(mut p: Parser, doc: ast.Node, typedef_or_callback: bool) -> ast.List {
+    let tags = p.tree.jsdoc_tags(doc)
+    let start = p.scratch.len()
+    let first = true
+    let span = ast.Span {}
+    for i in 0..p.tree.list_len(tags) {
+        let tag = p.tree.list_at(tags, i)
+        if !typedef_or_callback && (p.tree.kind(tag) is .JSDocTypedefTag | .JSDocCallbackTag) {
+            p.scratch.truncate(start)
+            return ast.List {}
+        }
+        if !p.tree.is_jsdoc_template_tag(tag) { continue }
+        let at = p.tree.span(tag)
+        span = ast.Span { pos: if first { at.pos } else { span.pos }, end: at.end }
+        first = false
+        let constraint = p.tree.jsdoc_template_tag_constraint(tag)
+        let list = p.tree.jsdoc_template_tag_type_parameters(tag)
+        for j in 0..p.tree.list_len(list) {
+            let tp = p.tree.list_at(list, j)
+            let clone = ast.Node {}
+            if constraint.id != 0 && j == 0 {
+                let modifiers = p.tree.deep_clone_reparse_modifiers(p.tree.type_parameter_modifiers(tp))
+                let checked = p.check_non_identifier_name(p.tree.type_parameter_name(tp))
+                let name = p.add_deep_clone_reparse(checked)
+                let t = p.clone_type_of(constraint)
+                let default_type = p.add_deep_clone_reparse(p.tree.type_parameter_default_type(tp))
+                clone = p.tree.new_type_parameter(modifiers, name, t, ast.Node {}, default_type)
+                p.finish_reparsed_node(clone, tp)
+            } else {
+                clone = p.add_deep_clone_reparse(tp)
+            }
+            p.scratch.push(clone)
+        }
+    }
+    if p.scratch.len() == start { return ast.List {} }
+    p.pop_node_list(span, start)
+}
+
+/// The declarations of a variable statement.
+priv fn Parser.declarations_of(p: Parser, statement: ast.Node) -> ast.List {
+    p.tree.variable_declaration_list_declarations(p.tree.variable_statement_declaration_list(statement))
+}
+
+/// The assignment of an expression statement, if the binder makes a declaration of it.
+priv fn Parser.assignment_of(p: Parser, statement: ast.Node) -> ast.Node {
+    let e = p.tree.expression_statement_expression(statement)
+    if p.tree.is_binary_expression(e) && p.tree.get_assignment_declaration_kind(e) != ast.JSDeclarationKind.None { e } else { ast.Node {} }
+}
+
+priv fn Parser.reparse_hosted(mut p: Parser, tag: ast.Node, parent: ast.Node, doc: ast.Node) {
+    match p.tree.kind(tag) {
+        .JSDocTypeTag => {
+            let t = p.tree.jsdoc_type_tag_type_expression(tag)
+            if t.id != 0 { p.reparse_type_tag(t, parent) }
+        },
+        .JSDocSatisfiesTag => {
+            let t = p.tree.jsdoc_satisfies_tag_type_expression(tag)
+            if t.id != 0 { p.reparse_satisfies_tag(t, parent) }
+        },
+        .JSDocTemplateTag => {
+            let host = p.get_function_like_host(parent)
+            if host.id != 0 {
+                // Here an empty list counts as none.
+                if (p.has_type_parameters(host) && p.tree.type_parameters(host).id == 0) || p.tree.list_len(p.tree.type_parameters(host)) != 0 || p.has_full_signature(host) { return }
+            } else {
+                if !(p.tree.kind(parent) is .ClassDeclaration | .ClassExpression) || p.tree.type_parameters(parent).id != 0 { return }
+                host = parent
+            }
+            let list = p.gather_type_parameters(doc, false)
+            p.set_type_parameters(host, list)
+            p.finish_mutated_node(host)
+        },
+        .JSDocParameterTag => {
+            let fun = p.get_function_like_host(parent)
+            if fun.id == 0 || p.has_full_signature(fun) { return }
+            let param = p.find_matching_parameter(fun, tag, doc)
+            if param.id == 0 { return }
+            let type_expression = p.tree.jsdoc_parameter_tag_type_expression(tag)
+            if p.tree.parameter_type(param).id == 0 && type_expression.id != 0 {
+                let t = p.reparse_jsdoc_type_literal(p.tree.jsdoc_type_expression_type(type_expression))
+                p.tree.set_parameter_type(param, t)
+            }
+            if p.tree.parameter_question_token(param).id == 0 {
+                let question = p.make_question_if_optional(tag)
+                if question.id != 0 { p.tree.set_parameter_question_token(param, question) }
+            }
+            p.finish_mutated_node(param)
+        },
+        .JSDocThisTag => {
+            let fun = p.get_function_like_host(parent)
+            if fun.id != 0 { p.reparse_this_tag(tag, fun) }
+        },
+        .JSDocReturnTag => {
+            let fun = p.get_function_like_host(parent)
+            if fun.id == 0 || p.has_full_signature(fun) { return }
+            let type_expression = p.tree.jsdoc_return_tag_type_expression(tag)
+            if p.tree.type_node(fun).id == 0 && type_expression.id != 0 {
+                let t = p.clone_type_of(type_expression)
+                p.tree.set_type_node(fun, t)
+                p.finish_mutated_node(fun)
+            }
+        },
+        .JSDocReadonlyTag => p.reparse_modifier_tag(tag, parent, .ReadonlyKeyword),
+        .JSDocPrivateTag => p.reparse_modifier_tag(tag, parent, .PrivateKeyword),
+        .JSDocPublicTag => p.reparse_modifier_tag(tag, parent, .PublicKeyword),
+        .JSDocProtectedTag => p.reparse_modifier_tag(tag, parent, .ProtectedKeyword),
+        .JSDocOverrideTag => p.reparse_modifier_tag(tag, parent, .OverrideKeyword),
+        .JSDocImplementsTag => {
+            if p.tree.kind(parent) is .ClassDeclaration | .ClassExpression { p.reparse_implements_tag(tag, parent) }
+        },
+        .JSDocAugmentsTag => {
+            if p.tree.kind(parent) is .ClassDeclaration | .ClassExpression { p.reparse_augments_tag(tag, parent) }
+        },
+        _ => {},
+    }
+}
+
+priv fn Parser.set_type_of(mut p: Parser, node: ast.Node, type_expression: ast.Node) {
+    let t = p.clone_type_of(type_expression)
+    p.tree.set_type_node(node, t)
+    p.finish_mutated_node(node)
+}
+
+priv fn Parser.reparse_type_tag(mut p: Parser, type_expression: ast.Node, parent: ast.Node) {
+    match p.tree.kind(parent) {
+        .VariableStatement => {
+            let list = p.declarations_of(parent)
+            for i in 0..p.tree.list_len(list) {
+                let declaration = p.tree.list_at(list, i)
+                if p.tree.type_node(declaration).id == 0 {
+                    p.set_type_of(declaration, type_expression)
+                    return
+                }
+            }
+        },
+        .VariableDeclaration | .ExportAssignment | .PropertyDeclaration | .PropertyAssignment |
+            .ShorthandPropertyAssignment | .GetAccessor => {
+            if p.tree.type_node(parent).id == 0 {
+                p.set_type_of(parent, type_expression)
+                return
+            }
+        },
+        .Parameter => {
+            if p.tree.parameter_type(parent).id == 0 {
+                let t = p.reparse_jsdoc_type_literal(p.tree.jsdoc_type_expression_type(type_expression))
+                p.tree.set_parameter_type(parent, t)
+                p.finish_mutated_node(parent)
+                return
+            }
+        },
+        .ExpressionStatement => {
+            let assignment = p.assignment_of(parent)
+            if assignment.id != 0 {
+                p.set_type_of(assignment, type_expression)
+                return
+            }
+        },
+        .ReturnStatement | .ParenthesizedExpression => {
+            if p.tree.expression(parent).id != 0 {
+                p.cast_expression(parent, type_expression, true)
+                return
+            }
+        },
+        _ => {},
+    }
+    let fun = p.get_function_like_host(parent)
+    if fun.id == 0 || p.has_type_parameters(fun) || p.tree.type_node(fun).id != 0 { return }
+    let parameters = p.tree.parameters(fun)
+    for i in 0..p.tree.list_len(parameters) {
+        if p.tree.type_node(p.tree.list_at(parameters, i)).id != 0 { return }
+    }
+    let t = p.clone_type_of(type_expression)
+    p.set_full_signature(fun, t)
+    p.finish_mutated_node(fun)
+}
+
+// Go keeps the signature of a `@type` in any signature, and type parameters in an index signature. The tree has no place
+// for these, since only the next tags of the same comment read them. So that is remembered here.
+
+priv fn Parser.set_full_signature(mut p: Parser, fun: ast.Node, t: ast.Node) {
+    if p.tree.kind(fun) is .MethodSignature | .CallSignature | .ConstructSignature | .IndexSignature {
+        p.unkept_signature_host = fun
+    } else {
+        p.tree.set_full_signature(fun, t)
+    }
+}
+
+priv fn Parser.has_full_signature(p: Parser, fun: ast.Node) -> bool {
+    p.unkept_signature_host == fun || p.tree.full_signature(fun).id != 0
+}
+
+priv fn Parser.set_type_parameters(mut p: Parser, host: ast.Node, list: ast.List) {
+    if p.tree.kind(host) is .IndexSignature {
+        if list.id != 0 { p.unkept_type_parameters_host = host }
+    } else {
+        p.tree.set_type_parameters(host, list)
+    }
+}
+
+priv fn Parser.has_type_parameters(p: Parser, host: ast.Node) -> bool {
+    p.unkept_type_parameters_host == host || p.tree.type_parameters(host).id != 0
+}
+
+priv fn Parser.cast_expression(mut p: Parser, node: ast.Node, type_expression: ast.Node, is_assertion: bool) {
+    let cast = p.make_new_cast(type_expression, p.tree.expression(node), is_assertion)
+    p.tree.set_expression(node, cast)
+    p.finish_mutated_node(node)
+}
+
+priv fn Parser.reparse_satisfies_tag(mut p: Parser, type_expression: ast.Node, parent: ast.Node) {
+    match p.tree.kind(parent) {
+        .VariableStatement => {
+            let list = p.declarations_of(parent)
+            for i in 0..p.tree.list_len(list) {
+                if p.satisfy_initializer(p.tree.list_at(list, i), type_expression) { return }
+            }
+        },
+        .VariableDeclaration | .PropertyDeclaration | .PropertyAssignment => {
+            let _ = p.satisfy_initializer(parent, type_expression)
+        },
+        .ShorthandPropertyAssignment => {
+            let e = p.tree.shorthand_property_assignment_object_assignment_initializer(parent)
+            if e.id == 0 { return }
+            let cast = p.make_new_cast(type_expression, e, false)
+            p.tree.set_shorthand_property_assignment_object_assignment_initializer(parent, cast)
+            p.finish_mutated_node(parent)
+        },
+        .ReturnStatement | .ParenthesizedExpression | .ExportAssignment => {
+            if p.tree.expression(parent).id != 0 { p.cast_expression(parent, type_expression, false) }
+        },
+        .ExpressionStatement => {
+            let assignment = p.assignment_of(parent)
+            if assignment.id == 0 { return }
+            let cast = p.make_new_cast(type_expression, p.tree.binary_expression_right(assignment), false)
+            p.tree.set_binary_expression_right(assignment, cast)
+            p.finish_mutated_node(assignment)
+        },
+        _ => {},
+    }
+}
+
+priv fn Parser.satisfy_initializer(mut p: Parser, node: ast.Node, type_expression: ast.Node) -> bool {
+    let e = p.tree.initializer(node)
+    if e.id == 0 { return false }
+    let cast = p.make_new_cast(type_expression, e, false)
+    p.tree.set_initializer(node, cast)
+    p.finish_mutated_node(node)
+    true
+}
+
+priv fn Parser.reparse_this_tag(mut p: Parser, tag: ast.Node, fun: ast.Node) {
+    let params = p.tree.parameters(fun)
+    if p.tree.list_len(params) != 0 {
+        let first = p.tree.parameter_name(p.tree.list_at(params, 0))
+        if (p.tree.kind(first) is .ThisKeyword) || p.tree.is_this_identifier(first) { return }
+    }
+    let none = ast.Node {}
+    let name = p.tree.new_identifier(ast.ATOM_THIS)
+    let type_expression = p.tree.jsdoc_this_tag_type_expression(tag)
+    let t = if type_expression.id != 0 { p.clone_type_of(type_expression) } else { none }
+    let parameter = p.tree.new_parameter(ast.List {}, none, name, none, t, none)
+    p.finish_reparsed_node(parameter, p.tree.jsdoc_this_tag_tag_name(tag))
+    let start = p.scratch.len()
+    p.scratch.push(parameter)
+    p.push_list(params)
+    let list = p.pop_node_list(p.tree.list_span(params), start)
+    p.tree.set_parameters(fun, list)
+    p.finish_mutated_node(fun)
+}
+
+priv fn Parser.push_list(mut p: Parser, list: ast.List) {
+    for i in 0..p.tree.list_len(list) { p.scratch.push(p.tree.list_at(list, i)) }
+}
+
+/// A list with one more node at its end and the old position. The old list is garbage then.
+priv fn Parser.append_to_list(mut p: Parser, list: ast.List, node: ast.Node) -> ast.List {
+    let start = p.scratch.len()
+    p.push_list(list)
+    p.scratch.push(node)
+    p.pop_node_list(p.tree.list_span(list), start)
+}
+
+priv fn Parser.reparse_modifier_tag(mut p: Parser, tag: ast.Node, parent: ast.Node, keyword: ast.Kind) {
+    let host = if p.tree.is_expression_statement(parent) { p.tree.expression_statement_expression(parent) } else { parent }
+    match p.tree.kind(host) {
+        .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            // Members of an object literal have no such modifiers.
+            if (p.parsing_contexts & (1u32 << PC_OBJECT_LITERAL_MEMBERS)) != 0 { return }
+        },
+        .PropertyDeclaration | .Constructor | .BinaryExpression => {},
+        _ => return,
+    }
+    let modifier = p.tree.new_token(keyword)
+    let span = p.tree.span(tag)
+    p.set_reparsed(modifier, span)
+    let old = p.tree.modifiers(host)
+    let list = if old.id == 0 { p.new_node_list(span, [modifier]) } else { p.append_to_list(old, modifier) }
+    p.tree.set_modifiers(host, list)
+    p.finish_mutated_node(host)
+}
+
+priv fn Parser.find_heritage_clause(p: Parser, clauses: ast.List, token: ast.Kind) -> ast.Node {
+    for i in 0..p.tree.list_len(clauses) {
+        let clause = p.tree.list_at(clauses, i)
+        if p.tree.heritage_clause_token(clause) == token { return clause }
+    }
+    ast.Node {}
+}
+
+priv fn Parser.reparse_implements_tag(mut p: Parser, tag: ast.Node, class: ast.Node) {
+    let class_name = p.tree.jsdoc_implements_tag_class_name(tag)
+    let clauses = p.tree.heritage_clauses(class)
+    let clause = p.find_heritage_clause(clauses, .ImplementsKeyword)
+    let t = p.add_deep_clone_reparse(class_name)
+    if clause.id != 0 {
+        let types = p.append_to_list(p.tree.heritage_clause_types(clause), t)
+        p.tree.set_heritage_clause_types(clause, types)
+        p.finish_mutated_node(clause)
+        return
+    }
+    let span = p.tree.span(class_name)
+    let types = p.new_node_list(span, [t])
+    clause = p.tree.new_heritage_clause(.ImplementsKeyword, types)
+    p.finish_reparsed_node(clause, class_name)
+    let list = if clauses.id == 0 { p.new_node_list(span, [clause]) } else { p.append_to_list(clauses, clause) }
+    p.tree.set_heritage_clauses(class, list)
+    p.finish_mutated_node(class)
+}
+
+/// `@extends {Base<T>}` gives the type arguments that `extends Base` can't have in JavaScript.
+priv fn Parser.reparse_augments_tag(mut p: Parser, tag: ast.Node, class: ast.Node) {
+    let clause = p.find_heritage_clause(p.tree.heritage_clauses(class), .ExtendsKeyword)
+    if clause.id == 0 { return }
+    let types = p.tree.heritage_clause_types(clause)
+    if p.tree.list_len(types) != 1 { return }
+    let target = p.tree.list_at(types, 0)
+    let source = p.tree.jsdoc_augments_tag_class_name(tag)
+    let arguments = p.tree.type_reference_type_arguments(source)
+    let expression = p.tree.expression_with_type_arguments_expression(target)
+    if p.tree.expression_with_type_arguments_type_arguments(target).id != 0 || arguments.id == 0 ||
+        (p.tree.kind(expression) is .NullKeyword) { return }
+    if p.tree.is_entity_name_expression(expression) &&
+        !p.is_same_entity_name(expression, p.tree.type_reference_type_name(source)) { return }
+    let start = p.scratch.len()
+    for i in 0..p.tree.list_len(arguments) {
+        let argument = p.add_deep_clone_reparse(p.tree.list_at(arguments, i))
+        p.scratch.push(argument)
+    }
+    let list = p.pop_node_list(p.tree.list_span(arguments), start)
+    p.tree.set_expression_with_type_arguments_type_arguments(target, list)
+    p.finish_mutated_node(target)
+}
+
+/// Whether `a.b` as an expression is the same name as `a.b` in a type.
+priv fn Parser.is_same_entity_name(p: Parser, expression: ast.Node, name: ast.Node) -> bool {
+    if p.tree.is_identifier(expression) && p.tree.is_identifier(name) {
+        return p.tree.identifier_text(expression) == p.tree.identifier_text(name)
+    }
+    p.tree.is_property_access_expression(expression) && p.tree.is_qualified_name(name) &&
+        p.tree.text(p.tree.name(expression)) == p.tree.text(p.tree.qualified_name_right(name)) &&
+        p.is_same_entity_name(p.tree.expression(expression), p.tree.qualified_name_left(name))
+}
+
+/// `[x]` or `{number=} x`.
+priv fn Parser.make_question_if_optional(mut p: Parser, tag: ast.Node) -> ast.Node {
+    if !p.tree.jsdoc_parameter_tag_is_bracketed(tag) {
+        let type_expression = p.tree.jsdoc_parameter_tag_type_expression(tag)
+        if type_expression.id == 0 || !(p.tree.kind(p.tree.jsdoc_type_expression_type(type_expression)) is .JSDocOptionalType) {
+            return ast.Node {}
+        }
+    }
+    let question = p.tree.new_token(.QuestionToken)
+    p.set_reparsed(question, p.tree.span(tag))
+    question
+}
+
+/// Parameters go by name, patterns and missing names by their index.
+priv fn Parser.find_matching_parameter(p: Parser, fun: ast.Node, parameter_tag: ast.Node, doc: ast.Node) -> ast.Node {
+    let tag_index: u32 = 0
+    let tags = p.tree.jsdoc_tags(doc)
+    for i in 0..p.tree.list_len(tags) {
+        let tag = p.tree.list_at(tags, i)
+        if tag == parameter_tag { break }
+        if p.tree.is_jsdoc_parameter_tag(tag) { tag_index += 1 }
+    }
+    let tag_name = p.tree.jsdoc_parameter_tag_name(parameter_tag)
+    let parameters = p.tree.parameters(fun)
+    for i in 0..p.tree.list_len(parameters) {
+        let parameter = p.tree.list_at(parameters, i)
+        let name = p.tree.name(parameter)
+        if p.tree.is_identifier(name) {
+            if p.tree.is_identifier(tag_name) && (p.tree.identifier_text(name) == p.tree.identifier_text(tag_name) ||
+                (i == tag_index && p.name_of(tag_name).len() == 0)) { return parameter }
+        } else if i == tag_index {
+            return parameter
+        }
+    }
+    ast.Node {}
+}
+
+/// The function that a comment before `host` describes, such as the one in `const f = () => {}`.
+priv fn Parser.get_function_like_host(p: Parser, host: ast.Node) -> ast.Node {
+    let fun = host
+    match p.tree.kind(host) {
+        .VariableStatement => {
+            let list = p.declarations_of(host)
+            if p.tree.list_len(list) != 0 { fun = p.tree.initializer(p.tree.list_at(list, 0)) }
+        },
+        .PropertyAssignment | .PropertyDeclaration => { fun = p.tree.initializer(host) },
+        .ExportAssignment | .ReturnStatement => { fun = p.tree.expression(host) },
+        .ExpressionStatement => { fun = p.tree.get_right_most_assigned_expression(p.tree.expression_statement_expression(host)) },
+        _ => {},
+    }
+    while p.tree.is_satisfies_expression(fun) { fun = p.tree.satisfies_expression_expression(fun) }
+    if p.tree.is_function_like(fun) { fun } else { ast.Node {} }
+}
+
+priv fn Parser.make_new_cast(mut p: Parser, type_expression: ast.Node, e: ast.Node, is_assertion: bool) -> ast.Node {
+    let t = p.clone_type_of(type_expression)
+    let cast = if is_assertion { p.tree.new_as_expression(e, t) } else { p.tree.new_satisfies_expression(e, t) }
+    let span = p.tree.span(e)
+    p.finish_node_with_end(cast, span.pos, span.end)
+}
+
+priv fn Parser.create_export_modifier(mut p: Parser, location: ast.Node) -> ast.List {
+    let modifier = p.tree.new_token(.ExportKeyword)
+    let span = p.tree.span(location)
+    p.set_reparsed(modifier, span)
+    p.new_node_list(span, [modifier])
+}
+
+/// For `A.B.C` the name `C`.
+priv fn Parser.get_innermost_name_of_jsdoc_namespace(p: Parser, full_name: ast.Node) -> ast.Node {
+    let name = full_name
+    while p.tree.is_module_declaration(name) {
+        let body = p.tree.module_declaration_body(name)
+        if body.id == 0 { return p.tree.module_declaration_name(name) }
+        name = body
+    }
+    name
+}
+
+/// For `A.B.C` this gives `namespace A { export namespace B { statement } }`. The outer one is exported in modules only,
+/// which the binder does.
+priv fn Parser.wrap_in_jsdoc_namespace(mut p: Parser, full_name: ast.Node, statement: ast.Node, nested: bool) -> ast.Node {
+    if !p.tree.is_module_declaration(full_name) { return statement }
+    let wrapped = p.wrap_in_jsdoc_namespace(p.tree.module_declaration_body(full_name), statement, true)
+    let list = p.new_node_list(p.tree.span(full_name), [wrapped])
+    let block = p.tree.new_module_block(list)
+    p.finish_reparsed_node(block, full_name)
+    let modifiers = if nested { p.create_export_modifier(full_name) } else { ast.List {} }
+    let name = p.add_deep_clone_reparse(p.tree.module_declaration_name(full_name))
+    let result = p.tree.new_module_declaration(modifiers, .NamespaceKeyword, name, ast.Node {}, block)
+    p.finish_reparsed_node(result, full_name)
+    p.reparsed_clones.push(result)
+    result
+}

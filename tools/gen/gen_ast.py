@@ -313,7 +313,8 @@ def syntax(layouts):
             if field == "text":
                 getters.append(f"        .MetaProperty => {tree[0]}.text({tree[0]}.name(n)),")
             getters += [f"        _ => {fallback}", "    }", "}"]
-            if owner == "Tree" and (t in ("Sym", "Flow", "Table") or field in ("next_container", "expression", "type_node", "initializer", "modifiers")):
+            if owner == "Tree" and (t in ("Sym", "Flow", "Table") or field in ("next_container", "expression", "type_node", "initializer", "modifiers",
+                    "type_parameters", "parameters", "full_signature", "heritage_clauses")):
                 setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{", "    match t.kind(n) {"]
                 setters += [f"        .{k} => t.set_{fn}(n, v)," for k, fn in cases]
                 if field == "type_node":
