@@ -8,17 +8,101 @@ pub fn Checker.get_flow_node_of_node(c: Checker, p: ast.Program, node: ast.Node)
 
 // flow.go:77
 pub fn Checker.get_flow_type_of_reference(mut c: Checker, p: ast.Program, reference: ast.Node, declared_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getFlowTypeOfReference")
+    c.get_flow_type_of_reference_ex(p, reference, declared_type, declared_type, ast.Node {}, ast.Flow {})
 }
 
 // flow.go:81
 pub fn Checker.get_flow_type_of_reference_ex(mut c: Checker, p: ast.Program, reference: ast.Node, declared_type: ast.Ty, initial_type: ast.Ty, flow_container: ast.Node, flow_node: ast.Flow) -> ast.Ty {
-    base.todo("check: getFlowTypeOfReferenceEx")
+    if c.flow_analysis_disabled { return c.error_type }
+    let flow = if flow_node.id == 0 { c.get_flow_node_of_node(p, reference) } else { flow_node }
+    if flow.id == 0 { return declared_type }
+    let f = c.get_flow_state()
+    let i = f.id.to_u64()
+    c.flow_states[i].reference = reference
+    c.flow_states[i].declared_type = declared_type
+    c.flow_states[i].initial_type = if initial_type.id == 0 { declared_type } else { initial_type }
+    c.flow_states[i].flow_container = flow_container
+    c.flow_states[i].shared_flow_start = c.shared_flows.len().to_u32()
+    c.flow_invocation_count += 1
+    let evolved = c.get_type_at_flow_node(p, f, flow).t
+    c.shared_flows.truncate(c.flow_states[i].shared_flow_start.to_u64())
+    c.put_flow_state(f)
+    let result = if (c.object_flags(evolved) & ast.OF_EVOLVING_ARRAY) != 0 && c.is_evolving_array_operation_target(p, reference) {
+        c.auto_array_type
+    } else { c.finalize_evolving_array_type(p, evolved) }
+    if result == c.unreachable_never_type { return declared_type }
+    let parent = c.parent_of(p, reference)
+    if parent.id != 0 && c.read(p).kind(parent) == .NonNullExpression && (c.flags(result) & ast.TF_NEVER) == 0 {
+        let present = c.get_type_with_facts(p, result, ast.FACT_NE_UNDEFINED_OR_NULL)
+        if (c.flags(present) & ast.TF_NEVER) != 0 { return declared_type }
+    }
+    result
 }
 
 // flow.go:117
 pub fn Checker.get_type_at_flow_node(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowNode")
+    let at = f.id.to_u64()
+    if c.flow_states[at].depth == 2000 {
+        c.flow_analysis_disabled = true
+        c.report_flow_control_error(p, c.flow_states[at].reference)
+        return FlowType { t: c.error_type }
+    }
+    c.flow_states[at].depth += 1
+    let shared = ast.Flow {}
+    let current = flow
+    loop {
+        let r = c.flow(p, current)
+        let flags = r.flags
+        if (flags & ast.FF_SHARED) != 0 {
+            for i in c.flow_states[at].shared_flow_start.to_u64()..c.shared_flows.len() {
+                if c.shared_flows[i].flow == current {
+                    c.flow_states[at].depth -= 1
+                    return c.shared_flows[i].flow_type
+                }
+            }
+            shared = current
+        }
+        let result = FlowType {}
+        if (flags & ast.FF_ASSIGNMENT) != 0 {
+            result = c.get_type_at_flow_assignment(p, f, current)
+            if result.t.id == 0 { current = r.antecedent; continue }
+        } else if (flags & ast.FF_CALL) != 0 {
+            result = c.get_type_at_flow_call(p, f, current)
+            if result.t.id == 0 { current = r.antecedent; continue }
+        } else if (flags & ast.FF_CONDITION) != 0 {
+            result = c.get_type_at_flow_condition(p, f, current)
+        } else if (flags & ast.FF_SWITCH_CLAUSE) != 0 {
+            result = c.get_type_at_switch_clause(p, f, current)
+        } else if (flags & ast.FF_BRANCH_LABEL) != 0 {
+            let list = c.get_branch_label_antecedents(p, current, c.flow_states[at].reduce_labels)
+            if p.flows.list_len(list) == 1 { current = p.flows.list_at(list, 0); continue }
+            result = c.get_type_at_flow_branch_label(p, f, current, list)
+        } else if (flags & ast.FF_LOOP_LABEL) != 0 {
+            if p.flows.list_len(r.extra) == 1 { current = p.flows.list_at(r.extra, 0); continue }
+            result = c.get_type_at_flow_loop_label(p, f, current)
+        } else if (flags & ast.FF_ARRAY_MUTATION) != 0 {
+            result = c.get_type_at_flow_array_mutation(p, f, current)
+            if result.t.id == 0 { current = r.antecedent; continue }
+        } else if (flags & ast.FF_REDUCE_LABEL) != 0 {
+            let start = c.flow_states[at].reduce_labels.len()
+            c.flow_states[at].reduce_labels.push(current)
+            result = c.get_type_at_flow_node(p, f, r.antecedent)
+            c.flow_states[at].reduce_labels.truncate(start)
+        } else if (flags & ast.FF_START) != 0 {
+            let reference = c.flow_states[at].reference
+            if r.node.id != 0 && r.node != c.flow_states[at].flow_container && !c.read(p).is_access_expression(reference) &&
+                !(c.read(p).kind(reference) == .ThisKeyword && p.kind(r.node) != .ArrowFunction) {
+                current = p.tree.flow_node(r.node)
+                continue
+            }
+            result = FlowType { t: c.flow_states[at].initial_type }
+        } else {
+            result = FlowType { t: c.convert_auto_to_any(p, c.flow_states[at].declared_type) }
+        }
+        if shared.id != 0 { c.shared_flows.push(SharedFlow { flow: shared, flow_type: result }) }
+        c.flow_states[at].depth -= 1
+        return result
+    }
 }
 
 // flow.go:208
@@ -34,22 +118,85 @@ pub fn Checker.get_branch_label_antecedents(c: Checker, p: ast.Program, flow: as
 
 // flow.go:220
 pub fn Checker.get_type_at_flow_assignment(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowAssignment")
+    let r = c.flow(p, flow)
+    let node = r.node
+    let reference = c.flow_states[f.id.to_u64()].reference
+    let declared = c.flow_states[f.id.to_u64()].declared_type
+    if c.is_matching_reference(p, reference, node) {
+        if !c.is_reachable_flow_node(p, flow) { return FlowType { t: c.unreachable_never_type } }
+        if get_assignment_target_kind(p, node) == .Compound {
+            let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+            return c.new_flow_type(c.get_base_type_of_literal_type(p, prior.t), prior.incomplete)
+        }
+        if declared == c.auto_type || declared == c.auto_array_type {
+            if c.is_empty_array_assignment(p, node) { return FlowType { t: c.get_evolving_array_type(p, c.never_type) } }
+            let assigned = c.get_widened_literal_type(p, c.get_initial_or_assigned_type(p, f, flow))
+            if c.is_type_assignable_to(p, assigned, declared) { return FlowType { t: assigned } }
+            return FlowType { t: c.any_array_type }
+        }
+        let t = if is_in_compound_like_assignment(p, node) { c.get_base_type_of_literal_type(p, declared) } else { declared }
+        if (c.flags(t) & ast.TF_UNION) != 0 {
+            return FlowType { t: c.get_assignment_reduced_type(p, t, c.get_initial_or_assigned_type(p, f, flow)) }
+        }
+        return FlowType { t }
+    }
+    if c.contains_matching_reference(p, reference, node) {
+        if !c.is_reachable_flow_node(p, flow) { return FlowType { t: c.unreachable_never_type } }
+        if p.kind(node) == .VariableDeclaration && (p.tree.is_in_js_file(node) || p.tree.is_var_const_like(node)) {
+            let init = p.tree.initializer(node)
+            if init.id != 0 && (p.kind(init) is .FunctionExpression | .ArrowFunction) {
+                return c.get_type_at_flow_node(p, f, r.antecedent)
+            }
+        }
+        return FlowType { t: declared }
+    }
+    if p.kind(node) == .VariableDeclaration && p.kind(p.parent(p.parent(node))) == .ForInStatement {
+        let expr = p.tree.expression(p.parent(p.parent(node)))
+        if c.is_matching_reference(p, reference, expr) || c.optional_chain_contains_reference(p, expr, reference) {
+            let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+            return FlowType { t: c.get_non_nullable_type_if_needed(p, c.finalize_evolving_array_type(p, prior.t)) }
+        }
+    }
+    FlowType {}
 }
 
 // flow.go:276
 pub fn Checker.get_initial_or_assigned_type(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> ast.Ty {
-    base.todo("check: getInitialOrAssignedType")
+    let node = c.flow(p, flow).node
+    let t = if p.kind(node) is .VariableDeclaration | .BindingElement { c.get_initial_type(p, node) } else { c.get_assigned_type(p, node) }
+    c.get_narrowable_type_for_reference(p, t, c.flow_states[f.id.to_u64()].reference, ast.MODE_NORMAL)
 }
 
 // flow.go:283
 pub fn Checker.is_empty_array_assignment(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isEmptyArrayAssignment")
+    (p.kind(node) == .VariableDeclaration && p.tree.initializer(node).id != 0 && is_empty_array_literal(p, p.tree.initializer(node))) ||
+        (p.kind(node) != .BindingElement && p.kind(p.parent(node)) == .BinaryExpression &&
+            is_empty_array_literal(p, p.binary_expression_right(p.parent(node))))
 }
 
 // flow.go:288
 pub fn Checker.get_type_at_flow_call(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowCall")
+    let r = c.flow(p, flow)
+    let signature = c.get_effects_signature(p, r.node)
+    if signature.id != 0 {
+        let predicate = c.get_type_predicate_of_signature(p, signature)
+        if predicate.id != 0 && (c.type_predicate(predicate).kind is .AssertsThis | .AssertsIdentifier) {
+            let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+            let t = c.finalize_evolving_array_type(p, prior.t)
+            let pred = c.type_predicate(predicate)
+            let args = p.tree.arguments(r.node)
+            let narrowed = if pred.t.id != 0 {
+                c.narrow_type_by_type_predicate(p, f, t, predicate, r.node, true)
+            } else if pred.kind == .AssertsIdentifier && pred.parameter_index >= 0 && pred.parameter_index.to_u32() < p.tree.list_len(args) {
+                c.narrow_type_by_assertion(p, f, t, p.tree.list_at(args, pred.parameter_index.to_u32()))
+            } else { t }
+            if narrowed == t { return prior }
+            return c.new_flow_type(narrowed, prior.incomplete)
+        }
+        let result = c.get_return_type_of_signature(p, signature)
+        if (c.flags(result) & ast.TF_NEVER) != 0 { return FlowType { t: c.unreachable_never_type } }
+    }
+    FlowType {}
 }
 
 // flow.go:316
@@ -225,4 +372,10 @@ pub fn Checker.get_type_at_flow_branch_label(mut c: Checker, p: ast.Program, f: 
 // flow.go:1314
 pub fn Checker.get_union_or_evolving_array_type(mut c: Checker, p: ast.Program, f: FlowState, types: [ast.Ty], subtype_reduction: UnionReduction) -> ast.Ty {
     base.todo("check: getUnionOrEvolvingArrayType")
+}
+
+// flow.go:28
+fn Checker.new_flow_type(c: Checker, t: ast.Ty, incomplete: bool) -> FlowType {
+    if incomplete && (c.flags(t) & ast.TF_NEVER) != 0 { return FlowType { t: c.silent_never_type, incomplete } }
+    FlowType { t, incomplete }
 }

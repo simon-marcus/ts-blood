@@ -8,7 +8,28 @@ pub fn Checker.get_type_at_flow_loop_label(mut c: Checker, p: ast.Program, f: Fl
 
 // flow.go:1404
 pub fn Checker.get_type_at_flow_array_mutation(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowArrayMutation")
+    let declared = c.flow_states[f.id.to_u64()].declared_type
+    if declared != c.auto_type && declared != c.auto_array_type { return FlowType {} }
+    let r = c.flow(p, flow)
+    let node = r.node
+    let call = p.kind(node) == .CallExpression
+    let expr = p.tree.expression(if call { p.tree.expression(node) } else { p.binary_expression_left(node) })
+    if !c.is_matching_reference(p, c.flow_states[f.id.to_u64()].reference, c.get_reference_candidate(p, expr)) { return FlowType {} }
+    let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+    if (c.object_flags(prior.t) & ast.OF_EVOLVING_ARRAY) == 0 { return prior }
+    let evolved = prior.t
+    if call {
+        let args = p.tree.arguments(node)
+        for i in 0..p.tree.list_len(args) {
+            evolved = c.add_evolving_array_element_type(p, evolved, p.tree.list_at(args, i))
+        }
+    } else {
+        let index = c.get_context_free_type_of_expression(p, p.element_access_expression_argument_expression(p.binary_expression_left(node)))
+        if c.is_type_assignable_to_kind(p, index, ast.TF_NUMBER_LIKE) {
+            evolved = c.add_evolving_array_element_type(p, evolved, p.binary_expression_right(node))
+        }
+    }
+    c.new_flow_type(evolved, prior.incomplete)
 }
 
 // flow.go:1436
@@ -28,47 +49,92 @@ pub fn get_candidate_variable_declaration_initializer(p: ast.Program, node: ast.
 
 // flow.go:1509
 pub fn Checker.get_evolving_array_type(mut c: Checker, p: ast.Program, element_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getEvolvingArrayType")
+    let result = c.cached_type(.EvolvingArrayType, element_type)
+    if result.id == 0 {
+        result = c.new_object_type(ast.OF_EVOLVING_ARRAY, ast.Sym {})
+        c.evolving_arrays[c.as_evolving_array(result)].element_type = element_type
+        c.set_cached_type(.EvolvingArrayType, element_type, result)
+    }
+    result
 }
 
 // flow.go:1520
 pub fn Checker.get_element_type_of_evolving_array_type(c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getElementTypeOfEvolvingArrayType")
+    if (c.object_flags(t) & ast.OF_EVOLVING_ARRAY) != 0 { return c.evolving_array(t).element_type }
+    c.never_type
 }
 
 // flow.go:1527
 pub fn Checker.is_evolving_array_type_list(c: Checker, p: ast.Program, types: [ast.Ty]) -> bool {
-    base.todo("check: isEvolvingArrayTypeList")
+    let found = false
+    for t in types {
+        if (c.flags(t) & ast.TF_NEVER) == 0 {
+            if (c.object_flags(t) & ast.OF_EVOLVING_ARRAY) == 0 { return false }
+            found = true
+        }
+    }
+    found
 }
 
 // flow.go:1542
 pub fn Checker.is_evolving_array_operation_target(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isEvolvingArrayOperationTarget")
+    let root = c.get_reference_root(p, node)
+    let parent = c.parent_of(p, root)
+    let outer = c.parent_of(p, parent)
+    let length_push_or_unshift = c.read(p).kind(parent) == .PropertyAccessExpression &&
+        (c.read(p).text(c.read(p).name(parent)) == ast.ATOM_LENGTH ||
+        (c.read(p).kind(outer) == .CallExpression && c.read(p).kind(c.read(p).name(parent)) == .Identifier &&
+        c.read(p).is_push_or_unshift_identifier(c.read(p).name(parent))))
+    let element_assignment = c.read(p).kind(parent) == .ElementAccessExpression && c.read(p).expression(parent) == root &&
+        c.read(p).kind(outer) == .BinaryExpression && c.read(p).get_operator(outer) == .EqualsToken &&
+        c.read(p).binary_expression_left(outer) == parent && !c.read(p).is_assignment_target(outer) &&
+        c.is_type_assignable_to_kind(p, c.get_type_of_expression(p, c.read(p).element_access_expression_argument_expression(parent)), ast.TF_NUMBER_LIKE)
+    length_push_or_unshift || element_assignment
 }
 
 // flow.go:1557
 pub fn Checker.add_evolving_array_element_type(mut c: Checker, p: ast.Program, evolving_array_type: ast.Ty, node: ast.Node) -> ast.Ty {
-    base.todo("check: addEvolvingArrayElementType")
+    let added = c.get_regular_type_of_object_literal(p, c.get_base_type_of_literal_type(p, c.get_context_free_type_of_expression(p, node)))
+    let element = c.evolving_array(evolving_array_type).element_type
+    if c.is_type_subset_of(p, added, element) { return evolving_array_type }
+    c.get_evolving_array_type(p, c.get_union_type(p, [element, added]))
 }
 
 // flow.go:1566
 pub fn Checker.finalize_evolving_array_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: finalizeEvolvingArrayType")
+    if (c.object_flags(t) & ast.OF_EVOLVING_ARRAY) != 0 { return c.get_final_array_type(p, t) }
+    t
 }
 
 // flow.go:1573
 pub fn Checker.get_final_array_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getFinalArrayType")
+    let i = c.as_evolving_array(t)
+    if c.evolving_arrays[i].final_array_type.id == 0 {
+        let final_type = c.create_final_array_type(p, c.evolving_arrays[i].element_type)
+        c.evolving_arrays[i].final_array_type = final_type
+    }
+    c.evolving_arrays[i].final_array_type
 }
 
 // flow.go:1580
 pub fn Checker.create_final_array_type(mut c: Checker, p: ast.Program, element_type: ast.Ty) -> ast.Ty {
-    base.todo("check: createFinalArrayType")
+    if (c.flags(element_type) & ast.TF_NEVER) != 0 { return c.auto_array_type }
+    if (c.flags(element_type) & ast.TF_UNION) != 0 {
+        let types = c.types_of(element_type).to_vec(c)
+        return c.create_array_type(p, c.get_union_type_ex(p, types, .Subtype, TypeAlias {}, ast.Ty {}))
+    }
+    c.create_array_type(p, element_type)
 }
 
 // flow.go:1590
 pub fn Checker.report_flow_control_error(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: reportFlowControlError")
+    let block = c.read(p).find_ancestor(node) { n => c.read(p).is_function_or_module_block(n) }
+    let file = p.file_of(c.program_node(p, node))
+    let variant = if file.options.language_variant == 1 { syntax.scan.LanguageVariant.JSX } else { syntax.scan.LanguageVariant.Standard }
+    let span = syntax.scan.get_range_of_token_at_position(file.text, p.list_span(p.tree.statements(block)).pos, variant)
+    let d = c.new_diagnostic(file.root, ast.Span { pos: span.pos, end: span.end },
+        diag.THE_CONTAINING_FUNCTION_OR_MODULE_BODY_IS_TOO_LARGE_FOR_CONTROL_FLOW_ANALYSIS, [])
+    let _ = c.add_diagnostic(p, d)
 }
 
 // flow.go:1597

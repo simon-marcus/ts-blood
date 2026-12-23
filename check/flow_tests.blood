@@ -1,0 +1,58 @@
+namespace check
+
+@budget(max_heap_allocs: 0)
+priv fn unchanged_flow(mut c: Checker, p: ast.Program, node: ast.Node, flow: ast.Flow) -> ast.Ty {
+    let result = ast.Ty {}
+    let declared = c.string_type
+    for _ in 0..1000 {
+        result = c.get_flow_type_of_reference_ex(p, node, declared, ast.Ty {}, ast.Node {}, flow)
+    }
+    result
+}
+
+test "flow state reuse and shared results are scoped to one reference" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["x;"]) }
+    let c = checker_of(p)
+    let x = identifier(p, 0, "x")
+    let flow = c.new_flow(ast.FlowRec { flags: ast.FF_START | ast.FF_SHARED })
+    let string_type = c.string_type
+    assert unchanged_flow(mut c, p, x, flow) == string_type
+    assert c.shared_flows.len() == 0
+    c.shared_flows.push(SharedFlow { flow, flow_type: FlowType { t: c.never_type } })
+    let number_type = c.number_type
+    assert c.get_flow_type_of_reference_ex(p, x, string_type, number_type, ast.Node {}, flow) == c.number_type
+    assert c.shared_flows.len() == 1
+    let f = c.get_flow_state()
+    assert c.get_type_at_flow_node(p, f, flow).t == c.never_type
+    assert c.flow_states[f.id.to_u64()].depth == 0
+    c.put_flow_state(f)
+}
+
+test "flow depth limit disables further analysis and points at the first token" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["function f() {   x; }"]) }
+    let c = checker_of(p)
+    let f = c.get_flow_state()
+    let x = identifier(p, 0, "x")
+    c.flow_states[f.id.to_u64()].reference = x
+    c.flow_states[f.id.to_u64()].depth = 2000
+    assert c.get_type_at_flow_node(p, f, p.tree.flow_node(x)).t == c.error_type
+    assert c.flow_analysis_disabled
+    let declared = c.string_type
+    assert c.get_flow_type_of_reference(p, x, declared) == c.error_type
+    let errors = c.sorted_diagnostics(p, p.files[0].root, false)
+    assert errors.len() == 1
+    let d = c.diagnostic(errors[0])
+    assert d.message.code() == 2563 && d.span.pos == 17 && d.span.end == 18
+    c.put_flow_state(f)
+}
+
+test "incomplete never is silent and empty evolving arrays finalize once" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["x.push(1)"]) }
+    let c = checker_of(p)
+    assert c.new_flow_type(c.never_type, true).t == c.silent_never_type
+    let t = c.get_evolving_array_type(p, c.never_type)
+    assert t == c.get_evolving_array_type(p, c.never_type)
+    assert c.is_evolving_array_operation_target(p, identifier(p, 0, "x"))
+    assert c.finalize_evolving_array_type(p, t) == c.auto_array_type
+    assert c.evolving_array(t).final_array_type == c.auto_array_type
+}
