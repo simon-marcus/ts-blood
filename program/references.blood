@@ -3,6 +3,7 @@ namespace program
 /// Parsed child projects own both their source names and declaration outputs.
 /// Resolve imports *from* an output as if they came from the original source.
 pub struct References {
+    pub checks: Vec<ReferenceCheck> = []
     pub projects: Vec<resolve.ProjectReference> = []
     pub sources: Map<str, Redirect> = Map.new<str, Redirect>()
     pub outputs: Map<str, Redirect> = Map.new<str, Redirect>()
@@ -55,4 +56,52 @@ fn References.parse_name(refs: References, name: str, cs: base.path.CaseSensitiv
         } else if refs.sources.lookup_str(key) is .Some(r) && r.declaration != "" { return r.declaration }
     }
     name.clone()
+}
+
+/// Parent configuration and reference index survive project deduplication.
+/// The path is the resolved reference spelling before appending tsconfig.json.
+pub struct ReferenceCheck {
+    pub parent: u32 = CONFIG_FILE
+    pub index: u64
+    pub path: str
+    pub missing: bool = false
+    pub parent_has_files: bool = true
+    pub composite: bool = false
+    pub no_emit: bool = false
+    pub build_info: str = ""
+}
+
+priv fn report_reference(mut ds: Diagnostics, syntax: ConfigSyntax, check: ReferenceCheck, msg: diag.Message, args: [str]) {
+    let d = ds.error(msg,args)
+    let span = if check.parent == CONFIG_FILE { reference_span(syntax.references,check.index) }
+        else { reference_span(syntax.children[(CONFIG_FILE-check.parent-1).to_u64()].references,check.index) }
+    if span is .Some(r) {
+        ds.sink.set_file(d,check.parent)
+        ds.sink.set_location(d,r.pos,r.end-r.pos)
+    }
+}
+
+fn verify_references(mut ds: Diagnostics, g: Graph, cfg: Config) {
+    if cfg.references.checks.is_empty() { return }
+    let build = if cfg.suppress_output_path_check.is_true() { "" } else {
+        emit.sourcemap.get_build_info_file_name(cfg.output_options(),g.cs)
+    }
+    for check in cfg.references.checks {
+        if check.missing {
+            report_reference(mut ds,cfg.syntax,check,diag.FILE_0_NOT_FOUND,[check.path.clone()])
+            continue
+        }
+        if check.parent_has_files {
+            if !check.composite { report_reference(mut ds,cfg.syntax,check,diag.REFERENCED_PROJECT_0_MUST_HAVE_SETTING_COMPOSITE_COLON_TRUE,[check.path.clone()]) }
+            if check.no_emit { report_reference(mut ds,cfg.syntax,check,diag.REFERENCED_PROJECT_0_MAY_NOT_DISABLE_EMIT,[check.path.clone()]) }
+        }
+        if build != "" && build == check.build_info {
+            report_reference(mut ds,cfg.syntax,check,diag.CANNOT_WRITE_FILE_0_BECAUSE_IT_WILL_OVERWRITE_TSBUILDINFO_FILE_GENERATED_BY_REFERENCED_PROJECT_1,[build.clone(),check.path.clone()])
+            ds.blocked.insert(g.cs.canonicalize(build),true)
+        }
+    }
+}
+
+priv fn reference_span(refs: [ConfigElement], index: u64) -> Option<ast.Span> {
+    if index < refs.len() { .Some(refs[index].span) } else { .None }
 }

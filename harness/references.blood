@@ -8,19 +8,26 @@ fn referenced_projects(mut cfg: program.Config, cs: base.path.CaseSensitivity) n
     let seen: Set<str> = Set.new()
     seen.insert(cs.canonicalize(cfg.syntax.path))
     let directory = cfg.base_directory.clone()
-    add_children(mut cfg, root, directory, cs, mut seen)
+    let has_files = !cfg.roots.is_empty()
+    add_children(mut cfg, root, directory, cs, mut seen,program.CONFIG_FILE,has_files)
 }
 
-priv fn add_children(mut cfg: program.Config, root: base.json.Value, directory: str, cs: base.path.CaseSensitivity, mut seen: Set<str>) needs { base.vfs.Files } {
+priv fn add_children(mut cfg: program.Config, root: base.json.Value, directory: str, cs: base.path.CaseSensitivity, mut seen: Set<str>, parent: u32, parent_has_files: bool) needs { base.vfs.Files } {
     let .Some(refs) = root.get_view("references") else { return }
     let .Some(items) = refs.as_array_view() else { return }
-    for item in items.view_of() {
+    for index in 0..items.len() {
+        let item = items[index]
         let path = base.path.rooted_directory_path_resolve_file(directory, tjson_str(item, "path"))
+        let check = program.ReferenceCheck { parent, index, path: path.clone(), parent_has_files }
         if !path.ends_with(".json") { path = base.path.rooted_directory_path_resolve_file(path, "tsconfig.json") }
         let key = cs.canonicalize(path)
         if seen.contains(key) { continue }
         seen.insert(move key)
-        let .Some(text) = base.vfs.Files.read_file(path) else { continue }
+        let .Some(text) = base.vfs.Files.read_file(path) else {
+            check.missing = true
+            cfg.references.checks.push(move check)
+            continue
+        }
         let child = base.json.parse(strip_jsonc(text)) ?? { continue }
         let dir = base.path.get_directory_path(path)
         let project = resolve.ProjectReference { config_name: path.clone(), has_compiler_options: true }
@@ -38,6 +45,14 @@ priv fn add_children(mut cfg: program.Config, root: base.json.Value, directory: 
             if r.out_dir != "" { r.out_dir = base.path.rooted_directory_path_resolve_file(dir,r.out_dir) }
             if r.root_dir != "" { r.root_dir = base.path.rooted_directory_path_resolve_file(dir,r.root_dir) }
             if r.declaration_dir != "" { r.declaration_dir = base.path.rooted_directory_path_resolve_file(dir,r.declaration_dir) }
+            check.composite = r.composite.is_true()
+            check.no_emit = tjson_tristate(o,"noEmit").is_true()
+            let child_cfg = program_options(o)
+            child_cfg.resolution = r.clone()
+            if child_cfg.ts_build_info_file != "" {
+                child_cfg.ts_build_info_file = base.path.rooted_directory_path_resolve_file(dir,child_cfg.ts_build_info_file)
+            }
+            check.build_info = emit.sourcemap.get_build_info_file_name(child_cfg.output_options(),cs)
             project.compiler_options = move r
         }
         if content_mappers_from_config(text,dir,cs) is .Some(m) {
@@ -54,6 +69,10 @@ priv fn add_children(mut cfg: program.Config, root: base.json.Value, directory: 
             names.append_move(base.vfs.read_directory(dir,exts,tjson_str_list(child,"exclude"),include,base.vfs.UNLIMITED_DEPTH))
         }
         cfg.add_project(move project, names,cs)
-        add_children(mut cfg,child,dir,cs,mut seen)
+        cfg.references.checks.push(move check)
+        if child.get_view("references").is_some() {
+            let id = cfg.syntax.add_child(syntax.parse.parse_owned(move text, ast.ParseOptions { script_kind: syntax.parse.JSON }, path.clone(), path.clone()))
+            add_children(mut cfg,child,dir,cs,mut seen,id,!names.is_empty())
+        }
     }
 }
