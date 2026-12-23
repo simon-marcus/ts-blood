@@ -60,6 +60,11 @@ struct Transformer {
     external: bool = false
     suppress: bool = false
     enclosing: ast.Node
+    cjs: bool = false
+    assignment: ast.Node = NONE
+    assignment_name: ast.Node = NONE
+    cjs_members: Vec<ast.Node> = []
+    witnessed: Map<u32,bool> = Map.new<u32,bool>()
     expando_hosts: Map<u32,ast.Node> = Map.new<u32,ast.Node>()
     expando_members: Map<u32,Vec<ast.Node>> = Map.new<u32,Vec<ast.Node>>()
     deferred: Map<u32, Vec<ast.Node>> = Map.new<u32, Vec<ast.Node>>()
@@ -72,10 +77,20 @@ pub fn transform_source_file<R: Resolver>(mut rs: R, mut c: emit.EmitContext, p:
     if source.is_declaration_file { return (n, []) }
     let tx = Transformer { enclosing: n, tracker: Tracker { file, isolated: options.isolated_declarations }, options: move options }
     rs.precalculate(p,n)
-    if source.common_js_module_indicator.id != 0 { return base.todo("transform: collect CommonJS declaration exports") }
+    tx.cjs = source.common_js_module_indicator.id != 0
+    if tx.cjs { tx.visit_cjs_assignments(mut rs,mut c,p,n) }
     tx.visit_nested_expression(mut rs,mut c,p,n)
     let statements = tx.nodes(mut rs,mut c,p,p.source_file_statements(n))
     let combined = tx.replace_late(mut rs,mut c,p,statements)
+    if tx.cjs { combined = tx.append_cjs_exports(mut c,p,combined) }
+    if source.is_external_or_common_js_module() && source.is_source_file_js() {
+        let symbol = p.tree.symbol(n)
+        let exports = p.symbols.records[symbol.id.to_u64()].exports
+        let equals = p.symbols.get(exports,ast.ATOM_INTERNAL_EXPORT_EQUALS)
+        if equals.id != 0 && p.symbols.declarations(equals).len() > 1 {
+            for decl in p.symbols.declarations(equals) { tx.tracker.report(p,decl,diag.MULTIPLE_MODULE_EXPORTS_ASSIGNMENTS_CANNOT_BE_SERIALIZED_FOR_DECLARATION_EMIT,[]) }
+        }
+    }
     if source.is_external_or_common_js_module() && (!tx.external || (tx.needs_scope_fix_marker && !tx.result_has_scope_marker)) {
         combined = append_marker(mut c,p,combined)
     }
@@ -121,7 +136,7 @@ fn Transformer.visit<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.Em
             if t.is_source_file(t.parent(n)) { tx.external = true }
             tx.result_has_scope_marker = true
             let expr = t.expression(n)
-            if !t.is_identifier(expr) { return tx.transform_export_assignment(mut rs,mut c,p,n,expr,t.export_assignment_is_export_equals(n)) }
+            if !t.is_identifier(expr) { return tx.transform_export_assignment(mut rs,mut c,p,n,n,expr,t.export_assignment_is_export_equals(n)) }
             let result = c.overlay.new_export_assignment(NO_LIST,t.export_assignment_is_export_equals(n),NONE,expr)
             c.assign_source_map_range(p,result,n)
             c.assign_comment_range(p,result,n)
@@ -194,7 +209,9 @@ fn Transformer.transform_top_level_declaration<R: Resolver>(mut tx: Transformer,
             if ty.id == 0 { ty = c.overlay.new_token(.AnyKeyword) }
             let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
             let params = tx.nodes(mut rs,mut c,p,t.type_parameters(n))
-            c.update(p,c.overlay.new_type_alias_declaration(mods,t.name(n),params,ty),n)
+            let updated = if t.kind(n) is .JSTypeAliasDeclaration { c.overlay.new_js_type_alias_declaration(mods,t.name(n),params,ty) }
+                else { c.overlay.new_type_alias_declaration(mods,t.name(n),params,ty) }
+            c.update(p,updated,n)
         },
         .InterfaceDeclaration => {
             let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)

@@ -1,0 +1,83 @@
+namespace program
+
+impl EmitTransform for check.Checker {
+    fn declaration(mut t: check.Checker,mut c: emit.EmitContext,p: Program,cfg: Config,file: u32,path: view str,options: EmitOptions) -> (ast.Node,Vec<ast.FileDiagnostic>) {
+        let host = EmitHost { p,cfg }
+        host.transform_declarations(mut t,mut c,file,path,options)
+    }
+    fn script(mut t: check.Checker,mut c: emit.EmitContext,p: Program,cfg: Config,file: u32,options: EmitOptions) -> ast.Node {
+        let host = EmitHost { p,cfg }
+        host.run_script_transformers(mut t,mut c,file,options)
+    }
+}
+
+fn EmitHost.transform_options(h: EmitHost,file: u32,options: EmitOptions) -> transform.Options {
+    let r = h.cfg.resolution
+    let target = r.get_emit_script_target()
+    let define = options.use_define_for_class_fields
+    transform.Options {
+        target: script_target(target), module_kind: module_value(r.get_emit_module_kind()),
+        module_format: h.p.graph.files[file.to_u64()].emit_format, jsx: jsx_value(r.jsx),
+        use_define_for_class_fields: if define is .Unknown { target >= .ES2022 } else { define.is_true() },
+        experimental_decorators: h.cfg.experimental_decorators, emit_decorator_metadata: h.cfg.emit_decorator_metadata.is_true(),
+        verbatim_module_syntax: r.verbatim_module_syntax.is_true(), isolated_modules: r.get_isolated_modules(),
+        preserve_const_enums: h.cfg.preserve_const_enums.is_true() || r.get_isolated_modules(),
+        import_helpers: h.cfg.import_helpers, rewrite_relative_import_extensions: r.rewrite_relative_import_extensions.is_true(),
+        allow_importing_ts_extensions: r.get_allow_importing_ts_extensions()
+    }
+}
+
+priv fn EmitHost.module_options(h: EmitHost,opts: transform.Options,options: EmitOptions) -> transform.module.Options {
+    let g = h.p.graph
+    let o = transform.module.Options {
+        kind: opts.module_kind, format: opts.module_format, raw_kind: module_value(h.cfg.resolution.module),
+        target: opts.target.rank(), import_helpers: opts.import_helpers, isolated_modules: opts.isolated_modules,
+        rewrite: opts.rewrite_relative_import_extensions, disable_dynamic_rewriting: options.disable_dynamic_rewriting,
+        preserve_jsx: opts.jsx == transform.JSX_PRESERVE, sensitivity: g.cs, rewrites: g.rewrites.clone()
+    }
+    if o.rewrite && !g.rewrites.is_empty() {
+        let extensions: Map<str,str> = Map.new()
+        for f in g.files {
+            if f.extension != "" { extensions.insert(f.name.clone(),f.extension.clone()) }
+        }
+        o.mapper_extensions = .Some(move extensions)
+    }
+    o
+}
+
+/// Go: getScriptTransformers. Each pass reads the previous root in the same overlay.
+pub fn EmitHost.run_script_transformers(h: EmitHost,mut rs: check.Checker,mut c: emit.EmitContext,file: u32,options: EmitOptions) -> ast.Node {
+    let p = h.p.syntax
+    let source = p.files[file.to_u64()]
+    let root = source.root
+    let o = h.transform_options(file,options)
+    let elision = !o.verbatim_module_syntax && !p.tree.is_in_js_file(root)
+    let jsx = (h.cfg.resolution.jsx is .React | .ReactJSX | .ReactJSXDev) && source.options.language_variant == 1
+    let checker = elision || jsx || !o.isolated_modules || o.emit_decorator_metadata
+    let frozen = bind.Frozen {}
+    if o.emit_decorator_metadata {
+        let strict = h.cfg.resolution.get_strict_option_value(h.cfg.strict_null_checks)
+        root = transform.ts.transform_metadata(mut c,p,root,mut rs,o,strict)
+    }
+    root = transform.ts.erase_types(mut c,p,root,o)
+    if elision { root = transform.ts.elide_imports(mut c,p,root,mut rs,o) }
+    root = transform.ts.transform_runtime_syntax(mut c,p,root,mut rs,o)
+    if o.experimental_decorators {
+        root = if checker { transform.ts.transform_legacy_decorators(mut c,p,root,mut rs,o.target.rank()) }
+            else { transform.ts.transform_legacy_decorators(mut c,p,root,mut frozen,o.target.rank()) }
+    }
+    if jsx { return base.todo("transform: JSX script pass") }
+    if checker {
+        let resolver = rs.reference_resolver()
+        root = transform.es.transform_es(mut c,p,root,o,resolver,mut rs)
+    } else {
+        root = transform.es.transform_es(mut c,p,root,o,bind.ReferenceResolver {},mut frozen)
+    }
+    root = transform.es.use_strict(mut c,p,root,o)
+    let module = h.module_options(o,options)
+    if module.kind == transform.MODULE_PRESERVE || (module.kind >= transform.MODULE_ES2015 && module.format >= transform.MODULE_ES2015) {
+        root = transform.module.transform_es_module(mut c,p,root,module)
+    } else { return base.todo("transform: CommonJS script pass") }
+    if !o.isolated_modules { root = transform.inline.inline_const_enums(mut c,p,root,mut rs,options.remove_comments) }
+    root
+}

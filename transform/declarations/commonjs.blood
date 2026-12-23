@@ -1,0 +1,170 @@
+namespace transform.declarations
+
+fn Transformer.visit_cjs_assignments<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) {
+    let t = p.tree
+    let (context,suppressed) = (tx.tracker.context,tx.suppress)
+    if !tx.suppress && can_produce_diagnostics(t,n) { tx.tracker.context = n }
+    if (t.kind(n) is .TypeLiteral | .MappedType) && !(t.kind(t.parent(n)) is .TypeAliasDeclaration | .JSTypeAliasDeclaration) { tx.suppress = true }
+    if t.get_assignment_declaration_kind(n) is .ModuleExports {
+        let result = tx.transform_export_assignment(mut rs,mut c,p,t.parent(n),n,t.binary_expression_right(n),true)
+        if result.id != 0 {
+            tx.assignment = result
+            tx.result_has_scope_marker = true
+            tx.external = true
+        }
+    }
+    let cursor = t.children(n)
+    loop {
+        let child = t.next_child(mut cursor)
+        if child.id == 0 { break }
+        tx.visit_cjs_assignments(mut rs,mut c,p,child)
+    }
+    tx.tracker.context = context
+    tx.suppress = suppressed
+}
+
+priv fn flatten(r: ast.Reader,n: ast.Node,mut out: Vec<ast.Node>) {
+    if n.id == 0 { return }
+    if r.is_syntax_list(n) { out.append_move(r.list_items(r.syntax_list_children(n))) }
+    else { out.push(n) }
+}
+
+fn Transformer.append_cjs_exports(tx: Transformer,mut c: emit.EmitContext,p: ast.Program,statements: ast.List) -> ast.List {
+    if tx.assignment.id == 0 && tx.cjs_members.is_empty() { return statements }
+    let result: Vec<ast.Node> = []
+    let r = c.reader(p)
+    flatten(r,tx.assignment,mut result)
+    for n in tx.cjs_members { flatten(r,n,mut result) }
+    for i in 0..r.list_len(statements) { flatten(r,r.list_at(statements,i),mut result) }
+    if result.len() == r.list_len(statements).to_u64() { statements } else { c.overlay.new_node_list(result) }
+}
+
+priv fn export_key(mut c: emit.EmitContext,p: ast.Program,key: ast.Node) -> ast.Node {
+    let t = p.tree
+    let text = p.atoms.text(t.text(key))
+    if t.is_numeric_literal(key) { return c.new_string_literal(p,text) }
+    if t.is_string_literal_like(key) && syntax.scan.is_identifier_text(text,.Standard) {
+        let kw = syntax.scan.lookup_keyword(text)
+        if kw is .Unknown | .DefaultKeyword {
+            let id = c.new_identifier(p,text)
+            c.overlay.set_parent(id,t.parent(key))
+            c.overlay.set_flags(id,c.reader(p).flags(id) & ~ast.NF_SYNTHESIZED)
+            return id
+        }
+    }
+    if t.is_no_substitution_template_literal(key) { c.new_string_literal(p,text) } else { key }
+}
+
+priv fn Transformer.cjs_mods(tx: Transformer,mut c: emit.EmitContext,exported: bool) -> ast.List {
+    let mods: Vec<ast.Node> = []
+    if exported { mods.push(c.overlay.new_token(.ExportKeyword)) }
+    if tx.needs_declare { mods.push(c.overlay.new_token(.DeclareKeyword)) }
+    c.overlay.new_node_list(mods)
+}
+
+priv fn Transformer.cjs_namespace(tx: Transformer,mut c: emit.EmitContext,name: ast.Node,items: [ast.Node]) -> ast.Node {
+    let mods = tx.cjs_mods(mut c,false)
+    let body = c.overlay.new_module_block(c.overlay.new_node_list(items))
+    c.overlay.new_module_declaration(mods,.NamespaceKeyword,name,NONE,body)
+}
+
+fn Transformer.common_js_export<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node,key: ast.Node) -> ast.Node {
+    let name = export_key(mut c,p,key)
+    let atom = if c.reader(p).kind(name) is .Identifier | .StringLiteral { c.reader(p).text(name) } else { ast.Atom {} }
+    if atom.id != 0 && !c.reader(p).atom_text(atom).is_empty() && tx.witnessed.contains(atom.id) { return NONE }
+    tx.witnessed.insert(atom.id,true)
+    tx.external = true
+    tx.result_has_scope_marker = true
+    let result = tx.cjs_worker(mut rs,mut c,p,n,name,key)
+    if result.id == 0 || tx.assignment_name.id == 0 { return result }
+    let members: Vec<ast.Node> = []
+    flatten(c.reader(p),result,mut members)
+    for i in 0..members.len() {
+        let node = members[i]
+        let r = c.reader(p)
+        let mods = r.modifiers(node)
+        if mods.id == 0 || !r.has_syntactic_modifier(node,ast.MF_AMBIENT) { continue }
+        let kept = [item for item in r.list_items(mods) if !(r.kind(item) is .DeclareKeyword)]
+        let updated = c.overlay.replace_modifiers(p,node,c.overlay.new_node_list(kept))
+        members[i] = c.update(p,updated,node)
+    }
+    tx.cjs_namespace(mut c,tx.assignment_name,members)
+}
+
+priv fn Transformer.cjs_worker<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node,name: ast.Node,key: ast.Node) -> ast.Node {
+    let t = p.tree
+    let identifier = c.reader(p).is_identifier(name)
+    let text = c.reader(p).text(name)
+    if t.is_binary_expression(n) {
+        let right = t.binary_expression_right(n)
+        let sym = t.symbol(n)
+        if t.is_identifier(right) && sym.id != 0 && p.symbols.declarations(sym).len() == 1 && t.is_expression_statement(t.parent(n)) && t.is_source_file(t.parent(t.parent(n))) {
+            rs.entity_visibility(p,right,tx.enclosing,mut tx.tracker)
+            return export_alias(mut c,if identifier && t.text(right) == text { NONE } else { right },name)
+        }
+        let rhs = unwrap_parenthesized_expression(t,right)
+        if t.is_class_expression(rhs) { return tx.cjs_class(mut rs,mut c,p,n,name,rhs) }
+    }
+    let default_export = identifier && c.reader(p).atom_text(text).eq("default")
+    if identifier && !default_export {
+        let decl = rs.referenced_value(p,key)
+        if decl == n || rs.referenced_value(p,key).id == 0 {
+            tx.tracker.fallback.push(n)
+            let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+            let _ = tx.tracker.fallback.pop() ?? NONE
+            let mods = tx.cjs_mods(mut c,true)
+            let variable = c.overlay.new_variable_declaration(name,NONE,ty,NONE)
+            return c.overlay.new_variable_statement(mods,c.overlay.new_variable_declaration_list(c.overlay.new_node_list([variable]),0))
+        }
+    }
+    let base_name = if default_export { "_default" } else { "_exported" }
+    let id = c.new_unique_name_ex(p,base_name,emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC })
+    tx.tracker.context = n
+    tx.tracker.fallback.push(n)
+    let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+    let _ = tx.tracker.fallback.pop() ?? NONE
+    let mods = tx.cjs_mods(mut c,false)
+    let statement = const_statement(mut c,mods,id,ty,NONE)
+    let assignment = if default_export { c.overlay.new_export_assignment(t.modifiers(n),false,NONE,id) } else { export_alias(mut c,id,name) }
+    c.assign_comment_range(p,statement,n)
+    c.add_emit_flags(assignment,emit.EF_NO_COMMENTS)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([statement,assignment]))
+}
+
+priv fn Transformer.cjs_class<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node,name: ast.Node,rhs: ast.Node) -> ast.Node {
+    let t = p.tree
+    let own = t.name(rhs)
+    let named = own.id != 0 && !p.atoms.text(t.text(own)).is_empty()
+    let identifier = c.reader(p).is_identifier(name)
+    let opts = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC }
+    let class_name = if named { c.new_identifier(p,p.atoms.text(t.text(own))) } else if identifier { name } else { c.new_unique_name_ex(p,"_class",opts) }
+    let mods = if named { c.overlay.create_modifiers_from_modifier_flags(ast.MF_EXPORT) } else { tx.cjs_mods(mut c,true) }
+    if named { tx.tracker.watched = t.symbol(rhs); tx.tracker.tracked = false }
+    let decl = tx.class_expression(mut rs,mut c,p,rhs,class_name,mods)
+    c.assign_comment_range(p,decl,n)
+    if !named {
+        if identifier { return decl }
+        let export = export_alias(mut c,class_name,name)
+        c.add_emit_flags(export,emit.EF_NO_COMMENTS)
+        return c.overlay.new_syntax_list(c.overlay.new_node_list([decl,export]))
+    }
+    let isolate = !identifier || t.text(own) != c.reader(p).text(name) || tx.tracker.tracked
+    tx.tracker.watched = ast.Sym {}
+    tx.tracker.tracked = false
+    if !isolate {
+        let updated = tx.cjs_mods(mut c,true)
+        return c.update(p,c.overlay.replace_modifiers(p,decl,updated),decl)
+    }
+    let ns = c.new_unique_name_ex(p,"_ns",opts)
+    let module = tx.cjs_namespace(mut c,ns,[decl])
+    let base_name = "_exported"
+    if identifier {
+        let text = std.text.from_utf8_lossy(c.reader(p).atom_text(c.reader(p).text(name)))
+        if syntax.scan.is_identifier_text("_${text}",.Standard) { base_name = "_${text}" }
+    }
+    let alias = c.new_unique_name_ex(p,base_name,opts)
+    let import_decl = c.overlay.new_import_equals_declaration(NO_LIST,false,alias,c.overlay.new_qualified_name(ns,class_name))
+    let export = export_alias(mut c,alias,name)
+    c.add_emit_flags(export,emit.EF_NO_COMMENTS)
+    c.overlay.new_syntax_list(c.overlay.new_node_list([module,import_decl,export]))
+}

@@ -1,0 +1,66 @@
+namespace transform.declarations
+
+fn importable_binding(t: ast.Tree,item: ast.Node) -> bool {
+    let prop = t.property_name(item)
+    t.is_identifier(t.name(item)) && t.dot_dot_dot_token(item).id == 0 && (prop.id == 0 || !t.is_dynamic_name(prop))
+}
+
+fn can_transform_require(t: ast.Tree,n: ast.Node) -> bool {
+    if !t.is_object_binding_pattern(t.name(n)) { return true }
+    let list = t.elements(t.name(n))
+    for i in 0..t.list_len(list) { if !importable_binding(t,t.list_at(list,i)) { return false } }
+    true
+}
+
+fn Transformer.require_import(mut tx: Transformer,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let spec = tx.rewrite_module_specifier(mut c,p,n,t.list_at(t.arguments(t.initializer(n)),0))
+    let binding = t.name(n)
+    if t.is_identifier(binding) { return c.overlay.new_import_equals_declaration(NO_LIST,false,binding,c.overlay.new_external_module_reference(spec)) }
+    if t.is_array_binding_pattern(binding) { return NONE }
+    let all = can_transform_require(t,n)
+    let list = t.elements(binding)
+    let items: Vec<ast.Node> = []
+    for i in 0..t.list_len(list) {
+        let elem = t.list_at(list,i)
+        if !t.is_identifier(t.name(elem)) || (!all && !importable_binding(t,elem)) { continue }
+        let prop = t.property_name(elem)
+        if prop.id != 0 && !t.is_identifier(prop) && !t.is_string_literal(prop) {
+            let text = t.get_property_name_for_property_name_node(prop,p.atoms)
+            if t.is_computed_property_name(prop) && t.is_signed_numeric_literal(t.expression(prop)) {
+                let normalized: [u8] = base.jsnum.from_string(text).to_str()
+                text = [b for b in normalized]
+            }
+            prop = if syntax.scan.is_identifier_text(text,.Standard) { c.new_identifier(p,text) } else { c.new_string_literal(p,text) }
+        }
+        items.push(c.overlay.new_import_specifier(false,prop,t.name(elem)))
+    }
+    if !all && items.is_empty() { return NONE }
+    let imports = c.overlay.new_named_imports(c.overlay.new_node_list(items))
+    c.overlay.new_import_declaration(NO_LIST,c.overlay.new_import_clause(.Unknown,NONE,imports),spec,NONE)
+}
+
+fn Transformer.split_requires<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,list: ast.List,mut extra: Vec<ast.Node>) -> ast.List {
+    let t = p.tree
+    let imports: Vec<ast.Node> = []
+    let partial: Vec<ast.Node> = []
+    let normal: Vec<ast.Node> = []
+    for i in 0..t.list_len(list) {
+        let n = t.list_at(list,i)
+        if t.is_variable_declaration_initialized_to_require(n) {
+            if can_transform_require(t,n) { imports.push(n); continue }
+            partial.push(n)
+        }
+        normal.push(n)
+    }
+    for n in imports {
+        let result = tx.visit(mut rs,mut c,p,n)
+        if result.id != 0 { extra.push(result) }
+    }
+    for n in partial {
+        if tx.strip(p,n) || !get_binding_name_visible(mut rs,p,n) { continue }
+        let result = tx.require_import(mut c,p,n)
+        if result.id != 0 { extra.push(result) }
+    }
+    c.overlay.new_node_list(normal)
+}

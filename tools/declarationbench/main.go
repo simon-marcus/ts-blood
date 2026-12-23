@@ -1,5 +1,5 @@
 // The Go checker supplies the scalar answers unavailable from a ReferenceResolver.
-// Refuse any file that needs a checker-built node. Never replay printed fragments.
+// Also transport primitive type kinds. Never replay printed fragments.
 package main
 
 import (
@@ -49,6 +49,8 @@ func (h emitHost) GetOutputPathsFor(f *ast.SourceFile, force bool) declarations.
 	return outputpaths.GetOutputPathsFor(f, h.Options(), h, outputpaths.ForceEmitPaths{Dts: force})
 }
 
+type unsupported string
+
 type recorder struct {
 	printer.EmitResolver
 	calls []byte
@@ -62,6 +64,22 @@ func (r *recorder) record(op byte, n *ast.Node, v bool) bool {
 	r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(n.Pos()))
 	r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(n.End()))
 	return v
+}
+func (r *recorder) GetElementAccessExpressionName(n *ast.ElementAccessExpression) string {
+	value := r.EmitResolver.GetElementAccessExpressionName(n)
+	r.record(23, n.AsNode(), value != "")
+	if value != "" {
+		r.scalar(1, value)
+	}
+	return value
+}
+func (r *recorder) GetReferencedMemberValueDeclaration(n *ast.Node) *ast.Node {
+	v := r.EmitResolver.GetReferencedMemberValueDeclaration(n)
+	r.record(21, n, v != nil)
+	return v
+}
+func (r *recorder) IsThisPropertyAssignmentDeclarationRedundant(n *ast.Node) bool {
+	return r.record(22, n, r.EmitResolver.IsThisPropertyAssignmentDeclarationRedundant(n))
 }
 func (r *recorder) IsDeclarationVisible(n *ast.Node) bool {
 	return r.record(1, n, r.EmitResolver.IsDeclarationVisible(n))
@@ -90,10 +108,7 @@ func (r *recorder) IsLiteralConstDeclaration(n *ast.Node) bool {
 	return r.record(7, n, r.EmitResolver.IsLiteralConstDeclaration(n))
 }
 func (r *recorder) IsExpandoFunctionDeclaration(n *ast.Node) bool {
-	if r.EmitResolver.IsExpandoFunctionDeclaration(n) {
-		panic("expando")
-	}
-	return r.record(8, n, false)
+	return r.record(8, n, r.EmitResolver.IsExpandoFunctionDeclaration(n))
 }
 func (r *recorder) IsImportRequiredByAugmentation(n *ast.ImportDeclaration) bool {
 	return r.record(9, n.AsNode(), r.EmitResolver.IsImportRequiredByAugmentation(n))
@@ -119,19 +134,29 @@ func (r *recorder) IsEntityNameVisible(n, e *ast.Node) printer.SymbolAccessibili
 func (r *recorder) CreateLateBoundIndexSignatures(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) []*ast.Node {
 	v := r.EmitResolver.CreateLateBoundIndexSignatures(n, e, f, i, t)
 	if len(v) > 0 {
-		panic("late index signatures")
+		panic(unsupported("late index signatures"))
 	}
 	r.record(13, n, false)
 	return v
 }
+func (r *recorder) primitive(n, v *ast.Node, op byte, reason string) *ast.Node {
+	r.record(op, n, v != nil)
+	if v != nil {
+		if !ast.IsKeywordTypeNode(v) || v.Pos() >= 0 {
+			panic(unsupported(reason))
+		}
+		r.scalar(8, string(binary.LittleEndian.AppendUint32(nil, uint32(v.Kind))))
+	}
+	return v
+}
 func (r *recorder) CreateTypeOfDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
-	panic("inferred declaration")
+	return r.primitive(n, r.EmitResolver.CreateTypeOfDeclaration(n, e, f, i, t), 17, "inferred declaration")
 }
 func (r *recorder) CreateReturnTypeOfSignatureDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
-	panic("inferred return")
+	return r.primitive(n, r.EmitResolver.CreateReturnTypeOfSignatureDeclaration(n, e, f, i, t), 18, "inferred return")
 }
 func (r *recorder) CreateTypeParametersOfSignatureDeclaration(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) []*ast.Node {
-	panic("inferred type parameters")
+	panic(unsupported("inferred type parameters"))
 }
 func (r *recorder) CreateLiteralConstValue(n *ast.Node, t nodebuilder.SymbolTracker) *ast.Node {
 	v := r.EmitResolver.CreateLiteralConstValue(n, t)
@@ -151,20 +176,20 @@ func (r *recorder) CreateLiteralConstValue(n *ast.Node, t nodebuilder.SymbolTrac
 		case ast.KindPrefixUnaryExpression:
 			x := v.AsPrefixUnaryExpression()
 			if x.Operator != ast.KindMinusToken || x.Operand.Kind != ast.KindNumericLiteral {
-				panic("non-numeric literal prefix")
+				panic(unsupported("non-numeric literal prefix"))
 			}
 			r.scalar(6, x.Operand.Text())
 		default:
-			panic("symbolic literal const")
+			panic(unsupported("symbolic literal const"))
 		}
 	}
 	return v
 }
 func (r *recorder) CreateTypeOfExpression(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
-	panic("inferred expression")
+	return r.primitive(n, r.EmitResolver.CreateTypeOfExpression(n, e, f, i, t), 19, "inferred expression")
 }
 func (r *recorder) TryJSTypeNodeToTypeNode(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
-	panic("JS type")
+	return r.primitive(n, r.EmitResolver.TryJSTypeNodeToTypeNode(n, e, f, i, t), 20, "JS type")
 }
 func (r *recorder) scalar(tag byte, text string) {
 	r.calls = append(r.calls, tag)
@@ -189,21 +214,30 @@ func (r *recorder) GetEnumMemberValue(n *ast.Node) evaluator.Result {
 func (j *job) print() {
 	defer func() {
 		if err := recover(); err != nil {
+			reason, ok := err.(unsupported)
+			if !ok {
+				panic(fmt.Sprintf("%s: %v", j.key, err))
+			}
 			j.out.Reset()
-			put(&j.out, "skip", fmt.Sprint(err))
+			put(&j.out, "skip", string(reason))
 		}
 	}()
 	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
 	if file.IsDeclarationFile {
-		panic("declaration input")
+		panic(unsupported("declaration input"))
 	}
-	if file.IsJS() {
-		panic("JavaScript input")
-	}
+
 	if ast.IsJsonSourceFile(file) {
-		panic("JSON input")
+		panic(unsupported("JSON input"))
 	}
-	opts := &core.CompilerOptions{NoLib: core.TSTrue, NoResolve: core.TSTrue, SingleThreaded: core.TSTrue, Declaration: core.TSTrue, IsolatedDeclarations: core.TSTrue, Target: core.ScriptTargetESNext, Module: core.ModuleKindESNext}
+	opts := &core.CompilerOptions{NoLib: core.TSTrue, NoResolve: core.TSTrue, SingleThreaded: core.TSTrue, Declaration: core.TSTrue, AllowJs: core.TSTrue, Target: core.ScriptTargetESNext, Module: core.ModuleKindESNext}
+	if os.Getenv("ISOLATED") == "1" {
+		opts.IsolatedDeclarations = core.TSTrue
+		opts.AllowJs = core.TSFalse
+		if file.IsJS() {
+			panic(unsupported("JavaScript input"))
+		}
+	}
 	fs := vfstest.FromMap(map[string]string{string(file.FileName()): j.text}, tspath.CaseSensitive)
 	h := host{compiler.NewCompilerHost(fs, "/", nil, nil, nil), file}
 	cfg := tsoptions.NewParsedCommandLine(opts, []tspath.RootedFilePath{file.FileName()}, nil, "/", tspath.CaseSensitive)
@@ -214,11 +248,9 @@ func (j *job) print() {
 	}
 	program.BindSourceFiles()
 	if len(program.SourceFiles()) != 1 || program.SourceFiles()[0] != file {
-		panic("not loaded")
+		panic(unsupported("not loaded"))
 	}
-	if file.CommonJSModuleIndicator != nil {
-		panic("CommonJS exports")
-	}
+
 	checker, done := program.GetTypeChecker(ctx)
 	defer done()
 	ec := printer.NewEmitContext()
@@ -227,7 +259,7 @@ func (j *job) print() {
 	tx := declarations.NewDeclarationTransformer(emitHost{program}, r, opts, "/out.d.ts")
 	root := tx.TransformSourceFile(file)
 	if len(tx.GetDiagnostics()) > 0 {
-		panic("declaration diagnostics")
+		panic(unsupported("declaration diagnostics"))
 	}
 	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF, NoEmitHelpers: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true, Target: core.ScriptTargetESNext}, printer.PrintHandlers{}, ec)
 	w := printer.NewTextWriter("\n", 0)
