@@ -359,9 +359,47 @@ def facts(layouts):
     write("compute_facts", out)
 
 
+
+def atoms():
+    names = {}
+    values = {}
+
+    def add(key, data):
+        if isinstance(data, str):
+            data = data.encode()
+        val = values.setdefault(data, len(values) + 1)
+        assert names.setdefault(key, val) == val, key
+
+    for word in "this defer source prototype arguments exports module require constructor length name then meta globalThis undefined default value done next iterator asyncIterator toString __proto__".split():
+        add(snake(word).upper(), word)
+    scanner = (GO / "scanner/scanner.go").read_text().split("var textToKeyword = ")[1].split("\n}")[0]
+    for word in re.findall(r'"(\w+)":', scanner):
+        add(word.upper(), word)
+    symbols = (GO / "ast/symbol.go").read_text()
+    for n, prefix, s in re.findall(r'InternalSymbolName(\w+)\s+= (InternalSymbolNamePrefix \+ )?"([^"]*)"', symbols):
+        if n != "Prefix":
+            add("INTERNAL_" + snake(n).upper(), (b"\xfe" if prefix else b"") + s.encode())
+    checker = (GO / "checker/checker.go").read_text()
+    globals_ = re.findall(r'getGlobal\w+\("(\w+)"', checker)
+    for group in re.findall(r'getGlobalTypesResolver\(\[\]string\{([^}]+)', checker):
+        globals_ += re.findall(r'"(\w+)"', group)
+    for word in sorted(set(globals_)):
+        add("GLOBAL_" + snake(word).upper(), word)
+    out = [f"pub const ATOM_{k}: Atom = Atom {{ id: {v} }}" for k, v in names.items()]
+    out += [f"pub const WELL_KNOWN_COUNT: u32 = {len(values)}", "",
+            "priv fn seed_atoms(mut a: Atoms) {"]
+    for data in values:
+        if data.isascii():
+            out.append(f'    let _ = a.intern("{data.decode()}")')
+        else:
+            out.append(f'    let _ = a.intern([{", ".join(map(str, data))}])')
+    write("well_known", out + ["}"])
+
+
 if __name__ == "__main__":
     kinds()
     flags()
     layouts = layout()
     syntax(layouts)
     facts(layouts)
+    atoms()

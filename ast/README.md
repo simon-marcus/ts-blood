@@ -27,3 +27,8 @@ loop {
 
 `for_each_child(n) { child => ... }` stops on true. The cursor survives mutations.
 Kind-specific getters assume the right kind. Use `kind(n)` to discriminate first.
+
+`let names = ast.Atoms.new()`, `let name = names.intern("value")`.
+`names.lookup(bytes)` returns a zero Atom on a miss. `names.text(name)` borrows
+the bytes. `ATOM_THIS`, `ATOM_GLOBAL_ARRAY`, `ATOM_INTERNAL_CALL` etc. are fixed.
+After syntax edits call `t.aggregate_subtree_facts(root)` to refresh cached facts.
