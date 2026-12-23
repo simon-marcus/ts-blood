@@ -38,7 +38,105 @@ pub fn Checker.get_external_module_file_from_declaration(mut c: Checker, p: ast.
 
 // checker.go:15504
 pub fn Checker.resolve_external_module(mut c: Checker, p: ast.Program, location: ast.Node, module_reference: ast.Atom, module_not_found_error: diag.Message, error_node: ast.Node, is_for_augmentation: bool, import_attributes_type: ast.Ty) -> ast.Sym {
-    base.todo("check: resolveExternalModule")
+    if error_node.id != 0 && c.atom_text(p, module_reference).starts_with("@types/") {
+        let name = std.bytes.to_str(c.atom_text(p, module_reference)[7..]) ?? ""
+        let _ = c.error(p, error_node, diag.CANNOT_IMPORT_TYPE_DECLARATION_FILES_CONSIDER_IMPORTING_0_INSTEAD_OF_1, [.Text(c.text(name)), .Atom(module_reference)])
+    }
+    let attrs = if import_attributes_type.id == 0 { c.empty_object_type } else { import_attributes_type }
+    let ambient = c.try_find_ambient_module(p, module_reference, true)
+    if ambient.id != 0 { return c.try_resolve_pattern_ambient_module(p, ambient, module_reference, attrs) }
+    let file = p.file_index(location)
+    let context = context_specifier(p, location)
+    let mode = if context.id != 0 && p.tree.is_string_literal_like(context) { c.mode_for_usage(p, context) }
+        else { c.host.files[file.to_u64()].default_resolution_mode }
+    let index = c.resolved_module(file, module_reference, mode).to_u64()
+    let resolved = index != 0 && c.host.modules[index].resolved_file_name.len() != 0
+    let message = if error_node.id != 0 && resolved { c.host.modules[index].resolution_diagnostic } else { diag.Message.none() }
+    let source = if resolved && (message.is_none() || message.id == diag.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET.id) {
+        c.host.modules[index].file
+    } else { -1i32 }
+    if source >= 0 {
+        if !message.is_none() {
+            let path = c.host.modules[index].resolved_file_name.clone()
+            let _ = c.error(p, error_node, message, [.Atom(module_reference), .Text(c.text(path))])
+        }
+        if error_node.id != 0 && !c.host.modules[index].is_custom_resolution {
+            c.check_import_rewrite(p, location, error_node, module_reference, mode, index, source.to_u64())
+        }
+        let symbol = p.symbol(p.files[source.to_u64()].root)
+        if symbol.id != 0 {
+            if error_node.id != 0 {
+                if c.host.modules[index].is_external_library_import && !resolution_extension_is_ts_or_json(p, c.host.modules[index].extension) {
+                    let result = c.host.modules[index].clone()
+                    c.error_on_implicit_any_module(p, false, error_node, mode, result, module_reference)
+                }
+                if c.options.emit_module_kind is .Node16 | .Node18 {
+                    c.check_import_mode(p, location, error_node, module_reference, source.to_u64())
+                }
+            }
+            return c.try_resolve_pattern_ambient_module(p, c.get_merged_symbol(p, symbol), module_reference, attrs)
+        }
+        if !c.is_empty_object_type(p, attrs) {
+            let pattern = c.try_resolve_pattern_ambient_module(p, ast.Sym {}, module_reference, attrs)
+            if pattern.id != 0 { return pattern }
+        }
+        if error_node.id != 0 && !module_not_found_error.is_none() && !is_side_effect_import(p, error_node) {
+            let path = c.host.modules[index].resolved_file_name.clone()
+            let _ = c.error(p, error_node, diag.FILE_0_IS_NOT_A_MODULE, [.Text(c.text(path))])
+        }
+        return ast.Sym {}
+    }
+    let pattern = c.try_resolve_pattern_ambient_module(p, ast.Sym {}, module_reference, attrs)
+    if pattern.id != 0 || error_node.id == 0 { return pattern }
+    let result = if index != 0 { c.host.modules[index].clone() } else { ResolvedModule {} }
+    if !module_not_found_error.is_none() && resolved && result.resolved_using_extra_extensions && c.report_unbuilt_project_reference_output(p, error_node, result) {
+        return ast.Sym {}
+    }
+    if resolved && !resolution_extension_is_ts_or_json(p, result.extension) && message.is_none() ||
+        message.id == diag.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE.id {
+        if is_for_augmentation {
+            let _ = c.error(p, error_node, diag.INVALID_MODULE_NAME_IN_AUGMENTATION_MODULE_0_RESOLVES_TO_AN_UNTYPED_MODULE_AT_1_WHICH_CANNOT_BE_AUGMENTED,
+                [.Atom(module_reference), .Text(c.text(result.resolved_file_name))])
+        } else {
+            let is_error = c.options.no_implicit_any && !module_not_found_error.is_none()
+            c.error_on_implicit_any_module(p, is_error, error_node, mode, result, module_reference)
+        }
+        return ast.Sym {}
+    }
+    if !module_not_found_error.is_none() {
+        if resolved && c.report_unbuilt_project_reference_output(p, error_node, result) { return ast.Sym {} }
+        if !message.is_none() {
+            let _ = c.error(p, error_node, message, [.Atom(module_reference), .Text(c.text(result.resolved_file_name))])
+        } else if result.unclaimed_content_mapper_file.len() != 0 {
+            let _ = c.error(p, error_node, diag.FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE,
+                [.Text(c.text(result.unclaimed_content_mapper_file))])
+        } else {
+            let name = std.bytes.to_str(c.atom_text(p, module_reference)) ?? ""
+            let extensionless = base.path.path_is_relative(name) && !base.path.has_extension(name)
+            let node_resolution = c.options.module_resolution_kind is .Node16 | .NodeNext
+            if !c.options.resolve_json_module && base.path.file_extension_is(name, ".json") {
+                let _ = c.error(p, error_node, diag.CANNOT_FIND_MODULE_0_CONSIDER_USING_RESOLVEJSONMODULE_TO_IMPORT_MODULE_WITH_JSON_EXTENSION, [.Atom(module_reference)])
+            } else if mode == .ESNext && node_resolution && extensionless {
+                let ext = ast.Atom {}
+                if !base.path.has_trailing_directory_separator(name) {
+                    let path = base.path.rooted_directory_path_resolve_file(base.path.get_directory_path(p.file_of(location).file_name), name)
+                    ext = c.get_suggested_import_extension(p, c.atom(p, path))
+                }
+                if ext.id != 0 {
+                    let suffix = std.bytes.to_str(c.atom_text(p, ext)) ?? ""
+                    let _ = c.error(p, error_node, diag.RELATIVE_IMPORT_PATHS_NEED_EXPLICIT_FILE_EXTENSIONS_IN_ECMASCRIPT_IMPORTS_WHEN_MODULERESOLUTION_IS_NODE16_OR_NODENEXT__6e7ca5a22, [.Text(c.text("$name$suffix"))])
+                } else {
+                    let _ = c.error(p, error_node, diag.RELATIVE_IMPORT_PATHS_NEED_EXPLICIT_FILE_EXTENSIONS_IN_ECMASCRIPT_IMPORTS_WHEN_MODULERESOLUTION_IS_NODE16_OR_NODENEXT__573c015ed, [])
+                }
+            } else if result.alternate_result.len() != 0 {
+                let info = c.create_module_not_found_chain(p, result, error_node, module_reference, mode, module_reference)
+                let _ = c.add_diagnostic(p, c.new_diagnostic_chain_for_node(p, info, error_node, module_not_found_error, [.Atom(module_reference)]))
+            } else {
+                let _ = c.error(p, error_node, module_not_found_error, [.Atom(module_reference)])
+            }
+        }
+    }
+    ast.Sym {}
 }
 
 // checker.go:15860
@@ -95,7 +193,7 @@ pub fn resolution_extension_is_ts_or_json(p: ast.Program, ext: [u8]) -> bool {
 pub fn Checker.get_suggested_import_source(mut c: Checker, p: ast.Program, module_reference: ast.Atom, ts_extension: ast.Atom, mode: ModuleKind) -> ast.Atom {
     let name = std.bytes.to_str(c.atom_text(p, module_reference)) ?? ""
     let ts = std.bytes.to_str(c.atom_text(p, ts_extension)) ?? ""
-    let stem = base.path.remove_extension(name, ts)
+    let stem = base.path.remove_extension(name, ts).to_owned()
     if c.options.emit_module_kind >= .ES2015 && c.options.emit_module_kind <= .ESNext || mode == .ESNext {
         let prefer_ts = base.path.is_declaration_file_name(name) && c.options.allow_importing_ts_extensions
         let ext = match ts {
@@ -146,7 +244,7 @@ pub fn Checker.create_module_not_found_chain(mut c: Checker, p: ast.Program, res
 
 // checker.go:16016
 pub fn Checker.create_mode_mismatch_details(mut c: Checker, p: ast.Program, source_file: ast.Node, error_node: ast.Node) -> Diagnostic {
-    let details = create_mode_mismatch_details(p, source_file)
+    let details = check.create_mode_mismatch_details(p, source_file)
     let args = details.args.to_vec(c)
     let d = c.new_diagnostic_for_node(p, error_node, details.message, args)
     c.diagnostic_records[d.id.to_u64()].repopulate = .ModeMismatch
@@ -762,4 +860,164 @@ priv fn Checker.visit_module_exports(mut c: Checker, p: ast.Program, mut state: 
         for i in 0..c.table_len(p, symbols) { state.stars.set(id_key(c.table_entry(p, symbols, i).key.id), star) }
     }
     symbols
+}
+
+priv fn context_specifier(p: ast.Program, location: ast.Node) -> ast.Node {
+    let parent = p.parent(location)
+    if p.tree.is_string_literal_like(location) || p.kind(parent) == .ModuleDeclaration && p.name(parent) == location { return location }
+    if p.kind(location) == .ModuleDeclaration { return p.name(location) }
+    if p.tree.is_literal_import_type_node(location) { return p.literal_type_literal(p.import_type_argument(location)) }
+    if p.tree.is_variable_declaration_initialized_to_bare_or_accessed_require(location) {
+        return p.tree.get_module_specifier_of_bare_or_accessed_require(location)
+    }
+    let call = p.tree.find_ancestor(location) { n => p.tree.is_import_call(n) }
+    if call.id != 0 { return p.list_at(p.arguments(call), 0) }
+    let decl = p.tree.find_ancestor(location) { n => p.tree.is_import_declaration_or_js_import_declaration(n) }
+    if decl.id != 0 { return p.tree.module_specifier(decl) }
+    let export_decl = p.tree.find_ancestor_kind(location, .ExportDeclaration)
+    if export_decl.id != 0 { return p.tree.module_specifier(export_decl) }
+    let eq = p.tree.find_ancestor_kind(location, .ImportEqualsDeclaration)
+    if eq.id != 0 {
+        let reference = p.import_equals_declaration_module_reference(eq)
+        if p.kind(reference) == .ExternalModuleReference { return p.tree.expression(reference) }
+    }
+    ast.Node {}
+}
+
+priv fn Checker.mode_for_usage(c: Checker, p: ast.Program, node: ast.Node) -> ModuleKind {
+    let parent = p.parent(node)
+    let kind = p.kind(parent)
+    let attrs = ast.Node {}
+    if (kind is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration | .JSDocImportTag) && p.tree.is_exclusively_type_only_import_or_export(parent) {
+        attrs = p.tree.attributes(parent)
+    } else if kind == .LiteralType && p.tree.is_import_type_node(p.parent(parent)) {
+        attrs = p.tree.attributes(p.parent(parent))
+    }
+    if attrs.id != 0 {
+        let mode = p.tree.get_resolution_mode_override(attrs) { _, _ => false }
+        if mode == ast.MODULE_ES_NEXT { return .ESNext }
+        if mode == ast.MODULE_COMMON_JS { return .CommonJS }
+    }
+    if c.options.import_syntax_affects_module_resolution { return c.get_emit_syntax_for_module_specifier_expression(p, node) }
+    .None
+}
+
+priv fn Checker.check_import_mode(mut c: Checker, p: ast.Program, location: ast.Node, error_node: ast.Node, name: ast.Atom, source: u64) {
+    let eq = p.tree.find_ancestor_kind(location, .ImportEqualsDeclaration)
+    let sync = c.host.files[p.file_index(location).to_u64()].default_resolution_mode == .CommonJS &&
+        p.tree.find_ancestor(location, { n => p.tree.is_import_call(n) }).id == 0 || eq.id != 0
+    let host = p.tree.find_ancestor(location) { n => p.tree.is_resolution_mode_override_host(n) }
+    if !sync || c.host.files[source].default_resolution_mode != .ESNext || p.tree.has_resolution_mode_override(host) { return }
+    if eq.id != 0 {
+        let _ = c.error(p, error_node, diag.MODULE_0_CANNOT_BE_IMPORTED_USING_THIS_CONSTRUCT_THE_SPECIFIER_ONLY_RESOLVES_TO_AN_ES_MODULE_WHICH_CANNOT_BE_IMPORTED__fe2ca40db, [.Atom(name)])
+        return
+    }
+    let details = Diagnostic {}
+    let ext = base.path.rooted_file_path_extension(p.file_of(location).file_name)
+    if ext == ".ts" || ext == ".js" || ext == ".tsx" || ext == ".jsx" {
+        details = c.create_mode_mismatch_details(p, p.get_source_file_of_node(location), error_node)
+    }
+    let message = if p.kind(host) == .ImportDeclaration && p.tree.import_clause(host).id != 0 && p.tree.is_type_only(p.tree.import_clause(host)) {
+        diag.TYPE_ONLY_IMPORT_OF_AN_ECMASCRIPT_MODULE_FROM_A_COMMONJS_MODULE_MUST_HAVE_A_RESOLUTION_MODE_ATTRIBUTE
+    } else if p.kind(host) == .ImportType {
+        diag.TYPE_IMPORT_OF_AN_ECMASCRIPT_MODULE_FROM_A_COMMONJS_MODULE_MUST_HAVE_A_RESOLUTION_MODE_ATTRIBUTE
+    } else { diag.THE_CURRENT_FILE_IS_A_COMMONJS_MODULE_WHOSE_IMPORTS_WILL_PRODUCE_REQUIRE_CALLS_HOWEVER_THE_REFERENCED_FILE_IS_AN_ECMAS_ffac3bf79 }
+    let _ = c.add_diagnostic(p, c.new_diagnostic_chain_for_node(p, details, error_node, message, [.Atom(name)]))
+}
+
+priv fn import_rewrites(all: [base.path.ExtensionRewrite], extension: view str, cs: base.path.CaseSensitivity) -> [base.path.ExtensionRewrite] from { all } {
+    if extension.len() != 0 {
+        for i in 0..all.len() {
+            if cs.canonicalize(all[i].source) == cs.canonicalize(extension) { return all[i..(i + 1)] }
+        }
+    }
+    all[..0]
+}
+
+priv fn Checker.check_import_rewrite(mut c: Checker, p: ast.Program, location: ast.Node, error_node: ast.Node, module_reference: ast.Atom,
+    mode: ModuleKind, index: u64, source: u64) {
+    let cs = if c.host.is_case_sensitive { base.path.CaseSensitivity.CaseSensitive } else { base.path.CaseSensitivity.CaseInsensitive }
+    let specifier = std.bytes.to_str(c.atom_text(p, module_reference)) ?? ""
+    let relative = base.path.path_is_relative(specifier)
+    let rewrites = if relative && p.file_of(location).file_name.len() != 0 {
+        import_rewrites(c.host.content_mapper_extension_rewrites, c.host.modules[index].specifier_mapper_extension, cs)
+    } else { c.host.content_mapper_extension_rewrites[..] }
+    let predicted = base.path.module_specifier_rewrite_extension(specifier, rewrites, cs)
+    let mapped_specifier = predicted.is_some()
+    let actual = import_rewrites(c.host.content_mapper_extension_rewrites, c.host.files[source].content_mapper_extension, cs)
+    let mapper = p.files[source].content_mapper().len() != 0
+    let mapped_source = mapper && base.path.rooted_file_path_rewrite_extension(p.files[source].file_name, actual, cs).is_some()
+    let declaration = c.options.emit_declarations && (mapped_specifier || mapped_source) && relative && !p.file_of(location).is_declaration_file
+    let ts = c.host.modules[index].resolved_using_ts_extension
+    let is_dts = base.path.is_declaration_file_name(specifier)
+    if ts && is_dts {
+        let import_node = p.tree.find_ancestor(location) { n => p.tree.is_emittable_import(n) }
+        if import_node.id != 0 {
+            let ext = base.path.try_extract_ts_extension(specifier)
+            assert ext.len() != 0
+            let name = c.get_suggested_import_source(p, module_reference, c.atom(p, ext), mode)
+            let _ = c.error(p, error_node, diag.A_DECLARATION_FILE_CANNOT_BE_IMPORTED_WITHOUT_IMPORT_TYPE_DID_YOU_MEAN_TO_IMPORT_AN_IMPLEMENTATION_FILE_0_INSTEAD, [.Atom(name)])
+        }
+    } else if ts && !c.options.allow_importing_ts_extensions && !base.path.is_declaration_file_name(p.file_of(location).file_name) {
+        let import_node = p.tree.find_ancestor(location) { n => p.tree.is_emittable_import(n) }
+        if import_node.id != 0 {
+            let ext = base.path.try_extract_ts_extension(specifier).to_owned()
+            if ext.len() == 0 {
+                for x in base.path.SUPPORTED_TS_EXTENSIONS_FLAT {
+                    if specifier.contains(x) { ext = x.clone()
+                        break }
+                }
+            }
+            assert ext.len() != 0
+            let _ = c.error(p, error_node, diag.AN_IMPORT_PATH_CAN_ONLY_END_WITH_A_0_EXTENSION_WHEN_ALLOWIMPORTINGTSEXTENSIONS_IS_ENABLED, [.Text(c.text(ext))])
+        }
+    } else if c.options.rewrite_relative_import_extensions && ((p.flags(location) & ast.NF_AMBIENT) == 0 || declaration) && !is_dts &&
+        (!p.tree.is_literal_import_type_node(location) && !p.tree.is_part_of_type_only_import_or_export_declaration(location) || declaration) {
+        let should = base.path.module_specifier_should_rewrite_extension(specifier, rewrites, cs)
+        let target = base.path.module_specifier_rewrite_extension(specifier, actual, cs)
+        let rewritten = target.is_some()
+        let extra = c.host.modules[index].resolved_using_extra_extensions
+        let rewritable = ts || extra && mapper && mapped_source
+        if relative && mapper && (cs.canonicalize(predicted ?? specifier.clone()) != cs.canonicalize(target ?? specifier.clone()) || mapped_source && !rewritten && extra) {
+            let roots = c.options.root_dirs.len() != 0
+            let suffixes = c.options.module_suffixes.len() != 0
+            let message = if (roots || suffixes) && mapped_specifier != mapped_source {
+                mapper_mismatch_diagnostic(roots, suffixes, mapped_specifier)
+            } else { diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_THE_CONTENT_MAPPER_S_OUTPUTEXTENSIONS_MAPPING_DEPENDS_ON_MODULE_f0fa6b045 }
+            let _ = c.error(p, error_node, message, [])
+        } else if !rewritable && should {
+            let path = match cs.relative_path_from_file(p.file_of(location).file_name, c.host.modules[index].resolved_file_name) {
+                .Some(x) => base.path.relative_path_as_module_specifier(x),
+                .None => c.host.modules[index].resolved_file_name.clone()
+            }
+            let _ = c.error(p, error_node, diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_LOOKS_LIKE_A_FILE_NAME_BUT_ACTUALLY_RESOLVES_TO_0, [.Text(c.text(path))])
+        } else if rewritable && !should && (mapped_source || c.host.files[source].may_be_emitted) {
+            let ext = base.path.get_any_extension_from_path(specifier, [], .CaseSensitive)
+            if mapped_source && base.path.get_extension_rewrite(p.files[source].file_name, actual, cs) is .Some(rewrite) {
+                ext = rewrite.source.clone()
+            }
+            let _ = c.error(p, error_node, diag.THIS_IMPORT_USES_A_0_EXTENSION_TO_RESOLVE_TO_AN_INPUT_TYPESCRIPT_FILE_BUT_WILL_NOT_BE_REWRITTEN_DURING_EMIT_BECAUSE_IT_3a2a1ab11, [.Text(c.text(ext))])
+        } else if rewritable && should && c.host.files[source].has_redirect_for_resolution {
+            let root = cs.relative_path_from_directory(c.host.common_source_directory, c.host.files[source].redirect_common_source_directory)
+            let own: view str = if c.options.out_dir.len() == 0 { c.host.common_source_directory } else { c.options.out_dir }
+            let other: view str = if c.host.files[source].redirect_out_dir.len() == 0 { c.host.files[source].redirect_common_source_directory } else { c.host.files[source].redirect_out_dir }
+            let out = cs.relative_path_from_directory(own, other)
+            if root.is_none() || out.is_none() || (root ?? "") != (out ?? "") {
+                let _ = c.error(p, error_node, diag.THIS_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_RESOLVES_TO_ANOTHER_PROJECT_AND_THE_RELATIVE_PATH_BETWEEN_THE_PROJECT_8bdb328eb, [])
+            }
+        }
+    }
+}
+
+priv fn mapper_mismatch_diagnostic(roots: bool, suffixes: bool, mapped: bool) -> diag.Message {
+    if roots && suffixes {
+        if mapped { return diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_A_f6b30f0ca }
+        return diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_A_2e91a5106
+    }
+    if roots {
+        if mapped { return diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_A_cd5760476 }
+        return diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_A_e1d79b946
+    }
+    if mapped { return diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_A_ea63a80ab }
+    diag.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_A_9bb9538a6
 }
