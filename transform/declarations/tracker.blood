@@ -13,3 +13,105 @@ pub fn Tracker.report(mut tracker: Tracker,p: ast.Program,n: ast.Node,message: d
 pub fn Tracker.mark_visible(mut tracker: Tracker, n: ast.Node) {
     if !tracker.late.contains(n) { tracker.late.push(n) }
 }
+
+fn Tracker.finish(mut tr: Tracker,mut rs: check.Checker,p: ast.Program,id: check.SymbolTracker) {
+    let .Events(events) = std.mem.replace(mut rs.symbol_trackers[id.id.to_u64()],.None) else { assert false; return }
+    for event in events { tr.event(mut rs,p,event) }
+}
+
+priv fn Tracker.location(tr: Tracker) -> ast.Node {
+    if tr.error_name.id != 0 { return tr.error_name }
+    if tr.fallback.is_empty() { NONE } else { tr.fallback[tr.fallback.len()-1] }
+}
+
+priv fn Tracker.declaration_name(tr: Tracker,p: ast.Program) -> str {
+    let t = p.tree
+    let loc = tr.location()
+    if loc.id == 0 { return "(Missing)" }
+    let name = if tr.error_name.id != 0 { tr.error_name } else { t.get_name_of_declaration(loc) }
+    if name.id != 0 { return std.text.from_utf8_lossy(syntax.scan.declaration_name_to_string(t,p.atoms,p.file_of(name).text,name)) }
+    if t.is_export_assignment(loc) { return if t.export_assignment_is_export_equals(loc) { "export=" } else { "default" } }
+    "(Missing)"
+}
+
+priv fn Tracker.augmentation(mut tr: Tracker,p: ast.Program,rs: check.Checker,file: ast.Node,parent: ast.Sym,augmenting: ast.Sym) {
+    let primary = for n in rs.sym_declarations(p,parent).to_vec(rs,p) {
+        if p.file_of(n).root == file { break n }
+    } else { NONE }
+    if primary.id == 0 { return }
+    for n in rs.sym_declarations(p,augmenting).to_vec(rs,p) {
+        if p.file_of(n).root == file { continue }
+        let d = diagnostic_for_node(p,n,diag.DECLARATION_AUGMENTS_DECLARATION_IN_ANOTHER_FILE_THIS_CANNOT_BE_SERIALIZED,[])
+        d.related.push(diagnostic_for_node(p,primary,diag.THIS_IS_THE_DECLARATION_BEING_AUGMENTED_CONSIDER_MOVING_THE_AUGMENTING_DECLARATION_INTO_THE_SAME_FILE,[]))
+        tr.diagnostics.push(move d)
+    }
+}
+
+priv fn Tracker.inference(mut tr: Tracker,mut rs: check.Checker,p: ast.Program,n: ast.Node) {
+    if !tr.isolated || p.file_of(n).root != p.files[tr.file.to_u64()].root { return }
+    let t = p.tree
+    if rs.resolver_is_expando_function_declaration_unsafe(p,n) {
+        let props = rs.resolver_get_properties_of_container_function(p,n)
+        for sym in props.to_vec(rs) {
+            let decl = rs.sym_value_declaration(p,sym)
+            if t.is_expando_property_declaration(decl) {
+                tr.report(p,t.binary_expression_left(decl),diag.ASSIGNING_PROPERTIES_TO_FUNCTIONS_WITHOUT_DECLARING_THEM_IS_NOT_SUPPORTED_WITH_ISOLATEDDECLARATIONS_ADD_AN_EXPLICIT_DE_be5f5dd9a,[])
+            }
+        }
+    }
+    let cur = n
+    while cur.id != 0 && !t.is_source_file(cur) && !t.is_block(cur) {
+        if t.is_expando_property_declaration(cur) && t.is_property_access_expression(t.binary_expression_left(cur)) {
+            let ns = t.get_leftmost_access_expression(t.binary_expression_left(cur))
+            if t.is_identifier(ns) {
+                let decl = rs.resolver_get_referenced_value_declaration_unsafe(p,ns)
+                if decl.id != 0 && rs.resolver_is_expando_function_declaration_unsafe(p,decl) { return }
+            }
+        }
+        cur = t.parent(cur)
+    }
+    tr.diagnostics.push(isolated_error(mut rs,p,n))
+}
+
+fn Tracker.event(mut tr: Tracker,mut rs: check.Checker,p: ast.Program,event: check.TrackerEvent) {
+    match event {
+        .PushErrorFallbackNode(n) => { tr.fallback.push(n); return },
+        .PopErrorFallbackNode => { let _ = tr.fallback.pop() ?? NONE; return },
+        .TrackSymbol { symbol, enclosing_declaration, meaning } => {
+            if rs.sym_flags(p,symbol) & ast.SF_TYPE_PARAMETER != 0 { return }
+            if symbol.id != 0 && symbol == tr.watched { tr.tracked = true; return }
+            let result = rs.resolver_is_symbol_accessible(p,symbol,enclosing_declaration,meaning,true)
+            let _ = tr.accessibility(p,rs,result)
+            return
+        },
+        .InferenceFallback(n) => { tr.inference(mut rs,p,n); return },
+        .NonlocalAugmentation { containing_file, parent_symbol, augmenting_symbol } => { tr.augmentation(p,rs,containing_file,parent_symbol,augmenting_symbol); return },
+        _ => {}
+    }
+    let loc = tr.location()
+    if loc.id == 0 { return }
+    let name = tr.declaration_name(p)
+    match event {
+        .CyclicStructureError => tr.report(p,loc,diag.THE_INFERRED_TYPE_OF_0_REFERENCES_A_TYPE_WITH_A_CYCLIC_STRUCTURE_WHICH_CANNOT_BE_TRIVIALLY_SERIALIZED_A_TYPE_ANNOTATIO_25a789d2e,[move name]),
+        .InaccessibleThisError | .InaccessibleUniqueSymbolError => {
+            let ty = if event is .InaccessibleThisError { "this" } else { "unique symbol" }
+            tr.report(p,loc,diag.THE_INFERRED_TYPE_OF_0_REFERENCES_AN_INACCESSIBLE_1_TYPE_A_TYPE_ANNOTATION_IS_NECESSARY,[move name,ty])
+        },
+        .LikelyUnsafeImportRequiredError { specifier, symbol_name } => {
+            let args: Vec<str> = [move name,std.text.from_utf8_lossy(rs.atom_text(p,specifier))]
+            let sym = rs.atom_text(p,symbol_name)
+            if !sym.is_empty() {
+                args.push(std.text.from_utf8_lossy(sym))
+                tr.report(p,loc,diag.THE_INFERRED_TYPE_OF_0_CANNOT_BE_NAMED_WITHOUT_A_REFERENCE_TO_2_FROM_1_THIS_IS_LIKELY_NOT_PORTABLE_A_TYPE_ANNOTATION_I_5ab8d51c2,move args)
+            } else { tr.report(p,loc,diag.THE_INFERRED_TYPE_OF_0_CANNOT_BE_NAMED_WITHOUT_A_REFERENCE_TO_1_THIS_IS_LIKELY_NOT_PORTABLE_A_TYPE_ANNOTATION_IS_NECESSARY,move args) }
+        },
+        .TruncationError => tr.report(p,loc,diag.THE_INFERRED_TYPE_OF_THIS_NODE_EXCEEDS_THE_MAXIMUM_LENGTH_THE_COMPILER_WILL_SERIALIZE_AN_EXPLICIT_TYPE_ANNOTATION_IS_NEEDED,[]),
+        .NonSerializableProperty(a) => tr.report(p,loc,diag.THE_TYPE_OF_THIS_NODE_CANNOT_BE_SERIALIZED_BECAUSE_ITS_PROPERTY_0_CANNOT_BE_SERIALIZED,[std.text.from_utf8_lossy(rs.atom_text(p,a))]),
+        .PrivateInBaseOfClassExpression(a) => {
+            let d = diagnostic_for_node(p,loc,diag.PROPERTY_0_OF_EXPORTED_ANONYMOUS_CLASS_TYPE_MAY_NOT_BE_PRIVATE_OR_PROTECTED,[std.text.from_utf8_lossy(rs.atom_text(p,a))])
+            if p.tree.is_variable_declaration(p.tree.parent(loc)) { d.related.push(diagnostic_for_node(p,loc,diag.ADD_A_TYPE_ANNOTATION_TO_THE_VARIABLE_0,[move name])) }
+            tr.diagnostics.push(move d)
+        },
+        _ => {}
+    }
+}

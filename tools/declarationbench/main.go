@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/compiler"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/evaluator"
+	"github.com/microsoft/TypeScript/tsc/internal/jsnum"
 	"github.com/microsoft/TypeScript/tsc/internal/nodebuilder"
 	"github.com/microsoft/TypeScript/tsc/internal/outputpaths"
 	"github.com/microsoft/TypeScript/tsc/internal/parser"
@@ -21,6 +22,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -104,10 +106,14 @@ func (r *recorder) IsDefinitelyReferenceToGlobalSymbolObject(n *ast.Node) bool {
 }
 func (r *recorder) IsEntityNameVisible(n, e *ast.Node) printer.SymbolAccessibilityResult {
 	v := r.EmitResolver.IsEntityNameVisible(n, e)
-	if len(v.AliasesToMakeVisible) != 0 {
-		panic("late aliases")
+	r.record(12, n, len(v.AliasesToMakeVisible) > 0)
+	if len(v.AliasesToMakeVisible) > 0 {
+		r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(len(v.AliasesToMakeVisible)))
+		for _, a := range v.AliasesToMakeVisible {
+			r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(a.Pos()))
+			r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(a.End()))
+		}
 	}
-	r.record(12, n, false)
 	return v
 }
 func (r *recorder) CreateLateBoundIndexSignatures(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) []*ast.Node {
@@ -128,7 +134,31 @@ func (r *recorder) CreateTypeParametersOfSignatureDeclaration(n, e *ast.Node, f 
 	panic("inferred type parameters")
 }
 func (r *recorder) CreateLiteralConstValue(n *ast.Node, t nodebuilder.SymbolTracker) *ast.Node {
-	panic("literal const")
+	v := r.EmitResolver.CreateLiteralConstValue(n, t)
+	r.record(16, n, v != nil)
+	if v != nil {
+		switch v.Kind {
+		case ast.KindStringLiteral:
+			r.scalar(1, v.Text())
+		case ast.KindNumericLiteral:
+			r.scalar(2, v.Text())
+		case ast.KindTrueKeyword:
+			r.scalar(3, "")
+		case ast.KindFalseKeyword:
+			r.scalar(4, "")
+		case ast.KindBigIntLiteral:
+			r.scalar(5, v.Text())
+		case ast.KindPrefixUnaryExpression:
+			x := v.AsPrefixUnaryExpression()
+			if x.Operator != ast.KindMinusToken || x.Operand.Kind != ast.KindNumericLiteral {
+				panic("non-numeric literal prefix")
+			}
+			r.scalar(6, x.Operand.Text())
+		default:
+			panic("symbolic literal const")
+		}
+	}
+	return v
 }
 func (r *recorder) CreateTypeOfExpression(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
 	panic("inferred expression")
@@ -136,7 +166,25 @@ func (r *recorder) CreateTypeOfExpression(n, e *ast.Node, f nodebuilder.Flags, i
 func (r *recorder) TryJSTypeNodeToTypeNode(n, e *ast.Node, f nodebuilder.Flags, i nodebuilder.InternalFlags, t nodebuilder.SymbolTracker) *ast.Node {
 	panic("JS type")
 }
-func (r *recorder) GetEnumMemberValue(n *ast.Node) evaluator.Result { panic("enum value") }
+func (r *recorder) scalar(tag byte, text string) {
+	r.calls = append(r.calls, tag)
+	r.calls = binary.LittleEndian.AppendUint32(r.calls, uint32(len(text)))
+	r.calls = append(r.calls, text...)
+}
+func (r *recorder) GetEnumMemberValue(n *ast.Node) evaluator.Result {
+	v := r.EmitResolver.GetEnumMemberValue(n)
+	r.record(15, n, v.Value != nil)
+	switch x := v.Value.(type) {
+	case nil:
+	case string:
+		r.scalar(1, x)
+	case jsnum.Number:
+		r.scalar(7, string(binary.LittleEndian.AppendUint64(nil, math.Float64bits(float64(x)))))
+	default:
+		panic("unexpected enum value")
+	}
+	return v
+}
 
 func (j *job) print() {
 	defer func() {

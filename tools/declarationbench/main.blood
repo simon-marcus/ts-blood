@@ -18,6 +18,19 @@ fn Replay.query(mut r: Replay, p: ast.Program, n: ast.Node, op: u8) -> bool {
     r.index += 9
     r.calls[i] >= 128
 }
+fn alias_at(t: ast.Tree,n: ast.Node,span: ast.Span) -> ast.Node {
+    let loc = t.span(n)
+    if loc.pos > span.pos || loc.end < span.end { return ast.Node {} }
+    if loc.pos == span.pos && loc.end == span.end && t.is_late_visibility_painted_statement(n) { return n }
+    let cursor = t.children(n)
+    loop {
+        let child = t.next_child(mut cursor)
+        if child.id == 0 { break }
+        let found = alias_at(t,child,span)
+        if found.id != 0 { return found }
+    }
+    ast.Node {}
+}
 impl transform.declarations.Resolver for Replay {
     fn referenced_value(mut rs: Replay, p: ast.Program, n: ast.Node) -> ast.Node {
         let h = bind.Frozen {}
@@ -40,10 +53,39 @@ impl transform.declarations.Resolver for Replay {
     fn required_by_augmentation(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,9) }
     fn late_bound(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,10) }
     fn global_symbol_object(mut rs: Replay, p: ast.Program, n: ast.Node) -> bool { rs.query(p,n,11) }
-    fn entity_visibility(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) { let _ = rs.query(p,n,12) }
-    fn serialize(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, kind: transform.declarations.Serialization, mut tracker: transform.declarations.Tracker) -> ast.Node { rs.bad = true; ast.Node {} }
+    fn entity_visibility(mut rs: Replay, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) {
+        if !rs.query(p,n,12) || rs.bad { return }
+        let count = word(rs.calls,rs.index)
+        rs.index += 4
+        for _ in 0..count {
+            let span = ast.Span { pos: word(rs.calls,rs.index), end: word(rs.calls,rs.index+4) }
+            rs.index += 8
+            let alias = alias_at(p.tree,p.files[0].root,span)
+            if alias.id == 0 { rs.bad = true; continue }
+            tracker.mark_visible(alias)
+        }
+    }
+    fn serialize(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, kind: transform.declarations.Serialization, mut tracker: transform.declarations.Tracker) -> ast.Node {
+        let op: u8 = match kind { .EnumMember => 15, .Literal => 16, _ => { rs.bad = true; return ast.Node {} } }
+        if !rs.query(p,n,op) || rs.bad { return ast.Node {} }
+        let i = rs.index
+        let start = i+5
+        rs.index = start + word(rs.calls,i+1).to_u64()
+        let text = rs.calls.view_of()[start..rs.index]
+        match rs.calls[i] {
+            1 => c.new_string_literal(p,text),
+            2 => c.new_numeric_literal(p,text),
+            3 => c.new_true_expression(),
+            4 => c.new_false_expression(),
+            5 => c.overlay.new_big_int_literal(c.overlay.intern(p,text),0),
+            6 => c.overlay.new_prefix_unary_expression(.MinusToken,c.new_numeric_literal(p,text)),
+            7 => transform.declarations.enum_number(mut c,p,std.f64.from_bits(word(text,0).to_u64() | (word(text,4).to_u64()<<32))),
+            _ => { rs.bad = true; ast.Node {} }
+        }
+    }
     fn late_indexes(mut rs: Replay, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: transform.declarations.Tracker) -> Vec<ast.Node> { let _ = rs.query(p,n,13); [] }
 }
+@derive(Copy)
 struct Host {}
 impl transform.declarations.DeclarationEmitHost for Host {
     fn case_sensitivity(h: Host) -> base.path.CaseSensitivity { .CaseSensitive }
