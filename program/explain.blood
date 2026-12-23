@@ -1,0 +1,112 @@
+namespace program
+
+pub fn Graph.list_files(g: Graph, mut out: std.bytes.Bytes) {
+    for f in g.files { out.push_str(f.name); out.push_byte(10) }
+}
+
+pub fn Graph.trace_resolution(g: Graph, mut out: std.bytes.Bytes) {
+    for line in g.trace { out.push_str(line.message.format(line.args)); out.push_byte(10) }
+}
+
+priv fn relative(g: Graph, cwd: str, name: str) -> str {
+    g.cs.relative_path_from_directory(cwd,name) ?? name.clone()
+}
+
+priv fn target_name(value: resolve.ScriptTarget) -> str {
+    match value {
+        .None => "None", .ES5 => "ES5", .ES2015 => "ES2015", .ES2016 => "ES2016", .ES2017 => "ES2017",
+        .ES2018 => "ES2018", .ES2019 => "ES2019", .ES2020 => "ES2020", .ES2021 => "ES2021",
+        .ES2022 => "ES2022", .ES2023 => "ES2023", .ES2024 => "ES2024", .ES2025 => "ES2025",
+        .ES2026 => "ES2026", .ESNext => "ESNext", .JSON => "JSON"
+    }
+}
+
+priv fn reference_text(p: ast.Program, f: ast.FileRec, meta: Metadata, reason: Reason) -> str {
+    if reason.synthetic == 1 { return "\"tslib\"" }
+    if reason.synthetic == 2 { return "\"${meta.jsx_runtime}\"" }
+    let i = reason.index.to_u64()
+    let span = match reason.kind {
+        1 => f.referenced_files[i].span, 2 => f.type_reference_directives[i].span, 3 => f.lib_reference_directives[i].span,
+        _ => {
+            let r = p.tree.span(f.imports[i])
+            ast.Span { pos: syntax.scan.skip_trivia(f.text,r.pos), end: r.end }
+        }
+    }
+    std.bytes.to_str(f.text[span.pos.to_u64()..span.end.to_u64()]) ?? ""
+}
+
+priv fn reason_text(p: Program, cfg: Config, cwd: str, meta: Metadata, r: Reason) -> str {
+    let g = p.graph
+    if r.kind == 4 {
+        let item = root_reason(cfg,meta.name,g.cs)
+        if item.message.code() == 1407 { return item.message.format([item.args[0].clone(),relative(g,cwd,cfg.syntax.path)]) }
+        if cfg.syntax.path != "" && cfg.syntax.include.is_empty() && cfg.syntax.files.is_empty() {
+            return diag.MATCHED_BY_DEFAULT_INCLUDE_PATTERN_ASTERISK_ASTERISK_SLASH_ASTERISK.format([])
+        }
+        return item.message.format(item.args)
+    }
+    if r.kind == 5 {
+        if !r.default_lib && cfg.libs is .Some(libs) { return diag.LIBRARY_0_SPECIFIED_IN_COMPILEROPTIONS.format([libs[r.index.to_u64()].clone()]) }
+        return diag.DEFAULT_LIBRARY_FOR_TARGET_0.format([target_name(cfg.resolution.get_emit_script_target())])
+    }
+    if r.kind == 6 {
+        let implicit = cfg.resolution.uses_wildcard_types()
+        if r.package_id == "" || r.package_id == "@" {
+            let msg = if implicit { diag.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0 } else { diag.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILEROPTIONS }
+            return msg.format([r.from.clone()])
+        }
+        let msg = if implicit { diag.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0_WITH_PACKAGEID_1 } else { diag.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILEROPTIONS_WITH_PACKAGEID_1 }
+        return msg.format([r.from.clone(),r.package_id.clone()])
+    }
+    let .Some(index) = g.by_path.lookup_str(r.from) else { return "" }
+    let source = g.files[index.to_u64()]
+    let name = relative(g,cwd,source.name)
+    if r.kind == 7 { return diag.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0.format([move name]) }
+    let text = reference_text(p.syntax,p.syntax.files[index.to_u64()],source,r)
+    if r.kind == 1 { return diag.REFERENCED_VIA_0_FROM_FILE_1.format([move text,move name]) }
+    if r.kind == 2 { return diag.TYPE_LIBRARY_REFERENCED_VIA_0_FROM_FILE_1.format([move text,move name]) }
+    if r.kind == 3 { return diag.LIBRARY_REFERENCED_VIA_0_FROM_FILE_1.format([move text,move name]) }
+    if r.package_id == "" {
+        let msg = match r.synthetic {
+            1 => diag.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_IMPORTHELPERS_AS_SPECIFIED_IN_COMPILEROPTIONS,
+            2 => diag.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS,
+            _ => diag.IMPORTED_VIA_0_FROM_FILE_1
+        }
+        return msg.format([move text,move name])
+    }
+    let msg = match r.synthetic {
+        1 => diag.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGEID_2_TO_IMPORT_IMPORTHELPERS_AS_SPECIFIED_IN_COMPILEROPTIONS,
+        2 => diag.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGEID_2_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS,
+        _ => diag.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGEID_2
+    }
+    msg.format([move text,move name,r.package_id.clone()])
+}
+
+priv fn detail(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("   ")
+    out.push_str(text)
+    out.push_byte(10)
+}
+
+pub fn Program.explain_files(p: Program, cfg: Config, cwd: str, mut out: std.bytes.Bytes) {
+    let g = p.graph
+    for i in 0..g.files.len() {
+        let meta = g.files[i]
+        out.push_str(relative(g,cwd,meta.name))
+        out.push_byte(10)
+        for reason in meta.reasons { detail(mut out,reason_text(p,cfg,cwd,meta,reason)) }
+        if cfg.references.outputs.lookup_str(meta.key) is .Some(ref) {
+            detail(mut out,diag.FILE_IS_OUTPUT_OF_PROJECT_REFERENCE_SOURCE_0.format([relative(g,cwd,ref.source)]))
+        }
+        if !p.syntax.files[i].is_external_or_common_js_module() { continue }
+        let format = ast.get_implied_node_format_for_emit_worker(meta.name,module_value(cfg.resolution.get_emit_module_kind()),meta.implied,meta.package_type)
+        let package = if meta.package_directory == "" { "" } else { relative(g,cwd,base.path.rooted_directory_path_resolve_file(meta.package_directory,"package.json")) }
+        if format == 99 && meta.package_type == "module" {
+            detail(mut out,diag.FILE_IS_ECMASCRIPT_MODULE_BECAUSE_0_HAS_FIELD_TYPE_WITH_VALUE_MODULE.format([move package]))
+        } else if format == 1 {
+            if meta.package_type != "" { detail(mut out,diag.FILE_IS_COMMONJS_MODULE_BECAUSE_0_HAS_FIELD_TYPE_WHOSE_VALUE_IS_NOT_MODULE.format([move package])) }
+            else if package != "" { detail(mut out,diag.FILE_IS_COMMONJS_MODULE_BECAUSE_0_DOES_NOT_HAVE_FIELD_TYPE.format([move package])) }
+            else { detail(mut out,diag.FILE_IS_COMMONJS_MODULE_BECAUSE_PACKAGE_JSON_WAS_NOT_FOUND.format([])) }
+        }
+    }
+}

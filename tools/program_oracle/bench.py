@@ -29,7 +29,7 @@ for index, config in enumerate(args.configs):
     prefix = f'out/program/project-{index}'
     print(config, run(['out/program/oracle', 'project', config, prefix]).strip(), flush=True)
     for n in (1, os.cpu_count()):
-        go, blood = [], []
+        go, blood, freeze = [], [], []
         for _ in range(args.runs):
             proc = subprocess.run(['out/program/harness', 'project', prefix], text=True,
                                   capture_output=True, env={**os.environ, 'BLOOD_THREADS':str(n)})
@@ -39,12 +39,13 @@ for index, config in enumerate(args.configs):
             if proc.returncode:
                 print(proc.stdout.strip())
                 different += 1
+            freeze.append(int(re.search(r'freeze_us=(\d+)',proc.stdout)[1])/1000)
             blood.append(int(re.search(r'program_us=(\d+)',proc.stdout)[1])/1000)
             result = run(['.ref/bin/tsc-go','-p',config,'--noCheck','--noEmit','--incremental','false',
                           '--extendedDiagnostics'], GOMAXPROCS=str(n))
             times = dict(re.findall(r'^(\w+) time:\s+([\d.]+)s', result, re.M))
             go.append(1000*(float(times['Program']) if 'Program' in times else
                             float(times['Parse']) + float(times['Bind'])))
-        print(f'{n} threads median ms  Go {statistics.median(go):.1f}  Blood {statistics.median(blood):.1f}', flush=True)
+        print(f'{n} threads median ms  Go {statistics.median(go):.1f}  Blood {statistics.median(blood):.1f}  including freeze {statistics.median(freeze):.1f}', flush=True)
 print(f'project compared={compared} equal={compared-different} different={different} skipped=0')
 raise SystemExit(bool(different))

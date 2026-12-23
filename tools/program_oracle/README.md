@@ -74,3 +74,18 @@ Blood supplies transformations and failures, directives, filtering, aliases,
 projection, context formatting and byte comparison. This is a test of the
 program and diagnostic writer. The checker itself is outside this proof.
 The program stage never invokes a Go checker to populate the snapshot.
+
+The disk command also supports `list PREFIX` and `explain PREFIX`. For example,
+after benchmarking the first project, compare these commands from the
+repository root. The Go invocation uses the project's directory for relative
+file names, matching the directory recorded in the input header.
+
+```sh
+tsc="$PWD/.ref/bin/tsc-go"
+out/program/harness explain out/program/project-0 >out/program/explain.actual
+(cd ~/Code/gilbertmarcus && "$tsc" --noCheck --noEmit --incremental false --listFilesOnly --explainFiles) >out/program/explain.expected
+cmp out/program/explain.expected out/program/explain.actual
+```
+
+Use `list` and omit `--explainFiles` for the plain listing. The benchmark
+also records freeze time separately inside the total program time.
