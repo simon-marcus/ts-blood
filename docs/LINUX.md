@@ -3,7 +3,8 @@
 [Linux x86-64](https://github.com/simon-marcus/ts-blood/actions/workflows/linux.yml) runs daily at 06:31 UTC and on demand.
 It verifies the pinned Blood 0.0.19 release (x86-64-v3 with FMA), uses Go 1.27.3
 and caches the TypeScript checkout, reference binary and Go-generated packs on Linux.
-The three jobs run independently. Any mismatch, trap or timeout fails its job.
+The three jobs run independently. Any mismatch, trap or timeout fails its job, except the known cases that need
+an editor's requests (`--known` in the workflow).
 
 To reproduce on a case-sensitive filesystem with Blood, Clang 16+, Go and Python 3 installed:
 
