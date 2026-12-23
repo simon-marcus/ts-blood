@@ -1,0 +1,102 @@
+namespace syntax.parse
+
+priv fn ts(source: str) -> ast.File {
+    parse_source_file(source, ast.ParseOptions { script_kind: TS }, "/index.ts", "/index.ts")
+}
+
+test "heritage clause element kinds and missing names" {
+    let f = ts("class C extends Base<number> implements I<string> {}\ninterface I extends Parent<boolean> {}\ninterface Invalid implements Recovery {}\ninterface M extends A. {}\nclass N implements B. {}")
+    let list = f.tree.statements(f.info.root)
+    let kinds = [ast.Kind.ExpressionWithTypeArguments, ast.Kind.TypeReference, ast.Kind.TypeReference,
+        ast.Kind.ExpressionWithTypeArguments, ast.Kind.ExpressionWithTypeArguments, ast.Kind.ExpressionWithTypeArguments]
+    let at: u64 = 0
+    for i in 0..f.tree.list_len(list) {
+        let clauses = f.tree.heritage_clauses(f.tree.list_at(list, i))
+        for j in 0..f.tree.list_len(clauses) {
+            let types = f.tree.heritage_clause_types(f.tree.list_at(clauses, j))
+            assert f.tree.kind(f.tree.list_at(types, 0)) == kinds[at]
+            at += 1
+        }
+    }
+    assert at == kinds.len()
+}
+
+test "source phase versus default and import-equals bindings" {
+    let f = ts(r#"import source a from "./a.wasm" with { type: "webassembly" };
+import source from from "./a.js";
+import source from "./module.js";
+import source, { value } from "./module.js";
+import s\u006furce from "./module.js";
+import d\u0065fer from "./module.js";
+import source = require("./module.js");"#)
+    assert f.info.diagnostics.len() == 0
+    let list = f.tree.statements(f.info.root)
+    let names = ["a", "from", "source", "source", "source", "defer"]
+    assert f.tree.list_len(list) == 7
+    for i in 0..6u32 {
+        let stmt = f.tree.list_at(list, i)
+        let clause = f.tree.import_clause(stmt)
+        let phase = if i < 2 { ast.Kind.SourceKeyword } else { ast.Kind.Unknown }
+        assert f.tree.import_clause_phase_modifier(clause) == phase
+        assert f.atoms.text(f.tree.text(f.tree.name(clause))).eq(names[i.to_u64()])
+        assert (f.tree.import_declaration_attributes(stmt).id != 0) == (i == 0)
+    }
+    let last = f.tree.list_at(list, 6)
+    assert f.tree.kind(last) == ast.Kind.ImportEqualsDeclaration
+    assert f.atoms.text(f.tree.text(f.tree.name(last))).eq("source")
+}
+
+test "invalid source phase imports retain their named bindings for checking" {
+    let f = ts("import source './a.js'; import source * as a from './a.js'; import source {a} from './a.js'; import source a, {b} from './a.js';")
+    assert f.info.diagnostics.len() == 0
+    let list = f.tree.statements(f.info.root)
+    assert f.tree.list_len(list) == 4
+    for i in 0..4u32 {
+        let clause = f.tree.import_clause(f.tree.list_at(list, i))
+        assert f.tree.import_clause_phase_modifier(clause) == ast.Kind.SourceKeyword
+        assert (f.tree.name(clause).id != 0) == (i == 3)
+        assert (f.tree.import_clause_named_bindings(clause).id != 0) == (i != 0)
+    }
+}
+
+test "dynamic import phases and escaped keywords" {
+    for source in [r#"import.source("./a.wasm", { with: { type: "webassembly" } });"#,
+        r#"import.d\u0065fer("./a.js");"#, r#"import.s\u006furce("./a.wasm");"#] {
+        let f = ts(source)
+        let stmt = f.tree.list_at(f.tree.statements(f.info.root), 0)
+        let call = f.tree.expression(stmt)
+        assert f.tree.is_import_call(call)
+        assert (f.tree.subtree_facts(call) & ast.SUB_CONTAINS_DYNAMIC_IMPORT) != 0
+        assert (f.tree.flags(f.info.root) & ast.NF_POSSIBLY_CONTAINS_IMPORT_META) == 0
+        assert f.info.external_module_indicator.id == 0
+        if source.contains("\\") {
+            assert f.info.diagnostics.len() == 1
+            assert f.info.diagnostics[0].message == diag.KEYWORDS_CANNOT_CONTAIN_ESCAPE_CHARACTERS
+        } else {
+            assert f.info.diagnostics.len() == 0
+            assert f.tree.list_len(f.tree.arguments(call)) == 2
+        }
+    }
+}
+
+test "UTF-8 and UTF-16 offsets in a source file" {
+    let f = ts("const x = \"─\";\n\nnamespace N {\n  export const y = x;\n}\n")
+    let map = ast.compute_position_map(f.info.text)
+    assert !map.is_ascii_only()
+    assert map.utf8_to_utf16(14) == 12
+    assert map.utf8_to_utf16(f.info.text.len().to_u32()) == f.info.text.len().to_u32() - 2
+}
+
+test "commonjs detection follows surviving JS syntax and ES module precedence" {
+    for source in ["module.exports = {};", "exports.x = 1;", "function f() { exports.x = 1; }",
+        "Object.defineProperty(exports, 'x', {value: 1});", "/** @type {{ [require('x')]: number }} */ var x;"] {
+        let f = parse_source_file(source, ast.ParseOptions { script_kind: JS }, "/a.js", "/a.js")
+        assert f.info.common_js_module_indicator.id != 0
+    }
+    for source in ["exports.x = 1; export {};", "export const y = require('x');",
+        "/** @param {number} [x=require('x')] */ function f(x) {}", "await / import.meta / 1;\nawait / require('x') / 1;"] {
+        let f = parse_source_file(source, ast.ParseOptions { script_kind: JS }, "/a.js", "/a.js")
+        assert f.info.common_js_module_indicator.id == 0
+    }
+    assert ts("exports.x = 1; const y = require('x');").info.common_js_module_indicator.id == 0
+}
