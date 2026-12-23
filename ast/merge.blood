@@ -1,0 +1,130 @@
+namespace ast
+
+// An occupied slot can only change to an earlier occurrence of the same
+// string. A barrier separates nomination from numbering, so racing insertions
+// never determine an id. The slot itself is private to the hash index.
+priv fn nominate(slots: [std.sync.Atomic<u64>], files: [File], file: u64, id: u32) -> u32 {
+    let word = files[file].atoms.text(Atom { id })
+    let key = (file << 32) | id.to_u64()
+    let mask = slots.len() - 1
+    let i = atom_hash(word) & mask
+    loop {
+        let old = slots[i].load(.Relaxed)
+        if old != 0 {
+            let other = Atom { id: (old & 0xffffffff).to_u32() }
+            if files[old >> 32].atoms.text(other) != word {
+                i = (i + 1) & mask
+                continue
+            }
+            if old <= key { return i.to_u32() }
+        }
+        let (_, won) = slots[i].compare_exchange(old, key, .Relaxed, .Relaxed)
+        if won { return i.to_u32() }
+    }
+}
+
+priv struct Winners {
+    ids: Vec<u32> = []
+    bytes: Vec<u8> = []
+    ends: Vec<u32> = []
+    base: u32 = 0
+    offset: u32 = 0
+}
+
+// Preserve local ids even if a rebased numbered name now has the same
+// spelling as another atom. No lookups use this temporary table's index.
+priv fn rebase_names(mut f: File, b: Bases) {
+    if f.info.numbered_names.is_empty() { return }
+    let bytes = std.bytes.Bytes.with_capacity(f.atoms.bytes.len())
+    let ends: Vec<u32> = [0]
+    let scratch = std.bytes.Bytes.new()
+    let next: u64 = 0
+    for id in 1..=f.atoms.len() {
+        if next < f.info.numbered_names.len() && f.info.numbered_names[next].atom.id == id {
+            let n = f.info.numbered_names[next]
+            n.class_symbol.id = shifted(n.class_symbol.id, b.symbols)
+            n.attributes.id = shifted(n.attributes.id, b.nodes)
+            n.write(f.atoms, mut scratch)
+            bytes.push_bytes(scratch.view_of())
+            next += 1
+        } else {
+            bytes.push_bytes(f.atoms.text(Atom { id }))
+        }
+        ends.push(bytes.len().to_u32())
+    }
+    f.atoms.bytes = std.bytes.Bytes.into_vec(move bytes)
+    f.atoms.ends = move ends
+}
+
+priv fn merge_files(mut files: Vec<File>, mut xs: Vec<Translation>) -> Atoms needs { std.tasks.Tasks } {
+    if files.is_empty() { return Atoms.new() }
+    let count = WELL_KNOWN_COUNT.to_u64()
+    for f in files { count += (f.atoms.len() - WELL_KNOWN_COUNT).to_u64() }
+    let size: u64 = 512
+    while size * 3 <= count * 4 { size *= 2 }
+    let storage = [std.sync.Atomic.new(0u64) for _ in 0..size]
+    let slots = storage.view_of()
+    std.tasks.par_for_chunks_mut(mut files, 1) { i, mut row =>
+        rebase_names(mut row[0], xs[i].base)
+    }
+    std.tasks.par_for_chunks_mut(mut xs, 1) { i, mut row =>
+        let ids: Vec<Atom> = Vec.with_capacity(files[i].atoms.ends.len())
+        let first = if i == 0 { 1u32 } else { WELL_KNOWN_COUNT + 1 }
+        for id in 0..first { ids.push(Atom { id }) }
+        for id in first..=files[i].atoms.len() {
+            ids.push(Atom { id: nominate(slots, files, i, id) })
+        }
+        row[0].atoms = move ids
+    }
+
+    let winners = [Winners {} for _ in 0..files.len()]
+    std.tasks.par_for_chunks_mut(mut winners, 1) { i, mut row =>
+        let ids = xs[i].atoms.view_of()
+        let ranks: Vec<u32> = Vec.filled(ids.len(), 0u32)
+        let ends: Vec<u32> = [0]
+        let bytes = std.bytes.Bytes.new()
+        let first = if i == 0 { 1u64 } else { WELL_KNOWN_COUNT.to_u64() + 1 }
+        for j in first..ids.len() {
+            if slots[ids[j].id.to_u64()].load(.Relaxed) == ((i << 32) | j) {
+                ranks[j] = ends.len().to_u32()
+                bytes.push_bytes(files[i].atoms.text(Atom { id: j.to_u32() }))
+                ends.push(bytes.len().to_u32())
+            }
+        }
+        row[0] = Winners { ids: move ranks, ends: move ends, bytes: std.bytes.Bytes.into_vec(move bytes) }
+    }
+    let base: u32 = 0
+    let offset: u32 = 0
+    for w in mut winners {
+        w.base = base
+        w.offset = offset
+        base += w.ends.len().to_u32() - 1
+        offset += w.bytes.len().to_u32()
+    }
+    std.tasks.par_for_chunks_mut(mut winners, 1) { _, mut row =>
+        let off = row[0].offset
+        for end in mut row[0].ends { end += off }
+    }
+    let buckets = Vec.filled(size, 0u32)
+    std.tasks.par_for_chunks_mut(mut buckets, 8192) { chunk, mut dst =>
+        for j in 0..dst.len() {
+            let key = slots[chunk * 8192 + j].load(.Relaxed)
+            if key != 0 {
+                let owner = winners[key >> 32]
+                dst[j] = owner.base + owner.ids[key & 0xffffffff]
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut xs, 1) { i, mut row =>
+        let first = if i == 0 { 1u64 } else { WELL_KNOWN_COUNT.to_u64() + 1 }
+        for j in first..row[0].atoms.len() {
+            let slot = row[0].atoms[j].id
+            row[0].atoms[j].id = buckets[slot.to_u64()]
+        }
+    }
+    Atoms {
+        buckets: move buckets,
+        ends: flatten([w.ends.view_of() for w in winners], 0u32, 1, 65536),
+        bytes: flatten([w.bytes.view_of() for w in winners], 0u8, 0, 262144)
+    }
+}

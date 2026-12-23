@@ -140,27 +140,42 @@ priv fn relocate_file(mut f: File, x: Translation) {
     relocate_flows(mut f.flows, b)
 }
 
-priv fn first_file(xs: [Translation], start: u64, slots: bool) -> u64 {
-    let lo: u64 = 0
-    let hi = xs.len()
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2
-        let b = xs[mid].base
-        let at = if slots { b.slots } else { b.nodes }
-        if at.to_u64() <= start { lo = mid } else { hi = mid }
+// Rows are borrowed, including empty runs. Only their offsets and the final
+// contiguous array are allocated here. Chunks can cross any number of files.
+priv fn flatten<T: Copy + std.Portable + std.Shareable>(rows: Vec<[T]>, move empty: T, skip: u64, grain: u64) -> Vec<T> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = Vec.with_capacity(rows.len())
+    let len = skip + 0
+    for row in rows {
+        starts.push(len)
+        len += row.len() - skip
     }
-    lo
+    let flat = Vec.filled(len, move empty)
+    std.tasks.par_for_chunks_mut(mut flat[skip..], grain) { chunk, mut dst =>
+        let start = skip + chunk * grain
+        let lo: u64 = 0
+        let hi = starts.len()
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if starts[mid] <= start { lo = mid } else { hi = mid }
+        }
+        let at: u64 = 0
+        while at < dst.len() {
+            let offset = start + at - starts[lo] + skip
+            let copied = std.slice.copy_from(mut dst[at..], rows[lo][offset..])
+            at += copied
+            lo += 1
+        }
+    }
+    flat
 }
 
 /// Takes sole ownership so workers can translate file arenas in place.
-/// File order determines every base and atom id before any worker runs.
+/// File order determines every base and atom id independently of scheduling.
 pub fn Program.freeze(move files: Vec<File>) -> Program needs { std.tasks.Tasks } {
-    let atoms = Atoms.new()
     let xs: Vec<Translation> = Vec.with_capacity(files.len())
     let b = Bases {}
     for file in files {
-        let ids = atoms.merge_numbered(file.atoms, file.info.numbered_names, b.nodes, b.symbols)
-        xs.push(Translation { base: b, atoms: move ids })
+        xs.push(Translation { base: b, atoms: [] })
         b.nodes += file.tree.nodes.len().to_u32() - 1
         b.slots += file.tree.slots.len().to_u32() - 1
         b.symbols += file.symbols.records.len().to_u32() - 1
@@ -172,59 +187,30 @@ pub fn Program.freeze(move files: Vec<File>) -> Program needs { std.tasks.Tasks 
         b.lists += file.flows.lists.len().to_u32() - 1
         b.items += file.flows.items.len().to_u32()
     }
+    let atoms = merge_files(mut files, mut xs)
     std.tasks.par_for_chunks_mut(mut files, 1) { i, mut chunk =>
         relocate_file(mut chunk[0], xs[i])
     }
 
     let tree = Tree.new()
-    let nodes: Vec<NodeRec> = [NodeRec {} for _ in 0..=b.nodes]
-    let slots: Vec<u32> = [0u32 for _ in 0..=b.slots]
-    std.tasks.par_for_chunks_mut(mut nodes[1..], 32768) { chunk, mut dst =>
-        let start = chunk * 32768
-        let fi = first_file(xs, start, false)
-        let at: u64 = 0
-        while at < dst.len() {
-            let src = files[fi].tree.nodes.view_of()
-            let offset = start + at + 1 - xs[fi].base.nodes.to_u64()
-            let count = std.num.min(dst.len() - at, src.len() - offset)
-            for j in 0..count { dst[at + j] = src[offset + j] }
-            at += count
-            fi += 1
-        }
+    tree.nodes = flatten([f.tree.nodes.view_of() for f in files], NodeRec {}, 1, 16384)
+    tree.slots = flatten([f.tree.slots.view_of() for f in files], 0u32, 1, 65536)
+    tree.aux = flatten([f.tree.aux.view_of() for f in files], 0u32, 1, 65536)
+    tree.spans = flatten([f.tree.spans.view_of() for f in files], SYNTHETIC, 1, 32768)
+    let symbols = Symbols {
+        records: flatten([f.symbols.records.view_of() for f in files], SymRec {}, 1, 4096),
+        tables: flatten([f.symbols.tables.view_of() for f in files], TableRec {}, 1, 8192),
+        declarations: flatten([f.symbols.declarations.view_of() for f in files], Node {}, 0, 65536),
+        entries: flatten([f.symbols.entries.view_of() for f in files], Entry {}, 0, 32768),
+        index: flatten([f.symbols.index.view_of() for f in files], 0u32, 0, 65536)
     }
-    std.tasks.par_for_chunks_mut(mut slots[1..], 65536) { chunk, mut dst =>
-        let start = chunk * 65536
-        let fi = first_file(xs, start, true)
-        let at: u64 = 0
-        while at < dst.len() {
-            let src = files[fi].tree.slots.view_of()
-            let offset = start + at + 1 - xs[fi].base.slots.to_u64()
-            let count = std.num.min(dst.len() - at, src.len() - offset)
-            for j in 0..count { dst[at + j] = src[offset + j] }
-            at += count
-            fi += 1
-        }
+    let flows = Flows {
+        records: flatten([f.flows.records.view_of() for f in files], FlowRec {}, 1, 16384),
+        lists: flatten([f.flows.lists.view_of() for f in files], Run {}, 1, 16384),
+        items: flatten([f.flows.items.view_of() for f in files], Flow {}, 0, 65536)
     }
-    tree.nodes = move nodes
-    tree.slots = move slots
-    tree.aux.reserve(b.nodes.to_u64())
-    tree.spans.reserve(b.nodes.to_u64())
-    let symbols = Symbols.new()
-    let flows = Flows.new()
     let info: Vec<FileRec> = Vec.with_capacity(files.len())
-    for file in move files {
-        append_tail(mut tree.spans, file.tree.spans)
-        append_tail(mut tree.aux, file.tree.aux)
-        append_tail(mut symbols.records, file.symbols.records)
-        append_tail(mut symbols.tables, file.symbols.tables)
-        symbols.entries.append_move(move file.symbols.entries)
-        symbols.declarations.append_move(move file.symbols.declarations)
-        symbols.index.append_move(move file.symbols.index)
-        append_tail(mut flows.records, file.flows.records)
-        append_tail(mut flows.lists, file.flows.lists)
-        flows.items.append_move(move file.flows.items)
-        info.push(move file.info)
-    }
+    for file in move files { info.push(move file.info) }
     let pages: Vec<u32> = []
     let fi: u64 = 0
     for page in 0..=(b.nodes >> 8) {
@@ -232,8 +218,4 @@ pub fn Program.freeze(move files: Vec<File>) -> Program needs { std.tasks.Tasks 
         pages.push(fi.to_u32())
     }
     Program { tree: move tree, atoms: move atoms, symbols: move symbols, flows: move flows, files: move info, pages: move pages }
-}
-
-priv fn append_tail<T: Copy>(mut dst: Vec<T>, src: Vec<T>) {
-    for i in 1..src.len() { dst.push(src[i].clone()) }
 }
