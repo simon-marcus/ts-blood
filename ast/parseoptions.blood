@@ -1,0 +1,116 @@
+namespace ast
+
+// Numeric values are the wire values in core/options_generated.go.
+pub const MODULE_COMMON_JS: u32 = 1
+pub const MODULE_ES_NEXT: u32 = 99
+priv fn node_module_kind(kind: u32) -> bool { kind >= 100 && kind <= 199 }
+pub fn is_common_js_containing_module_kind(kind: u32) -> bool { kind == MODULE_COMMON_JS || node_module_kind(kind) }
+pub fn should_transform_import_call(kind: u32, implied: u32) -> bool {
+    !node_module_kind(kind) && kind != 200 && implied < 5
+}
+pub fn get_implied_node_format_for_file(path: str, package_type: str) -> u32 {
+    if base.path.file_extension_is_one_of(path, [".d.mts", ".mts", ".mjs"]) { return MODULE_ES_NEXT }
+    if base.path.file_extension_is_one_of(path, [".d.cts", ".cts", ".cjs"]) { return MODULE_COMMON_JS }
+    if base.path.file_extension_is_one_of(path, [".d.ts", ".ts", ".tsx", ".js", ".jsx"]) {
+        return if package_type == "module" { MODULE_ES_NEXT } else { MODULE_COMMON_JS }
+    }
+    0
+}
+pub fn get_implied_node_format_for_emit_worker(path: str, kind: u32, implied: u32, package_type: str) -> u32 {
+    if node_module_kind(kind) { return implied }
+    if implied == MODULE_COMMON_JS && (package_type == "commonjs" || base.path.file_extension_is_one_of(path, [".cjs", ".cts"])) { return implied }
+    if implied == MODULE_ES_NEXT && (package_type == "module" || base.path.file_extension_is_one_of(path, [".mjs", ".mts"])) { return implied }
+    0
+}
+pub fn get_emit_module_format_of_file_worker(path: str, kind: u32, implied: u32, package_type: str) -> u32 {
+    let result = get_implied_node_format_for_emit_worker(path, kind, implied, package_type)
+    if result == 0 { kind } else { result }
+}
+pub fn is_file_forced_to_be_module_by_format(path: str, kind: u32, implied: u32, package_type: str) -> bool {
+    get_implied_node_format_for_emit_worker(path, kind, implied, package_type) == MODULE_ES_NEXT ||
+        base.path.file_extension_is_one_of(path, [".cjs", ".cts", ".mjs", ".mts"])
+}
+@derive(Copy)
+pub struct ExternalModuleIndicatorOptions { pub jsx: bool = false, pub force: bool = false }
+pub fn get_external_module_indicator_options(path: str, detection: u32, jsx: u32, kind: u32, implied: u32, package_type: str) -> ExternalModuleIndicatorOptions {
+    if base.path.is_declaration_file_name(path) { return ExternalModuleIndicatorOptions {} }
+    if detection == 3 { return ExternalModuleIndicatorOptions { force: true } }
+    if detection != 1 { return ExternalModuleIndicatorOptions {} }
+    ExternalModuleIndicatorOptions { jsx: jsx == 4 || jsx == 5, force: is_file_forced_to_be_module_by_format(path, kind, implied, package_type) }
+}
+pub fn FileRec.is_source_file_js(f: FileRec) -> bool { f.options.script_kind == 1 || f.options.script_kind == 2 }
+pub fn FileRec.is_json_source_file(f: FileRec) -> bool { f.options.script_kind == 6 }
+pub fn FileRec.is_external_module(f: FileRec) -> bool { f.external_module_indicator.id != 0 }
+pub fn FileRec.is_external_or_common_js_module(f: FileRec) -> bool { f.is_external_module() || f.common_js_module_indicator.id != 0 }
+pub fn FileRec.is_effective_external_module(f: FileRec, kind: u32) -> bool {
+    f.is_external_module() || (is_common_js_containing_module_kind(kind) && f.common_js_module_indicator.id != 0)
+}
+pub fn FileRec.is_check_js_enabled_for_file(f: FileRec, check_js: u32) -> bool {
+    match f.check_js_directive { .Some(d) => d.enabled, .None => check_js == 2 }
+}
+pub fn FileRec.is_plain_js_file(f: FileRec, check_js: u32) -> bool {
+    f.is_source_file_js() && f.check_js_directive is .None && check_js == 0
+}
+pub fn Tree.is_an_external_module_indicator_node(t: Tree, n: Node) -> bool {
+    t.has_syntactic_modifier(n, MF_EXPORT) || t.is_external_module_import_equals_declaration(n) ||
+        (t.kind(n) is .ImportDeclaration | .ExportAssignment | .ExportDeclaration)
+}
+pub fn Tree.find_child_node(t: Tree, root: Node, check: Node -> bool) -> Node {
+    if check(root) { return root }
+    let c = t.children(root)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { return Node {} }
+        let found = t.find_child_node(child, check)
+        if found.id != 0 { return found }
+    }
+}
+pub fn Tree.get_import_meta_if_necessary(t: Tree, root: Node) -> Node {
+    if (t.flags(root) & NF_POSSIBLY_CONTAINS_IMPORT_META) == 0 { return Node {} }
+    t.find_child_node(root) { n => t.is_import_meta(n) }
+}
+pub fn Tree.is_file_probably_external_module(t: Tree, root: Node) -> Node {
+    let stmts = t.statements(root)
+    for i in 0..t.list_len(stmts) {
+        let stmt = t.list_at(stmts, i)
+        if t.is_an_external_module_indicator_node(stmt) { return stmt }
+    }
+    t.get_import_meta_if_necessary(root)
+}
+pub fn Tree.walk_tree_for_jsx_tags(t: Tree, n: Node) -> Node {
+    if (t.subtree_facts(n) & SUB_CONTAINS_JSX) == 0 { return Node {} }
+    if t.is_jsx_opening_like_element(n) || t.is_jsx_fragment(n) { return n }
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { return Node {} }
+        let found = t.walk_tree_for_jsx_tags(child)
+        if found.id != 0 { return found }
+    }
+}
+pub fn Tree.get_external_module_indicator(t: Tree, f: FileRec) -> Node {
+    if f.is_json_source_file() { return Node {} }
+    let explicit = t.is_file_probably_external_module(f.root)
+    if explicit.id != 0 || f.is_declaration_file { return explicit }
+    if f.options.jsx {
+        let tag = t.walk_tree_for_jsx_tags(f.root)
+        if tag.id != 0 { return tag }
+    }
+    if f.options.force { f.root } else { Node {} }
+}
+pub fn File.set_external_module_indicator(mut f: File) {
+    f.info.external_module_indicator = f.tree.get_external_module_indicator(f.info)
+}
+pub fn Program.is_global_source_file(p: Program, n: Node) -> bool {
+    p.tree.is_source_file(n) && !p.file_of(n).is_external_or_common_js_module()
+}
+pub fn Program.is_module_augmentation_external(p: Program, n: Node) -> bool {
+    let parent = p.tree.parent(n)
+    if p.tree.is_source_file(parent) { return p.file_of(parent).is_external_module() }
+    let outer = p.tree.parent(parent)
+    p.tree.is_module_block(parent) && p.tree.is_ambient_module(outer) &&
+        p.tree.is_source_file(p.tree.parent(outer)) && !p.file_of(outer).is_external_module()
+}
+pub fn Program.is_external_module_augmentation(p: Program, n: Node) -> bool {
+    p.tree.is_ambient_module(n) && p.is_module_augmentation_external(n)
+}

@@ -1,0 +1,182 @@
+namespace ast
+
+pub fn Tree.get_external_module_name(t: Tree, n: Node) -> Node {
+    match t.kind(n) {
+        .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => t.module_specifier(n),
+        .ImportEqualsDeclaration => {
+            if t.is_external_module_import_equals_declaration(n) { t.get_external_module_import_equals_declaration_expression(n) } else { Node {} }
+        },
+        .ImportType => t.get_import_type_node_literal(n),
+        .CallExpression => {
+            let args = t.arguments(n)
+            if t.list_len(args) > 0 { t.list_at(args, 0) } else { Node {} }
+        },
+        .ModuleDeclaration => if t.is_string_literal(t.name(n)) { t.name(n) } else { Node {} },
+        _ => { assert false; Node {} }
+    }
+}
+pub fn Tree.get_external_module_import_equals_declaration_expression(t: Tree, n: Node) -> Node {
+    assert t.is_external_module_import_equals_declaration(n)
+    t.expression(t.import_equals_declaration_module_reference(n))
+}
+pub fn Tree.get_import_type_node_literal(t: Tree, n: Node) -> Node {
+    if !t.is_literal_import_type_node(n) { return Node {} }
+    t.literal_type_literal(t.import_type_argument(n))
+}
+pub fn Tree.is_import_meta_property(t: Tree, n: Node, name: Atom) -> bool {
+    t.is_meta_property(n) && t.meta_property_keyword_token(n) == Kind.ImportKeyword && t.text(t.name(n)) == name
+}
+pub fn Tree.is_import_defer_meta_property(t: Tree, n: Node) -> bool { t.is_import_meta_property(n, ATOM_DEFER) }
+pub fn Tree.is_import_source_meta_property(t: Tree, n: Node) -> bool { t.is_import_meta_property(n, ATOM_SOURCE) }
+pub fn Tree.is_import_phase_meta_property(t: Tree, n: Node) -> bool {
+    t.is_import_defer_meta_property(n) || t.is_import_source_meta_property(n)
+}
+pub fn Tree.is_source_phase_import_call(t: Tree, n: Node) -> bool {
+    t.is_call_expression(n) && t.is_import_source_meta_property(t.expression(n))
+}
+pub fn Tree.is_source_phase_import(t: Tree, n: Node) -> bool {
+    if !t.is_import_declaration(n) { return t.is_source_phase_import_call(n) }
+    let clause = t.import_clause(n)
+    clause.id != 0 && t.import_clause_phase_modifier(clause) == Kind.SourceKeyword
+}
+pub fn Tree.is_exclusively_type_only_import_or_export(t: Tree, n: Node) -> bool {
+    match t.kind(n) {
+        .ExportDeclaration => t.is_type_only(n),
+        .ImportDeclaration | .JSImportDeclaration | .JSDocImportTag => t.is_type_only(t.import_clause(n)),
+        _ => false
+    }
+}
+pub fn Tree.is_part_of_type_only_import_or_export_declaration(t: Tree, n: Node) -> bool {
+    let a = t.find_ancestor(n) { x => t.is_type_only_import_or_export_declaration(x) }
+    a.id != 0
+}
+pub fn Tree.import_from_module_specifier(t: Tree, n: Node) -> Node {
+    let result = t.try_get_import_from_module_specifier(n)
+    assert result.id != 0
+    result
+}
+pub fn Tree.is_require_variable_statement(t: Tree, n: Node) -> bool {
+    if !t.is_variable_statement(n) { return false }
+    let decls = t.variable_declaration_list_declarations(t.variable_statement_declaration_list(n))
+    for i in 0..t.list_len(decls) {
+        if !t.is_variable_declaration_initialized_to_require(t.list_at(decls, i)) { return false }
+    }
+    t.list_len(decls) > 0
+}
+pub fn Tree.get_resolution_mode_override(t: Tree, attrs: Node, report: (Node, diag.Message) -> bool) -> u32 {
+    if attrs.id == 0 { return 0 }
+    let list = t.import_attributes_attributes(attrs)
+    for i in 0..t.list_len(list) {
+        let entry = t.list_at(list, i)
+        if t.text(t.name(entry)) != ATOM_RESOLUTION_MODE { continue }
+        let value = t.import_attribute_value(entry)
+        if !t.is_string_literal_like(value) { return 0 }
+        if t.text(value) == ATOM_IMPORT { return MODULE_ES_NEXT }
+        if t.text(value) == ATOM_REQUIRE { return MODULE_COMMON_JS }
+        let _ = report(value, diag.X_RESOLUTION_MODE_SHOULD_BE_EITHER_REQUIRE_OR_IMPORT)
+        return 0
+    }
+    0
+}
+pub fn Tree.has_resolution_mode_override(t: Tree, n: Node) -> bool {
+    if !t.has_import_attributes(n) { return false }
+    let mode = t.get_resolution_mode_override(t.get_import_attributes(n)) { _, _ => false }
+    mode != 0
+}
+
+pub fn FileRec.jsdoc(f: FileRec, n: Node) -> List {
+    for entry in f.jsdoc {
+        if entry.node == n { return entry.docs }
+    }
+    List {}
+}
+pub fn Tree.get_node_at_position(t: Tree, f: FileRec, pos: u32, include_jsdoc: bool) -> Node {
+    let current = f.root
+    loop {
+        let child = Node {}
+        if include_jsdoc {
+            let docs = f.jsdoc(current)
+            for i in 0..t.list_len(docs) {
+                let doc = t.list_at(docs, i)
+                if t.node_contains_position(doc, pos) { child = doc; break }
+            }
+        }
+        if child.id == 0 {
+            let c = t.children(current)
+            loop {
+                let n = t.next_child(mut c)
+                if n.id == 0 { break }
+                if t.node_contains_position(n, pos) { child = n; break }
+            }
+        }
+        if child.id == 0 || t.is_meta_property(child) { return current }
+        current = child
+    }
+}
+priv fn find_import_or_require(text: [u8], start: u64) -> (u64, u64) {
+    let imp: [u8] = "import"
+    let req: [u8] = "require"
+    let i = start
+    while i + 6 <= text.len() {
+        if text[i] == 105 && text[i..i+6] == imp { return (i, 6) }
+        if text[i] == 114 && i + 7 <= text.len() && text[i..i+7] == req { return (i, 7) }
+        i += 1
+    }
+    (text.len(), 0)
+}
+@derive(Copy)
+pub struct ImportScanOptions {
+    pub include_type_space_imports: bool = false
+    pub require_string_literal_like_argument: bool = false
+}
+pub fn Tree.for_each_dynamic_import_or_require_call(t: Tree, f: FileRec, opts: ImportScanOptions, visit: (Node, Node) -> bool) -> bool {
+    let js = t.is_in_js_file(f.root)
+    let start: u64 = 0
+    loop {
+        let (at, size) = find_import_or_require(f.text, start)
+        if size == 0 { return false }
+        start = at + size
+        let n = t.get_node_at_position(f, at.to_u32(), js && opts.include_type_space_imports)
+        if (js && t.is_require_call(n, opts.require_string_literal_like_argument)) || t.is_import_call(n) {
+            let args = t.arguments(n)
+            if t.list_len(args) == 0 { continue }
+            let arg = t.list_at(args, 0)
+            if (!opts.require_string_literal_like_argument || t.is_string_literal_like(arg)) && visit(n, arg) { return true }
+        } else if opts.include_type_space_imports && t.is_literal_import_type_node(n) {
+            if visit(n, t.get_import_type_node_literal(n)) { return true }
+        }
+    }
+}
+
+pub fn FileRec.get_pragma_from_source_file(f: FileRec, name: str) -> Option<view Pragma> from { f } {
+    let i = f.pragmas.len()
+    while i > 0 {
+        i -= 1
+        if f.pragmas[i].name == name { return .Some(f.pragmas[i]) }
+    }
+    .None
+}
+pub fn Pragma.get_pragma_argument(p: Pragma, name: str) -> view str from { p } {
+    for arg in p.args { if arg.name == name { return arg.value } }
+    ""
+}
+pub fn FileRec.get_jsx_implicit_import_base(f: FileRec, jsx: u32, source: str) -> str {
+    let automatic = jsx == 4 || jsx == 5 || source != ""
+    if f.get_pragma_from_source_file("jsxruntime") is .Some(runtime) {
+        let factory = runtime.get_pragma_argument("factory")
+        if factory == "classic" { return "" }
+        if factory == "automatic" { automatic = true }
+    }
+    if f.get_pragma_from_source_file("jsximportsource") is .Some(pragma) {
+        let value = pragma.get_pragma_argument("factory")
+        if value != "" { return value.to_owned() }
+        automatic = true
+    }
+    if !automatic { return "" }
+    if source != "" { return source.clone() }
+    "react"
+}
+pub fn get_jsx_runtime_import(source: str, jsx: u32) -> str {
+    if source == "" { return "" }
+    if jsx == 5 { "${source}/jsx-dev-runtime" } else { "${source}/jsx-runtime" }
+}

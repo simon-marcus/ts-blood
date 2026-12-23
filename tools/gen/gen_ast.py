@@ -406,6 +406,7 @@ def atoms():
         globals_ += re.findall(r'"(\w+)"', group)
     for word in sorted(set(globals_)):
         add("GLOBAL_" + snake(word).upper(), word)
+    add("RESOLUTION_MODE", "resolution-mode")
     out = [f"pub const ATOM_{k}: Atom = Atom {{ id: {v} }}" for k, v in names.items()]
     out += [f"pub const WELL_KNOWN_COUNT: u32 = {len(values)}", "",
             "priv fn seed_atoms(mut a: Atoms) {"]
