@@ -212,7 +212,22 @@ pub fn Checker.check_expression_ex(mut c: Checker, p: ast.Program, node: ast.Nod
 
 // checker.go:7799
 pub fn Checker.check_const_enum_access(mut c: Checker, p: ast.Program, node: ast.Node, t: ast.Ty) {
-    base.todo("check: checkConstEnumAccess")
+    let parent = c.read(p).parent(node)
+    let kind = c.read(p).kind(parent)
+    let ok = (kind is .PropertyAccessExpression | .ElementAccessExpression) && c.read(p).expression(parent) == node ||
+        (c.read(p).kind(node) is .Identifier | .QualifiedName) && is_in_right_side_of_import_or_export_assignment(p, node) ||
+        kind == .TypeQuery && c.read(p).type_query_expr_name(parent) == node || kind == .ExportSpecifier
+    if !ok { let _ = c.error(p, node, diag.X_CONST_ENUMS_CAN_ONLY_BE_USED_IN_PROPERTY_OR_INDEX_ACCESS_EXPRESSIONS_OR_THE_RIGHT_HAND_SIDE_OF_AN_IMPORT_DECLARATION_7a7dd7cc1, []) }
+    if c.options.isolated_modules == .True || c.options.verbatim_module_syntax == .True && ok &&
+        c.resolve_name(p, node, c.read(p).text(c.read(p).get_first_identifier(node)), ast.SF_ALIAS, diag.Message.none(), false, true).id == 0 {
+        assert (c.sym_flags(p, c.type_symbol(t)) & ast.SF_CONST_ENUM) != 0
+        let decl = c.sym_value_declaration(p, c.type_symbol(t))
+        let file = p.file_index(decl).to_u64()
+        if (p.flags(decl) & ast.NF_AMBIENT) != 0 && !c.read(p).is_valid_type_only_alias_use_site(node) &&
+            (file >= c.host.files.len() || !c.host.files[file].is_output_of_reference || !c.host.files[file].reference_preserves_const_enums) {
+            let _ = c.error(p, node, diag.CANNOT_ACCESS_AMBIENT_CONST_ENUMS_WHEN_0_IS_ENABLED, [.Text(c.get_isolated_modules_like_flag_name(p))])
+        }
+    }
 }
 
 // checker.go:7825
@@ -406,7 +421,61 @@ pub fn Checker.get_symbol_for_private_identifier_expression(mut c: Checker, p: a
 
 // checker.go:8080
 pub fn Checker.check_super_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: checkSuperExpression")
+    let call = p.kind(p.parent(node)) == .CallExpression && p.tree.expression(p.parent(node)) == node
+    let immediate = get_super_container(p, node, true)
+    let container = immediate
+    if !call {
+        while container.id != 0 && p.kind(container) == .ArrowFunction { container = get_super_container(p, container, true) }
+    }
+    let owner = if container.id != 0 { p.parent(container) } else { ast.Node {} }
+    let member = owner.id != 0 && (p.tree.is_class_like(owner) || p.kind(owner) == .ObjectLiteralExpression)
+    let legal = false
+    if container.id != 0 {
+        let kind = p.kind(container)
+        if call { legal = kind == .Constructor }
+        else if member {
+            legal = (kind is .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor | .PropertyDeclaration) ||
+                (if p.tree.is_static(container) { kind == .ClassStaticBlockDeclaration } else { kind is .PropertySignature | .Constructor })
+        }
+    }
+    if !legal {
+        let n = node
+        while n.id != 0 && n != container && p.kind(n) != .ComputedPropertyName { n = p.parent(n) }
+        let message = if n.id != 0 && n != container { diag.X_SUPER_CANNOT_BE_REFERENCED_IN_A_COMPUTED_PROPERTY_NAME }
+            else if call { diag.SUPER_CALLS_ARE_NOT_PERMITTED_OUTSIDE_CONSTRUCTORS_OR_IN_NESTED_FUNCTIONS_INSIDE_CONSTRUCTORS } else if !member { diag.X_SUPER_CAN_ONLY_BE_REFERENCED_IN_MEMBERS_OF_DERIVED_CLASSES_OR_OBJECT_LITERAL_EXPRESSIONS } else { diag.X_SUPER_PROPERTY_ACCESS_IS_PERMITTED_ONLY_IN_A_CONSTRUCTOR_MEMBER_FUNCTION_OR_MEMBER_ACCESSOR_OF_A_DERIVED_CLASS }
+        let _ = c.error(p, node, message, [])
+        return c.error_type
+    }
+    if !call && p.kind(immediate) == .Constructor { c.check_this_before_super(p, node, container, diag.X_SUPER_MUST_BE_CALLED_BEFORE_ACCESSING_A_PROPERTY_OF_SUPER_IN_THE_CONSTRUCTOR_OF_A_DERIVED_CLASS) }
+    if p.kind(owner) == .ObjectLiteralExpression { return c.any_type }
+    if p.tree.get_class_extends_heritage_element(owner).id == 0 {
+        let _ = c.error(p, node, diag.X_SUPER_CAN_ONLY_BE_REFERENCED_IN_A_DERIVED_CLASS, [])
+        return c.error_type
+    }
+    if c.class_declaration_extends_null(p, owner) {
+        return if call { c.error_type } else { c.null_widening_type }
+    }
+    let class_type = c.get_declared_type_of_symbol(p, c.get_symbol_of_declaration(p, owner))
+    if class_type.id == 0 { return c.error_type }
+    let bases = c.get_base_types(p, class_type)
+    if bases.len() == 0 || bases.at(c, 0).id == 0 { return c.error_type }
+    if p.kind(container) == .Constructor && c.is_in_constructor_argument_initializer(p, node, container) {
+        let _ = c.error(p, node, diag.X_SUPER_CANNOT_BE_REFERENCED_IN_CONSTRUCTOR_ARGUMENTS, [])
+        return c.error_type
+    }
+    if p.tree.is_static(container) || call {
+        if !call && c.language_version.value() <= ScriptTarget.ES2021.value() && (p.kind(container) is .PropertyDeclaration | .ClassStaticBlockDeclaration) {
+            let scope = p.tree.get_enclosing_block_scope_container(p.parent(node))
+            while scope.id != 0 {
+                if p.kind(scope) != .SourceFile || p.file_of(scope).is_external_or_common_js_module() {
+                    c.node_links.rows[c.node_links.place(scope.id)].flags |= ast.NCF_CONTAINS_SUPER_PROPERTY_IN_STATIC_INITIALIZER
+                }
+                scope = p.tree.get_enclosing_block_scope_container(scope)
+            }
+        }
+        return c.get_base_constructor_type_of_class(p, class_type)
+    }
+    c.get_type_with_this_argument(p, bases.at(c, 0), c.interface(class_type).this_type, false)
 }
 
 // checker.go:8190
@@ -477,12 +546,86 @@ pub fn Checker.check_regular_expression_literal(mut c: Checker, p: ast.Program, 
 
 // checker.go:8247
 pub fn Checker.check_array_literal(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkArrayLiteral")
+    let elements = p.array_literal_expression_elements(node)
+    let count = p.list_len(elements)
+    let types: Vec<ast.Ty> = Vec.with_capacity(count.to_u64())
+    let infos: Vec<TupleElementInfo> = Vec.with_capacity(count.to_u64())
+    c.push_cached_contextual_type(p, node)
+    let destructuring = p.tree.is_assignment_target(node)
+    let constant = c.is_const_context(p, node)
+    let context = c.get_apparent_type_of_contextual_type(p, node, ast.CTX_NONE)
+    let tuple_context = is_spread_into_call_or_new(p, node) || context.id != 0 && c.some_type(p, context, { c, p, t =>
+        if c.is_tuple_like_type(p, t) { return true }
+        if !c.is_generic_mapped_type(p, t) || c.mapped(t).name_type.id != 0 { return false }
+        let target = c.target(t)
+        c.get_homomorphic_type_variable(p, if target.id == 0 { t } else { target }).id != 0
+    })
+    let omitted = false
+    for i in 0..count {
+        let e = p.list_at(elements, i)
+        if p.kind(e) == .SpreadElement {
+            let expr = p.tree.expression(e)
+            let spread = c.check_expression_ex(p, expr, check_mode)
+            if c.is_array_like_type(p, spread) {
+                types.push(spread)
+                infos.push(TupleElementInfo { flags: ast.EF_VARIADIC })
+            } else if destructuring {
+                // A rest target supplies context even if it has no iterable element type.
+                let rest = c.get_index_type_of_type(p, spread, c.number_type)
+                if rest.id == 0 {
+                    let undefined = c.undefined_type
+                    rest = c.get_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING, spread, undefined, ast.Node {}, false)
+                    if rest.id == 0 { rest = c.unknown_type }
+                }
+                types.push(rest)
+                infos.push(TupleElementInfo { flags: ast.EF_REST })
+            } else {
+                let undefined = c.undefined_type
+                types.push(c.check_iterated_type_or_element_type(p, ast.ITER_SPREAD, spread, undefined, expr))
+                infos.push(TupleElementInfo { flags: ast.EF_REST })
+            }
+        } else if c.exact_optional_property_types && p.kind(e) == .OmittedExpression {
+            omitted = true
+            types.push(c.undefined_or_missing_type)
+            infos.push(TupleElementInfo { flags: ast.EF_OPTIONAL })
+        } else {
+            let t = c.check_expression_for_mutable_location(p, e, check_mode)
+            types.push(c.add_optionality_ex(p, t, true, omitted))
+            infos.push(TupleElementInfo { flags: if omitted { ast.EF_OPTIONAL } else { ast.EF_REQUIRED } })
+            if tuple_context && (check_mode & ast.MODE_INFERENTIAL) != 0 && (check_mode & ast.MODE_SKIP_CONTEXT_SENSITIVE) == 0 &&
+                c.is_context_sensitive(p, e) {
+                c.add_intra_expression_inference_site(p, c.get_inference_context(p, node), e, t)
+            }
+        }
+    }
+    c.pop_contextual_type(p)
+    if destructuring { return c.create_tuple_type_ex(p, c.tys(types), infos, false) }
+    if (check_mode & ast.MODE_FORCE_TUPLE) != 0 || constant || tuple_context {
+        let readonly = constant && !(context.id != 0 && c.some_type(p, context, { c, p, t => c.is_mutable_array_like_type(p, t) }))
+        return c.create_array_literal_type(p, c.create_tuple_type_ex(p, c.tys(types), infos, readonly))
+    }
+    let element = ast.Ty {}
+    if types.len() != 0 {
+        for i in 0..types.len() {
+            if (infos[i].flags & ast.EF_VARIADIC) != 0 {
+                let indexed = c.get_indexed_access_type_or_undefined(p, types[i], c.number_type, ast.ACCESS_NONE, ast.Node {}, TypeAlias {})
+                types[i] = if indexed.id != 0 { indexed } else { c.any_type }
+            }
+        }
+        element = c.get_union_type_ex(p, types, .Subtype, TypeAlias {}, ast.Ty {})
+    } else { element = if c.strict_null_checks { c.implicit_never_type } else { c.undefined_widening_type } }
+    c.create_array_literal_type(p, c.create_array_type_ex(p, element, constant))
 }
 
 // checker.go:8329
 pub fn Checker.create_array_literal_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: createArrayLiteralType")
+    if (c.object_flags(t) & ast.OF_REFERENCE) == 0 { return t }
+    let cached = c.cached_type(.ArrayLiteralType, t)
+    if cached.id != 0 { return cached }
+    let literal = c.clone_type_reference(t)
+    c.set_object_flags(literal, c.object_flags(literal) | ast.OF_ARRAY_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    c.set_cached_type(.ArrayLiteralType, t, literal)
+    literal
 }
 
 // checker.go:8343
@@ -618,27 +761,124 @@ pub fn Checker.get_constituent_property(mut c: Checker, p: ast.Program, object_t
 
 // checker.go:8486
 pub fn Checker.check_import_call_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: checkImportCallExpression")
+    let _ = c.check_grammar_import_call_expression(p, node)
+    let args = p.tree.arguments(node)
+    let n = p.list_len(args)
+    if n == 0 { return c.create_promise_return_type(p, node, c.any_type) }
+    let specifier = p.list_at(args, 0)
+    if c.options.rewrite_relative_import_extensions && !c.options.disable_dynamic_import_extension_rewriting &&
+        !p.tree.is_string_literal_like(specifier) { c.check_dynamic_import_extension_rewriting(p, node) }
+    let specifier_type = c.check_expression_cached(p, specifier)
+    let options = ast.Ty {}
+    if n > 1 { options = c.check_expression_cached(p, p.list_at(args, 1)) }
+    for i in 2..n { let _ = c.check_expression_cached(p, p.list_at(args, i)) }
+    if (c.flags(specifier_type) & ast.TF_NULLABLE) != 0 || !c.is_type_assignable_to(p, specifier_type, c.string_type) {
+        let _ = c.error(p, specifier, diag.DYNAMIC_IMPORT_S_SPECIFIER_MUST_BE_OF_TYPE_STRING_BUT_HERE_HAS_TYPE_0, [.Text(c.type_to_string(p, specifier_type, ast.Node {}))])
+    }
+    let attributes = ast.Ty {}
+    if options.id != 0 {
+        let arg = p.list_at(args, 1)
+        let expected = c.global_type(p, .ImportCallOptionsChecked)
+        if expected != c.empty_object_type {
+            let nullable = c.get_nullable_type(p, expected, ast.TF_UNDEFINED)
+            let _ = c.check_type_assignable_to(p, options, nullable, arg, diag.Message.none())
+        }
+        if p.kind(arg) == .ObjectLiteralExpression {
+            let props = p.object_literal_expression_properties(arg)
+            for i in 0..p.list_len(props) {
+                let prop = p.list_at(props, i)
+                if p.kind(prop) == .PropertyAssignment && p.kind(p.tree.name(prop)) == .Identifier && p.tree.text(p.tree.name(prop)) == ast.ATOM_ASSERT {
+                    let _ = c.error(p, p.tree.name(prop), diag.IMPORT_ASSERTIONS_HAVE_BEEN_REPLACED_BY_IMPORT_ATTRIBUTES_USE_WITH_INSTEAD_OF_ASSERT, [])
+                    break
+                }
+            }
+        }
+        attributes = c.get_type_of_property_of_type(p, options, ast.ATOM_WITH)
+    }
+    if p.tree.is_source_phase_import_call(node) { return c.create_promise_return_type(p, node, c.global_type(p, .AbstractModuleSource)) }
+    let module_symbol = c.resolve_external_module_name(p, node, specifier, false, attributes)
+    if module_symbol.id != 0 {
+        let resolved = c.resolve_external_module_symbol(p, module_symbol, true)
+        if resolved.id != 0 {
+            let synthetic = c.get_type_with_synthetic_default_only(p, c.get_type_of_symbol(p, resolved), resolved, module_symbol, specifier, attributes)
+            if synthetic.id == 0 {
+                synthetic = c.get_type_with_synthetic_default_import_type(p, c.get_type_of_symbol(p, resolved), resolved, module_symbol, specifier)
+            }
+            return c.create_promise_return_type(p, node, synthetic)
+        }
+    }
+    c.create_promise_return_type(p, node, c.any_type)
 }
 
 // checker.go:8546
 pub fn Checker.check_dynamic_import_extension_rewriting(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkDynamicImportExtensionRewriting")
+    for i in 0..c.host.content_mapper_extension_rewrites.len() {
+        let rewrite = c.host.content_mapper_extension_rewrites[i]
+        if !rewrite.runtime && rewrite.source != rewrite.target {
+            let _ = c.error(p, node, diag.NON_LITERAL_IMPORT_PATHS_CANNOT_BE_REWRITTEN_WHEN_A_CONTENT_MAPPER_USES_BOTH_INCLUDE_AND_AN_OUTPUTEXTENSIONS_MAPPING_S_19e47cc8a, [])
+            return
+        }
+    }
+    c.check_external_emit_helpers(p, node, ast.HELPER_REWRITE_RELATIVE_IMPORT_EXTENSION)
 }
 
 // checker.go:8561
 pub fn Checker.check_call_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkCallExpression")
+    if c.options.rewrite_relative_import_extensions && !c.options.disable_dynamic_import_extension_rewriting &&
+        p.tree.is_in_js_file(node) && p.tree.is_require_call(node, false) &&
+        !p.tree.is_string_literal_like(p.list_at(p.tree.arguments(node), 0)) {
+        c.check_dynamic_import_extension_rewriting(p, node)
+    }
+    let _ = c.check_grammar_type_arguments(p, node, p.tree.type_arguments(node))
+    let sig = c.get_resolved_signature(p, node, check_mode)
+    if sig == c.resolving_signature { return c.silent_never_type }
+    c.check_deprecated_signature(p, sig, node)
+    let expr = p.tree.expression(node)
+    if p.kind(expr) == .SuperKeyword { return c.void_type }
+    if p.kind(node) == .NewExpression {
+        let decl = c.signature(sig).declaration
+        if decl.id != 0 && !(c.read(p).kind(decl) is .Constructor | .ConstructSignature | .ConstructorType) {
+            if c.no_implicit_any { let _ = c.error(p, node, diag.X_NEW_EXPRESSION_WHOSE_TARGET_LACKS_A_CONSTRUCT_SIGNATURE_IMPLICITLY_HAS_AN_ANY_TYPE, []) }
+            return c.any_type
+        }
+    }
+    if p.tree.is_in_js_file(node) && c.is_common_js_require(p, node) {
+        return c.resolve_external_module_type_by_literal(p, p.list_at(p.tree.arguments(node), 0))
+    }
+    let result = c.get_return_type_of_signature(p, sig)
+    if (c.flags(result) & ast.TF_ES_SYMBOL_LIKE) != 0 && c.is_symbol_or_symbol_for_call(p, node) {
+        return c.get_es_symbol_like_type_for_node(p, p.tree.walk_up_parenthesized_expressions(p.parent(node)))
+    }
+    if p.kind(node) == .CallExpression && p.tree.question_dot_token(node).id == 0 && p.kind(p.parent(node)) == .ExpressionStatement &&
+        (c.flags(result) & ast.TF_VOID) != 0 && c.get_type_predicate_of_signature(p, sig).id != 0 {
+        if !p.tree.is_dotted_name(expr) {
+            let _ = c.error(p, expr, diag.ASSERTIONS_REQUIRE_THE_CALL_TARGET_TO_BE_AN_IDENTIFIER_OR_QUALIFIED_NAME, [])
+        } else if c.get_effects_signature(p, node).id == 0 {
+            let d = c.error(p, expr, diag.ASSERTIONS_REQUIRE_EVERY_NAME_IN_THE_CALL_TARGET_TO_BE_DECLARED_WITH_AN_EXPLICIT_TYPE_ANNOTATION, [])
+            let _ = c.get_type_of_dotted_name(p, expr, d)
+        }
+    }
+    result
 }
 
 // checker.go:8609
 pub fn Checker.check_deprecated_signature(mut c: Checker, p: ast.Program, sig: ast.Sig, node: ast.Node) {
-    base.todo("check: checkDeprecatedSignature")
+    let record = c.signature(sig)
+    if (record.flags & ast.SIG_IS_SIGNATURE_CANDIDATE_FOR_OVERLOAD_FAILURE) != 0 { return }
+    if record.declaration.id != 0 && c.is_deprecated_declaration(p, record.declaration) {
+        let suggestion = c.get_deprecated_suggestion_node(p, node)
+        let name = c.try_get_property_access_or_identifier_to_string(p, p.tree.get_invoked_expression(node))
+        let _ = c.add_deprecated_suggestion_with_signature(p, suggestion, record.declaration, name, c.signature_to_string(p, sig))
+    }
 }
 
 // checker.go:8620
 pub fn Checker.add_deprecated_suggestion_with_signature(mut c: Checker, p: ast.Program, location: ast.Node, declaration: ast.Node, deprecated_entity: ast.Atom, signature_string: Text) -> Diagnostic {
-    base.todo("check: addDeprecatedSuggestionWithSignature")
+    let message = if deprecated_entity.id != 0 && c.atom_text(p, deprecated_entity).len() != 0 {
+        diag.THE_SIGNATURE_0_OF_1_IS_DEPRECATED
+    } else { diag.X_0_IS_DEPRECATED }
+    let d = c.new_diagnostic_for_node(p, location, message, [.Text(signature_string), .Atom(deprecated_entity)])
+    c.add_deprecated_suggestion_worker(p, c.nodes([declaration]), d)
 }
 
 // checker.go:8626
