@@ -27,6 +27,11 @@ priv fn Queue.close(move q: Queue) {
     q.shards.drain_with { move m => let _ = std.sync.Mutex.into_inner(move m) }
 }
 
+priv fn Queue.seed(q: Queue) {
+    let seed = q.jobs.send(Work { name: "" })
+    assert seed.is_ok()
+}
+
 priv fn Queue.finish(q: Queue) {
     if q.pending.fetch_sub(1, .AcqRel) == 1 { q.jobs.close() }
 }
@@ -57,6 +62,20 @@ priv fn Queue.schedule(q: Queue, work: Work, depth: u32, limit: u32) {
     for child in replay { q.schedule(child,d,limit) }
 }
 
+// Each successful resolution wakes a worker immediately. Retain the edge
+// separately for ordered replay of the graph once all reads have finished.
+@derive(Copy)
+priv struct Discovery {
+    q: view Queue
+    depth: u32
+    limit: u32
+}
+
+fn start_edge(d: Discovery, mut edges: Vec<Edge>, move edge: Edge) {
+    d.q.schedule(edge.work,d.depth,d.limit)
+    edges.push(move edge)
+}
+
 priv fn Queue.publish(q: Queue, job: Work, edges: [Edge], max_depth: u32) {
     let depth = if job.depth == 0 { 0u32 } else {
         let shard = std.hash.xxh64(job.name,0) % q.shards.len()
@@ -70,25 +89,39 @@ priv fn Queue.publish(q: Queue, job: Work, edges: [Edge], max_depth: u32) {
             d
         }
     }
-    for e in edges { if e.reason.kind != 7 { q.schedule(e.work,depth,max_depth) } }
+    if depth < job.depth {
+        for e in edges { if e.reason.kind != 7 { q.schedule(e.work,depth,max_depth) } }
+    }
 }
 
 priv struct ResultFile { task: Loaded, depth: u32 }
-priv struct Worker { files: Vec<ResultFile> = [] }
+priv struct Worker {
+    files: Vec<ResultFile> = []
+    roots: Vec<Edge> = []
+    issues: Vec<ast.FileDiagnostic> = []
+}
 
-priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver, roots: [Edge]) -> Vec<Worker> needs { base.vfs.Files, std.tasks.Tasks } {
+priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver) -> (Vec<Worker>,Vec<Edge>,Vec<ast.FileDiagnostic>) needs { base.vfs.Files, std.tasks.Tasks } {
     let q = Queue.new()
     defer q.close()
-    q.publish(Work { name: "" },roots,cfg.max_js_depth)
-    q.finish()
+    // The initial outstanding task discovers roots. It contributes one to
+    // pending until all root, library and automatic type jobs are enqueued.
+    q.seed()
     let width = if cfg.single_threaded { 1u64 } else { std.tasks.Tasks.width() }
     let workers: Vec<Worker> = [Worker {} for _ in 0..width]
     std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut row =>
         let binder = bind.Binder.new()
         loop {
             let job = q.jobs.recv() ?? { break }
+            let d = Discovery { q, depth: job.depth, limit: cfg.max_js_depth }
+            if job.name == "" {
+                let roots = root_tasks(d,cfg,r,mut row[0].issues)
+                row[0].roots = move roots
+                q.finish()
+                continue
+            }
             let extras: Vec<Loaded> = []
-            let task = load_one(host, mut extras, cache, job, cfg, r)
+            let task = load_one(d,host, mut extras, cache, job, cfg, r)
             q.publish(job,task.children,cfg.max_js_depth)
             for extra in extras { q.publish(job,extra.children,cfg.max_js_depth) }
             for extra in move extras {
@@ -106,7 +139,11 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
             q.finish()
         }
     }
+    let roots: Vec<Edge> = []
+    let issues: Vec<ast.FileDiagnostic> = []
     for row in mut workers {
+        roots.append_move(std.mem.take(mut row.roots))
+        issues.append_move(std.mem.take(mut row.issues))
         for file in mut row.files {
             if file.depth == 0 { continue }
             let name = file.task.meta.name
@@ -115,7 +152,7 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
             file.depth = lowest ?? file.depth
         }
     }
-    workers
+    (move workers,move roots,move issues)
 }
 
 priv struct Visit {
@@ -295,9 +332,7 @@ pub fn inspect(cfg: Config, cache: LibraryCache) -> (Graph, ast.Program) needs {
 
 pub fn inspect_with_mapper<H: MapperHost + std.Shareable>(host: H, cfg: Config, cache: LibraryCache) -> (Graph, ast.Program) needs { base.vfs.Files, std.tasks.Tasks } {
     let r = resolve.new_resolver(resolve.ResolverOptions { base_directory: cfg.base_directory.clone(), compiler_options: cfg.resolution.clone(), content_mappers: cfg.mappers.clone() })
-    let issues: Vec<ast.FileDiagnostic> = []
-    let roots = root_tasks(cfg, r, mut issues)
-    let workers = process_files(host, cache, cfg, r, roots)
+    let (workers,roots,issues) = process_files(host,cache,cfg,r)
     let cs = r.case_sensitivity
     r.close()
     let (graph, files) = collect_files(move workers, roots, cfg, cs)
@@ -314,6 +349,7 @@ test "shallower path replays depth-limited imports without reparsing their paren
     q.schedule(Work { name: "/lib.ts", depth: 1 },0,1)
     let job = q.jobs.recv() ?? { base.todo("missing library task") }
     let edge = Edge { work: Work { name: "/child.js", depth: 1, elide: true }, reason: Reason { kind: 0 } }
+    q.schedule(edge.work,job.depth,1)
     q.publish(job,[edge],1)
     q.finish()
     q.schedule(Work { name: "/lib.ts" },0,1)
