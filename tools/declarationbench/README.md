@@ -36,3 +36,6 @@ declaration files, JSON files and the bundled libraries are left out.
 A share such as `1/4` after `checker` takes every fourth file, a file name
 takes that file and prints both texts. A trap ends the run; the last line then
 names its file. DIR moves the files of go.sh out of out/declaration.
+
+To count the instructions of the emit alone, REPEAT=N (Go) and `checker 0/1 N`
+(Blood) emit each file N times with the same checker; subtract a run with 0.
