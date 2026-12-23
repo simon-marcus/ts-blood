@@ -17,73 +17,116 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/jsxtransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 )
 
 // Transformers by the names of a variant. Those that Go doesn't export come from export.go.
 var steps = map[string]transformers.TransformerFactory{
-	"erase":            tstransforms.NewTypeEraserTransformer,
-	"runtime":          tstransforms.NewRuntimeSyntaxTransformer,
-	"legacy-decorator": tstransforms.NewLegacyDecoratorsTransformer,
-	"use-strict":       estransforms.NewUseStrictTransformer,
-	"es-decorator":     estransforms.NewEsDecoratorTransformer,
-	"class-fields":     estransforms.NewClassFieldsTransformer,
-	"jsx":              jsxtransforms.NewJSXTransformer,
-	"es":               estransforms.GetESTransformer,
+	"erase":              tstransforms.NewTypeEraserTransformer,
+	"runtime":            tstransforms.NewRuntimeSyntaxTransformer,
+	"legacy-decorator":   tstransforms.NewLegacyDecoratorsTransformer,
+	"use-strict":         estransforms.NewUseStrictTransformer,
+	"es-decorator":       estransforms.NewEsDecoratorTransformer,
+	"class-fields":       estransforms.NewClassFieldsTransformer,
+	"using":              estransforms.NewUsingDeclarationTransformer,
+	"logical-assignment": estransforms.NewLogicalAssignmentTransformer,
+	"nullish-coalescing": estransforms.NewNullishCoalescingTransformer,
+	"optional-chain":     estransforms.NewOptionalChainTransformer,
+	"optional-catch":     estransforms.NewOptionalCatchTransformer,
+	"object-rest-spread": estransforms.NewObjectRestSpreadTransformer,
+	"for-await":          estransforms.NewForAwaitTransformer,
+	"tagged-template":    estransforms.NewTaggedTemplateTransformer,
+	"async":              estransforms.NewAsyncTransformer,
+	"exponentiation":     estransforms.NewExponentiationTransformer,
+	"jsx":                jsxtransforms.NewJSXTransformer,
+	"es":                 estransforms.GetESTransformer,
+	"module":             moduleTransformer,
 }
 
 var targets = map[string]core.ScriptTarget{
-	"es2015": core.ScriptTargetES2015, "es2016": core.ScriptTargetES2016, "es2017": core.ScriptTargetES2017, "es2018": core.ScriptTargetES2018,
-	"es2019": core.ScriptTargetES2019, "es2020": core.ScriptTargetES2020, "es2021": core.ScriptTargetES2021, "es2022": core.ScriptTargetES2022,
+	"es5": core.ScriptTargetES5, "es2015": core.ScriptTargetES2015, "es2016": core.ScriptTargetES2016, "es2017": core.ScriptTargetES2017,
+	"es2018": core.ScriptTargetES2018, "es2019": core.ScriptTargetES2019, "es2020": core.ScriptTargetES2020, "es2021": core.ScriptTargetES2021,
+	"es2022": core.ScriptTargetES2022, "es2023": core.ScriptTargetES2023, "es2024": core.ScriptTargetES2024, "es2025": core.ScriptTargetES2025,
 	"es2026": core.ScriptTargetES2026, "esnext": core.ScriptTargetESNext,
 }
 
-// Knows no value of any enum member. Any other question about types panics, but the resolver of JSX answers with the
-// frozen reference resolver and the option names like the transformer tests.
-type noValues struct {
-	printer.EmitResolver
-	ctx       *printer.EmitContext
-	options   *core.CompilerOptions
-	resolver  binder.ReferenceResolver
-	overrides map[*ast.Node]*ast.Node
+// Go: getModuleTransformer of compiler/emitter.go.
+func moduleTransformer(opts *transformers.TransformOptions) *transformers.Transformer {
+	switch opts.CompilerOptions.GetEmitModuleKind() {
+	case core.ModuleKindPreserve:
+		return moduletransforms.NewESModuleTransformer(opts)
+	case core.ModuleKindNone, core.ModuleKindAMD, core.ModuleKindUMD, core.ModuleKindSystem:
+		return moduletransforms.NewCommonJSModuleTransformer(opts)
+	}
+	return moduletransforms.NewImpliedModuleTransformer(opts)
 }
 
-func (r *noValues) GetEnumMemberValue(*ast.Node) (result evaluator.Result) { return }
-func (r *noValues) EmitContext() *printer.EmitContext { return r.ctx }
-func (r *noValues) GetReferencedExportContainer(node *ast.IdentifierNode, prefixLocals bool) *ast.Node {
-	if r.resolver == nil {
+// What EmitResolver answers about names without a checker: what the binder knows, and nothing about nodes that a
+// transformer made but for the imports of JSX.
+type names struct {
+	resolver binder.ReferenceResolver
+	imports  map[*ast.Node]*ast.Node
+}
+
+func newNames(options *core.CompilerOptions) names {
+	return names{binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{}), map[*ast.Node]*ast.Node{}}
+}
+func (r *names) GetReferencedExportContainer(node *ast.IdentifierNode, prefixLocals bool) *ast.Node {
+	if !ast.IsParseTreeNode(node) {
 		return nil
 	}
 	return r.resolver.GetReferencedExportContainer(node, prefixLocals)
 }
-func (r *noValues) SetReferencedImportDeclaration(node *ast.IdentifierNode, ref *ast.Declaration) {
-	if r.overrides == nil {
-		r.overrides = map[*ast.Node]*ast.Node{}
-	}
-	r.overrides[node.AsNode()] = ref.AsNode()
+func (r *names) SetReferencedImportDeclaration(node *ast.IdentifierNode, ref *ast.Declaration) {
+	r.imports[node] = ref
 }
-func (r *noValues) GetReferencedImportDeclaration(node *ast.IdentifierNode) *ast.Declaration {
-	if x, ok := r.overrides[node.AsNode()]; ok {
-		return x
+func (r *names) GetReferencedImportDeclaration(node *ast.IdentifierNode) *ast.Declaration {
+	if !ast.IsParseTreeNode(node) {
+		return r.imports[node]
 	}
-	if r.resolver != nil {
-		return r.resolver.GetReferencedImportDeclaration(node)
-	}
-	return nil
+	return r.resolver.GetReferencedImportDeclaration(node)
 }
-func (r *noValues) GetReferencedValueDeclaration(node *ast.IdentifierNode) *ast.Declaration {
-	if x, ok := r.overrides[node.AsNode()]; ok {
-		return x
+func (r *names) GetReferencedValueDeclaration(node *ast.IdentifierNode) *ast.Declaration {
+	if !ast.IsParseTreeNode(node) {
+		return nil
 	}
-	if r.resolver != nil {
-		return r.resolver.GetReferencedValueDeclaration(node)
-	}
-	return nil
+	return r.resolver.GetReferencedValueDeclaration(node)
 }
-func parseTransformerEntityName(f *printer.NodeFactory, name string) *ast.Node {
+func (r *names) GetReferencedValueDeclarations(node *ast.IdentifierNode) []*ast.Declaration {
+	if !ast.IsParseTreeNode(node) {
+		return nil
+	}
+	return r.resolver.GetReferencedValueDeclarations(node)
+}
+func (r *names) GetElementAccessExpressionName(expression *ast.ElementAccessExpression) string {
+	return r.resolver.GetElementAccessExpressionName(expression)
+}
+func (r *names) GetReferencedMemberValueDeclaration(node *ast.Node) *ast.Declaration {
+	return r.resolver.GetReferencedMemberValueDeclaration(node)
+}
+
+// Knows no value of any enum member, and the factories of JSX from pragmas and options. Any other question panics.
+type unchecked struct{ printer.EmitResolver } // one level below names, whose methods win
+type noValues struct {
+	unchecked
+	names
+	ctx     *printer.EmitContext
+	options *core.CompilerOptions
+}
+
+func (r *noValues) GetEnumMemberValue(*ast.Node) (result evaluator.Result) { return }
+func (r *noValues) EmitContext() *printer.EmitContext                      { return r.ctx }
+func (r *noValues) entityName(file *ast.SourceFile, pragma string, option string) *ast.Node {
+	name := option
+	if p := ast.GetPragmaFromSourceFile(file, pragma); p != nil && p.Args["factory"].Value != "" {
+		name = p.Args["factory"].Value
+	}
 	if name == "" {
 		return nil
 	}
+	f := r.ctx.Factory
 	parts := strings.Split(name, ".")
 	result := f.NewIdentifier(parts[0])
 	for _, part := range parts[1:] {
@@ -91,39 +134,15 @@ func parseTransformerEntityName(f *printer.NodeFactory, name string) *ast.Node {
 	}
 	return result
 }
-func (r *noValues) GetJsxFactoryEntity(location *ast.Node) *ast.Node {
-	if location != nil {
-		if file := ast.GetSourceFileOfNode(location); file != nil {
-			if pragma := ast.GetPragmaFromSourceFile(file, "jsx"); pragma != nil {
-				if name := pragma.Args["factory"].Value; name != "" {
-					return parseTransformerEntityName(r.ctx.Factory, name)
-				}
-			}
-		}
+func (r *noValues) GetJsxFactoryEntity(file *ast.Node) *ast.Node {
+	name := r.options.JsxFactory
+	if name == "" {
+		name = core.OrElse(r.options.ReactNamespace, "React") + ".createElement"
 	}
-	if r.options != nil && r.options.JsxFactory != "" {
-		return parseTransformerEntityName(r.ctx.Factory, r.options.JsxFactory)
-	}
-	ns := "React"
-	if r.options != nil && r.options.ReactNamespace != "" {
-		ns = r.options.ReactNamespace
-	}
-	return parseTransformerEntityName(r.ctx.Factory, ns+".createElement")
+	return r.entityName(file.AsSourceFile(), "jsx", name)
 }
-func (r *noValues) GetJsxFragmentFactoryEntity(location *ast.Node) *ast.Node {
-	if location != nil {
-		if file := ast.GetSourceFileOfNode(location); file != nil {
-			if pragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); pragma != nil {
-				if name := pragma.Args["factory"].Value; name != "" {
-					return parseTransformerEntityName(r.ctx.Factory, name)
-				}
-			}
-		}
-	}
-	if r.options != nil && r.options.JsxFragmentFactory != "" {
-		return parseTransformerEntityName(r.ctx.Factory, r.options.JsxFragmentFactory)
-	}
-	return nil
+func (r *noValues) GetJsxFragmentFactoryEntity(file *ast.Node) *ast.Node {
+	return r.entityName(file.AsSourceFile(), "jsxfrag", r.options.JsxFragmentFactory)
 }
 
 // STEP+STEP@OPTION,OPTION
@@ -131,13 +150,30 @@ func isTransformation(variant string) bool { return strings.Contains(variant, "@
 
 func compilerOptions(variant string) *core.CompilerOptions {
 	o := &core.CompilerOptions{Target: core.ScriptTargetES2026, Module: core.ModuleKindESNext, UseDefineForClassFields: core.TSTrue}
+	setOptions(o, variant)
+	return o
+}
+
+// The options after the @ of a variant.
+func setOptions(o *core.CompilerOptions, variant string) {
 	_, names, _ := strings.Cut(variant, "@")
+	if names == "" {
+		return
+	}
 	for name := range strings.SplitSeq(names, ",") {
 		switch name {
 		case "set":
 			o.UseDefineForClassFields = core.TSFalse
 		case "legacy":
 			o.ExperimentalDecorators = core.TSTrue
+		case "metadata":
+			o.EmitDecoratorMetadata = core.TSTrue
+		case "helpers":
+			o.ImportHelpers = core.TSTrue
+		case "isolated":
+			o.IsolatedModules = core.TSTrue
+		case "verbatim":
+			o.VerbatimModuleSyntax = core.TSTrue
 		case "commonjs":
 			o.Module = core.ModuleKindCommonJS
 		case "preserve":
@@ -145,6 +181,8 @@ func compilerOptions(variant string) *core.CompilerOptions {
 		default:
 			if key, val, ok := strings.Cut(name, "="); ok {
 				switch key {
+				case "module":
+					o.Module = parseModule(val)
 				case "jsx":
 					o.Jsx = parseJsx(val)
 				case "jsxFactory":
@@ -167,16 +205,16 @@ func compilerOptions(variant string) *core.CompilerOptions {
 			o.Target = target
 		}
 	}
-	return o
 }
 
 func transformers_(ec *printer.EmitContext, variant string) []*transformers.Transformer {
 	options := compilerOptions(variant)
-	referenceResolver := binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{})
+	resolver := &noValues{names: newNames(options), ctx: ec, options: options}
 	opts := &transformers.TransformOptions{
 		CompilerOptions: options, Context: ec,
-		EmitResolver: &noValues{ctx: ec, options: options, resolver: referenceResolver},
-		Resolver:     referenceResolver,
+		EmitResolver:    resolver,
+		Resolver:        resolver,
+		CaseSensitivity: tspath.CaseSensitive,
 		GetEmitModuleFormatOfFile: func(file ast.HasFileName) core.ModuleKind {
 			return ast.GetEmitModuleFormatOfFileWorker(file.FileName(), options, ast.SourceFileMetaData{})
 		},

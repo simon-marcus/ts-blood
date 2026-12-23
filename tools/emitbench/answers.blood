@@ -50,6 +50,20 @@ priv fn Answers.literal(mut a: Answers, mut c: emit.EmitContext, p: ast.Program)
         _ => { a.bad = true; .None },
     }
 }
+/// The names of an entity name, or none.
+priv fn Answers.entity(mut a: Answers, mut c: emit.EmitContext, p: ast.Program) -> Vec<ast.Atom> {
+    let text = if a.literal(mut c, p) is .Str(atom) { c.reader(p).atom_text(atom).to_vec() } else { [] }
+    let names: Vec<ast.Atom> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if text.len() > 0 && (i == text.len() || text[i] == '.') {
+            names.push(c.intern(p, text[start..i]))
+            start = i + 1
+        }
+    }
+    names
+}
+
 impl transform.ts.AliasResolver for Answers {
     fn mark_links(mut h: Answers, p: ast.Program, n: ast.Node) { h.query(p, n, 1) }
     fn referenced_alias(mut h: Answers, p: ast.Program, n: ast.Node) -> bool { h.query(p, n, 2); h.byte() != 0 }
@@ -69,9 +83,9 @@ impl transform.ts.MetadataResolver for Answers {
     }
 }
 impl transform.ts.RuntimeResolver for Answers {
-    fn export_container(mut h: Answers, p: ast.Program, n: ast.Node) -> ast.Node {
+    fn export_container(mut h: Answers, c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
         let frozen = bind.Frozen {}
-        h.resolver.get_referenced_export_container(mut frozen, p, n, false)
+        transform.get_referenced_export_container(c, p, mut frozen, h.resolver, n, false)
     }
     fn enum_member(mut h: Answers, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> (check.Value, bool) {
         h.query(p, n, 7)
@@ -93,7 +107,7 @@ fn checked_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant
     let target = syntax.scan.ScriptTarget.ESNext
     let kind = transform.MODULE_ES_NEXT
     if chain {
-        let parts = variant.split("-")
+        let parts = variant[..variant.find("@") ?? variant.len()].clone().split("-")
         kind = (std.text.parse_u64(parts[3]) ?? 0).to_u32()
         target = match parts[2] {
             "1" => .ES5, "2" => .ES2015, "3" => .ES2016, "4" => .ES2017,
@@ -104,8 +118,21 @@ fn checked_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant
     }
     let options = transform.Options { target, module_kind: kind, module_format: format, experimental_decorators: chain,
         emit_decorator_metadata: chain, use_define_for_class_fields: target.rank() >= 9 }
+    let whole = variant.contains("@")
+    let raw_kind = kind
+    if whole {
+        options.experimental_decorators = false
+        options.emit_decorator_metadata = false
+        set_options(mut options, variant)
+        target = options.target
+        raw_kind = options.module_kind
+        // Go: GetUseDefineForClassFields and GetEmitModuleKind of options that say nothing
+        options.use_define_for_class_fields = !variant.split("@")[1].split(",").contains("set") && target.rank() >= 9
+        if raw_kind == transform.MODULE_NONE { options.module_kind = default_module_kind(target.rank()) }
+    }
     a.resolver.names.target = target.rank()
     a.resolver.names.use_define_for_class_fields = options.use_define_for_class_fields
+    if whole { return whole_chain(mut c, p, file, variant, options, raw_kind, mut a) }
     let root = file
     if chain { root = transform.ts.transform_metadata(mut c, p, root, mut a, options, true) }
     root = transform.ts.erase_types(mut c, p, root, options)
@@ -115,7 +142,7 @@ fn checked_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant
     if variant == "modules-values" || chain { root = transform.ts.transform_runtime_syntax(mut c, p, root, mut a, options) }
     if chain {
         let h = bind.Frozen {}
-        root = transform.ts.transform_legacy_decorators(mut c, p, root, mut h, target.rank())
+        root = transform.ts.transform_legacy_decorators(mut c, p, root, mut h, a.resolver, target.rank())
         let opts = transform.module.Options { target: target.rank(), kind, format, raw_kind: kind, import_helpers: helpers, rewrite: helpers, preserve_jsx: helpers }
         root = match kind {
             200 => transform.module.transform_es_module(mut c, p, root, opts),
@@ -124,5 +151,38 @@ fn checked_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant
         }
     }
     if variant == "modules-inline" || chain { root = transform.inline.inline_const_enums(mut c, p, root, mut a, false) }
+    root
+}
+
+fn default_module_kind(target: u32) -> u32 {
+    if target >= 99 { return transform.MODULE_ES_NEXT }
+    if target >= 9 { return transform.MODULE_ES2022 }
+    if target >= 7 { return transform.MODULE_ES2020 }
+    if target >= 2 { return transform.MODULE_ES2015 }
+    transform.MODULE_COMMON_JS
+}
+
+/// Go: getScriptTransformers, all of it.
+fn whole_chain(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant: str, options: transform.Options, raw_kind: u32, mut a: Answers) -> ast.Node {
+    a.resolver.names.isolated_modules = options.isolated_modules
+    a.resolver.names.verbatim_module_syntax = options.verbatim_module_syntax
+    let resolver = a.resolver
+    let names = jsx_options(mut c, p, file, variant)
+    names.factory = a.entity(mut c, p)
+    names.fragment_factory = a.entity(mut c, p)
+    let h = bind.Frozen {}
+    let root = file
+    if options.emit_decorator_metadata { root = transform.ts.transform_metadata(mut c, p, root, mut a, options, true) }
+    root = transform.ts.erase_types(mut c, p, root, options)
+    if !options.verbatim_module_syntax && !p.tree.is_in_js_file(file) { root = transform.ts.elide_imports(mut c, p, root, mut a, options) }
+    root = transform.ts.transform_runtime_syntax(mut c, p, root, mut a, options)
+    if options.experimental_decorators { root = transform.ts.transform_legacy_decorators(mut c, p, root, mut h, resolver, options.target.rank()) }
+    if options.jsx is transform.JSX_REACT | transform.JSX_REACT_JSX | transform.JSX_REACT_JSX_DEV && p.file_of(file).options.language_variant == 1 {
+        root = transform.jsx.transform_jsx(mut c, p, root, options, move names, resolver, mut h)
+    }
+    root = transform.es.transform_es(mut c, p, root, options, resolver, mut h)
+    root = transform.es.use_strict(mut c, p, root, options)
+    root = transform_module(mut c, p, root, mut h, options, raw_kind, resolver)
+    if !options.isolated_modules { root = transform.inline.inline_const_enums(mut c, p, root, mut a, false) }
     root
 }

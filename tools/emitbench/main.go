@@ -1,15 +1,12 @@
 // Prints every file of ast.pack with Go's printer and without any transformation,
-// or runs a transformer (or the script transformer chain) over it first.
+// or runs transformers over it first.
 //
 //	go-emit print ast.pack VARIANT OUT   a pack of what was printed, in the order of the index
 //	go-emit bench ast.pack FILTER ROUNDS [VARIANT]   the printer, or the transformers of a variant
 //
-// VARIANT is one of: plain, no-comments, newlines, jsdoc-style, synthetic, single-line, cloned, erased, stress,
-// or `transform:<name>[:key=value...]` for one transformer, or `chain[:key=value...]` for the script transformer
-// chain. Options are target=, module=, jsx=, jsxFactory=, jsxFragmentFactory=, jsxImportSource=,
-// reactNamespace=, useDefineForClassFields=, experimentalDecorators=, verbatimModuleSyntax=,
-// emitDecoratorMetadata=, importHelpers=, isolatedModules=, preserveConstEnums=, rewriteRelativeImportExtensions=.
-// `STEP+STEP@OPTION,OPTION` runs some transformers, see transformers.go.
+// VARIANT is one of: plain, no-comments, newlines, jsdoc-style, synthetic, single-line, cloned, erased, stress.
+// `STEP+STEP@OPTION,OPTION` runs some transformers, `modules-chain-TARGET-MODULE@OPTION,OPTION` all of the emitter,
+// see transformers.go and answers.go.
 package main
 
 import (
@@ -32,10 +29,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/testutil/parsetestutil"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
-	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
-	"github.com/microsoft/TypeScript/tsc/internal/transformers/inliners"
-	"github.com/microsoft/TypeScript/tsc/internal/transformers/jsxtransforms"
-	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 )
@@ -61,57 +54,6 @@ func field(record *[]byte, name string) []byte {
 
 func put(out *bytes.Buffer, name string, value string) {
 	fmt.Fprintf(out, "@field %s %d\n%s\n", name, len(value), value)
-}
-
-// A variant: the base printer variant, or transform/chain with compiler options.
-type variantSpec struct {
-	base      string
-	transform string
-	options   *core.CompilerOptions
-}
-
-func parseBool(s string) core.Tristate {
-	switch s {
-	case "true", "1":
-		return core.TSTrue
-	case "false", "0":
-		return core.TSFalse
-	}
-	panic("bad boolean: " + s)
-}
-
-func parseTarget(s string) core.ScriptTarget {
-	switch strings.ToLower(s) {
-	case "es5":
-		return core.ScriptTargetES5
-	case "es2015":
-		return core.ScriptTargetES2015
-	case "es2016":
-		return core.ScriptTargetES2016
-	case "es2017":
-		return core.ScriptTargetES2017
-	case "es2018":
-		return core.ScriptTargetES2018
-	case "es2019":
-		return core.ScriptTargetES2019
-	case "es2020":
-		return core.ScriptTargetES2020
-	case "es2021":
-		return core.ScriptTargetES2021
-	case "es2022":
-		return core.ScriptTargetES2022
-	case "es2023":
-		return core.ScriptTargetES2023
-	case "es2024":
-		return core.ScriptTargetES2024
-	case "es2025":
-		return core.ScriptTargetES2025
-	case "es2026", "latest":
-		return core.ScriptTargetES2026
-	case "esnext":
-		return core.ScriptTargetESNext
-	}
-	panic("bad target: " + s)
 }
 
 func parseModule(s string) core.ModuleKind {
@@ -166,235 +108,6 @@ func parseJsx(s string) core.JsxEmit {
 	panic("bad jsx: " + s)
 }
 
-func parseVariant(variant string) variantSpec {
-	parts := strings.Split(variant, ":")
-	base := parts[0]
-	if base != "transform" && base != "chain" {
-		return variantSpec{base: base, options: &core.CompilerOptions{}}
-	}
-	spec := variantSpec{base: base, options: &core.CompilerOptions{}}
-	optParts := parts[1:]
-	if base == "transform" {
-		if len(parts) < 2 {
-			panic("transform variant needs a name")
-		}
-		spec.transform = strings.ReplaceAll(parts[1], "-", "")
-		optParts = parts[2:]
-	}
-	for _, part := range optParts {
-		key, value, ok := strings.Cut(part, "=")
-		if !ok {
-			panic("bad variant option: " + part)
-		}
-		o := spec.options
-		switch key {
-		case "target":
-			o.Target = parseTarget(value)
-		case "module":
-			o.Module = parseModule(value)
-		case "jsx":
-			o.Jsx = parseJsx(value)
-		case "jsxFactory":
-			o.JsxFactory = value
-		case "jsxFragmentFactory":
-			o.JsxFragmentFactory = value
-		case "jsxImportSource":
-			o.JsxImportSource = value
-		case "reactNamespace":
-			o.ReactNamespace = value
-		case "useDefineForClassFields":
-			o.UseDefineForClassFields = parseBool(value)
-		case "experimentalDecorators":
-			o.ExperimentalDecorators = parseBool(value)
-		case "verbatimModuleSyntax":
-			o.VerbatimModuleSyntax = parseBool(value)
-		case "emitDecoratorMetadata":
-			o.EmitDecoratorMetadata = parseBool(value)
-		case "importHelpers":
-			o.ImportHelpers = parseBool(value)
-		case "isolatedModules":
-			o.IsolatedModules = parseBool(value)
-		case "preserveConstEnums":
-			o.PreserveConstEnums = parseBool(value)
-		case "rewriteRelativeImportExtensions":
-			o.RewriteRelativeImportExtensions = parseBool(value)
-		default:
-			panic("unknown variant option: " + key)
-		}
-	}
-	return spec
-}
-
-// A fake EmitResolver for emitbench: the reference resolver built on binder data, and isolated entity names made from
-// options and pragmas. Any other method of printer.EmitResolver panics (it is not overridden).
-type benchEmitResolver struct {
-	printer.EmitResolver
-	ctx       *printer.EmitContext
-	options   *core.CompilerOptions
-	resolver  binder.ReferenceResolver
-	overrides map[*ast.Node]*ast.Node
-}
-
-func (r *benchEmitResolver) EmitContext() *printer.EmitContext { return r.ctx }
-
-func (r *benchEmitResolver) GetReferencedExportContainer(node *ast.IdentifierNode, prefixLocals bool) *ast.Node {
-	return r.resolver.GetReferencedExportContainer(node, prefixLocals)
-}
-func (r *benchEmitResolver) GetReferencedImportDeclaration(node *ast.IdentifierNode) *ast.Declaration {
-	if x, ok := r.overrides[node.AsNode()]; ok {
-		return x
-	}
-	return r.resolver.GetReferencedImportDeclaration(node)
-}
-func (r *benchEmitResolver) GetReferencedValueDeclaration(node *ast.IdentifierNode) *ast.Declaration {
-	if x, ok := r.overrides[node.AsNode()]; ok {
-		return x
-	}
-	return r.resolver.GetReferencedValueDeclaration(node)
-}
-func (r *benchEmitResolver) GetReferencedValueDeclarations(node *ast.IdentifierNode) []*ast.Declaration {
-	return r.resolver.GetReferencedValueDeclarations(node)
-}
-func (r *benchEmitResolver) GetElementAccessExpressionName(expression *ast.ElementAccessExpression) string {
-	return r.resolver.GetElementAccessExpressionName(expression)
-}
-func (r *benchEmitResolver) GetReferencedMemberValueDeclaration(node *ast.Node) *ast.Declaration {
-	return r.resolver.GetReferencedMemberValueDeclaration(node)
-}
-func (r *benchEmitResolver) SetReferencedImportDeclaration(node *ast.IdentifierNode, ref *ast.Declaration) {
-	r.overrides[node.AsNode()] = ref.AsNode()
-}
-
-func (r *benchEmitResolver) parseEntityName(name string) *ast.Node {
-	if name == "" {
-		return nil
-	}
-	f := r.ctx.Factory
-	parts := strings.Split(name, ".")
-	result := f.NewIdentifier(parts[0])
-	for _, part := range parts[1:] {
-		result = f.NewQualifiedName(result, f.NewIdentifier(part))
-	}
-	return result
-}
-
-func (r *benchEmitResolver) GetJsxFactoryEntity(location *ast.Node) *ast.Node {
-	if location != nil {
-		file := ast.GetSourceFileOfNode(location)
-		if file != nil {
-			if pragma := ast.GetPragmaFromSourceFile(file, "jsx"); pragma != nil {
-				if name := pragma.Args["factory"].Value; name != "" {
-					return r.parseEntityName(name)
-				}
-			}
-		}
-	}
-	if r.options.JsxFactory != "" {
-		return r.parseEntityName(r.options.JsxFactory)
-	}
-	ns := r.options.ReactNamespace
-	if ns == "" {
-		ns = "React"
-	}
-	return r.parseEntityName(ns + ".createElement")
-}
-
-func (r *benchEmitResolver) GetJsxFragmentFactoryEntity(location *ast.Node) *ast.Node {
-	if location != nil {
-		file := ast.GetSourceFileOfNode(location)
-		if file != nil {
-			if pragma := ast.GetPragmaFromSourceFile(file, "jsxfrag"); pragma != nil {
-				if name := pragma.Args["factory"].Value; name != "" {
-					return r.parseEntityName(name)
-				}
-			}
-		}
-	}
-	if r.options.JsxFragmentFactory != "" {
-		return r.parseEntityName(r.options.JsxFragmentFactory)
-	}
-	return nil
-}
-
-func newTransformOptions(ec *printer.EmitContext, o *core.CompilerOptions) *transformers.TransformOptions {
-	resolver := binder.NewReferenceResolver(o, binder.ReferenceResolverHooks{})
-	return &transformers.TransformOptions{
-		Context:                   ec,
-		CompilerOptions:           o,
-		Resolver:                  resolver,
-		EmitResolver:              &benchEmitResolver{ctx: ec, options: o, resolver: resolver, overrides: map[*ast.Node]*ast.Node{}},
-		GetEmitModuleFormatOfFile: func(ast.HasFileName) core.ModuleKind { return o.GetEmitModuleKind() },
-	}
-}
-
-func runTransformer(name string, to *transformers.TransformOptions, file *ast.SourceFile) *ast.SourceFile {
-	var tx *transformers.Transformer
-	switch name {
-	case "erased", "typeeraser":
-		tx = tstransforms.NewTypeEraserTransformer(to)
-	case "using":
-		tx = estransforms.NewUsingDeclarationTransformer(to)
-	case "esdecorator":
-		tx = estransforms.NewEsDecoratorTransformer(to)
-	case "classfields":
-		tx = estransforms.NewClassFieldsTransformer(to)
-	case "logicalassignment":
-		tx = estransforms.NewLogicalAssignmentTransformer(to)
-	case "nullishcoalescing":
-		tx = estransforms.NewNullishCoalescingTransformer(to)
-	case "optionalchain":
-		tx = estransforms.NewOptionalChainTransformer(to)
-	case "optionalcatch":
-		tx = estransforms.NewOptionalCatchTransformer(to)
-	case "objectrestspread":
-		tx = estransforms.NewObjectRestSpreadTransformer(to)
-	case "forawait":
-		tx = estransforms.NewForAwaitTransformer(to)
-	case "taggedtemplate":
-		tx = estransforms.NewTaggedTemplateTransformer(to)
-	case "async":
-		tx = estransforms.NewAsyncTransformer(to)
-	case "exponentiation":
-		tx = estransforms.NewExponentiationTransformer(to)
-	case "usestrict":
-		tx = estransforms.NewUseStrictTransformer(to)
-	case "jsx":
-		tx = jsxtransforms.NewJSXTransformer(to)
-	case "importelision":
-		tx = tstransforms.NewImportElisionTransformer(to)
-	case "legacydecorators":
-		tx = tstransforms.NewLegacyDecoratorsTransformer(to)
-	case "runtimesyntax":
-		tx = tstransforms.NewRuntimeSyntaxTransformer(to)
-	case "constenum":
-		tx = inliners.NewConstEnumInliningTransformer(to)
-	case "modulecommonjs":
-		tx = moduletransforms.NewCommonJSModuleTransformer(to)
-	case "modulees":
-		tx = moduletransforms.NewESModuleTransformer(to)
-	case "moduleimplied":
-		tx = moduletransforms.NewImpliedModuleTransformer(to)
-	default:
-		panic("unknown transform: " + name)
-	}
-	return tx.TransformSourceFile(file)
-}
-
-// The script transformer chain of compiler/emitter.go, as far as the transformers ported here go: the type eraser, JSX
-// when enabled for a JSX file, the ES downlevel chain the target gives, and "use strict". Module transforms and the
-// checker-dependent passes are added here as they land in Blood.
-func runChain(to *transformers.TransformOptions, file *ast.SourceFile) *ast.SourceFile {
-	file = tstransforms.NewTypeEraserTransformer(to).TransformSourceFile(file)
-	if to.CompilerOptions.GetJSXTransformEnabled() && file.LanguageVariant == core.LanguageVariantJSX {
-		file = jsxtransforms.NewJSXTransformer(to).TransformSourceFile(file)
-	}
-	if tx := estransforms.GetESTransformer(to); tx != nil {
-		file = tx.TransformSourceFile(file)
-	}
-	file = estransforms.NewUseStrictTransformer(to).TransformSourceFile(file)
-	return file
-}
-
 type job struct {
 	key  string
 	opts ast.SourceFileParseOptions
@@ -404,6 +117,9 @@ type job struct {
 }
 
 func options(variant string) printer.PrinterOptions {
+	if isTransformation(variant) {
+		return printer.PrinterOptions{NewLine: core.NewLineKindLF, Target: compilerOptions(variant).Target}
+	}
 	if strings.HasPrefix(variant, "modules-") {
 		return printer.PrinterOptions{NewLine: core.NewLineKindLF}
 	}
@@ -419,17 +135,7 @@ func options(variant string) printer.PrinterOptions {
 	case "single-line":
 		return printer.PrinterOptions{RemoveComments: true, OmitTrailingSemicolon: true, NeverAsciiEscape: true}
 	}
-	if isTransformation(variant) {
-		return printer.PrinterOptions{NewLine: core.NewLineKindLF, Target: compilerOptions(variant).Target}
-	}
 	panic("unknown variant")
-}
-
-func specPrinterOptions(spec variantSpec) printer.PrinterOptions {
-	if spec.base == "transform" || spec.base == "chain" {
-		return printer.PrinterOptions{NewLine: core.NewLineKindLF, Target: spec.options.Target}
-	}
-	return options(spec.base)
 }
 
 func (j *job) print(variant string) {
@@ -439,7 +145,6 @@ func (j *job) print(variant string) {
 			put(&j.out, "panic", fmt.Sprint(e))
 		}
 	}()
-	spec := parseVariant(variant)
 	file := parser.ParseSourceFile(j.opts, j.text, j.kind)
 	ec := printer.NewEmitContext()
 	if strings.HasPrefix(variant, "modules-chain-") || variant == "modules-values" || variant == "modules-elision" || variant == "modules-inline" {
@@ -450,7 +155,7 @@ func (j *job) print(variant string) {
 		binder.BindSourceFile(file)
 		file = transformFile(ec, file, variant)
 	}
-	switch spec.base {
+	switch variant {
 	case "cloned":
 		var v *ast.NodeVisitor
 		v = ec.NewNodeVisitor(func(n *ast.Node) *ast.Node {
@@ -465,17 +170,9 @@ func (j *job) print(variant string) {
 		file = tstransforms.NewTypeEraserTransformer(&transformers.TransformOptions{CompilerOptions: &core.CompilerOptions{}, Context: ec}).TransformSourceFile(file)
 	case "stress":
 		file = stressFile(ec, file)
-	case "transform":
-		binder.BindSourceFile(file)
-		to := newTransformOptions(ec, spec.options)
-		file = runTransformer(spec.transform, to, file)
-	case "chain":
-		binder.BindSourceFile(file)
-		to := newTransformOptions(ec, spec.options)
-		file = runChain(to, file)
 	}
-	p := printer.NewPrinter(specPrinterOptions(spec), printer.PrintHandlers{}, ec)
-	switch spec.base {
+	p := printer.NewPrinter(options(variant), printer.PrintHandlers{}, ec)
+	switch variant {
 	case "synthetic":
 		parsetestutil.MarkSyntheticRecursive(file.AsNode())
 		put(&j.out, "text", p.EmitSourceFile(file))

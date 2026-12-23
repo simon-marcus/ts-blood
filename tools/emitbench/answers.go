@@ -14,7 +14,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/jsnum"
 	"github.com/microsoft/TypeScript/tsc/internal/printer"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/inliners"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/jsxtransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
@@ -102,6 +104,43 @@ func (r *answers) GetConstantValue(n *ast.Node) any {
 	return v
 }
 
+func (r *answers) entity(n *ast.Node) {
+	text := ""
+	if n != nil {
+		text = ast.EntityNameToString(n, (*ast.Node).Text)
+	}
+	r.literal(text)
+}
+
+// Names as the binder knows them, all other answers from the checker.
+type checked struct{ printer.EmitResolver }
+type namedAnswers struct {
+	checked
+	names
+}
+
+func wholeChain(opt *transformers.TransformOptions, file *ast.SourceFile) *ast.SourceFile {
+	o := opt.CompilerOptions
+	run := func(on bool, step transformers.TransformerFactory) {
+		if on {
+			if tx := step(opt); tx != nil {
+				file = tx.TransformSourceFile(file)
+			}
+		}
+	}
+	run(o.EmitDecoratorMetadata.IsTrue(), tstransforms.NewMetadataTransformer)
+	run(true, tstransforms.NewTypeEraserTransformer)
+	run(!o.VerbatimModuleSyntax.IsTrue() && !ast.IsInJSFile(file.AsNode()), tstransforms.NewImportElisionTransformer)
+	run(true, tstransforms.NewRuntimeSyntaxTransformer)
+	run(o.ExperimentalDecorators.IsTrue(), tstransforms.NewLegacyDecoratorsTransformer)
+	run(o.GetJSXTransformEnabled() && file.LanguageVariant == core.LanguageVariantJSX, jsxtransforms.NewJSXTransformer)
+	run(true, estransforms.GetESTransformer)
+	run(true, estransforms.NewUseStrictTransformer)
+	run(true, moduleTransformer)
+	run(!o.GetIsolatedModules(), inliners.NewConstEnumInliningTransformer)
+	return file
+}
+
 type moduleHost struct {
 	compiler.CompilerHost
 	file *ast.SourceFile
@@ -126,8 +165,11 @@ func (h moduleHost) GetSourceFile(o ast.SourceFileParseOptions) *ast.SourceFile 
 func (j *job) checked(ec *printer.EmitContext, file *ast.SourceFile, variant string) *ast.SourceFile {
 	opts := &core.CompilerOptions{Target: core.ScriptTargetESNext, Module: core.ModuleKindESNext, NoLib: core.TSTrue, NoResolve: core.TSTrue, SingleThreaded: core.TSTrue, AllowJs: core.TSTrue, AllowNonTsExtensions: core.TSTrue, ResolveJsonModule: core.TSTrue}
 	chain := strings.HasPrefix(variant, "modules-chain-")
+	// With options, all that compiler/emitter.go getScriptTransformers runs, else without JSX, the target and "use strict".
+	whole := strings.Contains(variant, "@")
 	if chain {
-		parts := strings.Split(variant, "-")
+		name, _, _ := strings.Cut(variant, "@")
+		parts := strings.Split(name, "-")
 		opts.Target = core.ScriptTarget(number(parts[2]))
 		opts.Module = core.ModuleKind(number(parts[3]))
 		opts.ExperimentalDecorators = core.TSTrue
@@ -136,6 +178,11 @@ func (j *job) checked(ec *printer.EmitContext, file *ast.SourceFile, variant str
 			opts.ImportHelpers = core.TSTrue
 			opts.RewriteRelativeImportExtensions = core.TSTrue
 			opts.Jsx = core.JsxEmitPreserve
+		}
+		if whole {
+			opts.ExperimentalDecorators = core.TSUnknown
+			opts.EmitDecoratorMetadata = core.TSUnknown
+			setOptions(opts, variant)
 		}
 	}
 	fs := moduleFS{vfstest.FromMap(map[string]string{}, tspath.CaseSensitive), file}
@@ -155,6 +202,16 @@ func (j *job) checked(ec *printer.EmitContext, file *ast.SourceFile, variant str
 	r := &answers{EmitResolver: checker.NewEmitResolver(ec)}
 	opt := &transformers.TransformOptions{CompilerOptions: opts, Context: ec, Resolver: binder.NewReferenceResolver(opts, binder.ReferenceResolverHooks{}), EmitResolver: r, CaseSensitivity: tspath.CaseSensitive, GetEmitModuleFormatOfFile: program.GetEmitModuleFormatOfFile}
 	format := program.GetEmitModuleFormatOfFile(file)
+	if whole {
+		withNames := &namedAnswers{checked{r}, newNames(opts)}
+		opt.EmitResolver = withNames
+		opt.Resolver = withNames
+		r.entity(r.EmitResolver.GetJsxFactoryEntity(file.AsNode()))
+		r.entity(r.EmitResolver.GetJsxFragmentFactoryEntity(file.AsNode()))
+		file = wholeChain(opt, file)
+		put(&j.out, "calls", string(append([]byte{byte(format)}, r.calls...)))
+		return file
+	}
 	if chain {
 		file = tstransforms.NewMetadataTransformer(opt).TransformSourceFile(file)
 	}

@@ -1,125 +1,60 @@
 //! Variants that run transformers before they print: STEP+STEP@OPTION,OPTION, like erase+class-fields@es2015,set.
 namespace emitbench
 
-const TARGETS: [(str, syntax.scan.ScriptTarget); 10] = [
-    ("es2015", .ES2015), ("es2016", .ES2016), ("es2017", .ES2017), ("es2018", .ES2018), ("es2019", .ES2019),
-    ("es2020", .ES2020), ("es2021", .ES2021), ("es2022", .ES2022), ("es2026", .ES2026), ("esnext", .ESNext)
+const TARGETS: [(str, syntax.scan.ScriptTarget); 14] = [
+    ("es5", .ES5), ("es2015", .ES2015), ("es2016", .ES2016), ("es2017", .ES2017), ("es2018", .ES2018), ("es2019", .ES2019),
+    ("es2020", .ES2020), ("es2021", .ES2021), ("es2022", .ES2022),
+    ("es2023", .ES2023), ("es2024", .ES2024), ("es2025", .ES2025), ("es2026", .ES2026), ("esnext", .ESNext)
 ]
 
 /// Knows no value of any enum member, and only what the binder knows of names.
 struct NoValues { resolver: bind.ReferenceResolver = bind.ReferenceResolver {} }
 impl transform.ts.RuntimeResolver for NoValues {
-    fn export_container(mut h: NoValues, p: ast.Program, location: ast.Node) -> ast.Node {
+    fn export_container(mut h: NoValues, c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node {
         let hooks = bind.Frozen {}
-        h.resolver.get_referenced_export_container(mut hooks, p, location, false)
+        transform.get_referenced_export_container(c, p, mut hooks, h.resolver, location, false)
     }
     fn enum_member(mut _h: NoValues, mut _c: emit.EmitContext, _p: ast.Program, _member: ast.Node) -> (check.Value, bool) { (.None, false) }
 }
 
 fn is_transformation(variant: str) -> bool { variant.contains("@") }
 
-/// The jsx transform's EmitResolver, on the frozen reference resolver and the option names.
-struct JsxBench {
-    names: bind.ReferenceResolver
-    options: transform.Options
-    jsx_options: transform.JsxOptions
-    overrides: Map<u32, ast.Node> = Map.new()
+/// The names of an entity name that is written like `h.Fragment`, as Go's side makes it.
+fn entity_names(mut c: emit.EmitContext, p: ast.Program, text: str) -> Vec<ast.Atom> {
+    if text == "" { return [] }
+    [c.intern(p, part) for part in text.split(".")]
 }
-
-fn parse_jsx_entity_name(mut c: emit.EmitContext, p: ast.Program, name: [u8]) -> ast.Node {
-    let result = transform.NONE
-    let start: u64 = 0
-    let i: u64 = 0
-    while i <= name.len() {
-        if i == name.len() || name[i] == '.' {
-            let part = name[start..i]
-            let ident = c.new_identifier(p, part)
-            if result.id == 0 { result = ident } else { result = c.overlay.new_qualified_name(result, ident) }
-            start = i + 1
-        }
-        i += 1
-    }
-    result
-}
-
-impl transform.jsx.JsxResolver for JsxBench {
-    fn set_referenced_import_declaration(mut r: JsxBench, p: ast.Program, node: ast.Node, ref_: ast.Node) {
-        let _ = p
-        r.overrides.insert(node.id, ref_)
-    }
-    fn get_referenced_export_container(mut r: JsxBench, p: ast.Program, node: ast.Node, name: ast.Atom, parent: ast.Node, prefix_locals: bool) -> ast.Node {
-        let hooks = bind.Frozen {}
-        if node.id.to_u64() < p.tree.nodes.len() { return r.names.get_referenced_export_container(mut hooks, p, node, prefix_locals) }
-        if parent.id == 0 { return transform.NONE }
-        let query = bind.NameQuery { location: parent, name, meaning: ast.SF_EXPORT_VALUE | ast.SF_VALUE | ast.SF_ALIAS }
-        let sym = r.names.names.resolve(mut hooks, p, query)
-        if sym.id == 0 { return transform.NONE }
-        let rec = hooks.record(p, sym)
-        let mut_sym = sym
-        if (rec.flags & ast.SF_EXPORT_VALUE) != 0 {
-            let exported = rec.export_symbol
-            if exported.id != 0 { mut_sym = hooks.symbol(p, .Merged(exported)) ?? exported }
-            let flags = hooks.record(p, mut_sym).flags
-            if !prefix_locals && (flags & ast.SF_EXPORT_HAS_LOCAL) != 0 && (flags & ast.SF_VARIABLE) == 0 { return transform.NONE }
-        }
-        let owner = hooks.symbol(p, .Parent(mut_sym)) ?? hooks.record(p, mut_sym).parent
-        if owner.id == 0 { return transform.NONE }
-        let container = hooks.record(p, owner)
-        let value = container.value_declaration
-        if (container.flags & ast.SF_VALUE_MODULE) != 0 && p.tree.is_source_file(value) {
-            if value == p.get_source_file_of_node(parent) { return value }
-            return transform.NONE
-        }
-        let ancestor = parent
-        while ancestor.id != 0 {
-            if p.tree.is_module_or_enum_declaration(ancestor) && p.symbol(ancestor) == owner { return ancestor }
-            ancestor = p.parent(ancestor)
-        }
-        transform.NONE
-    }
-    fn get_jsx_factory_entity(mut r: JsxBench, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node {
-        if location.id != 0 {
-            let original = c.most_original(location)
-            let file = p.file_of(original)
-            if file.get_pragma_from_source_file("jsx") is .Some(pragma) {
-                let name = pragma.get_pragma_argument("factory")
-                if name.len() > 0 { return parse_jsx_entity_name(mut c, p, name) }
-            }
-        }
-        if r.jsx_options.factory.len() > 0 { return parse_jsx_entity_name(mut c, p, r.jsx_options.factory) }
-        let ns = if r.jsx_options.react_namespace.len() > 0 { r.jsx_options.react_namespace.clone() } else { "React".clone() }
-        let full = "${ns}.createElement"
-        parse_jsx_entity_name(mut c, p, full)
-    }
-    fn get_jsx_fragment_factory_entity(mut r: JsxBench, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node {
-        if location.id != 0 {
-            let original = c.most_original(location)
-            let file = p.file_of(original)
-            if file.get_pragma_from_source_file("jsxfrag") is Some(pragma) {
-                let name = pragma.get_pragma_argument("factory")
-                if name.len() > 0 { return parse_jsx_entity_name(mut c, p, name) }
-            }
-        }
-        if r.jsx_options.fragment_factory.len() > 0 { return parse_jsx_entity_name(mut c, p, r.jsx_options.fragment_factory) }
-        transform.NONE
-    }
-}
-
-fn jsx_options_for(variant: str) -> transform.JsxOptions {
+/// The factories come from pragmas and options.
+fn jsx_options(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, variant: str) -> transform.JsxOptions {
+    let (factory, fragment_factory) = ("", "")
     let result = transform.JsxOptions {}
-    let names = variant[(variant.find("@") ?? 0) + 1..].clone()
-    for name in names.split(",") {
+    for name in variant[(variant.find("@") ?? 0) + 1..].clone().split(",") {
         let kv = name.split("=")
         if kv.len() == 2 {
             match kv[0] {
-                "jsxFactory" => result.factory = kv[1].clone(),
-                "jsxFragmentFactory" => result.fragment_factory = kv[1].clone(),
+                "jsxFactory" => factory = kv[1].clone(),
+                "jsxFragmentFactory" => fragment_factory = kv[1].clone(),
                 "jsxImportSource" => result.import_source = kv[1].clone(),
                 "reactNamespace" => result.react_namespace = kv[1].clone(),
                 _ => {}
             }
         }
     }
+    if factory == "" {
+        let react: str = if result.react_namespace == "" { "React" } else { result.react_namespace.clone() }
+        factory = "${react}.createElement"
+    }
+    let info = p.file_of(file)
+    if info.get_pragma_from_source_file("jsx") is .Some(pragma) {
+        let value = pragma.get_pragma_argument("factory")
+        if value.len() > 0 { factory = value.to_owned() }
+    }
+    if info.get_pragma_from_source_file("jsxfrag") is .Some(pragma) {
+        let value = pragma.get_pragma_argument("factory")
+        if value.len() > 0 { fragment_factory = value.to_owned() }
+    }
+    result.factory = entity_names(mut c, p, factory)
+    result.fragment_factory = entity_names(mut c, p, fragment_factory)
     result
 }
 
@@ -129,22 +64,28 @@ fn transform_options(variant: str, file: ast.FileRec) -> transform.Options {
     o.module_format = ast.get_emit_module_format_of_file_worker(file.file_name, o.module_kind, 0, "")
     o
 }
-priv fn set_options(mut o: transform.Options, variant: str) {
+fn set_options(mut o: transform.Options, variant: str) {
     let start = (variant.find("@") ?? 0) + 1
+    if start == variant.len() { return }
     let names = variant[start..].clone()
     for name in names.split(",") {
         match name {
             "set" => o.use_define_for_class_fields = false,
             "legacy" => o.experimental_decorators = true,
+            "metadata" => o.emit_decorator_metadata = true,
+            "helpers" => o.import_helpers = true,
+            "isolated" => o.isolated_modules = true,
+            "verbatim" => o.verbatim_module_syntax = true,
             "commonjs" => o.module_kind = transform.MODULE_COMMON_JS,
             "preserve" => o.module_kind = transform.MODULE_PRESERVE,
             _ => {
                 let kv = name.split("=")
                 if kv.len() == 2 {
                     match kv[0] {
+                        "module" => o.module_kind = parse_module(kv[1]),
                         "jsx" => o.jsx = parse_jsx(kv[1]),
                         "jsxFactory" | "jsxFragmentFactory" | "jsxImportSource" | "reactNamespace" => {}
-                        _ => {}
+                        _ => assert false
                     }
                     continue
                 }
@@ -157,6 +98,9 @@ priv fn set_options(mut o: transform.Options, variant: str) {
             }
         }
     }
+    // Go: GetIsolatedModules, ShouldPreserveConstEnums
+    if o.verbatim_module_syntax { o.isolated_modules = true }
+    if o.isolated_modules { o.preserve_const_enums = true }
 }
 
 fn transform_target(variant: str) -> syntax.scan.ScriptTarget {
@@ -178,20 +122,44 @@ fn transform_file(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, varia
                 let values = NoValues {}
                 transform.ts.transform_runtime_syntax(mut c, p, root, mut values, options)
             },
-            "legacy-decorator" => transform.ts.transform_legacy_decorators(mut c, p, root, mut hooks, options.target.rank()),
+            "legacy-decorator" => transform.ts.transform_legacy_decorators(mut c, p, root, mut hooks, resolver, options.target.rank()),
             "use-strict" => transform.es.use_strict(mut c, p, root, options),
             "es-decorator" => transform.es.es_decorator(mut c, p, root, options),
             "class-fields" => transform.es.class_fields(mut c, p, root, options, resolver, mut hooks),
+            "using" => transform.es.using_declaration(mut c, p, root, options),
+            "logical-assignment" => transform.es.logical_assignment(mut c, p, root, options),
+            "nullish-coalescing" => transform.es.nullish_coalescing(mut c, p, root, options),
+            "optional-chain" => transform.es.optional_chain(mut c, p, root, options),
+            "optional-catch" => transform.es.optional_catch(mut c, p, root, options),
+            "object-rest-spread" => transform.es.object_rest_spread(mut c, p, root, options),
+            "for-await" => transform.es.for_await(mut c, p, root, options),
+            "tagged-template" => transform.es.tagged_template(mut c, p, root, options),
+            "async" => transform.es.async_transform(mut c, p, root, options),
+            "exponentiation" => transform.es.exponentiation(mut c, p, root, options),
             "jsx" => {
-                let jo = jsx_options_for(variant)
-                let jr = JsxBench { names: resolver, options, jsx_options: jo.clone() }
-                transform.jsx.transform_jsx(mut c, p, root, options, jo, mut jr)
+                let names = jsx_options(mut c, p, file, variant)
+                transform.jsx.transform_jsx(mut c, p, root, options, move names, resolver, mut hooks)
             },
+            "module" => transform_module(mut c, p, root, mut hooks, options, options.module_kind, resolver),
             "es" => transform.es.transform_es(mut c, p, root, options, resolver, mut hooks),
             _ => base.todo("emitbench: unknown transformer")
         }
     }
     root
+}
+
+/// Go: getModuleTransformer
+fn transform_module(mut c: emit.EmitContext, p: ast.Program, root: ast.Node, mut h: bind.Frozen, options: transform.Options, raw_kind: u32, resolver: bind.ReferenceResolver) -> ast.Node {
+    let kind = options.module_kind
+    let o = transform.module.Options { target: options.target.rank(), kind, format: options.module_format, raw_kind,
+        import_helpers: options.import_helpers, isolated_modules: options.isolated_modules, preserve_jsx: options.jsx == transform.JSX_PRESERVE,
+        resolver: .Some(resolver) }
+    match kind {
+        transform.MODULE_PRESERVE => transform.module.transform_es_module(mut c, p, root, o),
+        transform.MODULE_NONE | transform.MODULE_AMD | transform.MODULE_UMD | transform.MODULE_SYSTEM =>
+            transform.module.transform_common_js_module(mut c, p, root, mut h, move o),
+        _ => transform.module.transform_implied_module(mut c, p, root, mut h, move o),
+    }
 }
 
 /// Time of the transformers only, on one thread and on files parsed and bound before, with a context for each file.

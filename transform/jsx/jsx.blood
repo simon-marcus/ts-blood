@@ -4,18 +4,24 @@ namespace transform.jsx
 const NONE: ast.Node = transform.NONE
 const NO_LIST: ast.List = transform.NO_LIST
 
-/// The parts of Go's printer.EmitResolver that the JSX transform asks. check.Checker and the benchmark's frozen
-/// resolver implement it.
-pub trait JsxResolver {
-    fn set_referenced_import_declaration(mut r: Self, p: ast.Program, node: ast.Node, ref_: ast.Node)
-    fn get_referenced_export_container(mut r: Self, p: ast.Program, node: ast.Node, name: ast.Atom, parent: ast.Node, prefix_locals: bool) -> ast.Node
-    fn get_jsx_factory_entity(mut r: Self, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node
-    fn get_jsx_fragment_factory_entity(mut r: Self, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node
+/// Go: GetJsxFactoryEntity and GetJsxFragmentFactoryEntity make an entity name. Its names from left to right say the same, and
+/// don't care in whose overlay the entity is.
+pub fn entity_names(mut c: emit.EmitContext, p: ast.Program, from: ast.Reader, entity: ast.Node) -> Vec<ast.Atom> {
+    let names: Vec<ast.Atom> = []
+    let n = entity
+    while n.id != 0 {
+        let last = if from.is_qualified_name(n) { from.qualified_name_right(n) } else { n }
+        names.push(c.intern(p, from.atom_text(from.text(last))))
+        n = if last == n { NONE } else { from.qualified_name_left(n) }
+    }
+    names.reverse()
+    names
 }
 
 struct JsxState {
     options: transform.Options
     jsx_options: transform.JsxOptions
+    resolver: bind.ReferenceResolver
     import_specifier: str = ""
     has_filename_declaration: bool = false
     filename_declaration: ast.Node = NONE
@@ -25,25 +31,25 @@ struct JsxState {
     current_source_file: ast.Node = NONE
 }
 
-pub fn transform_jsx<R: JsxResolver>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options, jsx_options: transform.JsxOptions, mut resolver: R) -> ast.Node {
-    let tx = JsxState { options, jsx_options: jsx_options.clone() }
-    tx.visit(mut c, p, file, mut resolver)
+pub fn transform_jsx<H: bind.Hooks + std.Storable>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options, move jsx_options: transform.JsxOptions, resolver: bind.ReferenceResolver, mut h: H) -> ast.Node {
+    let tx = JsxState { options, jsx_options: move jsx_options, resolver }
+    tx.visit(mut c, p, file, mut h)
 }
 
 priv fn JsxState.set_in_child(mut tx: JsxState, v: bool) { tx.in_jsx_child = v }
 
-priv fn JsxState.visit<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> ast.Node {
     if node.id == 0 { return NONE }
     if (c.reader(p).subtree_facts(node) & ast.SUB_CONTAINS_JSX) == 0 { return node }
     let kind = c.reader(p).kind(node)
     match kind {
         .SourceFile => {
             tx.set_in_child(false)
-            return tx.visit_source_file(mut c, p, node, mut resolver)
+            return tx.visit_source_file(mut c, p, node, mut h)
         },
-        .JsxElement => return tx.visit_jsx_element(mut c, p, node, mut resolver),
-        .JsxSelfClosingElement => return tx.visit_jsx_self_closing_element(mut c, p, node, mut resolver),
-        .JsxFragment => return tx.visit_jsx_fragment(mut c, p, node, mut resolver),
+        .JsxElement => return tx.visit_jsx_element(mut c, p, node, mut h),
+        .JsxSelfClosingElement => return tx.visit_jsx_self_closing_element(mut c, p, node, mut h),
+        .JsxFragment => return tx.visit_jsx_fragment(mut c, p, node, mut h),
         .JsxOpeningElement | .JsxOpeningFragment => assert false,
         .JsxText => {
             tx.set_in_child(false)
@@ -51,12 +57,12 @@ priv fn JsxState.visit<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext
         },
         .JsxExpression => {
             tx.set_in_child(false)
-            return tx.visit_jsx_expression(mut c, p, node, mut resolver)
+            return tx.visit_jsx_expression(mut c, p, node, mut h)
         },
         _ => {}
     }
     tx.set_in_child(false)
-    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child, mut h) }
 }
 
 /// Go: hasKeyAfterPropsSpread. The react jsx/jsxs transform falls back to `createElement` when an explicit `key`
@@ -149,7 +155,7 @@ fn sort_import_specifiers(r: ast.Reader, items: Vec<ast.Node>) -> Vec<ast.Node> 
     result
 }
 
-priv fn JsxState.visit_source_file<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_source_file<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H) -> ast.Node {
     let original_file = c.most_original(file)
     if p.file_of(original_file).is_declaration_file { return file }
     tx.current_source_file = file
@@ -160,7 +166,7 @@ priv fn JsxState.visit_source_file<R: JsxResolver>(mut tx: JsxState, mut c: emit
     tx.utilized_sources = []
     tx.utilized_specifiers = []
 
-    let mut_visited = c.visit_each_child(p, file) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+    let mut_visited = c.visit_each_child(p, file) { mut c, child => tx.visit(mut c, p, child, mut h) }
     let helpers = c.read_emit_helpers()
     c.add_emit_helper(mut_visited, helpers)
     let mut_statements = c.reader(p).list_items(c.reader(p).source_file_statements(mut_visited))
@@ -254,7 +260,7 @@ fn set_parent_in_children(mut c: emit.EmitContext, p: ast.Program, parent: ast.N
     }
 }
 
-priv fn JsxState.visit_jsx_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_element<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut h: H) -> ast.Node {
     let opening = c.reader(p).jsx_element_opening_element(element)
     let children = c.reader(p).jsx_element_children(element)
     let span = c.reader(p).span(element)
@@ -262,23 +268,23 @@ priv fn JsxState.visit_jsx_element<R: JsxResolver>(mut tx: JsxState, mut c: emit
     let text = p.file_of(original_element).text
     let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
     if tx.should_use_create_element(c.reader(p), element) {
-        return tx.visit_jsx_opening_like_element_create_element(mut c, p, opening, children, location, mut resolver)
+        return tx.visit_jsx_opening_like_element_create_element(mut c, p, opening, children, location, mut h)
     }
-    tx.visit_jsx_opening_like_element_jsx(mut c, p, opening, children, location, mut resolver)
+    tx.visit_jsx_opening_like_element_jsx(mut c, p, opening, children, location, mut h)
 }
 
-priv fn JsxState.visit_jsx_self_closing_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_self_closing_element<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut h: H) -> ast.Node {
     let span = c.reader(p).span(element)
     let original_element = c.most_original(element)
     let text = p.file_of(original_element).text
     let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
     if tx.should_use_create_element(c.reader(p), element) {
-        return tx.visit_jsx_opening_like_element_create_element(mut c, p, element, NO_LIST, location, mut resolver)
+        return tx.visit_jsx_opening_like_element_create_element(mut c, p, element, NO_LIST, location, mut h)
     }
-    tx.visit_jsx_opening_like_element_jsx(mut c, p, element, NO_LIST, location, mut resolver)
+    tx.visit_jsx_opening_like_element_jsx(mut c, p, element, NO_LIST, location, mut h)
 }
 
-priv fn JsxState.visit_jsx_fragment<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_fragment<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, mut h: H) -> ast.Node {
     let opening = c.reader(p).jsx_fragment_opening_fragment(fragment)
     let children = c.reader(p).jsx_fragment_children(fragment)
     let span = c.reader(p).span(fragment)
@@ -286,32 +292,32 @@ priv fn JsxState.visit_jsx_fragment<R: JsxResolver>(mut tx: JsxState, mut c: emi
     let text = p.file_of(original_fragment).text
     let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
     if tx.import_specifier.len() == 0 {
-        return tx.visit_jsx_opening_fragment_create_element(mut c, p, opening, children, location, mut resolver)
+        return tx.visit_jsx_opening_fragment_create_element(mut c, p, opening, children, location, mut h)
     }
-    tx.visit_jsx_opening_fragment_jsx(mut c, p, opening, children, location, mut resolver)
+    tx.visit_jsx_opening_fragment_jsx(mut c, p, opening, children, location, mut h)
 }
 
-priv fn JsxState.convert_jsx_children_to_children_prop_object<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut resolver: R) -> ast.Node {
-    let prop = tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut resolver)
+priv fn JsxState.convert_jsx_children_to_children_prop_object<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut h: H) -> ast.Node {
+    let prop = tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut h)
     if prop.id == 0 { return NONE }
     let list = c.overlay.new_node_list([prop])
     c.overlay.new_object_literal_expression(list, false)
 }
 
-priv fn JsxState.transform_jsx_child_to_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.transform_jsx_child_to_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> ast.Node {
     let prev = tx.in_jsx_child
     tx.set_in_child(true)
-    let result = tx.visit(mut c, p, node, mut resolver)
+    let result = tx.visit(mut c, p, node, mut h)
     tx.set_in_child(prev)
     result
 }
 
-priv fn JsxState.convert_jsx_children_to_children_prop_assignment<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut resolver: R) -> ast.Node {
+priv fn JsxState.convert_jsx_children_to_children_prop_assignment<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut h: H) -> ast.Node {
     let non_whitespace = c.reader(p).get_semantic_jsx_children(children)
     if non_whitespace.len() == 1 {
         let only = non_whitespace[0]
         if c.reader(p).kind(only) != .JsxExpression || c.reader(p).jsx_expression_dot_dot_dot_token(only).id == 0 {
-            let result = tx.transform_jsx_child_to_expression(mut c, p, only, mut resolver)
+            let result = tx.transform_jsx_child_to_expression(mut c, p, only, mut h)
             if result.id == 0 { return NONE }
             let name = c.new_identifier(p, "children")
             return c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, result)
@@ -321,7 +327,7 @@ priv fn JsxState.convert_jsx_children_to_children_prop_assignment<R: JsxResolver
     // array literal is single-line.
     let results: Vec<ast.Node> = []
     for child in non_whitespace {
-        let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+        let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut h)
         if res.id == 0 { continue }
         c.set_emit_flags(res, c.emit_flags(res) & ~emit.EF_START_ON_NEW_LINE)
         results.push(res)
@@ -356,10 +362,10 @@ priv fn JsxState.get_tag_name(mut tx: JsxState, mut c: emit.EmitContext, p: ast.
     NONE
 }
 
-priv fn JsxState.visit_jsx_opening_like_element_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_opening_like_element_jsx<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut h: H) -> ast.Node {
     let tag_name = tx.get_tag_name(mut c, p, element)
     let children_prop = if children.id != 0 && c.reader(p).list_len(children) > 0 {
-        tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut resolver)
+        tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut h)
     } else { NONE }
     let key_attr = NONE
     let mut_key = key_attr
@@ -381,22 +387,22 @@ priv fn JsxState.visit_jsx_opening_like_element_jsx<R: JsxResolver>(mut tx: JsxS
         attrs.push(prop)
     }
     let object = if attrs.len() > 0 {
-        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, children_prop, mut resolver)
+        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, children_prop, mut h)
     } else {
         let object_children: Vec<ast.Node> = []
         if children_prop.id != 0 { object_children.push(children_prop) }
         c.overlay.new_object_literal_expression(c.overlay.new_node_list(object_children), false)
     }
-    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, tag_name, object, mut_key, children, location, mut resolver)
+    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, tag_name, object, mut_key, children, location, mut h)
 }
 
-priv fn JsxState.transform_jsx_attributes_to_object_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.transform_jsx_attributes_to_object_props<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut h: H) -> ast.Node {
     if tx.options.target.rank() >= syntax.scan.ScriptTarget.ES2018.rank() {
         // target has object spreads, can keep as-is
-        let props = tx.transform_jsx_attributes_to_props(mut c, p, attrs, children_prop, mut resolver)
+        let props = tx.transform_jsx_attributes_to_props(mut c, p, attrs, children_prop, mut h)
         return c.overlay.new_object_literal_expression(c.overlay.new_node_list(props), false)
     }
-    tx.transform_jsx_attributes_to_expression(mut c, p, attrs, children_prop, mut resolver)
+    tx.transform_jsx_attributes_to_expression(mut c, p, attrs, children_prop, mut h)
 }
 
 /// Go: combinePropertiesIntoNewExpression. Appends an object literal of the pending properties to expressions.
@@ -406,7 +412,7 @@ fn flush_jsx_properties(mut c: emit.EmitContext, p: ast.Program, mut expressions
     expressions.push(new_obj)
 }
 
-priv fn JsxState.transform_jsx_attributes_to_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.transform_jsx_attributes_to_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut h: H) -> ast.Node {
     let expressions: Vec<ast.Node> = []
     let properties: Vec<ast.Node> = []
     for attr in attrs {
@@ -420,19 +426,19 @@ priv fn JsxState.transform_jsx_attributes_to_expression<R: JsxResolver>(mut tx: 
                         flush_jsx_properties(mut c, p, mut expressions, properties)
                         properties.clear()
                         let spread_expr = c.reader(p).expression(prop)
-                        expressions.push(tx.visit(mut c, p, spread_expr, mut resolver))
+                        expressions.push(tx.visit(mut c, p, spread_expr, mut h))
                         continue
                     }
-                    properties.push(tx.visit(mut c, p, prop, mut resolver))
+                    properties.push(tx.visit(mut c, p, prop, mut h))
                 }
                 continue
             }
             flush_jsx_properties(mut c, p, mut expressions, properties)
             properties.clear()
-            expressions.push(tx.visit(mut c, p, expression, mut resolver))
+            expressions.push(tx.visit(mut c, p, expression, mut h))
             continue
         }
-        properties.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut resolver))
+        properties.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut h))
     }
     if children_prop.id != 0 { properties.push(children_prop) }
     flush_jsx_properties(mut c, p, mut expressions, properties)
@@ -449,14 +455,14 @@ priv fn JsxState.transform_jsx_attributes_to_expression<R: JsxResolver>(mut tx: 
     c.new_assign_helper(p, expressions)
 }
 
-priv fn JsxState.transform_jsx_attributes_to_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> Vec<ast.Node> {
+priv fn JsxState.transform_jsx_attributes_to_props<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut h: H) -> Vec<ast.Node> {
     let props: Vec<ast.Node> = []
     for attr in attrs {
         if c.reader(p).kind(attr) is .JsxSpreadAttribute {
-            let res = tx.transform_jsx_spread_attributes_to_props(mut c, p, attr, mut resolver)
+            let res = tx.transform_jsx_spread_attributes_to_props(mut c, p, attr, mut h)
             for r in res { props.push(r) }
         } else {
-            props.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut resolver))
+            props.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut h))
         }
     }
     if children_prop.id != 0 { props.push(children_prop) }
@@ -475,11 +481,11 @@ fn has_proto(r: ast.Reader, obj: ast.Node) -> bool {
     false
 }
 
-priv fn JsxState.transform_jsx_spread_attributes_to_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> Vec<ast.Node> {
+priv fn JsxState.transform_jsx_spread_attributes_to_props<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> Vec<ast.Node> {
     let expression = c.reader(p).jsx_spread_attribute_expression(node)
     if c.reader(p).is_object_literal_expression(expression) && !has_proto(c.reader(p), expression) {
         let props = c.reader(p).list_items(c.reader(p).properties(expression))
-        match c.visit_slice(p, props, { mut c, child => tx.visit(mut c, p, child, mut resolver) }) {
+        match c.visit_slice(p, props, { mut c, child => tx.visit(mut c, p, child, mut h) }) {
             .Some(visited) => return visited,
             .None => {
                 let copy: Vec<ast.Node> = []
@@ -488,14 +494,14 @@ priv fn JsxState.transform_jsx_spread_attributes_to_props<R: JsxResolver>(mut tx
             }
         }
     }
-    let visited = tx.visit(mut c, p, expression, mut resolver)
+    let visited = tx.visit(mut c, p, expression, mut h)
     [c.overlay.new_spread_assignment(visited)]
 }
 
-priv fn JsxState.transform_jsx_attribute_to_object_literal_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.transform_jsx_attribute_to_object_literal_element<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> ast.Node {
     let name = tx.get_attribute_name(mut c, p, node)
     let old_initializer = c.reader(p).jsx_attribute_initializer(node)
-    let expression = tx.transform_jsx_attribute_initializer(mut c, p, old_initializer, mut resolver)
+    let expression = tx.transform_jsx_attribute_initializer(mut c, p, old_initializer, mut h)
     c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, expression)
 }
 
@@ -521,7 +527,7 @@ priv fn JsxState.get_attribute_name(mut tx: JsxState, mut c: emit.EmitContext, p
     c.new_string_literal(p, b.view_of())
 }
 
-priv fn JsxState.transform_jsx_attribute_initializer<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.transform_jsx_attribute_initializer<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> ast.Node {
     if node.id == 0 { return c.new_true_expression() }
     let kind = c.reader(p).kind(node)
     if kind is .StringLiteral {
@@ -538,17 +544,17 @@ priv fn JsxState.transform_jsx_attribute_initializer<R: JsxResolver>(mut tx: Jsx
     if kind is .JsxExpression {
         let expression = c.reader(p).jsx_expression_expression(node)
         if expression.id == 0 { return c.new_true_expression() }
-        return tx.visit(mut c, p, expression, mut resolver)
+        return tx.visit(mut c, p, expression, mut h)
     }
     if c.reader(p).is_jsx_element(node) || c.reader(p).is_jsx_self_closing_element(node) || c.reader(p).is_jsx_fragment(node) {
         tx.set_in_child(false)
-        return tx.visit(mut c, p, node, mut resolver)
+        return tx.visit(mut c, p, node, mut h)
     }
     assert false
     NONE
 }
 
-priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, tag_name: ast.Node, object: ast.Node, key_attr: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, tag_name: ast.Node, object: ast.Node, key_attr: ast.Node, children: ast.List, location: ast.Span, mut h: H) -> ast.Node {
     let non_whitespace_children = if children.id != 0 { c.reader(p).get_semantic_jsx_children(children) } else { Vec.new<ast.Node>() }
     let is_static_children = non_whitespace_children.len() > 1 ||
         (non_whitespace_children.len() == 1 && c.reader(p).is_jsx_expression(non_whitespace_children[0]) &&
@@ -558,7 +564,7 @@ priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(
     // "maybeKey" is optional. It is acceptable to use "_jsx" without a third argument.
     if key_attr.id != 0 {
         let initializer = c.reader(p).jsx_attribute_initializer(key_attr)
-        args.push(tx.transform_jsx_attribute_initializer(mut c, p, initializer, mut resolver))
+        args.push(tx.transform_jsx_attribute_initializer(mut c, p, initializer, mut h))
     }
     if tx.options.jsx == transform.JSX_REACT_JSX_DEV {
         let original_file = c.most_original(tx.current_source_file)
@@ -571,7 +577,7 @@ priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(
             let file_info = p.file_of(original_file)
             let line_col = syntax.scan.get_ecma_line_and_utf16_character_of_position(file_info.text, file_info.line_starts, location.pos)
             let file_name_id = c.new_identifier(p, "fileName")
-            let file_name = tx.get_current_file_name_expression(mut c, p, mut resolver)
+            let file_name = tx.get_current_file_name_expression(mut c, p)
             let file_prop = c.overlay.new_property_assignment(NO_LIST, file_name_id, NONE, NONE, file_name)
             let line_bytes = std.bytes.Bytes.new()
             line_bytes.push_u64((line_col.0 + 1).to_u64())
@@ -590,7 +596,7 @@ priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(
             args.push(c.new_this_expression())
         }
     }
-    let callee = tx.get_jsx_factory_callee(mut c, p, is_static_children, mut resolver)
+    let callee = tx.get_jsx_factory_callee(mut c, p, is_static_children)
     let items = c.overlay.new_node_list(args)
     let element = c.overlay.new_call_expression(callee, NONE, NO_LIST, items, ast.NF_NONE)
     c.overlay.set_span(element, location)
@@ -598,19 +604,19 @@ priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(
     element
 }
 
-priv fn JsxState.visit_jsx_opening_fragment_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_opening_fragment_jsx<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut h: H) -> ast.Node {
     let children_props = if children.id != 0 && c.reader(p).list_len(children) > 0 {
-        tx.convert_jsx_children_to_children_prop_object(mut c, p, children, mut resolver)
+        tx.convert_jsx_children_to_children_prop_object(mut c, p, children, mut h)
     } else { NONE }
     let mut_children = children_props
     if mut_children.id == 0 {
         mut_children = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), false)
     }
-    let fragment_name = tx.get_implicit_import_for_name(mut c, p, "Fragment", mut resolver)
-    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, fragment_name, mut_children, NONE, children, location, mut resolver)
+    let fragment_name = tx.get_implicit_import_for_name(mut c, p, "Fragment")
+    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, fragment_name, mut_children, NONE, children, location, mut h)
 }
 
-priv fn JsxState.get_current_file_name_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, mut resolver: R) -> ast.Node {
+priv fn JsxState.get_current_file_name_expression(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
     if tx.has_filename_declaration {
         return c.reader(p).name(tx.filename_declaration)
     }
@@ -625,55 +631,48 @@ priv fn JsxState.get_current_file_name_expression<R: JsxResolver>(mut tx: JsxSta
     name
 }
 
-priv fn JsxState.create_react_namespace<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, react_namespace: [u8], parent: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.create_react_namespace<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, react_namespace: ast.Atom, parent: ast.Node, mut h: H) -> ast.Node {
     // To ensure the emit resolver can properly resolve the namespace, we need to treat this identifier as if it
     // were a source tree node by clearing the `Synthesized` flag and setting a parent node.
-    let ns: [u8] = if react_namespace.len() == 0 { "React" } else { react_namespace }
-    let react = c.new_identifier(p, ns)
+    let react = c.overlay.new_identifier(if react_namespace.id == 0 { c.intern(p, "React") } else { react_namespace })
     c.overlay.set_flags(react, c.reader(p).flags(react) & ~ast.NF_SYNTHESIZED)
-    let parsed_parent = c.parse_node(p, parent)
-    c.overlay.set_parent(react, parsed_parent)
+    c.overlay.set_parent(react, c.parse_node(p, parent))
     // If the identifier refers to an exported member of a namespace, substitute with a qualified namespace
     // property access (e.g., `React` -> `M.React`).
-    let name_atom = c.reader(p).text(react)
-    let container = resolver.get_referenced_export_container(p, react, name_atom, parsed_parent, false)
-    if container.id != 0 && c.reader(p).is_module_declaration(container) {
+    let container = transform.get_referenced_export_container(c, p, mut h, tx.resolver, react, false)
+    if container.id != 0 && p.tree.is_module_declaration(container) {
         let container_name = c.new_generated_name_for_node(p, container)
         return c.overlay.new_property_access_expression(container_name, NONE, react, ast.NF_NONE)
     }
     react
 }
 
-priv fn JsxState.create_jsx_factory_expression_from_entity_name<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, e: ast.Node, parent: ast.Node, mut resolver: R) -> ast.Node {
-    if c.reader(p).is_qualified_name(e) {
-        let left_name = c.reader(p).qualified_name_left(e)
-        let left = tx.create_jsx_factory_expression_from_entity_name(mut c, p, left_name, parent, mut resolver)
-        let right_text = c.reader(p).atom_text(c.reader(p).text(c.reader(p).qualified_name_right(e))).to_vec()
-        let right = c.new_identifier(p, right_text)
-        return c.overlay.new_property_access_expression(left, NONE, right, ast.NF_NONE)
+/// Go: createJsxFactoryExpressionFromEntityName
+priv fn JsxState.create_jsx_factory_expression_from_names<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, names: [ast.Atom], parent: ast.Node, mut h: H) -> ast.Node {
+    let result = tx.create_react_namespace(mut c, p, names[0], parent, mut h)
+    for i in 1..names.len() {
+        let right = c.overlay.new_identifier(names[i])
+        result = c.overlay.new_property_access_expression(result, NONE, right, ast.NF_NONE)
     }
-    let text = c.reader(p).atom_text(c.reader(p).text(e)).to_vec()
-    tx.create_react_namespace(mut c, p, text, parent, mut resolver)
+    result
 }
 
-priv fn JsxState.create_jsx_pseudo_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, e: ast.Node, target: [u8], mut resolver: R) -> ast.Node {
-    if e.id != 0 {
-        return tx.create_jsx_factory_expression_from_entity_name(mut c, p, e, parent, mut resolver)
-    }
-    let ns_text = tx.jsx_options.react_namespace.clone()
-    let react = tx.create_react_namespace(mut c, p, ns_text, parent, mut resolver)
+priv fn JsxState.create_jsx_pseudo_factory_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, names: [ast.Atom], target: [u8], mut h: H) -> ast.Node {
+    if names.len() > 0 { return tx.create_jsx_factory_expression_from_names(mut c, p, names, parent, mut h) }
+    let ns = if tx.jsx_options.react_namespace == "" { ast.Atom {} } else { c.intern(p, tx.jsx_options.react_namespace) }
+    let react = tx.create_react_namespace(mut c, p, ns, parent, mut h)
     let target_id = c.new_identifier(p, target)
     c.overlay.new_property_access_expression(react, NONE, target_id, ast.NF_NONE)
 }
 
-priv fn JsxState.create_jsx_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut resolver: R) -> ast.Node {
-    let e = resolver.get_jsx_factory_entity(mut c, p, tx.current_source_file)
-    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, e, "createElement", mut resolver)
+priv fn JsxState.create_jsx_factory_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut h: H) -> ast.Node {
+    let names = tx.jsx_options.factory.clone()
+    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, names, "createElement", mut h)
 }
 
-priv fn JsxState.create_jsx_fragment_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut resolver: R) -> ast.Node {
-    let e = resolver.get_jsx_fragment_factory_entity(mut c, p, tx.current_source_file)
-    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, e, "Fragment", mut resolver)
+priv fn JsxState.create_jsx_fragment_factory_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut h: H) -> ast.Node {
+    let names = tx.jsx_options.fragment_factory.clone()
+    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, names, "Fragment", mut h)
 }
 
 priv fn JsxState.get_jsx_factory_callee_primitive(tx: JsxState, is_static_children: bool) -> str {
@@ -682,16 +681,12 @@ priv fn JsxState.get_jsx_factory_callee_primitive(tx: JsxState, is_static_childr
     "jsx"
 }
 
-priv fn JsxState.get_jsx_factory_callee<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, is_static_children: bool, mut resolver: R) -> ast.Node {
+priv fn JsxState.get_jsx_factory_callee(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, is_static_children: bool) -> ast.Node {
     let name = tx.get_jsx_factory_callee_primitive(is_static_children)
-    tx.get_implicit_import_for_name(mut c, p, name, mut resolver)
+    tx.get_implicit_import_for_name(mut c, p, name)
 }
 
-priv fn JsxState.get_implicit_jsx_fragment_reference<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, mut resolver: R) -> ast.Node {
-    tx.get_implicit_import_for_name(mut c, p, "Fragment", mut resolver)
-}
-
-priv fn JsxState.get_implicit_import_for_name<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, name: str, mut resolver: R) -> ast.Node {
+priv fn JsxState.get_implicit_import_for_name(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, name: str) -> ast.Node {
     let import_source = if name != "createElement" {
         ast.get_jsx_runtime_import(tx.import_specifier, tx.options.jsx)
     } else {
@@ -724,31 +719,31 @@ priv fn JsxState.get_implicit_import_for_name<R: JsxResolver>(mut tx: JsxState, 
     let generated_name = c.new_unique_name_ex(p, text.view_of(), options)
     let prop_name = c.new_identifier(p, name)
     let specifier = c.overlay.new_import_specifier(false, prop_name, generated_name)
-    resolver.set_referenced_import_declaration(p, generated_name, specifier)
+    c.set_referenced_import_declaration(generated_name, specifier)
     tx.utilized_specifiers[index.to_u64()].push(specifier)
     c.reader(p).import_specifier_name(specifier)
 }
 
-priv fn JsxState.visit_jsx_opening_like_element_create_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_opening_like_element_create_element<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut h: H) -> ast.Node {
     let tag_name = tx.get_tag_name(mut c, p, element)
     let attrs_node = c.reader(p).attributes(element)
     let attrs = if attrs_node.id != 0 { c.reader(p).list_items(c.reader(p).jsx_attributes_properties(attrs_node)) } else { Vec.new<ast.Node>() }
     let object_properties = if attrs.len() > 0 {
-        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, NONE, mut resolver)
+        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, NONE, mut h)
     } else {
         c.overlay.new_null_keyword()
     }
     let callee = if tx.import_specifier.len() == 0 {
-        tx.create_jsx_factory_expression(mut c, p, element, mut resolver)
+        tx.create_jsx_factory_expression(mut c, p, element, mut h)
     } else {
-        tx.get_implicit_import_for_name(mut c, p, "createElement", mut resolver)
+        tx.get_implicit_import_for_name(mut c, p, "createElement")
     }
     let new_children: Vec<ast.Node> = []
     if children.id != 0 && c.reader(p).list_len(children) > 0 {
         let count = c.reader(p).list_len(children)
         for i in 0..count {
             let child = c.reader(p).list_at(children, i)
-            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut h)
             if res.id != 0 { new_children.push(res) }
         }
     }
@@ -765,15 +760,15 @@ priv fn JsxState.visit_jsx_opening_like_element_create_element<R: JsxResolver>(m
     result
 }
 
-priv fn JsxState.visit_jsx_opening_fragment_create_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
-    let tag_name = tx.create_jsx_fragment_factory_expression(mut c, p, fragment, mut resolver)
-    let callee = tx.create_jsx_factory_expression(mut c, p, fragment, mut resolver)
+priv fn JsxState.visit_jsx_opening_fragment_create_element<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut h: H) -> ast.Node {
+    let tag_name = tx.create_jsx_fragment_factory_expression(mut c, p, fragment, mut h)
+    let callee = tx.create_jsx_factory_expression(mut c, p, fragment, mut h)
     let new_children: Vec<ast.Node> = []
     if children.id != 0 && c.reader(p).list_len(children) > 0 {
         let count = c.reader(p).list_len(children)
         for i in 0..count {
             let child = c.reader(p).list_at(children, i)
-            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut h)
             if res.id != 0 { new_children.push(res) }
         }
     }
@@ -800,9 +795,9 @@ priv fn JsxState.visit_jsx_text(mut tx: JsxState, mut c: emit.EmitContext, p: as
     c.new_string_literal(p, fixed)
 }
 
-priv fn JsxState.visit_jsx_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+priv fn JsxState.visit_jsx_expression<H: bind.Hooks + std.Storable>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut h: H) -> ast.Node {
     let old_expression = c.reader(p).jsx_expression_expression(node)
-    let e = tx.visit(mut c, p, old_expression, mut resolver)
+    let e = tx.visit(mut c, p, old_expression, mut h)
     if c.reader(p).jsx_expression_dot_dot_dot_token(node).id != 0 {
         return c.overlay.new_spread_element(e)
     }
