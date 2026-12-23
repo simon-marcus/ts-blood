@@ -10,6 +10,8 @@ struct MockSpecifierHost {
     use_existing_files: bool = false
     existing_files: Map<str, bool> = Map.new<str, bool>()
     file_exists_calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    package_json_entries: Vec<(str, resolve.InfoCacheEntry)> = []
+    nearest_package_json: Vec<(str, str)> = []
 }
 
 fn new_mock_host() -> MockSpecifierHost {
@@ -83,13 +85,15 @@ impl ModuleSpecifierGenerationHost for MockSpecifierHost {
         }
     }
     fn get_nearest_ancestor_directory_with_package_json(h: view MockSpecifierHost, dirname: view str) -> str {
-        let _ = h
-        let _ = dirname
-        ""
+        for i in 0..h.nearest_package_json.len() {
+            if h.nearest_package_json[i].0 == dirname { return h.nearest_package_json[i].1.clone() }
+        }
+        "".clone()
     }
     fn get_package_json_info(h: view MockSpecifierHost, pkg_json_path: view str) -> Option<resolve.InfoCacheEntry> {
-        let _ = h
-        let _ = pkg_json_path
+        for i in 0..h.package_json_entries.len() {
+            if h.package_json_entries[i].0 == pkg_json_path { return .Some(h.package_json_entries[i].1.clone()) }
+        }
         .None
     }
     fn get_default_resolution_mode_for_file(
@@ -354,10 +358,144 @@ test "is excluded by regex matches go regexp syntax" {
     assert is_excluded_by_regex("node_modules/pkg", ["^node_modules/"])
     assert !is_excluded_by_regex("x/node_modules/pkg", ["^node_modules/"])
     assert !is_excluded_by_regex("node_modules/pkg", ["^NODE_MODULES"])
-    assert is_excluded_by_regex("node_modules/pkg", ["/^NODE_MODULES/i"])
+    assert is_excluded_by_regex("node_modules/pkg", ["(?i:^NODE_MODULES)"])
     assert is_excluded_by_regex("a.test.ts", ["\\.test\\.ts$"])
     assert !is_excluded_by_regex("a.ts", ["\\.test\\.ts$"])
     assert is_excluded_by_regex("xxbarxx", ["foo|bar"])
-    assert !is_excluded_by_regex("ab", ["a**"])
+    assert is_excluded_by_regex("foo", ["^foo$"])
+    assert !is_excluded_by_regex("xfoo", ["^foo$"])
+    assert is_excluded_by_regex("abcz", ["^a.*z$"])
+    assert !is_excluded_by_regex("ab", ["^a.*z$"])
+    assert is_excluded_by_regex("a123", ["\\d+"])
+    assert is_excluded_by_regex("xb", ["[a-c]+"])
+    assert !is_excluded_by_regex("[", ["["])
+    assert is_excluded_by_regex("baaac", ["a{2,3}"])
+    assert !is_excluded_by_regex("bac", ["a{2,3}"])
+    assert is_excluded_by_regex("baac", ["a{2}"])
+    assert is_excluded_by_regex("a{,2}", ["a{,2}"])
+    assert is_excluded_by_regex("a{", ["a{"])
+    assert is_excluded_by_regex("xabab", ["(?:ab)+"])
+    assert is_excluded_by_regex("a\nb\nc", ["(?m)^b$"])
+    assert is_excluded_by_regex("a foo b", ["\\bfoo\\b"])
+    assert is_excluded_by_regex("afoo", ["\\Bfoo"])
+    assert is_excluded_by_regex("A", ["[^a-z]"])
+    assert is_excluded_by_regex("x42", ["[[:digit:]]+"])
+    assert is_excluded_by_regex("aa", ["a+?"])
+    assert is_excluded_by_regex("", ["^$"])
+    assert !is_excluded_by_regex("\n", ["."])
+    assert is_excluded_by_regex("\n", ["(?s)."])
+    assert is_excluded_by_regex("node_modules/pkg", ["/^NODE_MODULES/i"])
+    assert !is_excluded_by_regex("node_modules/pkg", ["/^NODE_MODULES/"])
+    assert is_excluded_by_regex("xxabc", ["/abc/x"])
     assert is_excluded_by_regex("a/b", ["/a\\/b/"])
+    assert !is_excluded_by_regex("ba", ["*a"])
+    assert !is_excluded_by_regex("ab", ["a**"])
+    assert !is_excluded_by_regex("a", ["a{2,1}"])
+    assert is_excluded_by_regex("}", ["}"])
+    assert is_excluded_by_regex("aB", ["a(?i)b"])
+    assert !is_excluded_by_regex("a(?i)b", ["a(?i)b"])
+    assert is_excluded_by_regex("ab", ["a(?i)b"])
 }
+
+
+test "count path components" {
+    assert count_path_components("./a/b/c") == 2
+    assert count_path_components("../a/b") == 2
+    assert count_path_components("a/b") == 1
+    assert count_path_components("") == 0
+}
+
+test "get package name from directory extra" {
+    assert get_package_name_from_directory("/repo/node_modules/pkg/lib/index.js") == "pkg"
+    assert get_package_name_from_directory("/repo/node_modules/@scope/pkg/lib/index.js") == "@scope/pkg"
+    assert get_package_name_from_directory("/repo/node_modules/.pnpm/pkg/index.js") == ""
+    assert get_package_name_from_directory("/repo/src/index.js") == ""
+}
+
+test "process entrypoint ending matrix" {
+    let host = new_mock_host()
+    let options = resolve.ResolveOptions {}
+    let source = SourceFileForSpecifierGeneration { file_name: "/project/src/main.ts" }
+    let e_fixed = resolve.ResolvedEntrypoint { module_specifier: "pkg/index.d.ts", ending: .Fixed }
+    assert process_entrypoint_ending(e_fixed, UserPreferences {}, host, options.clone(), source, [.Minimal]) == "pkg/index.d.ts"
+    let e_changeable = resolve.ResolvedEntrypoint { module_specifier: "pkg/index.d.ts", ending: .Changeable }
+    assert process_entrypoint_ending(e_changeable.clone(), UserPreferences {}, host, options.clone(), source, [.Minimal]) == "pkg"
+    assert process_entrypoint_ending(e_changeable.clone(), UserPreferences {}, host, options.clone(), source, [.Index]) == "pkg/index"
+    assert process_entrypoint_ending(e_changeable.clone(), UserPreferences {}, host, options.clone(), source, [.JsExtension]) == "pkg/index.js"
+    assert process_entrypoint_ending(e_changeable.clone(), UserPreferences {}, host, options.clone(), source, [.TsExtension]) == "pkg/index.js"
+    let e_ts = resolve.ResolvedEntrypoint { module_specifier: "pkg/index.ts", ending: .Changeable }
+    assert process_entrypoint_ending(e_ts.clone(), UserPreferences {}, host, options.clone(), source, [.Minimal]) == "pkg"
+    assert process_entrypoint_ending(e_ts.clone(), UserPreferences {}, host, options.clone(), source, [.Index]) == "pkg/index"
+    assert process_entrypoint_ending(e_ts.clone(), UserPreferences {}, host, options.clone(), source, [.JsExtension]) == "pkg/index.js"
+    assert process_entrypoint_ending(e_ts.clone(), UserPreferences {}, host, options.clone(), source, [.TsExtension]) == "pkg/index.ts"
+    let e_js = resolve.ResolvedEntrypoint { module_specifier: "pkg/index.js", ending: .Changeable }
+    assert process_entrypoint_ending(e_js.clone(), UserPreferences {}, host, options.clone(), source, [.Minimal]) == "pkg"
+    assert process_entrypoint_ending(e_js.clone(), UserPreferences {}, host, options.clone(), source, [.Index]) == "pkg/index"
+    assert process_entrypoint_ending(e_js.clone(), UserPreferences {}, host, options.clone(), source, [.JsExtension]) == "pkg/index.js"
+    let e_dmts = resolve.ResolvedEntrypoint { module_specifier: "pkg/index.d.mts", ending: .Changeable }
+    assert process_entrypoint_ending(e_dmts.clone(), UserPreferences {}, host, options.clone(), source, [.Minimal]) == "pkg/index.mjs"
+    assert process_entrypoint_ending(e_dmts.clone(), UserPreferences {}, host, options.clone(), source, [.JsExtension]) == "pkg/index.mjs"
+    let e_json = resolve.ResolvedEntrypoint { module_specifier: "pkg/data.json", ending: .Changeable }
+    assert process_entrypoint_ending(e_json, UserPreferences {}, host, options, source, [.Minimal]) == "pkg/data.json"
+    host.close()
+}
+
+fn install_package_json(mut host: MockSpecifierHost, cs: base.path.CaseSensitivity, dir: view str, json: view str) {
+    let (fields, parseable) = resolve.parse_package_json(std.bytes.of_str(json))
+    let pd = resolve.new_package_directory(dir, cs)
+    let pj_path: str = "${dir}/package.json"
+    host.package_json_entries.push((pj_path, resolve.InfoCacheEntry {
+        package_directory: pd,
+        directory_exists: true,
+        contents: .Some(resolve.PackageJson { fields, parseable }),
+    }))
+}
+
+test "module specifier from package exports" {
+    let host = new_mock_host()
+    host.current_dir = "/project"
+    install_package_json(mut host, .CaseSensitive, "/project/node_modules/pkg", "{\"name\":\"pkg\",\"types\":\"index.d.ts\",\"exports\":{\".\":\"./index.d.ts\"}}")
+    let options = resolve.ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext }
+    let source = SourceFileForSpecifierGeneration { file_name: "/project/src/main.ts" }
+    let spec = get_module_specifier(options, host, source, "/project/src/main.ts", "", "/project/node_modules/pkg/index.d.ts", ModuleSpecifierOptions {})
+    assert spec == "pkg"
+    host.close()
+}
+
+test "module specifier from paths mapping" {
+    let host = new_mock_host()
+    host.current_dir = "/project"
+    let map: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+    let vals: Vec<str> = Vec.new<str>()
+    vals.push("./src/*")
+    map.insert("@app/*", move vals)
+    let options = resolve.ResolveOptions {
+        module_resolution: .Bundler,
+        module: .ESNext,
+        target: .ESNext,
+        paths: .Some(map),
+    }
+    let source = SourceFileForSpecifierGeneration { file_name: "/project/src/sub/main.ts" }
+    let spec = get_module_specifier(options, host, source, "/project/src/sub/main.ts", "", "/project/src/foo.ts", ModuleSpecifierOptions {})
+    assert spec == "@app/foo"
+    host.close()
+}
+
+test "module specifier from package json imports" {
+    let host = new_mock_host()
+    host.current_dir = "/project"
+    install_package_json(mut host, .CaseSensitive, "/project", "{\"name\":\"root\",\"imports\":{\"#foo/*\":\"./src/*\"}}")
+    host.nearest_package_json.push(("/project/src/sub", "/project"))
+    let options = resolve.ResolveOptions {
+        module_resolution: .Bundler,
+        module: .ESNext,
+        target: .ESNext,
+        resolve_package_json_imports: .True,
+    }
+    let prefs = UserPreferences { import_module_specifier_preference: .NonRelative }
+    let source = SourceFileForSpecifierGeneration { file_name: "/project/src/sub/main.ts" }
+    let spec = update_module_specifier(options, host, source, "/project/src/sub/main.ts", "", "/project/src/foo.ts", prefs, ModuleSpecifierOptions {})
+    assert spec == "#foo/foo.js"
+    host.close()
+}
+
