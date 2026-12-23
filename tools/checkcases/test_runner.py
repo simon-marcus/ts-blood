@@ -26,8 +26,8 @@ for cmd in sys.stdin:
     print('done', flush=True)
 """)
             path.chmod(0o755)
-            args = SimpleNamespace(worker=str(path), jobs=1, timeout=1)
-            cases = [(cmd, {"errors": b"", "types": b""}, (cmd + "\n").encode())
+            args = SimpleNamespace(worker=str(path), jobs=1, timeout=1, progress=False)
+            cases = [(cmd, {"errors": b"", "types": b""}, (cmd + "\n").encode(), ())
                      for cmd in ("before", "trap", "after", "timeout", "last")]
             answers = asyncio.run(runner["run"](args, cases))
             self.assertEqual(answers["trap"]["errors"], ("passed", []))

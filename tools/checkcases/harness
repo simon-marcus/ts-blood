@@ -5,6 +5,7 @@ import asyncio
 import collections
 import difflib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -35,6 +36,9 @@ def cases(pack, selected, pattern):
         want = {}
         files = {}
         for name, value in fields(io.BytesIO(pack.read(key))):
+            if name == "options":
+                opts = json.loads(value)
+                library_key = (opts.get("target", 0), str(opts.get("lib")), bool(opts.get("noLib")))
             if name in STAGES:
                 want[name] = value
             elif name not in ("absent", "trace", "contentmapper"):
@@ -52,7 +56,7 @@ def cases(pack, selected, pattern):
             index.extend(f"{ref}\t{len(data)}\t{len(record)}\n".encode())
             data.extend(record)
         payload = field("stages", ",".join(expected).encode()) + field("stage", b"cases") + field("index", index) + data
-        yield key[5:], expected, len(payload).to_bytes(4, "little") + payload
+        yield key[5:], expected, len(payload).to_bytes(4, "little") + payload, library_key
 
 
 def codes(text):
@@ -76,7 +80,11 @@ def difference(stage, want, got):
 
 def trap(stderr, status):
     lines = stderr.decode("utf8", "backslashreplace").strip().splitlines()
-    return (lines[0] if lines else f"worker exit {status}").replace(str(Path.cwd()) + "/", "")
+    reason = (lines[0] if lines else f"worker exit {status}").replace(str(Path.cwd()) + "/", "")
+    # Blood includes the generic instantiation hash and load address in
+    # backtraces. Group todos by their diagnostic text, other traps by site.
+    reason = re.sub(r"^(?:.*/)?base\.blood:\d+: ", "", reason)
+    return re.sub(r"#[a-f0-9]{64}\b", "", reason)
 
 
 async def exchange(proc, payload, results, expected, show):
@@ -105,12 +113,15 @@ async def exchange(proc, payload, results, expected, show):
 
 
 async def run(args, jobs):
-    queue = iter(jobs)
+    # Keep the common library sets together. The report is always in key order.
+    queue = iter(sorted(jobs, key=lambda job: job[3]))
     answers = {}
     async def worker():
         proc = None
         try:
-            for key, expected, payload in queue:
+            for key, expected, payload, _ in queue:
+                if args.progress and len(answers) % 250 == 0:
+                    print(f"{len(answers)}/{len(jobs)} dispatched", file=sys.stderr, flush=True)
                 if proc is None:
                     proc = await asyncio.create_subprocess_exec(args.worker, stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -138,6 +149,8 @@ async def run(args, jobs):
             if proc is not None:
                 if proc.returncode is None:
                     proc.stdin.close()
+                    if sys.exc_info()[0] is not None:
+                        proc.kill()
                 await proc.wait()
                 await stderr
     await asyncio.gather(*(worker() for _ in range(min(args.jobs, len(jobs)))))
@@ -170,10 +183,13 @@ def main():
     parser.add_argument("--worker", default="out/checkcases/worker")
     parser.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 1, 12))
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--progress", action="store_true")
     parser.add_argument("--status", action="store_true", help="write a Markdown report to stdout")
     args = parser.parse_args()
     stages = {"check": CHECK, "emit": EMIT, "all": STAGES}.get(args.stage, (args.stage,))
     start = time.monotonic()
+    if args.status and args.filter:
+        parser.error("status reports require the full pack")
     if args.timeout <= 0 or args.jobs <= 0:
         parser.error("jobs and timeout must be positive")
     try:
