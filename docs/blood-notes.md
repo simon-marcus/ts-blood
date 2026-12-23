@@ -231,3 +231,7 @@ See `base/vfs/cached.blood`.
 - `$` in a string needs `$$`, in a byte literal it doesn't: `'$'`.
 - Tests print with `dbg(x)`. Packages that only tests need go to `test_deps` in package.blood.
 - `Map.get` of a value that isn't `Copy`: `get_view` or `get_cloned`.
+
+## Notes from program
+
+- Blood omits files ending in `_spec.blood` from release builds. Public functions in such a file can appear unbound in a dependent package. Renaming `file_spec.blood` to `file_specs.blood` made both path converters visible.
