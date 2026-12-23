@@ -1,0 +1,137 @@
+namespace program
+
+@derive(Copy, Eq)
+pub enum EmitOnly { All, Js, Dts, BuilderSignature }
+
+pub struct EmitOptions {
+    pub only: EmitOnly = .All
+    pub force: bool = false
+    pub target_source_files: Option<Vec<u32>> = .None
+    pub emit_bom: bool = false
+    pub crlf: bool = false
+    pub remove_comments: bool = false
+    pub no_emit_helpers: bool = false
+    pub strip_internal: bool = false
+    /// Pre-emit diagnostics collected by the caller when noEmitOnError is set.
+    pub errors: Vec<EmitDiagnostic> = []
+}
+
+pub fn EmitOptions.force_paths(o: EmitOptions) -> emit.sourcemap.ForceEmitPaths {
+    emit.sourcemap.ForceEmitPaths {
+        dts: o.only is .BuilderSignature || (o.force && o.only is .Dts),
+        js: o.force && o.only is .Js,
+        declaration_map: o.force && o.only is .Dts
+    }
+}
+
+/// One mutable transformer per checker. Printers only need the resulting overlay.
+pub trait EmitTransform {
+    fn script(mut t: Self, mut c: emit.EmitContext, p: Program, cfg: Config, file: u32) -> ast.Node
+    fn declaration(mut t: Self, mut c: emit.EmitContext, p: Program, cfg: Config, file: u32, path: view str, options: EmitOptions) -> (ast.Node, Vec<ast.FileDiagnostic>)
+}
+
+struct Emitter {
+    file: u32
+    context: emit.EmitContext
+    paths: emit.sourcemap.OutputPaths
+    js: ast.Node = ast.Node {}
+    dts: ast.Node = ast.Node {}
+    diagnostics: Vec<ast.FileDiagnostic> = []
+    result: EmitResult = EmitResult {}
+}
+
+pub fn Program.get_source_files_to_emit(p: Program, cfg: Config, o: EmitOptions) -> Vec<u32> {
+    let force = o.force_paths()
+    let out: Vec<u32> = []
+    if o.target_source_files is .Some(targets) {
+        for file in targets {
+            let i = file.to_u64()
+            if source_file_may_be_emitted(p.syntax.files[i],p.graph.files[i],cfg,p.graph.cs,force) { out.push(file) }
+        }
+    } else {
+        for i in 0..p.syntax.files.len() {
+            if source_file_may_be_emitted(p.syntax.files[i],p.graph.files[i],cfg,p.graph.cs,force) { out.push(i.to_u32()) }
+        }
+    }
+    out
+}
+
+priv fn transform_file<T: EmitTransform>(mut t: T, p: Program, cfg: Config, paths: emit.sourcemap.OutputPathsOptions, blocked: Map<str,bool>, o: EmitOptions, file: u32) -> Emitter {
+    let f = p.syntax.files[file.to_u64()]
+    let outputs = emit.sourcemap.get_output_paths_for(f.file_name, f.is_json_source_file(), f.content_mapper(), paths, p.graph, o.force_paths())
+    let e = Emitter { file, context: emit.EmitContext.new(p.syntax), paths: move outputs }
+    if o.only is .All | .Js && e.paths.js_file_path != "" {
+        if !o.force && (cfg.no_emit.is_true() || blocked.contains(p.graph.cs.canonicalize(e.paths.js_file_path))) {
+            e.result.emit_skipped = true
+        } else {
+            e.js = t.script(mut e.context, p, cfg, file)
+        }
+    }
+    if !(o.only is .Js) && e.paths.declaration_file_path != "" {
+        // Even blocked declarations must contribute diagnostics.
+        let (root, diags) = t.declaration(mut e.context, p, cfg, file, e.paths.declaration_file_path, o)
+        e.diagnostics = move diags
+        if !o.force && !(o.only is .BuilderSignature) && (cfg.no_emit.is_true() || blocked.contains(p.graph.cs.canonicalize(e.paths.declaration_file_path)) || !e.diagnostics.is_empty()) {
+            e.result.emit_skipped = true
+        } else { e.dts = root }
+    }
+    e
+}
+
+priv fn print_file<W: WriteFile>(move e: Emitter, p: Program, cfg: Config, o: EmitOptions, w: W) -> EmitResult needs { base.vfs.Files } {
+    let s = emit.printer.Source.new(p.syntax, e.context)
+    if e.js.id != 0 { print_source_file(mut e.result, w, s, e.file, e.js, p.graph, cfg, o, e.paths.js_file_path, e.paths.source_map_file_path, false, e.diagnostics) }
+    if e.dts.id != 0 { print_source_file(mut e.result, w, s, e.file, e.dts, p.graph, cfg, o, e.paths.declaration_file_path, e.paths.declaration_map_path, true, e.diagnostics) }
+    let out = EmitResult { emit_skipped: e.result.emit_skipped }
+    for d in move e.diagnostics { out.diagnostics.push(EmitDiagnostic { file: .Some(e.file), diagnostic: move d }) }
+    out.combine(move e.result)
+    out
+}
+
+struct Group<T> { worker: T, indices: Vec<u64> = [], ready: Vec<Emitter> = [] }
+
+/// Go: Program.Emit. Each checker transforms its files in reverse input order.
+/// Writes can finish in any order. The caller gets its checkers back in place.
+pub fn Program.emit_files<T: EmitTransform + std.Portable + std.Storable, W: WriteFile + std.Shareable>(p: Program, cfg: Config, blocked: Map<str,bool>, o: EmitOptions, mut workers: Vec<T>, w: W) -> EmitResult needs { std.tasks.Tasks, base.vfs.Files } {
+    if !o.force && !(o.only is .BuilderSignature) {
+        if cfg.no_emit.is_true() { return EmitResult { emit_skipped: o.target_source_files.is_some() } }
+        if !o.errors.is_empty() { return EmitResult { emit_skipped: true, diagnostics: o.errors.clone() } }
+    }
+    let files = p.get_source_files_to_emit(cfg,o)
+    let paths = cfg.output_options()
+    let result = EmitResult {}
+    if files.is_empty() { return result }
+    assert workers.len() == p.assignment.count
+    if cfg.single_threaded {
+        let parts: Vec<EmitResult> = []
+        for i in 0..files.len() {
+            let e = transform_file(mut workers[0], p,cfg,paths,blocked,o,files[files.len()-1-i])
+            parts.push(print_file(move e,p,cfg,o,w))
+        }
+        parts.reverse()
+        for r in move parts { result.combine(move r) }
+        return result
+    }
+    let groups: Vec<Group<T>> = []
+    let pool = std.mem.take(mut workers)
+    for worker in move pool { groups.push(Group { worker: move worker }) }
+    for i in 0..files.len() { groups[p.assignment.checker[files[i].to_u64()].to_u64()].indices.push(i) }
+    std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut chunk =>
+        for j in 0..chunk[0].indices.len() {
+            let index = chunk[0].indices[chunk[0].indices.len()-1-j]
+            chunk[0].ready.push(transform_file(mut chunk[0].worker,p,cfg,paths,blocked,o,files[index]))
+        }
+    }
+    let jobs: Vec<PrintJob> = [PrintJob { item: .None } for _ in 0..files.len()]
+    for group in move groups {
+        workers.push(move group.worker)
+        for index in group.indices { jobs[index].item = .Some(group.ready.pop() ?? base.todo("program: missing transformed file")) }
+    }
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut chunk =>
+        let .Some(e) = std.mem.take(mut chunk[0].item) else { return }
+        chunk[0].result = print_file(move e,p,cfg,o,w)
+    }
+    for job in move jobs { result.combine(move job.result) }
+    result
+}
+struct PrintJob { item: Option<Emitter>, result: EmitResult = EmitResult {} }

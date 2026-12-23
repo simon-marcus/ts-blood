@@ -1,0 +1,81 @@
+namespace program
+
+priv struct IdentityTransform { order: Vec<u32> = [], error: bool = false }
+impl EmitTransform for IdentityTransform {
+    fn script(mut t: IdentityTransform, mut c: emit.EmitContext, p: Program, cfg: Config, file: u32) -> ast.Node {
+        t.order.push(file)
+        p.syntax.files[file.to_u64()].root
+    }
+    fn declaration(mut t: IdentityTransform, mut c: emit.EmitContext, p: Program, cfg: Config, file: u32, path: view str, options: EmitOptions) -> (ast.Node, Vec<ast.FileDiagnostic>) {
+        let f = p.syntax.files[file.to_u64()].root
+        let n = c.update(p.syntax, c.overlay.new_source_file(p.syntax.source_file_statements(f), p.syntax.source_file_end_of_file_token(f)), f)
+        c.set_declaration_file(n, emit.DeclarationFile {})
+        let errors: Vec<ast.FileDiagnostic> = []
+        if t.error { errors.push(ast.FileDiagnostic { span: ast.Span { pos: 0, end: 1 }, message: diag.A_FILE_CANNOT_HAVE_A_REFERENCE_TO_ITSELF }) }
+        (n, move errors)
+    }
+}
+priv struct InspectWriter {}
+impl WriteFile for InspectWriter {
+    fn write_file(w: InspectWriter, path: view str, text: [u8], data: WriteFileData) -> WriteResult {
+        if path.ends_with(".map") {
+            assert data.source_map_url_pos == 0 && text.starts_with("{")
+        } else {
+            assert text.starts_with("﻿x;\r\n//# sourceMappingURL=")
+            assert data.source_map_url_pos == 4
+            if path.ends_with(".d.ts") { assert text.ends_with("a%20b.d.ts.map") }
+            else { assert text.ends_with("a%20b.js.map") }
+        }
+        .Written
+    }
+}
+
+test "emit preserves checker order and file result order on all threads" {
+    for single in [true,false] {
+        let cfg = Config { roots: ["/src/1/a b.ts","/src/2/a b.ts","/src/3/a b.ts","/src/4/a b.ts"], no_lib: true,
+            single_threaded: single, checkers: .Some(2), source_map: .True, resolution: resolve.ResolveOptions {
+                out_dir: "/out", declaration: .True, declaration_map: .True } }
+        let state = base.vfs.memory_new(.CaseSensitive)
+        for name in cfg.roots { base.vfs.memory_add_file(state,name,"x;") }
+        provide { base.vfs.Files.Memory(move state), std.tasks.PoolTasks } {
+            let p = load(cfg)
+            let workers = [IdentityTransform {} for _ in 0..p.assignment.count]
+            let r = p.emit_files(cfg,Map.new(),EmitOptions { emit_bom: true, crlf: true },mut workers,InspectWriter {})
+            assert !r.emit_skipped && r.diagnostics.is_empty()
+            assert r.emitted_files.len() == 16 && r.source_maps.len() == 8
+            for i in 0..4 {
+                let base_name = "/out/${i+1}/a b"
+                assert r.emitted_files[i*4] == "${base_name}.js.map"
+                assert r.emitted_files[i*4+1] == "${base_name}.js"
+                assert r.emitted_files[i*4+2] == "${base_name}.d.ts.map"
+                assert r.emitted_files[i*4+3] == "${base_name}.d.ts"
+                assert r.source_maps[i*2].generated_file == "${base_name}.js"
+                assert r.source_maps[i*2+1].generated_file == "${base_name}.d.ts"
+            }
+            for worker in workers {
+                for j in 1..worker.order.len() { assert worker.order[j-1] > worker.order[j] }
+            }
+        }
+    }
+}
+
+test "inline script maps do not inline declarations and diagnostics block dts only" {
+    let state = base.vfs.memory_new(.CaseSensitive)
+    base.vfs.memory_add_file(state,"/x.ts","x;")
+    let cfg = Config { roots: ["/x.ts"], no_lib: true, inline_source_map: .True, inline_sources: .True,
+        resolution: resolve.ResolveOptions { declaration: .True, declaration_map: .True } }
+    provide { base.vfs.Files.Memory(move state), std.tasks.PoolTasks } {
+        let p = load(cfg)
+        let workers: Vec<IdentityTransform> = [IdentityTransform { error: true }]
+        let r = p.emit_files(cfg,Map.new(),EmitOptions {},mut workers,DiskWriter {})
+        assert r.emit_skipped && r.diagnostics.len() == 1 && r.emitted_files.len() == 1
+        let js = base.vfs.Files.read_file("/x.js") ?? []
+        assert js.view_of().starts_with("x;\n//# sourceMappingURL=data:application/json;base64,")
+        assert r.source_maps[0].source_map.sources_content.len() == 1
+        let d = p.emit_files(cfg,Map.new(),EmitOptions { only: .Dts, force: true },mut workers,DiskWriter {})
+        assert !d.emit_skipped && d.emitted_files.len() == 2 && d.source_maps.len() == 1
+        assert d.source_maps[0].source_map.sources_content.is_empty()
+        let text = base.vfs.Files.read_file("/x.d.ts") ?? []
+        assert text.view_of().eq("x;\n//# sourceMappingURL=x.d.ts.map")
+    }
+}

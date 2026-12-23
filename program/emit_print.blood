@@ -1,0 +1,142 @@
+namespace program
+
+pub struct SourceMapEmitResult {
+    pub input_source_file_names: Vec<str>
+    pub source_map: emit.sourcemap.RawSourceMap
+    pub generated_file: str
+}
+
+pub struct WriteFileData {
+    pub source_file: u32
+    /// Byte position before prepending the BOM. Zero for maps, -1 for unmapped output.
+    pub source_map_url_pos: i64 = 0
+    pub diagnostics: [ast.FileDiagnostic]
+}
+
+pub enum WriteResult { Disk, Written, SkippedDts, Error(str) }
+pub trait WriteFile {
+    fn write_file(writer: Self, path: view str, text: [u8], data: WriteFileData) -> WriteResult
+}
+
+pub struct DiskWriter {}
+impl WriteFile for DiskWriter {
+    fn write_file(writer: DiskWriter, path: view str, text: [u8], data: WriteFileData) -> WriteResult {
+        .Disk
+    }
+}
+
+pub struct EmitDiagnostic {
+    pub file: Option<u32>
+    pub diagnostic: ast.FileDiagnostic
+}
+
+pub struct EmitResult {
+    pub emit_skipped: bool = false
+    pub diagnostics: Vec<EmitDiagnostic> = []
+    pub emitted_files: Vec<str> = []
+    pub source_maps: Vec<SourceMapEmitResult> = []
+}
+
+fn EmitResult.combine(mut result: EmitResult, move other: EmitResult) {
+    if other.emit_skipped { result.emit_skipped = true }
+    result.diagnostics.append_move(move other.diagnostics)
+    result.emitted_files.append_move(move other.emitted_files)
+    result.source_maps.append_move(move other.source_maps)
+}
+
+fn script_target(t: resolve.ScriptTarget) -> syntax.scan.ScriptTarget {
+    match t {
+        .None => .None, .ES5 => .ES5, .ES2015 => .ES2015, .ES2016 => .ES2016, .ES2017 => .ES2017,
+        .ES2018 => .ES2018, .ES2019 => .ES2019, .ES2020 => .ES2020, .ES2021 => .ES2021, .ES2022 => .ES2022,
+        .ES2023 => .ES2023, .ES2024 => .ES2024, .ES2025 => .ES2025, .ES2026 => .ES2026, .ESNext => .ESNext, .JSON => .JSON
+    }
+}
+
+fn get_source_root(cfg: Config) -> str {
+    if cfg.source_root == "" { "" } else { base.path.ensure_trailing_directory_separator(cfg.source_root) }
+}
+
+fn get_map_root_directory(g: Graph, cfg: Config, source: view str) -> str {
+    let directory = base.path.source_map_location_resolve_directory(cfg.map_root, g.common, cfg.base_directory)
+    base.path.get_directory_path(emit.sourcemap.get_source_file_name_in_new_dir(source, directory, g.common, g.cs))
+}
+
+fn get_source_map_directory(g: Graph, cfg: Config, path: view str, source: view str) -> str {
+    if cfg.source_root != "" { return g.common.clone() }
+    if cfg.map_root != "" { return get_map_root_directory(g, cfg, source) }
+    base.path.get_directory_path(path)
+}
+
+fn get_source_mapping_url(g: Graph, cfg: Config, path: view str, map_path: view str, source: view str) -> str {
+    let name = base.path.get_base_file_name(map_path)
+    if cfg.map_root == "" { return base.text.encode_uri(name) }
+    let directory = get_map_root_directory(g, cfg, source)
+    let full = base.path.rooted_directory_path_resolve_file(directory, name)
+    if base.path.source_map_location_is_relative(cfg.map_root) {
+        return base.text.encode_uri(base.path.get_relative_path_to_directory_or_url(base.path.get_directory_path(path), full, true, g.cs))
+    }
+    base.text.encode_uri(full)
+}
+
+priv fn EmitResult.write_text<W: WriteFile>(mut result: EmitResult, w: W, path: view str, generated: view str, bytes: [u8], data: WriteFileData) needs { base.vfs.Files } {
+    let failure: Option<str> = match w.write_file(path, bytes, data) {
+        .Disk => if base.vfs.Files.write_file(path,bytes) { .None } else { .Some("write failed") },
+        .Written => .None,
+        .SkippedDts => return,
+        .Error(message) => .Some(move message)
+    }
+    if failure is .Some(error) {
+        result.diagnostics.push(EmitDiagnostic { file: .None, diagnostic: ast.FileDiagnostic {
+            span: ast.Span { pos: std.u32.MAX, end: std.u32.MAX }, message: diag.COULD_NOT_WRITE_FILE_0_COLON_1, args: [generated.to_owned(), move error] } })
+    } else { result.emitted_files.push(path.to_owned()) }
+}
+
+fn print_source_file<W: WriteFile>(mut result: EmitResult, w: W, s: emit.printer.Source, file: u32, root: ast.Node, g: Graph, cfg: Config, options: EmitOptions, path: view str, map_path: view str, dts: bool, diagnostics: [ast.FileDiagnostic]) needs { base.vfs.Files } {
+    let source = s.file(file).file_name
+    let inline = !dts && cfg.inline_source_map.is_true()
+    let maps = if dts { !(options.only is .BuilderSignature) && cfg.resolution.declaration_map.is_true() } else { cfg.source_map.is_true() || inline }
+    let printer = emit.printer.Printer.new(emit.printer.Options {
+        crlf: options.crlf, remove_comments: options.remove_comments, no_emit_helpers: dts || options.no_emit_helpers,
+        target: script_target(if dts { cfg.resolution.get_emit_script_target() } else { cfg.resolution.target }),
+        inline_sources: !dts && cfg.inline_sources.is_true(), only_print_jsdoc_style: dts,
+        omit_brace_source_map_positions: dts, map_source_position: dts
+    })
+    let url_pos = -1i64
+    let text: Vec<u8> = []
+    if maps && !base.path.has_json_file_extension(source) {
+        let gen = emit.sourcemap.Generator.new(base.path.get_base_file_name(path), get_source_root(cfg), get_source_map_directory(g, cfg, path, source), g.cs)
+        text = printer.emit_file_with_source_map(s, root, mut gen)
+        let map = gen.raw_source_map()
+        let json = emit.sourcemap.raw_source_map_to_json_bytes(map)
+        result.source_maps.push(SourceMapEmitResult { input_source_file_names: [name.clone() for name in gen.sources()], source_map: move map, generated_file: path.to_owned() })
+        let url = if inline {
+            let b = std.bytes.Bytes.new()
+            b.push_str("data:application/json;base64,")
+            emit.sourcemap.base64_encode_bytes(mut b, json)
+            b.to_str() ?? ""
+        } else { get_source_mapping_url(g, cfg, path, map_path, source) }
+        if url != "" {
+            finish_line(mut text, options.crlf)
+            url_pos = text.len().to_i64()
+            text.append_move(std.bytes.of_str("//# sourceMappingURL="))
+            text.append_move(std.bytes.of_str(url))
+        }
+        if map_path != "" {
+            let data = WriteFileData { source_file: file, diagnostics: [] }
+            result.write_text(w, map_path, path, json, data)
+        }
+    } else {
+        text = printer.emit_file(s, root)
+        finish_line(mut text, options.crlf)
+    }
+    if options.emit_bom { text = base.text.add_utf8_byte_order_mark(text) }
+    let data = WriteFileData { source_file: file, source_map_url_pos: url_pos, diagnostics }
+    result.write_text(w, path, path, text, data)
+}
+
+priv fn finish_line(mut text: Vec<u8>, crlf: bool) {
+    if !text.is_empty() && text[text.len()-1] != '\n' {
+        if crlf { text.push('\r') }
+        text.push('\n')
+    }
+}
