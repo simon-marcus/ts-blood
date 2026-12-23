@@ -1,0 +1,697 @@
+/// Document positions <-> source map positions, ported from
+/// internal/sourcemap/source_mapper.go.
+namespace emit.sourcemap
+
+@derive(Copy, Eq)
+pub struct MappedPosition {
+    pub generated_position: i64 = -1
+    pub source_position: i64 = -1
+    pub source_index: i64 = MISSING_SOURCE
+    pub name_index: i64 = MISSING_NAME
+}
+
+pub fn MappedPosition.is_source_mapped_position(m: MappedPosition) -> bool {
+    m.source_index != MISSING_SOURCE && m.source_position != -1
+}
+
+@derive(Eq, Show)
+pub struct DocumentPosition {
+    pub file_name: str
+    pub pos: i64
+}
+
+pub fn DocumentPosition.new(file_name: view str, pos: i64) -> DocumentPosition {
+    DocumentPosition { file_name: file_name.to_owned(), pos }
+}
+
+/// Go: sourcemap.Host.
+pub trait Host {
+    fn case_sensitivity(h: Self) -> base.path.CaseSensitivity
+    fn get_ecma_line_info(h: Self, file_name: view str) -> Option<EcmaLineInfo>
+    fn read_file(h: Self, file_name: view str) -> Option<str>
+}
+
+pub struct DocumentPositionMapper {
+    priv case_sensitivity: base.path.CaseSensitivity
+    priv source_file_absolute_paths: Vec<str>
+    priv source_mappings_by_path: Map<base.path.PathKey, Vec<MappedPosition>>
+    priv generated_absolute_file_path: str
+    priv generated_mappings: Vec<MappedPosition>
+    priv source_mappings: Vec<Vec<MappedPosition>>
+}
+
+pub struct ParsedRawSourceMap {
+    pub source_map: RawSourceMap
+    pub source_root: Option<str>
+    pub null_sources: Vec<bool>,
+}
+
+priv fn own_string(s: view str) -> str {
+    s.to_owned()
+}
+
+/// Parses RawSourceMap with Go's `internal/json.Unmarshal` field rules.
+/// Go: sourcemap.tryParseRawSourceMap (returns nil on bad JSON or version != 3).
+pub fn parse_raw_source_map(contents: view str) -> Option<ParsedRawSourceMap> {
+    let bytes: [u8] = contents
+    let value = try { base.json.parse(bytes)? } catch { base.json.JsonError { .. } => return .None }
+    if !value.is_object() {
+        return .None
+    }
+    let version: i64 = if value_has_field(value, "version") {
+        let .Some(field) = field_view(value, "version") else { return .None }
+        match parse_go_int(field) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        0
+    }
+    if version != 3 {
+        return .None
+    }
+
+    let file: str = match string_field(value, "file") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let source_root: Option<str> = match field_view(value, "sourceRoot") {
+        .None => .None,
+        .Some(field) => match field {
+            .Null => .None,
+            .Str(s) => .Some(s.clone()),
+            _ => return .None,
+        },
+    }
+    let sources_and_null = match parse_nullable_string_array(value, "sources") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let names: Vec<str> = match parse_string_array(value, "names") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mappings: str = match string_field(value, "mappings") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let sources_content: Vec<Option<str>> = match parse_optional_string_array(value, "sourcesContent") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let root_field: str = match source_root {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let source_map = RawSourceMap {
+        version,
+        file,
+        source_root: root_field,
+        sources: sources_and_null.0,
+        names,
+        mappings,
+        sources_content,
+    }
+    .Some(ParsedRawSourceMap {
+        source_map,
+        source_root,
+        null_sources: sources_and_null.1,
+    })
+}
+
+priv fn field_view(value: base.json.Value, key: view str) -> Option<view base.json.Value> {
+    base.json.Value.get_view(value, key)
+}
+
+priv fn value_has_field(value: base.json.Value, key: view str) -> bool {
+    field_view(value, key).is_some()
+}
+
+priv fn parse_go_int(v: view base.json.Value) -> Option<i64> {
+    match v {
+        .Null => return .Some(0),
+        .Number(n) => {
+            if !n.is_finite() {
+                return .None
+            }
+            if n < -9223372036854775808.0 || n >= 9223372036854775808.0 {
+                return .None
+            }
+            let i: i64 = n.to_i64()
+            if i.to_f64() != n {
+                return .None
+            }
+            .Some(i)
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_go_string(v: view base.json.Value) -> Option<str> {
+    match v {
+        .Null => .Some(""),
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn string_field(value: base.json.Value, key: view str) -> Option<str> {
+    match field_view(value, key) {
+        .Some(field) => parse_go_string(field),
+        .None => .Some(""),
+    }
+}
+
+priv fn parse_string_array(value: base.json.Value, key: view str) -> Option<Vec<str>> {
+    match field_view(value, key) {
+        .None => return .Some([]),
+        .Some(field) => match field {
+            .Null => return .Some([]),
+            .Array(array) => {
+                let out: Vec<str> = []
+                for i in 0..array.len() {
+                    let .Some(item) = array.get_view(i) else { return .None }
+                    match parse_go_string(item) {
+                        .Some(s) => out.push(s),
+                        .None => return .None,
+                    }
+                }
+                .Some(move out)
+            },
+            _ => .None,
+        },
+    }
+}
+
+priv fn parse_nullable_string_array(value: base.json.Value, key: view str) -> Option<(Vec<str>, Vec<bool>)> {
+    match field_view(value, key) {
+        .None => return .Some(([], [])),
+        .Some(field) => match field {
+            .Null => return .Some(([], [])),
+            .Array(array) => {
+                let values: Vec<str> = []
+                let nulls: Vec<bool> = []
+                for i in 0..array.len() {
+                    let .Some(item) = array.get_view(i) else { return .None }
+                    match item {
+                        .Null => {
+                            values.push("")
+                            nulls.push(true)
+                        },
+                        .Str(s) => {
+                            values.push(own_string(s))
+                            nulls.push(false)
+                        },
+                        _ => return .None,
+                    }
+                }
+                .Some((move values, move nulls))
+            },
+            _ => .None,
+        },
+    }
+}
+
+priv fn parse_optional_string_array(value: base.json.Value, key: view str) -> Option<Vec<Option<str>>> {
+    match field_view(value, key) {
+        .None => return .Some([]),
+        .Some(field) => match field {
+            .Null => return .Some([]),
+            .Array(array) => {
+                let out: Vec<Option<str>> = []
+                for i in 0..array.len() {
+                    let .Some(item) = array.get_view(i) else { return .None }
+                    match item {
+                        .Null => out.push(.None),
+                        .Str(s) => out.push(.Some(own_string(s))),
+                        _ => return .None,
+                    }
+                }
+                .Some(move out)
+            },
+            _ => .None,
+        },
+    }
+}
+
+pub fn create_document_position_mapper<H: Host>(
+    host: H,
+    source_map: RawSourceMap,
+    source_root_field: Option<str>,
+    null_sources: [bool],
+    map_path: view str,
+) -> Option<DocumentPositionMapper> {
+    let map_directory = base.path.rooted_file_path_directory(map_path)
+    let source_url_prefix: str = ""
+    // ECMA-426 prefixes an explicit empty sourceRoot with "/", but TypeScript and
+    // established consumers treat it as absent. Preserve that compatibility.
+    match source_root_field {
+        .Some(field) => {
+            if !field.is_empty() {
+                source_url_prefix = field.clone()
+                if !source_url_prefix.ends_with("/") {
+                    source_url_prefix.push("/")
+                }
+            }
+        },
+        .None => {},
+    }
+    let generated_absolute_file_path = match try_resolve_source_map_path(source_map.file, map_directory) {
+        .Some(path) => path,
+        .None => return .None,
+    }
+    let unmapped_sources: Vec<bool> = []
+    for i in 0..source_map.sources.len() {
+        unmapped_sources.push(i < null_sources.len() && null_sources[i])
+    }
+    let source_file_absolute_paths: Vec<str> = []
+    for _ in 0..source_map.sources.len() {
+        source_file_absolute_paths.push("")
+    }
+    for i in 0..source_map.sources.len() {
+        if unmapped_sources[i] {
+            continue
+        }
+        let source_with_prefix: str = source_url_prefix.clone()
+        source_with_prefix.push(source_map.sources[i])
+        let resolved: str = if source_with_prefix.is_empty() {
+            map_path.to_owned()
+        } else {
+            match try_resolve_source_map_path(source_with_prefix, map_directory) {
+                .Some(path) => path,
+                .None => {
+                    unmapped_sources[i] = true
+                    continue
+                },
+            }
+        }
+        source_file_absolute_paths[i] = move resolved
+    }
+    let case_sensitivity = Host.case_sensitivity(host)
+
+    let source_to_source_index_map: Map<base.path.PathKey, Vec<i64>> = Map.new()
+    for i in 0..source_file_absolute_paths.len() {
+        if unmapped_sources[i] {
+            continue
+        }
+        let key = base.path.CaseSensitivity.path_key(case_sensitivity, source_file_absolute_paths[i])
+        let list: Vec<i64> = match source_to_source_index_map.lookup(key.clone()) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        list.push(i.to_i64())
+        source_to_source_index_map.insert(move key, move list)
+    }
+
+    let decoded_mappings: Vec<MappedPosition> = []
+    let decoder = decode_mappings(source_map.mappings.clone())
+    loop {
+        let mapping = match decoder.next() {
+            .Some(mapping) => mapping,
+            .None => break,
+        }
+        let generated_position: i64 = match host.get_ecma_line_info(generated_absolute_file_path) {
+            .Some(line_info) => {
+                let pos = syntax.scan.compute_position_of_line_and_utf16_character(
+                    line_info.line_starts.view_of(),
+                    mapping.generated_line.to_i32(),
+                    mapping.generated_character.to_u32(),
+                    line_info.text.view_of(),
+                    true,
+                )
+                pos.to_i64()
+            },
+            .None => -1,
+        }
+
+        let source_position: i64 = if mapping.is_source_mapping() {
+            let source_index = mapping.source_index
+            let in_range: bool = source_index >= 0
+                && source_index.to_u64() < source_file_absolute_paths.len()
+            let result: i64 = -1
+            if in_range && !unmapped_sources[source_index.to_u64()] {
+                match host.get_ecma_line_info(source_file_absolute_paths[source_index.to_u64()]) {
+                    .Some(line_info) => {
+                        let pos = syntax.scan.compute_position_of_line_and_utf16_character(
+                            line_info.line_starts.view_of(),
+                            mapping.source_line.to_i32(),
+                            mapping.source_character.to_u32(),
+                            line_info.text.view_of(),
+                            true,
+                        )
+                        result = pos.to_i64()
+                    },
+                    .None => {},
+                }
+            }
+            result
+        } else {
+            -1
+        }
+
+        decoded_mappings.push(MappedPosition {
+            generated_position,
+            source_index: mapping.source_index,
+            source_position,
+            name_index: mapping.name_index,
+        })
+    }
+    if decoder.error().is_some() {
+        decoded_mappings.clear()
+    }
+
+    let source_mappings: Vec<Vec<MappedPosition>> = []
+    for _ in 0..source_file_absolute_paths.len() {
+        source_mappings.push([])
+    }
+    for mapping in decoded_mappings {
+        if !mapping.is_source_mapped_position() {
+            continue
+        }
+        let source_index = mapping.source_index.to_u64()
+        source_mappings[source_index].push(mapping)
+    }
+    for list in mut source_mappings {
+        list.sort_by { a: MappedPosition, b: MappedPosition =>
+            compare_source_positions(a, b)
+        }
+        deduplicate_source_mapped(mut list)
+    }
+
+    let source_mappings_by_path: Map<base.path.PathKey, Vec<MappedPosition>> = Map.new()
+    let path_entries = source_to_source_index_map.entries()
+    for entry in move path_entries {
+        let path = entry.0
+        let source_indices = entry.1
+        let mappings: Vec<MappedPosition> = []
+        for source_index in source_indices {
+            for mapping in source_mappings[source_index.to_u64()] {
+                mappings.push(mapping)
+            }
+        }
+        mappings.sort_by { a: MappedPosition, b: MappedPosition =>
+            compare_source_positions(a, b)
+        }
+        source_mappings_by_path.insert(move path, move mappings)
+    }
+
+    let generated_mappings: Vec<MappedPosition> = []
+    for mapping in decoded_mappings {
+        generated_mappings.push(mapping)
+    }
+    generated_mappings.sort_by { a: MappedPosition, b: MappedPosition =>
+        ordering_of(a.generated_position.wrapping_sub(b.generated_position))
+    }
+    deduplicate_generated(mut generated_mappings)
+
+    .Some(DocumentPositionMapper {
+        case_sensitivity,
+        source_file_absolute_paths,
+        source_mappings_by_path,
+        generated_absolute_file_path,
+        generated_mappings,
+        source_mappings,
+    })
+}
+
+priv fn compare_source_positions(left: MappedPosition, right: MappedPosition) -> Ordering {
+    ordering_of(left.source_position.wrapping_sub(right.source_position))
+}
+
+priv fn ordering_of(value: i64) -> Ordering {
+    if value < 0 { .Less } else if value > 0 { .Greater } else { .Equal }
+}
+
+priv fn deduplicate_source_mapped(mut list: Vec<MappedPosition>) {
+    if list.len() == 0 {
+        return
+    }
+    let write: u64 = 1
+    let last = list[0]
+    for i in 1..list.len() {
+        let next = list[i]
+        if next.generated_position == last.generated_position
+            && next.source_index == last.source_index
+            && next.source_position == last.source_position
+        {
+            continue
+        }
+        list[write] = next
+        write += 1
+        last = next
+    }
+    list.truncate(write)
+}
+
+priv fn deduplicate_generated(mut list: Vec<MappedPosition>) {
+    if list.len() == 0 {
+        return
+    }
+    let write: u64 = 1
+    let last = list[0]
+    for i in 1..list.len() {
+        let next = list[i]
+        if next.generated_position == last.generated_position
+            && next.source_index == last.source_index
+            && next.source_position == last.source_position
+        {
+            continue
+        }
+        list[write] = next
+        write += 1
+        last = next
+    }
+    list.truncate(write)
+}
+
+pub fn try_resolve_source_map_path(path: view str, directory: view str) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    if base.path.path_is_absolute(path) {
+        return base.path.try_rooted_file_path_from_absolute(path)
+    }
+    return base.path.try_rooted_file_path_from_absolute(base.path.combine_paths(directory, [path.to_owned()]))
+}
+
+pub fn DocumentPositionMapper.get_source_position(
+    d: DocumentPositionMapper,
+    loc: DocumentPosition,
+) -> Option<DocumentPosition> {
+    if d.generated_mappings.len() == 0 {
+        return .None
+    }
+    let target_index: u64 = binary_search_mapped_generated(d.generated_mappings, loc.pos)
+    if target_index >= d.generated_mappings.len() {
+        return .None
+    }
+    let mapping = d.generated_mappings[target_index]
+    if !mapping.is_source_mapped_position() {
+        return .None
+    }
+    // Closest position
+    .Some(DocumentPosition {
+        file_name: d.source_file_absolute_paths[mapping.source_index.to_u64()].clone(),
+        pos: mapping.source_position,
+    })
+}
+
+pub fn DocumentPositionMapper.get_generated_position(
+    d: DocumentPositionMapper,
+    loc: DocumentPosition,
+) -> Option<DocumentPosition> {
+    let key = base.path.CaseSensitivity.path_key(d.case_sensitivity, loc.file_name)
+    let source_mappings: view Vec<MappedPosition> = match d.source_mappings_by_path.get_view(key) {
+        .Some(list) => list,
+        .None => return .None,
+    }
+    if source_mappings.len() == 0 {
+        return .None
+    }
+    let target_index: u64 = binary_search_mapped_source(source_mappings.view_of(), loc.pos)
+    if target_index >= source_mappings.len() {
+        return .None
+    }
+    // Closest position
+    .Some(DocumentPosition {
+        file_name: d.generated_absolute_file_path.clone(),
+        pos: source_mappings[target_index].generated_position,
+    })
+}
+
+priv fn binary_search_mapped_generated(list: Vec<MappedPosition>, pos: i64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = list.len()
+    while low < high {
+        let mid: u64 = low + ((high - low) >> 1)
+        let cmp = list[mid].generated_position.wrapping_sub(pos)
+        if cmp < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+priv fn binary_search_mapped_source(list: [MappedPosition], pos: i64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = list.len()
+    while low < high {
+        let mid: u64 = low + ((high - low) >> 1)
+        let cmp = list[mid].source_position.wrapping_sub(pos)
+        if cmp < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+pub fn get_document_position_mapper<H: Host>(
+    host: H,
+    generated_file_name: view str,
+) -> Option<DocumentPositionMapper> {
+    let found_map_file_name = try_get_source_mapping_url_from_host(host, generated_file_name)
+    let map_file_name: str = found_map_file_name
+    if !map_file_name.is_empty() {
+        let parsed_url = try_parse_base64_url(map_file_name)
+        let base64_object = parsed_url.0
+        let matched = parsed_url.1
+        if matched {
+            if !base64_object.is_empty() {
+                match base64_decode(base64_object) {
+                    .Some(decoded_bytes) => {
+                        let decoded = std.text.from_utf8_slice(decoded_bytes.view_of()) ?? ""
+                        return convert_document_to_source_mapper(host, decoded, generated_file_name)
+                    },
+                    .None => {},
+                }
+            }
+            // Not a data URL we can parse, skip it
+            map_file_name = ""
+        }
+    }
+
+    let possible_map_locations: Vec<str> = []
+    if !map_file_name.is_empty() {
+        possible_map_locations.push(move map_file_name)
+    }
+    possible_map_locations.push(base.path.rooted_file_path_append_suffix(generated_file_name, ".map"))
+    for location in possible_map_locations {
+        let resolved = try_resolve_source_map_path(location, base.path.rooted_file_path_directory(generated_file_name))
+        let .Some(map_file) = resolved else { continue }
+        match host.read_file(map_file) {
+            .Some(map_file_contents) => {
+                return convert_document_to_source_mapper(host, map_file_contents, map_file)
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn convert_document_to_source_mapper<H: Host>(
+    host: H,
+    contents: view str,
+    map_file_name: view str,
+) -> Option<DocumentPositionMapper> {
+    let parsed = match parse_raw_source_map(contents) {
+        .Some(parsed) => parsed,
+        .None => return .None,
+    }
+    if parsed.source_map.sources.len() == 0
+        || parsed.source_map.file.is_empty()
+        || parsed.source_map.mappings.is_empty()
+    {
+        return .None
+    }
+    for content in parsed.source_map.sources_content {
+        if content.is_some() {
+            return .None
+        }
+    }
+    create_document_position_mapper(
+        host,
+        parsed.source_map,
+        parsed.source_root,
+        parsed.null_sources.view_of(),
+        map_file_name,
+    )
+}
+
+priv fn try_get_source_mapping_url_from_host<H: Host>(host: H, file_name: view str) -> str {
+    match host.get_ecma_line_info(file_name) {
+        .Some(line_info) => emit.sourcemap.try_get_source_mapping_url(line_info),
+        .None => "",
+    }
+}
+
+/// Equivalent to /^data:(?:application\/json;(?:charset=[uU][tT][fF]-8;)?base64,([A-Za-z0-9+/=]+)$)?/
+pub fn try_parse_base64_url(url: view str) -> (str, bool) {
+    let rest: view str = url
+    let data_prefix = "data:"
+    if !slice_has_prefix(rest, data_prefix) {
+        return ("", false)
+    }
+    rest = rest[data_prefix.len()..]
+    let app_prefix = "application/json;"
+    if !slice_has_prefix(rest, app_prefix) {
+        return ("", true)
+    }
+    rest = rest[app_prefix.len()..]
+    let charset_prefix = "charset="
+    if slice_has_prefix(rest, charset_prefix) {
+        rest = rest[charset_prefix.len()..]
+        let utf8_charset = "utf-8;"
+        if rest.len() < utf8_charset.len() || !ascii_eq_fold(rest[0..utf8_charset.len()], utf8_charset) {
+            return ("", true)
+        }
+        rest = rest[utf8_charset.len()..]
+    }
+    let base64_prefix = "base64,"
+    if !slice_has_prefix(rest, base64_prefix) {
+        return ("", true)
+    }
+    rest = rest[base64_prefix.len()..]
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
+        if !ok {
+            return ("", true)
+        }
+    }
+    (rest.to_owned(), true)
+}
+
+priv fn slice_has_prefix(s: view str, prefix: view str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_eq_fold(a: view str, b: view str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = ascii_lower(a.byte(i))
+        let y = ascii_lower(b.byte(i))
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}

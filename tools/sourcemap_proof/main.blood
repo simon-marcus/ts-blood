@@ -1,0 +1,889 @@
+/// Proof against out/cases.pack: re-encode every expected .js.map and
+/// regenerate every expected .sourcemap.txt record from expected .js, maps and sources.
+namespace sourcemap_proof
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+priv fn bytes_of_str(s: view str) -> [u8] {
+    let b: [u8] = s
+    b
+}
+
+priv fn str_of_bytes(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn find_bytes(data: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    let n = data.len()
+    let m = needle.len()
+    if m == 0 { return .Some(start) }
+    if start > n || m > n - start { return .None }
+    let i: u64 = start
+    while i + m <= n {
+        let j: u64 = 0
+        while j < m && data[i + j] == needle[j] {
+            j += 1
+        }
+        if j == m { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_sub(s: view str, from: u64, needle: view str) -> Option<u64> {
+    std.text.find_sub_in(s, from, s.len(), needle)
+}
+
+priv fn replace_all(s: view str, old: view str, new: view str) -> str {
+    if old.len() == 0 { return own(s) }
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let olen = old.len()
+    let i: u64 = 0
+    while i < n {
+        let matched: bool = i + olen <= n
+        if matched {
+            let j: u64 = 0
+            while j < olen && s.byte(i + j) == old.byte(j) {
+                j += 1
+            }
+            if j < olen {
+                out.push_byte(s.byte(i))
+                i += 1
+            } else {
+                out.push_str(new)
+                i += olen
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn remove_test_path_prefixes(text: view str) -> str {
+    let s = replace_all(text, "/.ts/", "")
+    s = replace_all(s, "/.lib/", "")
+    s = replace_all(s, "/.src/", "")
+    s = replace_all(s, "bundled:///libs/", "")
+    s = replace_all(s, "file:///./ts/", "file:///")
+    s = replace_all(s, "file:///./lib/", "file:///")
+    s = replace_all(s, "file:///./src/", "file:///")
+    s
+}
+
+priv fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if data[i] != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn count_occurrences(text: view str, needle: view str) -> u64 {
+    if needle.len() == 0 { return 0 }
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        match find_sub(text, at, needle) {
+            .Some(index) => {
+                count += 1
+                at = index + needle.len()
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+struct ProofFile {
+    path: str,
+    text: str,
+}
+
+struct ProofOptions {
+    root_dir: str = ""
+    out_dir: str = ""
+    declaration_dir: str = ""
+    config_file_path: str = ""
+    source_root: str = ""
+    map_root: str = ""
+    jsx: i64 = 0
+}
+
+struct CaseData {
+    name: str = ""
+    cwd: str = ""
+    base: str = ""
+    case_sensitive: bool = false
+    options_json: str = ""
+    inputs_json: str = "[]"
+    others_json: str = "[]"
+    js: Option<str> = .None
+    map: Option<str> = .None
+    sourcemap: Option<str> = .None
+    file_hashes: Vec<str> = [],
+}
+
+struct ParsedMapEntry {
+    json_text: str,
+    source_map: emit.sourcemap.RawSourceMap,
+    section_index: i64 = -1,
+}
+
+struct JsOutput {
+    header: str,
+    content: str,
+}
+
+struct ResolvedSource {
+    generated_path: str,
+    text: str,
+}
+
+struct ProofReport {
+    map_baselines: u64 = 0,
+    map_baselines_equal: u64 = 0,
+    map_entries: u64 = 0,
+    map_entries_equal: u64 = 0,
+    inline_maps: u64 = 0,
+    inline_maps_equal: u64 = 0,
+    sm_baselines_total: u64 = 0,
+    sm_baselines_compared: u64 = 0,
+    sm_baselines_equal: u64 = 0,
+    sm_baselines_skipped: u64 = 0,
+    sm_records_expected: u64 = 0,
+    sm_records_compared: u64 = 0,
+    sm_records_equal: u64 = 0,
+    sm_records_skipped: u64 = 0,
+    source_fallbacks: u64 = 0,
+    last_case: str = "",
+    last_expected: str = "",
+    last_produced: str = "",
+    issues: Vec<str> = [],
+}
+
+priv fn add_issue(mut report: ProofReport, message: view str) {
+    if report.issues.len() < 40 {
+        report.issues.push(message.to_owned())
+    }
+    let _ = report.issues.len()
+}
+
+priv fn json_get_string(value: base.json.Value, key: view str) -> str {
+    match base.json.Value.get_view(value, key) {
+        .Some(v) => match v {
+            .Str(s) => s.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn json_get_bool(value: base.json.Value, key: view str) -> bool {
+    match base.json.Value.get_view(value, key) {
+        .Some(v) => match v {
+            .Bool(b) => b,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn json_get_i64(value: base.json.Value, key: view str) -> i64 {
+    match base.json.Value.get_view(value, key) {
+        .Some(v) => match v {
+            .Number(n) => n.to_i64(),
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn json_string_array(value: base.json.Value, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    match base.json.Value.get_view(value, key) {
+        .Some(v) => match v {
+            .Array(array) => {
+                for i in 0..array.len() {
+                    if array.get_view(i) is .Some(item) {
+                        match item {
+                            .Str(s) => out.push(s.clone()),
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn parse_options(text: view str) -> ProofOptions {
+    if text.len() == 0 { return ProofOptions {} }
+    let data: [u8] = text
+    let value = try { base.json.parse(data)? } catch { base.json.JsonError { .. } => return ProofOptions {} }
+    if !value.is_object() { return ProofOptions {} }
+    ProofOptions {
+        root_dir: json_get_string(value, "rootDir"),
+        out_dir: json_get_string(value, "outDir"),
+        declaration_dir: json_get_string(value, "declarationDir"),
+        config_file_path: json_get_string(value, "configFilePath"),
+        source_root: json_get_string(value, "sourceRoot"),
+        map_root: json_get_string(value, "mapRoot"),
+        jsx: json_get_i64(value, "jsx"),
+    }
+}
+
+priv fn parse_string_list(text: view str) -> Vec<str> {
+    if text.len() == 0 { return [] }
+    let data: [u8] = text
+    let value = try { base.json.parse(data)? } catch { base.json.JsonError { .. } => return [] }
+    let out: Vec<str> = []
+    match value {
+        .Array(array) => {
+            for i in 0..array.len() {
+                if array.get_view(i) is .Some(item) {
+                    match item {
+                        .Str(s) => out.push(s.clone()),
+                        _ => {},
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_case(data: [u8], record: harness.Range) -> CaseData fails { std.Malformed } {
+    let result = CaseData {}
+    let pos = record.at
+    while pos < record.end {
+        let f = harness.read_field(data, mut pos)?
+        let key = f.key.string(data)
+        let value = f.value.string(data)
+        match key {
+            "name" => result.name = move value,
+            "cwd" => result.cwd = move value,
+            "base" => result.base = move value,
+            "caseSensitive" => result.case_sensitive = value == "true",
+            "options" => result.options_json = move value,
+            "inputs" => result.inputs_json = move value,
+            "others" => result.others_json = move value,
+            "js" => result.js = .Some(move value),
+            "map" => result.map = .Some(move value),
+            "sourcemap" => result.sourcemap = .Some(move value),
+            "file" => result.file_hashes.push(move value),
+            _ => {},
+        }
+    }
+    result
+}
+
+priv fn parse_file(data: [u8], record: harness.Range) -> ProofFile fails { std.Malformed } {
+    let path: str = ""
+    let text: str = ""
+    let pos = record.at
+    while pos < record.end {
+        let f = harness.read_field(data, mut pos)?
+        let key = f.key.string(data)
+        let value = f.value.string(data)
+        if key == "path" { path = move value }
+        else if key == "text" { text = move value }
+    }
+    ProofFile { path, text }
+}
+
+priv fn load_files(
+    data: [u8],
+    file_map: Map<str, harness.Range>,
+    hashes: [str],
+) -> Vec<ProofFile> fails { std.Malformed } {
+    let out: Vec<ProofFile> = []
+    for hash in hashes {
+        if file_map.lookup_str(hash) is .Some(record) {
+            out.push(parse_file(data, record)?)
+        }
+    }
+    out
+}
+
+priv fn parse_map_entries(text: view str, mut report: ProofReport) -> Vec<ParsedMapEntry> {
+    let out: Vec<ParsedMapEntry> = []
+    let data: [u8] = text
+    let n = data.len()
+    let pos: u64 = 0
+    loop {
+        let header_pos = match find_bytes(data, pos, "//// [") { .Some(i) => i, .None => break }
+        let end = match find_bytes(data, header_pos + 6, "]\r\n") { .Some(i) => i, .None => { pos = header_pos + 5; continue } }
+        let path = str_of_bytes(data[header_pos + 6..end])
+        let json_start = end + 3
+        if json_start >= n || data[json_start] != '{' {
+            add_issue(mut report, "map entry ${path}: JSON does not start with {")
+            pos = json_start
+            continue
+        }
+        let depth: i64 = 0
+        let in_string: bool = false
+        let escaped: bool = false
+        let k = json_start
+        while k < n {
+            let b = data[k]
+            if in_string {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_string = false
+                }
+            } else if b == '"' {
+                in_string = true
+            } else if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                depth -= 1
+                if depth == 0 {
+                    k += 1
+                    break
+                }
+            }
+            k += 1
+        }
+        let json_bytes = data[json_start..k]
+        let json_text = str_of_bytes(json_bytes)
+        match emit.sourcemap.parse_raw_source_map(json_text) {
+            .Some(parsed) => {
+                out.push(ParsedMapEntry { json_text: move json_text, source_map: parsed.source_map, section_index: -1 })
+            },
+            .None => add_issue(mut report, "map entry ${path}: parse_raw_source_map failed"),
+        }
+        pos = k
+    }
+    out
+}
+
+priv fn is_decl_header(header: view str) -> bool {
+    base.path.is_declaration_file_name(header)
+}
+
+struct RawSection {
+    header: str,
+    header_start: u64,
+    content_start: u64,
+    raw_end: u64 = 0,
+}
+
+priv fn parse_js_outputs(js: view str, input_count: u64) -> Vec<JsOutput> {
+    let out: Vec<JsOutput> = []
+    let data: [u8] = js
+    let n = data.len()
+    let start: u64 = match find_bytes(data, 0, "\r\n\r\n") {
+        .Some(i) => i + 4,
+        .None => 0,
+    }
+    let sections: Vec<RawSection> = []
+    let scan = start
+    loop {
+        let header_pos = match find_bytes(data, scan, "//// [") { .Some(i) => i, .None => break }
+        let end = match find_bytes(data, header_pos + 6, "]\r\n") {
+            .Some(i) => i,
+            .None => {
+                scan = header_pos + 5
+                continue
+            },
+        }
+        let header = str_of_bytes(data[header_pos + 6..end])
+        let content_start = end + 3
+        sections.push(RawSection { header, header_start: header_pos, content_start, raw_end: 0 })
+        scan = content_start
+    }
+    for i in 0..sections.len() {
+        sections[i].raw_end = if i + 1 < sections.len() { sections[i + 1].header_start } else { n }
+    }
+    if input_count >= sections.len() {
+        return out
+    }
+    let stop: u64 = sections.len()
+    for i in input_count..sections.len() {
+        if sections[i].header == "DtsFileErrors" {
+            stop = i
+            break
+        }
+    }
+    if stop <= input_count {
+        return out
+    }
+    for i in input_count..stop {
+        let section = sections[i]
+        let current_decl = is_decl_header(section.header)
+        let has_next = i + 1 < sections.len()
+        let next_is_error = has_next && (i + 1 >= stop)
+        let next_decl = has_next && i + 1 < stop && is_decl_header(sections[i + 1].header)
+        let trim: u64 = if current_decl {
+            if next_is_error { 4 } else { 0 }
+        } else {
+            if has_next {
+                if next_is_error || next_decl { 4 } else { 2 }
+            } else {
+                0
+            }
+        }
+        let mut_end = section.raw_end
+        if mut_end >= section.content_start + trim {
+            mut_end -= trim
+        }
+        let content = str_of_bytes(data[section.content_start..mut_end])
+        out.push(JsOutput { header: section.header, content })
+    }
+    out
+}
+
+priv fn base_name_of(path: view str) -> str {
+    base.path.get_base_file_name(path)
+}
+
+priv fn find_js_section(sections: [JsOutput], file_name: view str) -> Option<u64> {
+    for i in 0..sections.len() {
+        if base_name_of(sections[i].header) == file_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_code_source(path: view str) -> bool {
+    base.path.has_ts_file_extension(path) || base.path.has_js_file_extension(path)
+}
+
+priv fn common_source_directory(
+    files: [ProofFile],
+    options: ProofOptions,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    if !options.root_dir.is_empty() {
+        return options.root_dir.clone()
+    }
+    if !options.config_file_path.is_empty() {
+        return base.path.rooted_file_path_directory(options.config_file_path)
+    }
+    let paths: Vec<str> = []
+    for file in files {
+        if is_code_source(file.path)
+            && !base.path.is_declaration_file_name(file.path)
+            && !file.path.contains("/node_modules/")
+        {
+            paths.push(file.path.clone())
+        }
+    }
+    if paths.len() == 0 {
+        return ""
+    }
+    case_sensitivity.common_directory_of_files(paths.view_of())
+}
+
+priv fn output_directory_for(
+    source_file: view str,
+    is_declaration: bool,
+    options: ProofOptions,
+    common: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    let output_dir: view str = if is_declaration {
+        if !options.declaration_dir.is_empty() { options.declaration_dir } else { options.out_dir }
+    } else {
+        options.out_dir
+    }
+    if !output_dir.is_empty() {
+        let output_path = emit.sourcemap.get_source_file_name_in_new_dir(
+            source_file,
+            output_dir,
+            common,
+            case_sensitivity,
+        )
+        return base.path.rooted_file_path_directory(output_path)
+    }
+    base.path.rooted_file_path_directory(source_file)
+}
+
+priv fn resolve_source(
+    source_map: emit.sourcemap.RawSourceMap,
+    generated_file_name: view str,
+    is_declaration: bool,
+    files: [ProofFile],
+    options: ProofOptions,
+    common: view str,
+    case_base: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+    mut report: ProofReport,
+) -> Option<ResolvedSource> {
+    if source_map.sources.len() == 0 {
+        return .None
+    }
+    let wanted = source_map.sources[0]
+    for file in files {
+        let generated_dir = output_directory_for(
+            file.path,
+            is_declaration,
+            options,
+            common,
+            case_sensitivity,
+        )
+        let sources_dir: str = if !options.source_root.is_empty() {
+            own(common)
+        } else if !options.map_root.is_empty() {
+            let map_root_dir = base.path.source_map_location_resolve_directory(
+                options.map_root,
+                common,
+                case_base,
+            )
+            let mapped_file = emit.sourcemap.get_source_file_name_in_new_dir(
+                file.path,
+                map_root_dir,
+                common,
+                case_sensitivity,
+            )
+            base.path.rooted_file_path_directory(mapped_file)
+        } else {
+            generated_dir
+        }
+        let relative = base.path.get_relative_path_to_directory_or_url(
+            sources_dir,
+            file.path,
+            true,
+            case_sensitivity,
+        )
+        if relative == wanted {
+            let generated_path = base.path.rooted_directory_path_resolve_file(generated_dir, generated_file_name)
+            return .Some(ResolvedSource { generated_path, text: file.text.clone() })
+        }
+    }
+    // Fallback for content-mapped or unusual directory layouts: suffix match path.
+    for file in files {
+        if file.path == wanted || file.path.ends_with("/${wanted}") {
+            report.source_fallbacks += 1
+            let generated_dir = output_directory_for(
+                file.path,
+                is_declaration,
+                options,
+                common,
+                case_sensitivity,
+            )
+            let generated_path = base.path.rooted_directory_path_resolve_file(generated_dir, generated_file_name)
+            return .Some(ResolvedSource { generated_path, text: file.text.clone() })
+        }
+    }
+    add_issue(mut report, "source ${wanted} not found for ${generated_file_name}")
+    .None
+}
+
+priv fn is_inline_map_url(url: view str) -> bool {
+    url.len() >= 5 && url[0..5] == "data:"
+}
+
+priv fn parse_inline_map(url: view str) -> Option<(emit.sourcemap.RawSourceMap, str)> {
+    let parsed = emit.sourcemap.try_parse_base64_url(url)
+    let payload = parsed.0
+    let matched = parsed.1
+    if !matched || payload.is_empty() {
+        return .None
+    }
+    let payload_bytes = bytes_of_str(payload)
+    let decoded = emit.sourcemap.base64_decode(payload_bytes) ?? return .None
+    let json_text = str_of_bytes(decoded.view_of())
+    match emit.sourcemap.parse_raw_source_map(json_text) {
+        .Some(parsed_map) => .Some((parsed_map.source_map, move json_text)),
+        .None => .None,
+    }
+}
+
+priv fn build_record(
+    source_map: emit.sourcemap.RawSourceMap,
+    js_content: view str,
+    js_unit_name: view str,
+    source_text: Option<str>,
+) -> str {
+    let js_file = harness.TestFile {
+        unit_name: js_unit_name.to_owned(),
+        content: js_content.to_owned(),
+    }
+    let recorder = harness.SourceMapRecorder.new(source_map, js_file)
+    let decoder = emit.sourcemap.decode_mappings(source_map.mappings.clone())
+    let prev_source: i64 = -1
+    loop {
+        let mapping = match decoder.next() {
+            .Some(mapping) => mapping,
+            .None => break,
+        }
+        if !mapping.is_source_mapping() {
+            recorder.record_source_map_span(mapping)
+            continue
+        }
+        let current_source: i64 = if mapping.source_index == 0 && source_text.is_some() { 0 } else { -1 }
+        if current_source != prev_source {
+            if current_source == 0 {
+                let text: str = source_text.clone() ?? ""
+                recorder.record_new_source_file_span(mapping, text)
+            }
+            prev_source = current_source
+        } else {
+            recorder.record_source_map_span(mapping)
+        }
+    }
+    recorder.close()
+}
+
+priv fn produce_case(
+    data: [u8],
+    case: CaseData,
+    files: [ProofFile],
+    mut report: ProofReport,
+) -> str {
+    let js_text = case.js.clone() ?? ""
+    let options = parse_options(case.options_json)
+    let case_sensitivity: base.path.CaseSensitivity = if case.case_sensitive {
+        base.path.CaseSensitivity.CaseSensitive
+    } else {
+        base.path.CaseSensitivity.CaseInsensitive
+    }
+    let input_names = parse_string_list(case.inputs_json)
+    let other_names = parse_string_list(case.others_json)
+    let input_count = input_names.len() + other_names.len()
+    let outputs = parse_js_outputs(js_text, input_count)
+    let common = common_source_directory(files, options, case_sensitivity)
+    if common.is_empty() {
+        add_issue(mut report, "${case.name}: empty common source directory")
+    }
+    let base_dir: view str = if !case.base.is_empty() { case.base } else { case.cwd }
+
+    let produced: str = ""
+    if case.map is .Some(map_text) {
+        let entries = parse_map_entries(map_text, mut report)
+        let all_decl: bool = entries.len() > 0
+        for i in 0..entries.len() {
+            let file_name = entries[i].source_map.file.clone()
+            let section = find_js_section(outputs.view_of(), file_name)
+            match section {
+                .Some(index) => entries[i].section_index = index.to_i64(),
+                .None => {
+                    add_issue(mut report, "${case.name}: no JS output section for map ${file_name}")
+                },
+            }
+            if !base.path.is_declaration_file_name(file_name) {
+                all_decl = false
+            }
+        }
+        if all_decl {
+            entries.sort_by { a: ParsedMapEntry, b: ParsedMapEntry => if a.section_index < b.section_index { .Less } else if a.section_index > b.section_index { .Greater } else { .Equal } }
+        }
+        for entry in entries {
+            if entry.section_index < 0 {
+                continue
+            }
+            let section = outputs[entry.section_index.to_u64()]
+            let is_decl = base.path.is_declaration_file_name(entry.source_map.file)
+            let resolved = resolve_source(
+                entry.source_map,
+                entry.source_map.file,
+                is_decl,
+                files,
+                options,
+                common,
+                base_dir,
+                case_sensitivity,
+                mut report,
+            )
+            let mut_unit: str = "${entry.source_map.file}"
+            let mut_source: Option<str> = .None
+            match resolved {
+                .Some(r) => {
+                    mut_unit = r.generated_path
+                    mut_source = .Some(r.text)
+                },
+                .None => {},
+            }
+            let record = build_record(entry.source_map, section.content, mut_unit, mut_source)
+            produced.push(record)
+        }
+    } else {
+        for i in 0..outputs.len() {
+            let output = outputs[i]
+            let line_info = emit.sourcemap.EcmaLineInfo.from_str(output.content)
+            let map_url = emit.sourcemap.try_get_source_mapping_url(line_info)
+            if is_inline_map_url(map_url) {
+                match parse_inline_map(map_url) {
+                    .Some(pair) => {
+                        let map = pair.0
+                        let json_text = pair.1
+                        report.inline_maps += 1
+                        let reencoded = emit.sourcemap.raw_source_map_to_json_bytes(map)
+                        let original_bytes: [u8] = json_text
+                        if reencoded.view_of().eq(original_bytes) {
+                            report.inline_maps_equal += 1
+                        } else {
+                            add_issue(mut report, "${case.name}: inline map JSON roundtrip differs")
+                        }
+                        let is_decl = base.path.is_declaration_file_name(map.file)
+                        let resolved = resolve_source(
+                            map,
+                            map.file,
+                            is_decl,
+                            files,
+                            options,
+                            common,
+                            base_dir,
+                            case_sensitivity,
+                            mut report,
+                        )
+                        let mut_unit: str = "${map.file}"
+                        let mut_source: Option<str> = .None
+                        match resolved {
+                            .Some(r) => {
+                                mut_unit = r.generated_path
+                                mut_source = .Some(r.text)
+                            },
+                            .None => {},
+                        }
+                        produced.push(build_record(map, output.content, mut_unit, mut_source))
+                    },
+                    .None => {
+                        add_issue(mut report, "${case.name}: inline map URL parse failed")
+                    },
+                }
+            } else if !map_url.is_empty() {
+                report.sm_records_skipped += 1
+                add_issue(mut report, "${case.name}: skipped ${output.header} (inlineSourceMap suppresses map baseline; ${map_url} content absent from cases.pack)")
+            }
+        }
+    }
+    produced
+}
+
+priv fn process_pack(data: [u8], mut report: ProofReport) fails { std.Malformed } {
+    let pack = harness.read_pack(data)?
+    let file_map: Map<str, harness.Range> = Map.new()
+    for entry in pack.entries {
+        if entry.key.starts_with("file ") {
+            let hash = own(entry.key[5..])
+            file_map.insert(move hash, entry.record)
+        }
+    }
+    for entry in pack.entries {
+        if !entry.key.starts_with("case ") {
+            continue
+        }
+        let case = parse_case(data, entry.record)?
+        if case.map is .Some(map_text) {
+            report.map_baselines += 1
+            let entries = parse_map_entries(map_text, mut report)
+            let all_equal: bool = true
+            for parsed_entry in entries {
+                report.map_entries += 1
+                let encoded = emit.sourcemap.raw_source_map_to_json_bytes(parsed_entry.source_map)
+                let original = std.bytes.of_str(parsed_entry.json_text)
+                if encoded.view_of().eq(original.view_of()) {
+                    report.map_entries_equal += 1
+                } else {
+                    all_equal = false
+                    let case_name = case.name.clone()
+                    add_issue(mut report, "${case_name}: map JSON roundtrip differs")
+                }
+            }
+            if all_equal {
+                report.map_baselines_equal += 1
+            }
+        }
+        if case.sourcemap is .None {
+            continue
+        }
+        report.sm_baselines_total += 1
+        let expected_text = case.sourcemap.clone() ?? ""
+        report.sm_records_expected += count_occurrences(expected_text, "===================================================================\r\nJsFile: ")
+        let files = load_files(data, file_map, case.file_hashes.view_of())?
+        let skipped_before = report.sm_records_skipped
+        let produced_raw = produce_case(data, case, files, mut report)
+        let produced = remove_test_path_prefixes(produced_raw)
+        let expected_bytes = std.bytes.of_str(expected_text)
+        let produced_bytes = std.bytes.of_str(produced)
+        if report.sm_records_skipped > skipped_before {
+            report.sm_baselines_skipped += 1
+            let produced_count = count_occurrences(produced, "===================================================================\r\nJsFile: ")
+            report.sm_records_compared += produced_count
+            if bytes_starts_with(expected_bytes.view_of(), produced_bytes.view_of()) {
+                report.sm_records_equal += produced_count
+            } else {
+                let case_name = case.name.clone()
+                add_issue(mut report, "${case_name}: partial produced records differ from expected prefix")
+            }
+            continue
+        }
+        report.sm_baselines_compared += 1
+        let record_count = count_occurrences(produced, "===================================================================\r\nJsFile: ")
+        report.sm_records_compared += record_count
+        if expected_bytes.view_of().eq(produced_bytes.view_of()) {
+            report.sm_baselines_equal += 1
+            report.sm_records_equal += record_count
+        } else {
+            let case_name = case.name.clone()
+            let msg = "${case_name}: sourcemap differs expected=${expected_bytes.len()} produced=${produced_bytes.len()}"
+            add_issue(mut report, msg)
+            report.last_case = case_name
+            report.last_expected = expected_text.clone()
+            report.last_produced = produced.clone()
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.write_out("usage: sourcemap_proof out/cases.pack\n") ?? ()
+            return 2
+        }
+        let pack_data = std.sys.Fs.read(args[0]) ?? return 2
+        let report = ProofReport {}
+        let ok = try {
+            process_pack(pack_data.view_of(), mut report)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            std.sys.Stdio.write_out("malformed pack\n") ?? ()
+            return 2
+        }
+        let out: str = "map-baselines compared=${report.map_baselines} equal=${report.map_baselines_equal} different=${report.map_baselines - report.map_baselines_equal} skipped=0\n"
+        out.push("map-entries compared=${report.map_entries} equal=${report.map_entries_equal} different=${report.map_entries - report.map_entries_equal} skipped=0\n")
+        out.push("inline-maps compared=${report.inline_maps} equal=${report.inline_maps_equal} different=${report.inline_maps - report.inline_maps_equal} skipped=0\n")
+        out.push("sourcemap-baselines total=${report.sm_baselines_total} compared=${report.sm_baselines_compared} equal=${report.sm_baselines_equal} different=${report.sm_baselines_compared - report.sm_baselines_equal} skipped=${report.sm_baselines_skipped}\n")
+        out.push("sourcemap-records expected=${report.sm_records_expected} compared=${report.sm_records_compared} equal=${report.sm_records_equal} different=${report.sm_records_compared - report.sm_records_equal} skipped=${report.sm_records_skipped}\n")
+        out.push("source-fallbacks=${report.source_fallbacks}\n")
+        for issue in report.issues {
+            out.push("ISSUE ${issue}\n")
+        }
+        std.sys.Stdio.write_out(out) ?? ()
+        if args.len() >= 2 && report.sm_baselines_equal < report.sm_baselines_compared {
+            std.sys.Fs.write("${args[1]}/proof_expected.txt", std.bytes.of_str(report.last_expected)) ?? ()
+            std.sys.Fs.write("${args[1]}/proof_produced.txt", std.bytes.of_str(report.last_produced)) ?? ()
+        }
+        if report.map_baselines == report.map_baselines_equal
+            && report.map_entries == report.map_entries_equal
+            && report.inline_maps == report.inline_maps_equal
+            && report.sm_baselines_compared == report.sm_baselines_equal
+            && report.sm_records_compared == report.sm_records_equal
+        {
+            0
+        } else {
+            1
+        }
+    }
+}

@@ -1,0 +1,206 @@
+/// Ports internal/sourcemap/source_mapper_test.go.
+namespace emit.sourcemap
+
+priv struct SourceMapperTestHost {
+    files: Map<str, str>
+}
+
+impl Host for SourceMapperTestHost {
+    fn case_sensitivity(h: SourceMapperTestHost) -> base.path.CaseSensitivity {
+        base.path.CaseSensitivity.CaseSensitive
+    }
+    fn get_ecma_line_info(h: SourceMapperTestHost, file_name: view str) -> Option<EcmaLineInfo> {
+        match h.files.lookup_str(own_string(file_name)) {
+            .Some(text) => .Some(EcmaLineInfo.from_str(text)),
+            .None => .None,
+        }
+    }
+    fn read_file(h: SourceMapperTestHost, file_name: view str) -> Option<str> {
+        h.files.lookup_str(own_string(file_name))
+    }
+}
+
+priv fn mapper_host() -> SourceMapperTestHost {
+    SourceMapperTestHost { files: Map.new() }
+}
+
+test "SourceMapper preserves empty source entries" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/src/real.ts", "source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sourceRoot\":\"../src\",\"sources\":[\"\",\"real.ts\"],\"names\":[],\"mappings\":\"ACAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/src/real.ts", pos: 0 })
+    assert mapper.get_generated_position(DocumentPosition { file_name: "/project/src/real.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 })
+}
+
+test "SourceMapper resolves empty source to source root" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/src", "source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sourceRoot\":\"../src\",\"sources\":[\"\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/src", pos: 0 })
+}
+
+test "SourceMapper resolves empty source to map URL without source root" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/out/out.d.ts.map", "source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[\"\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/out.d.ts.map", pos: 0 })
+}
+
+test "SourceMapper treats empty source root as absent" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/out/out.d.ts.map", "map-relative empty source")
+    host.files.insert("/project/out/a.ts", "map-relative source")
+    host.files.insert("/project/src/a.ts", "parent-relative source")
+    host.files.insert("/", "unrelated root")
+    host.files.insert("/a.ts", "unrelated root source")
+    host.files.insert("/missing.ts", "unrelated root source")
+
+    let sources: [str] = ["", "a.ts", "../src/a.ts", "missing.ts"]
+    let file_names: [str] = ["/project/out/out.d.ts.map", "/project/out/a.ts", "/project/src/a.ts", ""]
+    let root_fields: [str] = ["", "\"sourceRoot\":\"\","]
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let expected_file = file_names[i]
+        for root_field in root_fields {
+            let contents: str = "{\"version\":3,\"file\":\"out.d.ts\",${root_field}\"sources\":[\"${source}\"],\"names\":[],\"mappings\":\"AAAA\"}"
+            let .Some(mapper) = convert_document_to_source_mapper(host, contents, "/project/out/out.d.ts.map") else { assert false; return }
+            let source_position = mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 })
+            if expected_file == "" {
+                assert source_position.is_none()
+                continue
+            }
+            assert source_position == .Some(DocumentPosition { file_name: expected_file.clone(), pos: 0 })
+            assert mapper.get_generated_position(DocumentPosition { file_name: expected_file.clone(), pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 })
+        }
+    }
+}
+
+test "SourceMapper prefixes absolute source with nonempty source root" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/src/actual/a.ts", "prefixed source")
+    host.files.insert("/actual/a.ts", "unprefixed source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sourceRoot\":\"../src\",\"sources\":[\"/actual/a.ts\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/src/actual/a.ts", pos: 0 })
+}
+
+test "SourceMapper retains duplicate source indices" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/src", "source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sourceRoot\":\"../src\",\"sources\":[\"\",\"\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_generated_position(DocumentPosition { file_name: "/project/src", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 })
+}
+
+test "SourceMapper preserves null source entries" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    host.files.insert("/project/out/real.ts", "source")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[null,\"real.ts\"],\"names\":[],\"mappings\":\"ACAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/real.ts", pos: 0 })
+
+    let .Some(null_mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[null],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert null_mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }).is_none()
+}
+
+test "SourceMapper ignores out of range source index" {
+    let .Some(mapper) = convert_document_to_source_mapper(
+        mapper_host(),
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[\"real.ts\"],\"names\":[],\"mappings\":\"ACAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }).is_none()
+}
+
+test "SourceMapper ignores source URL suffix" {
+    let host = mapper_host()
+    host.files.insert("/project/out/out.d.ts", "generated")
+    let .Some(mapper) = convert_document_to_source_mapper(
+        host,
+        "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[\"https://example.com/source.ts?version=1\"],\"names\":[],\"mappings\":\"AAAA\"}",
+        "/project/out/out.d.ts.map",
+    ) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: "/project/out/out.d.ts", pos: 0 }).is_none()
+}
+
+test "SourceMapper ignores external map URL suffix" {
+    let generated_file = "/project/out/out.d.ts"
+    let host = mapper_host()
+    host.files.insert(generated_file.clone(), "declare const value: number;\n//# sourceMappingURL=https://example.com/out.d.ts.map?version=1")
+    assert get_document_position_mapper(host, generated_file.clone()).is_none()
+}
+
+test "TryParseBase64Url" {
+    let urls: [str] = [
+        "out.d.ts.map",
+        "data:",
+        "data:text/plain;base64,e30=",
+        "data:application/json;charset=",
+        "data:application/json;charset=x",
+        "data:application/json;charset=ut",
+        "data:application/json;charset=utf",
+        "data:application/json;charset=utf-",
+        "data:application/json;charset=utf-8",
+        "data:application/json;charset=utf-8;",
+        "data:application/json;charset=ascii;base64,e30=",
+        "data:application/json;charset=utf-8;base64,e30=!",
+        "data:application/json;base64,e30=",
+        "data:application/json;charset=utf-8;base64,e30=",
+        "data:application/json;charset=UtF-8;base64,e30=",
+    ]
+    let payloads: [str] = [
+        "", "", "", "", "", "", "", "", "", "", "", "", "e30=", "e30=", "e30=",
+    ]
+    let matched: [bool] = [
+        false, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    ]
+    for i in 0..urls.len() {
+        let (payload, is_matched) = try_parse_base64_url(urls[i])
+        assert payload == payloads[i]
+        assert is_matched == matched[i]
+    }
+}
+
+test "SourceMapper skips malformed data URL" {
+    let generated_file = "/project/out/out.d.ts"
+    let host = mapper_host()
+    host.files.insert(generated_file.clone(), "declare const value: number;\n//# sourceMappingURL=data:application/json;charset=x")
+    host.files.insert("/project/out/src.ts", "export const value = 0;")
+    assert get_document_position_mapper(host, generated_file.clone()).is_none()
+
+    host.files.insert("/project/out/out.d.ts.map", "{\"version\":3,\"file\":\"out.d.ts\",\"sources\":[\"src.ts\"],\"names\":[],\"mappings\":\"AAAA\"}")
+    let .Some(mapper) = get_document_position_mapper(host, generated_file.clone()) else { assert false; return }
+    assert mapper.get_source_position(DocumentPosition { file_name: generated_file.clone(), pos: 0 }) == .Some(DocumentPosition { file_name: "/project/out/src.ts", pos: 0 })
+}

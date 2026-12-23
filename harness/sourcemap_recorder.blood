@@ -1,0 +1,431 @@
+/// Port of Go's `internal/testutil/harnessutil/sourcemap_recorder.go`.
+namespace harness
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+pub struct TestFile {
+    pub unit_name: str
+    pub content: str,
+}
+
+pub fn TestFile.new(unit_name: view str, content: view str) -> TestFile {
+    TestFile { unit_name: unit_name.to_owned(), content: content.to_owned() }
+}
+
+priv struct SourceMapSpanWithDecodeErrors {
+    source_map_span: emit.sourcemap.Mapping,
+    decode_errors: Vec<str>,
+}
+
+priv struct DecodedMapping {
+    source_map_span: emit.sourcemap.Mapping,
+    error: Option<str>,
+}
+
+priv struct SourceMapDecoder {
+    source_map_mappings: str
+    mappings: emit.sourcemap.MappingsDecoder,
+}
+
+priv fn new_source_map_decoder(source_map: emit.sourcemap.RawSourceMap) -> SourceMapDecoder {
+    let mappings_copy = source_map.mappings.clone()
+    SourceMapDecoder {
+        source_map_mappings: source_map.mappings.clone(),
+        mappings: emit.sourcemap.decode_mappings(move mappings_copy),
+    }
+}
+
+priv fn decode_next_encoded_source_map_span(mut d: SourceMapDecoder) -> DecodedMapping {
+    match d.mappings.next() {
+        .Some(value) => DecodedMapping { source_map_span: value, error: .None },
+        .None => {
+            let err: str = match d.mappings.error() {
+                .Some(e) => e.to_owned(),
+                .None => own("No encoded entry found"),
+            }
+            DecodedMapping {
+                source_map_span: d.mappings.state(),
+                error: .Some(move err),
+            }
+        },
+    }
+}
+
+priv fn has_completed_decoding(d: SourceMapDecoder) -> bool {
+    d.mappings.pos() == d.source_map_mappings.len()
+}
+
+priv fn get_remaining_decode_string(d: SourceMapDecoder) -> str {
+    let pos = d.mappings.pos()
+    own(d.source_map_mappings[pos..d.source_map_mappings.len()])
+}
+
+pub struct SourceMapRecorder {
+    priv out: std.bytes.Bytes
+    priv source_map_sources: Vec<str>
+    priv source_map_names: Vec<str>
+    priv js_unit_name: str
+    priv js_content: str
+    priv js_line_map: Vec<u32>
+    priv ts_code: str
+    priv ts_line_map: Vec<u32>
+    priv spans_on_single_line: Vec<SourceMapSpanWithDecodeErrors>
+    priv prev_written_source_pos: i64 = 0
+    priv next_js_line_to_write: i64 = 0
+    priv span_marker_continues: bool = false
+    priv source_map_decoder: SourceMapDecoder
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+pub fn SourceMapRecorder.new(source_map: emit.sourcemap.RawSourceMap, js_file: TestFile) -> SourceMapRecorder {
+    let js_line_map = base.text.compute_ecma_line_starts(js_file.content)
+    let out = std.bytes.Bytes.new()
+
+    push_line(mut out, "===================================================================")
+    let js_file_line: str = "JsFile: ${source_map.file}"
+    push_line(mut out, js_file_line)
+    let line_info = emit.sourcemap.create_ecma_line_info(js_file.content, js_line_map.clone())
+    let map_url = emit.sourcemap.try_get_source_mapping_url(line_info)
+    let map_url_line: str = "mapUrl: ${map_url}"
+    push_line(mut out, map_url_line)
+    let root_line: str = "sourceRoot: ${source_map.source_root}"
+    push_line(mut out, root_line)
+    let sources_line: str = "sources: "
+    for i in 0..source_map.sources.len() {
+        if i > 0 { sources_line.push_byte(',') }
+        sources_line.push(source_map.sources[i])
+    }
+    push_line(mut out, sources_line)
+    if source_map.sources_content.len() > 0 {
+        let w = base.json.Writer.new()
+        w.begin_array()
+        for content in source_map.sources_content {
+            match content {
+                .Some(text) => w.str_bytes(text),
+                .None => w.null(),
+            }
+        }
+        w.end_array()
+        let content_bytes: Vec<u8> = w.finish_bytes()
+        let content: str = std.text.from_utf8_slice(content_bytes.view_of()) ?? ""
+        let sources_content_line: str = "sourcesContent: ${content}"
+        push_line(mut out, sources_content_line)
+    }
+    push_line(mut out, "===================================================================")
+
+    let decoder = new_source_map_decoder(source_map)
+    SourceMapRecorder {
+        out: move out,
+        source_map_sources: source_map.sources.clone(),
+        source_map_names: source_map.names.clone(),
+        js_unit_name: js_file.unit_name.clone(),
+        js_content: js_file.content.clone(),
+        js_line_map: move js_line_map,
+        ts_code: "",
+        ts_line_map: [],
+        spans_on_single_line: [],
+        source_map_decoder: move decoder,
+    }
+}
+
+priv fn get_source_map_span_string(
+    names: [str],
+    map_entry: emit.sourcemap.Mapping,
+    get_absent_name_index: bool,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Emitted(")
+    b.push_i64(map_entry.generated_line + 1)
+    b.push_str(", ")
+    b.push_i64(map_entry.generated_character + 1)
+    b.push_byte(')')
+    if map_entry.is_source_mapping() {
+        b.push_str(" Source(")
+        b.push_i64(map_entry.source_line + 1)
+        b.push_str(", ")
+        b.push_i64(map_entry.source_character + 1)
+        b.push_str(") + SourceIndex(")
+        b.push_i64(map_entry.source_index)
+        b.push_byte(')')
+        if map_entry.name_index >= 0 && map_entry.name_index.to_u64() < names.len() {
+            b.push_str(" name (")
+            b.push_str(names[map_entry.name_index.to_u64()])
+            b.push_byte(')')
+        } else if map_entry.name_index != emit.sourcemap.MISSING_NAME || get_absent_name_index {
+            b.push_str(" nameIndex (")
+            b.push_i64(map_entry.name_index)
+            b.push_byte(')')
+        }
+    }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn SourceMapRecorder.record_source_map_span(
+    mut w: SourceMapRecorder,
+    source_map_span: emit.sourcemap.Mapping,
+) {
+    // verify the decoded span is same as the new span
+    let decode_result = decode_next_encoded_source_map_span(mut w.source_map_decoder)
+    let decode_errors: Vec<str> = []
+    if decode_result.error.is_some() || decode_result.source_map_span != source_map_span {
+        match decode_result.error {
+            .Some(err) => {
+                let message: str = "!!^^ !!^^ There was decoding error in the sourcemap at this location: ${err}"
+                decode_errors.push(move message)
+            },
+            .None => {
+                decode_errors.push("!!^^ !!^^ The decoded span from sourcemap's mapping entry does not match what was encoded for this span:")
+            },
+        }
+        let decoded_span = get_source_map_span_string(
+            w.source_map_names.view_of(),
+            decode_result.source_map_span,
+            true,
+        )
+        let encoded_span = get_source_map_span_string(
+            w.source_map_names.view_of(),
+            source_map_span,
+            true,
+        )
+        let detail: str = "!!^^ !!^^ Decoded span from sourcemap's mappings entry: ${decoded_span} Span encoded by the emitter:${encoded_span}"
+        decode_errors.push(move detail)
+    }
+
+    if w.spans_on_single_line.len() > 0
+        && w.spans_on_single_line[0].source_map_span.generated_line != source_map_span.generated_line
+    {
+        // On different line from the one that we have been recording till now,
+        write_recorded_spans(mut w)
+        w.spans_on_single_line.clear()
+    }
+    w.spans_on_single_line.push(SourceMapSpanWithDecodeErrors {
+        source_map_span,
+        decode_errors: move decode_errors,
+    })
+}
+
+pub fn SourceMapRecorder.record_new_source_file_span(
+    mut w: SourceMapRecorder,
+    source_map_span: emit.sourcemap.Mapping,
+    new_source_file_code: view str,
+) {
+    let continues_line: bool = false
+    if w.spans_on_single_line.len() > 0
+        && w.spans_on_single_line[0].source_map_span.generated_character == source_map_span.generated_line
+    {
+        // !!! char == line seems like a bug in Strada
+        write_recorded_spans(mut w)
+        w.spans_on_single_line.clear()
+        w.next_js_line_to_write -= 1 // walk back one line to reprint the line
+        continues_line = true
+    }
+
+    w.record_source_map_span(source_map_span)
+
+    assert w.spans_on_single_line.len() == 1
+
+    push_line(mut w.out, "-------------------------------------------------------------------")
+    if continues_line {
+        let line: str = "emittedFile:${w.js_unit_name} (${source_map_span.generated_line + 1}, ${source_map_span.generated_character + 1})"
+        push_line(mut w.out, line)
+    } else {
+        let line: str = "emittedFile:${w.js_unit_name}"
+        push_line(mut w.out, line)
+    }
+    let source_index = w.spans_on_single_line[0].source_map_span.source_index.to_u64()
+    let source_line: str = "sourceFile:${w.source_map_sources[source_index]}"
+    push_line(mut w.out, source_line)
+    push_line(mut w.out, "-------------------------------------------------------------------")
+
+    w.ts_line_map = base.text.compute_ecma_line_starts(new_source_file_code)
+    w.ts_code = new_source_file_code.to_owned()
+    w.prev_written_source_pos = 0
+}
+
+pub fn SourceMapRecorder.close(mut w: SourceMapRecorder) -> str {
+    // Write the lines pending on the single line
+    write_recorded_spans(mut w)
+
+    if !has_completed_decoding(w.source_map_decoder) {
+        push_line(mut w.out, "!!!! **** There are more source map entries in the sourceMap's mapping than what was encoded")
+        let remaining = get_remaining_decode_string(w.source_map_decoder)
+        let line: str = "!!!! **** Remaining decoded string: ${remaining}"
+        push_line(mut w.out, line)
+    }
+
+    // write remaining js lines
+    let js_line_count = w.js_line_map.len().to_i64()
+    write_js_file_lines(mut w, js_line_count)
+    std.text.from_utf8_slice(w.out.view_of()) ?? ""
+}
+
+priv fn get_text_of_line(line: i64, line_map: [u32], code: [u8]) -> [u8] from { code } {
+    let line_index = line.to_u64()
+    let start_pos = line_map[line_index].to_u64()
+    let end_pos = if line_index + 1 < line_map.len() {
+        line_map[line_index + 1].to_u64()
+    } else {
+        code.len()
+    }
+    let text = code[start_pos..end_pos]
+    if line == 0 {
+        return base.text.remove_byte_order_mark(text)
+    }
+    // return line == 0 ? Utils.removeByteOrderMark(text) : text;
+    text
+}
+
+priv fn write_js_file_lines(mut w: SourceMapRecorder, end_js_line: i64) {
+    while w.next_js_line_to_write < end_js_line {
+        w.out.push_str(">>>")
+        w.out.push_bytes(get_text_of_line(
+            w.next_js_line_to_write,
+            w.js_line_map.view_of(),
+            w.js_content,
+        ))
+        w.next_js_line_to_write += 1
+    }
+}
+
+priv fn write_source_map_indent(mut out: std.bytes.Bytes, indent_length: i64, indent_prefix: view str) {
+    out.push_str(indent_prefix)
+    let i: i64 = 0
+    while i < indent_length {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+priv fn get_marker_id(span_marker_continues: bool, marker_index: i64) -> str {
+    if span_marker_continues {
+        assert marker_index == 0
+        return own("1->")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_i64(marker_index + 1)
+    if b.len() < 2 {
+        b.push_byte(' ')
+    }
+    b.push_byte('>')
+    b.to_str() ?? ""
+}
+
+priv fn write_source_map_marker_ex(
+    mut w: SourceMapRecorder,
+    mut marker_ids: Vec<str>,
+    prev_emitted_col: i64,
+    index: i64,
+    end_column: i64,
+    end_continues: bool,
+) {
+    let marker_id = get_marker_id(w.span_marker_continues, index)
+    marker_ids.push(marker_id.clone())
+    write_source_map_indent(mut w.out, prev_emitted_col, marker_id)
+    let i: i64 = prev_emitted_col
+    while i < end_column {
+        w.out.push_byte('^')
+        i += 1
+    }
+    if end_continues {
+        w.out.push_str("->")
+    }
+    push_line(mut w.out, "")
+    w.span_marker_continues = end_continues
+}
+
+priv fn write_recorded_spans(mut w: SourceMapRecorder) {
+    if w.spans_on_single_line.len() == 0 {
+        return
+    }
+    let current_js_line: i64 = w.spans_on_single_line[0].source_map_span.generated_line
+
+    // Write js line
+    write_js_file_lines(mut w, current_js_line + 1)
+
+    let marker_ids: Vec<str> = []
+    let prev_emitted_col: i64 = 0
+
+    // Emit markers
+    let count = w.spans_on_single_line.len()
+    for i in 0..count {
+        let end_col = w.spans_on_single_line[i].source_map_span.generated_character
+        write_source_map_marker_ex(mut w, mut marker_ids, prev_emitted_col, i.to_i64(), end_col, false)
+        prev_emitted_col = end_col
+    }
+
+    let js_file_text = get_text_of_line(current_js_line + 1, w.js_line_map.view_of(), w.js_content) // TODO: Strada is wrong here, we should be looking at `currentJsLine`, not `currentJsLine+1`
+    let js_file_len: i64 = js_file_text.len().to_i64()
+    if prev_emitted_col < js_file_len - 1 {
+        // There is remaining text on this line that will be part of next source span so write marker that continues
+        write_source_map_marker_ex(mut w, mut marker_ids, prev_emitted_col, count.to_i64(), js_file_len - 1, true)
+    }
+
+    // Emit Source text
+    prev_emitted_col = 0
+    for i in 0..count {
+        let span = w.spans_on_single_line[i].source_map_span
+        let source_character: u32 = if span.source_character > 0 {
+            span.source_character.to_u32()
+        } else {
+            0
+        }
+        let source_pos = syntax.scan.compute_position_of_line_and_utf16_character(
+            w.ts_line_map.view_of(),
+            span.source_line.to_i32(),
+            source_character,
+            w.ts_code,
+            true,
+        )
+        let prev_pos = w.prev_written_source_pos.to_u64()
+        let source_pos_u = source_pos.to_u64()
+        let source_text: [u8] = if prev_pos < source_pos_u {
+            let code: [u8] = w.ts_code
+            code[prev_pos..source_pos_u]
+        } else {
+            []
+        }
+
+        // If there are decode errors, write
+        let error_count = w.spans_on_single_line[i].decode_errors.len()
+        for e in 0..error_count {
+            write_source_map_indent(mut w.out, prev_emitted_col, marker_ids[i])
+            push_line(mut w.out, w.spans_on_single_line[i].decode_errors[e])
+        }
+
+        let ts_code_line_map = base.text.compute_ecma_line_starts(source_text)
+        let line_count = ts_code_line_map.len()
+        for li in 0..line_count {
+            if li == 0 {
+                write_source_map_indent(mut w.out, prev_emitted_col, marker_ids[i])
+            } else {
+                write_source_map_indent(mut w.out, prev_emitted_col, "  >")
+            }
+            w.out.push_bytes(get_text_of_line(
+                li.to_i64(),
+                ts_code_line_map.view_of(),
+                source_text,
+            ))
+            if li + 1 == line_count {
+                push_line(mut w.out, "")
+            }
+        }
+        w.prev_written_source_pos = source_pos.to_i64()
+        prev_emitted_col = span.generated_character
+    }
+
+    // Emit column number etc
+    for i in 0..count {
+        let span = w.spans_on_single_line[i].source_map_span
+        w.out.push_str(marker_ids[i])
+        let detail = get_source_map_span_string(w.source_map_names.view_of(), span, false)
+        push_line(mut w.out, detail)
+    }
+
+    push_line(mut w.out, "---")
+}

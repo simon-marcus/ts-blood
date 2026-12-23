@@ -1,0 +1,271 @@
+namespace oracle_outputpaths
+
+priv struct OracleHost {
+    common_source_directory: str
+    content_mapper_extensions: Vec<str>
+    content_mapper_extension_rewrites: Vec<base.path.ExtensionRewrite>
+    case_sensitivity: base.path.CaseSensitivity
+}
+
+impl emit.sourcemap.OutputPathsHost for OracleHost {
+    fn common_source_directory(h: OracleHost) -> str {
+        h.common_source_directory.clone()
+    }
+    fn content_mapper_extension_for_file_name(h: OracleHost, file_name: view str) -> str {
+        base.path.rooted_file_path_longest_extension(
+            file_name,
+            h.content_mapper_extensions.view_of(),
+            h.case_sensitivity,
+        )
+    }
+    fn content_mapper_extension_rewrites(h: OracleHost) -> [base.path.ExtensionRewrite] {
+        h.content_mapper_extension_rewrites.view_of()
+    }
+    fn case_sensitivity(h: OracleHost) -> base.path.CaseSensitivity {
+        h.case_sensitivity
+    }
+}
+
+priv fn unhex(h: view str) -> str {
+    let bytes = try { std.text.from_hex(h)? } catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+priv fn hex(s: view str) -> str {
+    base.path.hex_encode(s)
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn split_fields(line: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if line.len() == 0 { return out }
+    let n: u64 = line.len()
+    let at: u64 = 0
+    while true {
+        let tab: u64 = std.text.find_byte_in(line, at, n, '\t')
+        let part: view str = line[at..tab]
+        out.push(own(part))
+        if tab == n { return out }
+        at = tab + 1
+    }
+    out
+}
+
+priv fn lines_of(text: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let nl: u64 = std.text.find_byte_in(text, at, n, '\n')
+        let end: u64 = if nl > at && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        if end > at {
+            let part: view str = text[at..end]
+            out.push(own(part))
+        }
+        at = nl + 1
+    }
+    out
+}
+
+priv fn join_parts(parts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('\t') }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn split_nul_str(raw: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if raw.len() == 0 { return out }
+    let n: u64 = raw.len()
+    let at: u64 = 0
+    while true {
+        let z: u64 = std.text.find_byte_in(raw, at, n, 0u8)
+        let part: view str = raw[at..z]
+        out.push(own(part))
+        if z == n { return out }
+        at = z + 1
+    }
+    out
+}
+
+priv fn parse_rewrites(raw: view str) -> Vec<base.path.ExtensionRewrite> {
+    let out: Vec<base.path.ExtensionRewrite> = []
+    for part in split_nul_str(raw) {
+        let sep1 = std.text.find_byte_in(part, 0, part.len(), 1u8)
+        let sep2 = std.text.find_byte_in(part, sep1 + 1, part.len(), 1u8)
+        if sep2 >= part.len() { continue }
+        let source = own(part[0..sep1])
+        let target = own(part[sep1 + 1..sep2])
+        let runtime = sep2 + 1 < part.len() && part.byte(sep2 + 1) == '1'
+        out.push(base.path.ExtensionRewrite { source, target, runtime })
+    }
+    out
+}
+
+priv fn encode_rewrites(rewrites: [base.path.ExtensionRewrite]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..rewrites.len() {
+        if i > 0 { out.push_byte(0u8) }
+        out.push_str(rewrites[i].source)
+        out.push_byte(1u8)
+        out.push_str(rewrites[i].target)
+        out.push_byte(1u8)
+        out.push_byte(if rewrites[i].runtime { '1' } else { '0' })
+    }
+    let text: str = std.text.from_utf8_slice(out.view_of()) ?? ""
+    hex(text)
+}
+
+priv fn parse_tristate(text: view str) -> emit.sourcemap.Tristate {
+    if text == "1" { return emit.sourcemap.Tristate.False }
+    if text == "2" { return emit.sourcemap.Tristate.True }
+    emit.sourcemap.Tristate.Unknown
+}
+
+priv fn parse_jsx(text: view str) -> emit.sourcemap.JsxEmit {
+    parse_jsx_int(std.text.parse_i64(text) ?? 0i64)
+}
+
+priv fn parse_jsx_int(value: i64) -> emit.sourcemap.JsxEmit {
+    match value {
+        1 => emit.sourcemap.JsxEmit.Preserve,
+        2 => emit.sourcemap.JsxEmit.React,
+        3 => emit.sourcemap.JsxEmit.ReactNative,
+        4 => emit.sourcemap.JsxEmit.ReactJSX,
+        5 => emit.sourcemap.JsxEmit.ReactJSXDev,
+        _ => emit.sourcemap.JsxEmit.None,
+    }
+}
+
+priv fn run_paths(text: view str) -> str {
+    let out: str = ""
+    for line in lines_of(text) {
+        let f: Vec<str> = split_fields(line)
+        let cs: base.path.CaseSensitivity = if f[0] == "1" {
+            base.path.CaseSensitivity.CaseSensitive
+        } else {
+            base.path.CaseSensitivity.CaseInsensitive
+        }
+        let common = unhex(f[1])
+        let exts = split_nul_str(unhex(f[2]))
+        let rewrites = parse_rewrites(unhex(f[3]))
+        let root_dir = unhex(f[4])
+        let out_dir = unhex(f[5])
+        let declaration_dir = unhex(f[6])
+        let config_file_path = unhex(f[7])
+        let ts_build_info_file = unhex(f[8])
+        let jsx = parse_jsx(f[9])
+        let options = emit.sourcemap.OutputPathsOptions {
+            root_dir,
+            out_dir,
+            declaration_dir,
+            config_file_path,
+            ts_build_info_file,
+            jsx,
+            emit_declaration_only: parse_tristate(f[10]),
+            declaration: parse_tristate(f[11]),
+            composite: parse_tristate(f[12]),
+            declaration_map: parse_tristate(f[13]),
+            source_map: parse_tristate(f[14]),
+            inline_source_map: parse_tristate(f[15]),
+            incremental: parse_tristate(f[16]),
+            build: parse_tristate(f[17]),
+        }
+        let file_name = unhex(f[18])
+        let is_json = f[19] == "1"
+        let content_mapper = unhex(f[20])
+        let force = emit.sourcemap.ForceEmitPaths {
+            dts: f[21] == "1",
+            js: f[22] == "1",
+            declaration_map: f[23] == "1",
+        }
+        let new_dir = unhex(f[24])
+        let files = split_nul_str(unhex(f[25]))
+        let current_dir = unhex(f[26])
+        let check_flag = f[27] == "1"
+
+        let host = OracleHost {
+            common_source_directory: common.clone(),
+            content_mapper_extensions: exts,
+            content_mapper_extension_rewrites: rewrites.clone(),
+            case_sensitivity: cs,
+        }
+        let computed_common = emit.sourcemap.get_computed_common_source_directory(
+            files.view_of(),
+            current_dir,
+            cs,
+        )
+        let common_dir: str = if check_flag {
+            emit.sourcemap.get_common_source_directory_checked(
+                options,
+                { => files.clone() },
+                current_dir,
+                cs,
+                { _files, _root => true },
+            )
+        } else {
+            emit.sourcemap.get_common_source_directory(
+                options,
+                { => files.clone() },
+                current_dir,
+                cs,
+            )
+        }
+        let paths = emit.sourcemap.get_output_paths_for(
+            file_name,
+            is_json,
+            content_mapper,
+            options,
+            host,
+            force,
+        )
+        let filtered = emit.sourcemap.filter_extension_rewrites(rewrites.view_of(), content_mapper, cs)
+
+        let parts: Vec<str> = []
+        parts.push(hex(computed_common))
+        parts.push(hex(common_dir))
+        parts.push(hex(emit.sourcemap.get_output_js_file_name(file_name, options, host)))
+        parts.push(hex(emit.sourcemap.get_output_js_file_name_worker(file_name, options, host)))
+        parts.push(hex(emit.sourcemap.get_output_declaration_file_name_worker(file_name, options, host)))
+        parts.push(hex(emit.sourcemap.get_external_output_file_name(file_name, options, host)))
+        parts.push(hex(emit.sourcemap.get_output_extension(file_name, options.jsx)))
+        parts.push(hex(emit.sourcemap.get_output_extension_for_file_name(file_name, options.jsx)))
+        parts.push(hex(emit.sourcemap.change_to_declaration_extension(file_name, host)))
+        parts.push(hex(emit.sourcemap.get_source_file_name_in_new_dir(file_name, new_dir, common, cs)))
+        parts.push(hex(emit.sourcemap.get_source_map_file_path(file_name, options)))
+        parts.push(hex(emit.sourcemap.get_build_info_file_name(options, cs)))
+        parts.push(hex(paths.js_file_path))
+        parts.push(hex(paths.source_map_file_path))
+        parts.push(hex(paths.declaration_file_path))
+        parts.push(hex(paths.declaration_map_path))
+        parts.push(hex(paths.external_output_file_path))
+        parts.push(encode_rewrites(filtered.view_of()))
+        out.push(join_parts(parts))
+        out.push_byte('\n')
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let suite: str = args[0]
+        let input_path: str = args[1]
+        let output_path: str = args[2]
+        let input: str = std.sys.Fs.read_text(input_path) ?? ""
+        let output: str = if suite == "paths" { run_paths(input) } else { "" }
+        std.sys.Fs.write(output_path, std.bytes.of_str(output)) ?? ()
+        0
+    }
+}
