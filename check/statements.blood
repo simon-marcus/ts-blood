@@ -322,7 +322,8 @@ pub fn Checker.check_jsdoc_type_is_in_js_file(mut c: Checker, p: ast.Program, no
 
 // checker.go:3851
 pub fn Checker.is_unwrapped_return_type_undefined_void_or_any(mut c: Checker, p: ast.Program, fn_: ast.Node, return_type: ast.Ty) -> bool {
-    base.todo("check: isUnwrappedReturnTypeUndefinedVoidOrAny")
+    let t = c.unwrap_return_type(p, return_type, p.tree.get_function_flags(fn_))
+    t.id != 0 && (c.maybe_type_of_kind(p, t, ast.TF_VOID) || (c.flags(t) & (ast.TF_ANY | ast.TF_UNDEFINED)) != 0)
 }
 
 // checker.go:3856
@@ -437,55 +438,366 @@ pub fn Checker.check_catch_clause(mut c: Checker, p: ast.Program, node: ast.Node
 
 // checker.go:5964
 pub fn is_not_overload(p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isNotOverload")
+    !(p.kind(node) == .FunctionDeclaration) && !(p.kind(node) == .MethodDeclaration) || p.body(node).id != 0
 }
 
 // checker.go:5968
 pub fn Checker.check_missing_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkMissingDeclaration")
+    c.check_decorators(p, node)
 }
 
 // checker.go:5972
 pub fn Checker.check_variable_statement(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkVariableStatement")
+    let declaration_list = p.variable_statement_declaration_list(node)
+    if !c.check_grammar_modifiers(p, node) && !c.check_grammar_variable_declaration_list(p, declaration_list) {
+        let _ = c.check_grammar_for_disallowed_block_scoped_variable_statement(p, node)
+    }
+    c.check_variable_declaration_list(p, declaration_list)
 }
 
 // checker.go:5981
 pub fn Checker.check_variable_declaration_list(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkVariableDeclarationList")
+    let block_scope_kind = p.tree.get_combined_node_flags(node) & ast.NF_BLOCK_SCOPED
+    if (block_scope_kind == ast.NF_USING || block_scope_kind == ast.NF_AWAIT_USING) && c.language_version < .ESNext {
+        c.check_external_emit_helpers(p, node, ast.HELPER_ADD_DISPOSABLE_RESOURCE_AND_DISPOSE_RESOURCES)
+    }
+    c.check_source_elements(p, nodes_of(p, p.variable_declaration_list_declarations(node)))
 }
 
 // checker.go:5989
 pub fn Checker.check_variable_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkVariableDeclaration")
+    let _ = c.check_grammar_variable_declaration(p, node)
+    c.check_variable_like_declaration(p, node)
 }
 
 // checker.go:5998
 pub fn Checker.check_variable_like_declaration(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkVariableLikeDeclaration")
+    c.check_decorators(p, node)
+    let name = p.name(node)
+    if name.id == 0 { return }
+    let type_node = p.type_node(node)
+    let initializer = p.initializer(node)
+    if p.kind(node) != .BindingElement {
+        let _ = c.check_source_element(p, type_node)
+    }
+    if p.kind(name) == .ComputedPropertyName {
+        let _ = c.check_computed_property_name(p, name)
+        if initializer.id != 0 { let _ = c.check_expression_cached(p, initializer) }
+    }
+    let is_binding_element = p.kind(node) == .BindingElement
+    if is_binding_element {
+        let prop_name = p.tree.property_name(node)
+        if prop_name.id != 0 && p.kind(prop_name) == .PrivateIdentifier {
+            let _ = c.grammar_error_on_node(p, prop_name, diag.PRIVATE_IDENTIFIERS_CANNOT_BE_USED_IN_DESTRUCTURING_PATTERNS, [])
+        }
+        let containing_fn = p.tree.get_containing_function(node)
+        if prop_name.id != 0 && p.kind(name) == .Identifier && p.tree.is_part_of_parameter_declaration(node) &&
+            p.body(containing_fn).id == 0 {
+            c.renamed_binding_elements_in_types.push(node)
+            let symbol = c.get_symbol_of_declaration(p, node)
+            let _ = c.get_type_of_symbol(p, symbol)
+            return
+        }
+        if p.kind(p.parent(node)) == .ObjectBindingPattern && has_dot_dot_dot_token(p, node) && c.language_version < .ES2018 {
+            c.check_external_emit_helpers(p, node, ast.HELPER_REST)
+        }
+        if prop_name.id != 0 && p.kind(prop_name) == .ComputedPropertyName {
+            let _ = c.check_computed_property_name(p, prop_name)
+        }
+        let parent = p.parent(p.parent(node))
+        let parent_check_mode = if has_dot_dot_dot_token(p, node) { ast.MODE_REST_BINDING_ELEMENT } else { ast.MODE_NORMAL }
+        let parent_type = c.get_type_for_binding_element_parent(p, parent, parent_check_mode)
+        let prop_name_or_name = if prop_name.id != 0 { prop_name } else { name }
+        if parent_type.id != 0 && !p.tree.is_binding_pattern(prop_name_or_name) {
+            let expr_type = c.get_literal_type_from_property_name(p, prop_name_or_name)
+            if c.is_type_usable_as_property_name(p, expr_type) {
+                let name_text = c.get_property_name_from_type(p, expr_type)
+                let property = c.get_property_of_type(p, parent_type, name_text)
+                if property.id != 0 {
+                    c.mark_property_as_referenced(p, property, ast.Node {}, false)
+                    let parent_initializer = p.initializer(parent)
+                    let is_super = parent_initializer.id != 0 && p.kind(parent_initializer) == .SuperKeyword
+                    let _ = c.check_property_accessibility(p, node, is_super, false, parent_type, property)
+                }
+            }
+        }
+    }
+    if p.tree.is_binding_pattern(name) {
+        c.check_source_elements(p, nodes_of(p, p.elements(name)))
+    }
+    let containing_fn = p.tree.get_containing_function(node)
+    if initializer.id != 0 && p.tree.is_part_of_parameter_declaration(node) && p.body(containing_fn).id == 0 {
+        let _ = c.error(p, node, diag.A_PARAMETER_INITIALIZER_IS_ONLY_ALLOWED_IN_A_FUNCTION_OR_CONSTRUCTOR_IMPLEMENTATION, [])
+        return
+    }
+    if p.tree.is_binding_pattern(name) {
+        if is_in_ambient_or_type_node(p, node) { return }
+        let need_check_initializer = initializer.id != 0 && p.kind(p.parent(p.parent(node))) != .ForInStatement
+        let need_check_widened_type = true
+        let elements = p.elements(name)
+        for i in 0..p.list_len(elements) {
+            if p.name(p.list_at(elements, i)).id != 0 { need_check_widened_type = false; break }
+        }
+        if need_check_initializer || need_check_widened_type {
+            let widened_type = c.get_widened_type_for_variable_like_declaration(p, node, false)
+            if need_check_initializer {
+                let initializer_type = c.check_expression_cached(p, initializer)
+                if c.strict_null_checks && need_check_widened_type {
+                    let _ = c.check_non_null_non_void_type(p, initializer_type, node)
+                } else {
+                    let widened = c.get_widened_type_for_variable_like_declaration(p, node, false)
+                    let _ = c.check_type_assignable_to_and_optionally_elaborate(p, initializer_type, widened, node, initializer, diag.Message.none(), DiagnosticOutput {})
+                }
+            }
+            if need_check_widened_type {
+                if p.kind(name) == .ArrayBindingPattern {
+                    let _ = c.check_iterated_type_or_element_type(p, ast.ITER_DESTRUCTURING, widened_type, c.undefined_type, node)
+                } else if c.strict_null_checks {
+                    let _ = c.check_non_null_non_void_type(p, widened_type, node)
+                }
+            }
+        }
+        return
+    }
+    let symbol = c.get_symbol_of_declaration(p, node)
+    if (c.sym_flags(p, symbol) & ast.SF_ALIAS) != 0 && p.tree.is_variable_declaration_initialized_to_require(node) {
+        c.check_alias_symbol(p, node)
+        return
+    }
+    if p.kind(name) == .BigIntLiteral {
+        let _ = c.error(p, name, diag.A_BIGINT_LITERAL_CANNOT_BE_USED_AS_A_PROPERTY_NAME, [])
+    }
+    let t = c.convert_auto_to_any(p, c.get_type_of_symbol(p, symbol))
+    let value_declaration = c.sym_value_declaration(p, symbol)
+    if node == value_declaration {
+        if initializer.id != 0 && p.kind(p.parent(p.parent(node))) != .ForInStatement {
+            let initializer_type = c.check_expression_cached(p, initializer)
+            let _ = c.check_type_assignable_to_and_optionally_elaborate(p, initializer_type, t, node, initializer, diag.Message.none(), DiagnosticOutput {})
+            let block_scope_kind = c.get_combined_node_flags_cached(p, node) & ast.NF_BLOCK_SCOPED
+            if block_scope_kind == ast.NF_AWAIT_USING {
+                let global_async_disposable_type = c.global_type(p, .AsyncDisposable)
+                let global_disposable_type = c.global_type(p, .Disposable)
+                if global_async_disposable_type != c.empty_object_type && global_disposable_type != c.empty_object_type {
+                    let optional_disposable_type = c.get_union_type(p, [global_async_disposable_type, global_disposable_type, c.null_type, c.undefined_type])
+                    let widened = c.widen_type_for_variable_like_declaration(p, initializer_type, node, false)
+                    let _ = c.check_type_assignable_to(p, widened, optional_disposable_type, initializer,
+                        diag.THE_INITIALIZER_OF_AN_AWAIT_USING_DECLARATION_MUST_BE_EITHER_AN_OBJECT_WITH_A_SYMBOL_ASYNCDISPOSE_OR_SYMBOL_DISPOSE_ME_e2aa5a010)
+                }
+            } else if block_scope_kind == ast.NF_USING {
+                let global_disposable_type = c.global_type(p, .Disposable)
+                if global_disposable_type != c.empty_object_type {
+                    let optional_disposable_type = c.get_union_type(p, [global_disposable_type, c.null_type, c.undefined_type])
+                    let widened_initializer_type = c.widen_type_for_variable_like_declaration(p, initializer_type, node, false)
+                    let output = c.open_output()
+                    let ok = c.check_type_assignable_to_ex(p, widened_initializer_type, optional_disposable_type, initializer,
+                        diag.THE_INITIALIZER_OF_A_USING_DECLARATION_MUST_BE_EITHER_AN_OBJECT_WITH_A_SYMBOL_DISPOSE_METHOD_OR_BE_NULL_OR_UNDEFINED, output)
+                    let diags = c.close_output(output)
+                    if !ok {
+                        let global_async_disposable_type = c.global_type(p, .AsyncDisposable)
+                        let optional_async_disposable_type = c.get_union_type(p, [global_async_disposable_type, c.null_type, c.undefined_type])
+                        if global_async_disposable_type != c.empty_object_type && c.is_type_assignable_to(p, widened_initializer_type, optional_async_disposable_type) {
+                            if diags.len() != 0 {
+                                let d = diags[0]
+                                let chain = c.new_diagnostic_chain(Diagnostic {}, diag.THIS_INITIALIZER_HAS_A_SYMBOL_ASYNCDISPOSE_METHOD_DID_YOU_MEAN_TO_USE_AWAIT_USING, [])
+                                c.add_message_chain(d, chain)
+                                let _ = c.add_diagnostic(p, d)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let declarations = c.sym_declarations(p, symbol)
+        if declarations.len() > 1 {
+            let has_other = false
+            for i in 0..declarations.len() {
+                let d = declarations.at(c, p, i)
+                if d != node && p.tree.is_variable_like(d) && !c.are_declaration_flags_identical(p, d, node) { has_other = true; break }
+            }
+            if has_other {
+                let decl_name = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(node).text, name))
+                let _ = c.error(p, name, diag.ALL_DECLARATIONS_OF_0_MUST_HAVE_IDENTICAL_MODIFIERS, [.Text(decl_name)])
+            }
+        }
+    } else {
+        let declaration_type = c.convert_auto_to_any(p, c.get_widened_type_for_variable_like_declaration(p, node, false))
+        if !c.is_error_type(p, t) && !c.is_error_type(p, declaration_type) && !c.is_type_identical_to(p, t, declaration_type) &&
+            (c.sym_flags(p, symbol) & ast.SF_ASSIGNMENT) == 0 {
+            c.error_next_variable_or_property_declaration_must_have_same_type(p, value_declaration, t, node, declaration_type)
+        }
+        if initializer.id != 0 {
+            let initializer_type = c.check_expression_cached(p, initializer)
+            let _ = c.check_type_assignable_to_and_optionally_elaborate(p, initializer_type, declaration_type, node, initializer, diag.Message.none(), DiagnosticOutput {})
+        }
+        if value_declaration.id != 0 && !c.are_declaration_flags_identical(p, node, value_declaration) {
+            let decl_name = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(node).text, name))
+            let _ = c.error(p, name, diag.ALL_DECLARATIONS_OF_0_MUST_HAVE_IDENTICAL_MODIFIERS, [.Text(decl_name)])
+        }
+    }
+    let kind = p.kind(node)
+    if kind != .PropertyDeclaration && kind != .PropertySignature {
+        c.check_exports_on_merged_declarations(p, node)
+        if kind == .VariableDeclaration || kind == .BindingElement {
+            c.check_var_declared_names_not_shadowed(p, node)
+        }
+        c.check_collisions_for_declaration_name(p, node, p.name(node))
+    }
 }
 
 // checker.go:6174
 pub fn Checker.error_next_variable_or_property_declaration_must_have_same_type(mut c: Checker, p: ast.Program, first_declaration: ast.Node, first_type: ast.Ty, next_declaration: ast.Node, next_type: ast.Ty) {
-    base.todo("check: errorNextVariableOrPropertyDeclarationMustHaveSameType")
+    let next_declaration_name = p.tree.get_name_of_declaration(next_declaration)
+    let kind = p.kind(next_declaration)
+    let message = if kind == .PropertyDeclaration || kind == .PropertySignature {
+        diag.SUBSEQUENT_PROPERTY_DECLARATIONS_MUST_HAVE_THE_SAME_TYPE_PROPERTY_0_MUST_BE_OF_TYPE_1_BUT_HERE_HAS_TYPE_2
+    } else {
+        diag.SUBSEQUENT_VARIABLE_DECLARATIONS_MUST_HAVE_THE_SAME_TYPE_VARIABLE_0_MUST_BE_OF_TYPE_1_BUT_HERE_HAS_TYPE_2
+    }
+    let decl_name = c.text(syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(next_declaration_name).text, next_declaration_name))
+    let first_text = c.type_to_string(p, first_type, ast.Node {})
+    let next_text = c.type_to_string(p, next_type, ast.Node {})
+    let err = c.error(p, next_declaration_name, message, [.Text(decl_name), .Text(first_text), .Text(next_text)])
+    if first_declaration.id != 0 {
+        let related = c.new_diagnostic_for_node(p, first_declaration, diag.X_0_WAS_ALSO_DECLARED_HERE, [.Text(decl_name)])
+        c.add_related_info(err, related)
+    }
 }
 
 // checker.go:6186
 pub fn Checker.check_var_declared_names_not_shadowed(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkVarDeclaredNamesNotShadowed")
+    if (c.get_combined_node_flags_cached(p, node) & ast.NF_BLOCK_SCOPED) != 0 || p.tree.is_part_of_parameter_declaration(node) { return }
+    let symbol = c.get_symbol_of_declaration(p, node)
+    let name = p.name(node)
+    if (c.sym_flags(p, symbol) & ast.SF_FUNCTION_SCOPED_VARIABLE) != 0 {
+        assert p.kind(name) == .Identifier
+        let local_symbol = c.resolve_name(p, node, p.text(name), ast.SF_VARIABLE, diag.Message.none(), false, false)
+        if local_symbol.id != 0 && local_symbol != symbol && (c.sym_flags(p, local_symbol) & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 {
+            if (c.get_declaration_node_flags_from_symbol(p, local_symbol) & ast.NF_BLOCK_SCOPED) != 0 {
+                let local_declaration = c.sym_value_declaration(p, local_symbol)
+                let var_decl_list = p.tree.find_ancestor_kind(local_declaration, .VariableDeclarationList)
+                let container = ast.Node {}
+                let container_parent = p.parent(var_decl_list)
+                if p.kind(container_parent) == .VariableStatement && p.parent(container_parent).id != 0 {
+                    container = p.parent(container_parent)
+                }
+                let names_share_scope = container.id != 0 && (p.kind(container) == .Block && p.tree.is_function_like(p.parent(container)) ||
+                    p.kind(container) == .ModuleBlock || p.kind(container) == .ModuleDeclaration || p.kind(container) == .SourceFile)
+                if !names_share_scope {
+                    let text = c.symbol_to_string(p, local_symbol)
+                    let _ = c.error(p, node, diag.CANNOT_INITIALIZE_OUTER_SCOPED_VARIABLE_0_IN_THE_SAME_SCOPE_AS_BLOCK_SCOPED_DECLARATION_1, [.Text(text), .Text(text)])
+                }
+            }
+        }
+    }
 }
 
 // jsdoc.go:10
 pub fn Checker.check_unmatched_jsdoc_parameters(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkUnmatchedJSDocParameters")
+    let jsdoc_parameters: Vec<ast.Node> = []
+    let tags = c.get_all_jsdoc_tags(p, node)
+    for i in 0..tags.len() {
+        let tag = tags.at(c, p, i)
+        if p.kind(tag) == .JSDocParameterTag {
+            let name = p.name(tag)
+            if p.kind(name) == .Identifier && c.atom_text(p, p.text(name)).len() == 0 { continue }
+            jsdoc_parameters.push(tag)
+        }
+    }
+    if jsdoc_parameters.len() == 0 { return }
+    let is_js = p.tree.is_in_js_file(node)
+    let parameters = Set.new<ast.Atom>()
+    let excluded_parameters = Set.new<u32>()
+    let params = p.parameters(node)
+    for i in 0..p.list_len(params) {
+        let param = p.list_at(params, i)
+        let name = p.name(param)
+        if p.kind(name) == .Identifier { parameters.insert(p.text(name)) }
+        if p.tree.is_binding_pattern(name) { excluded_parameters.insert(i) }
+    }
+    if c.contains_arguments_reference(p, node) {
+        if is_js {
+            let last_index = jsdoc_parameters.len() - 1
+            let last_tag = jsdoc_parameters[last_index]
+            if p.kind(last_tag) != .JSDocParameterTag { return }
+            let last_name = p.name(last_tag)
+            if p.kind(last_name) != .Identifier { return }
+            let last_name_text = p.text(last_name)
+            if excluded_parameters.contains(last_index.to_u32()) || parameters.contains(last_name_text) { return }
+            let type_expression = p.type_expression(last_tag)
+            if type_expression.id == 0 { return }
+            let type_node = p.type_node(type_expression)
+            if type_node.id == 0 { return }
+            if c.is_array_type(p, c.get_type_from_type_node(p, type_node)) { return }
+            let _ = c.error(p, last_name, diag.JSDOC_PARAM_TAG_HAS_NAME_0_BUT_THERE_IS_NO_PARAMETER_WITH_THAT_NAME_IT_WOULD_MATCH_ARGUMENTS_IF_IT_HAD_AN_ARRAY_TYPE, [.Atom(last_name_text)])
+        }
+    } else {
+        for index in 0..jsdoc_parameters.len() {
+            let tag = jsdoc_parameters[index]
+            let name = p.name(tag)
+            let is_name_first = p.tree.jsdoc_parameter_tag_is_name_first(tag)
+            if excluded_parameters.contains(index.to_u32()) || (p.kind(name) == .Identifier && parameters.contains(p.text(name))) {
+                continue
+            }
+            if p.kind(name) == .QualifiedName {
+                if is_js {
+                    let full = c.entity_name_to_string(p, name)
+                    let left = c.entity_name_to_string(p, p.qualified_name_left(name))
+                    let _ = c.error(p, name, diag.QUALIFIED_NAME_0_IS_NOT_ALLOWED_WITHOUT_A_LEADING_PARAM_OBJECT_1, [.Text(full), .Text(left)])
+                }
+            } else {
+                if !is_name_first {
+                    c.error_or_suggestion(p, is_js, name, diag.JSDOC_PARAM_TAG_HAS_NAME_0_BUT_THERE_IS_NO_PARAMETER_WITH_THAT_NAME, [.Atom(p.text(name))])
+                }
+            }
+        }
+    }
 }
 
 // jsdoc.go:87
-pub fn Checker.get_all_jsdoc_tags(c: Checker, p: ast.Program, node: ast.Node) -> Nodes {
-    base.todo("check: getAllJSDocTags")
+pub fn Checker.get_all_jsdoc_tags(mut c: Checker, p: ast.Program, node: ast.Node) -> Nodes {
+    if (p.flags(node) & ast.NF_JSDOC) == 0 {
+        let current = node
+        while current.id != 0 {
+            let jsdocs = c.jsdoc(p, current)
+            let count = p.list_len(jsdocs)
+            if count > 0 {
+                let last_jsdoc = p.list_at(jsdocs, count - 1)
+                let tags = p.jsdoc_tags(last_jsdoc)
+                if tags.id != 0 { return nodes_of(p, tags) }
+            }
+            current = p.tree.get_next_jsdoc_comment_location(current)
+        }
+    }
+    Nodes {}
 }
 
 // jsdoc.go:103
 pub fn Checker.check_jsdoc_augments_tag_matches_extends(mut c: Checker, p: ast.Program, node: ast.Node, base_type_node: ast.Node, base_type: ast.Ty) {
-    base.todo("check: checkJSDocAugmentsTagMatchesExtends")
+    if !p.tree.is_in_js_file(node) { return }
+    let docs = p.tree.eager_jsdoc(p.file_of(node), node)
+    for i in 0..p.list_len(docs) {
+        let j = p.list_at(docs, i)
+        let tags = p.jsdoc_tags(j)
+        if tags.id == 0 { continue }
+        for k in 0..p.list_len(tags) {
+            let tag = p.list_at(tags, k)
+            if p.kind(tag) != .JSDocAugmentsTag { continue }
+            let source_type_node = p.tree.class_name(tag)
+            let source_type = c.get_type_from_type_node(p, source_type_node)
+            let source_name = get_last_identifier_of_entity_name(p, p.type_reference_type_name(source_type_node))
+            let base_expression = p.expression(base_type_node)
+            if p.tree.is_entity_name_expression(base_expression) {
+                if c.is_type_identical_to(p, source_type, base_type) { continue }
+                let target_name = get_identifier_from_entity_name_expression(p, base_expression)
+                if target_name.id != 0 && source_name.id != 0 {
+                    let tag_name = p.text(p.tag_name(tag))
+                    let _ = c.error(p, source_name, diag.JSDOC_0_1_DOES_NOT_MATCH_THE_EXTENDS_2_CLAUSE, [.Atom(tag_name), .Atom(p.text(source_name)), .Atom(p.text(target_name))])
+                }
+            } else if source_name.id != 0 && !c.is_type_assignable_to(p, base_type, source_type) {
+                let tag_name = p.text(p.tag_name(tag))
+                let expr_text = c.text(syntax.scan.get_text_of_node_from_source_file(p.tree, p.atoms, p.file_of(base_expression).text, base_expression, false))
+                let _ = c.error(p, source_name, diag.JSDOC_0_1_DOES_NOT_MATCH_THE_EXTENDS_2_CLAUSE, [.Atom(tag_name), .Atom(p.text(source_name)), .Text(expr_text)])
+            }
+        }
+    }
 }
