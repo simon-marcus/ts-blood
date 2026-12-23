@@ -1,0 +1,645 @@
+/// Command line parsing, porting tsoptions/commandlineparser.go and errors.go.
+namespace options
+
+struct CommandLineParser {
+    mode_build: bool
+    extra_decl: Option<CommandLineOption>
+    current_directory: str
+    options: std.OrderedMap<str, base.json.Value>
+    file_names: Vec<str>
+    errors: Diagnostics
+    response_file_stack: std.Set<base.path.PathKey>
+}
+
+pub struct TestCommandLineParser {
+    pub file_names: Vec<str>
+    pub options: std.OrderedMap<str, base.json.Value>
+    pub errors: Diagnostics
+}
+
+fn parser_option_type_mismatch(mode_build: bool) -> diag.Message {
+    if mode_build { diag.BUILD_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1 } else { diag.COMPILER_OPTION_0_EXPECTS_AN_ARGUMENT }
+}
+
+fn parser_unknown_option_message(mode_build: bool) -> diag.Message {
+    if mode_build { diag.UNKNOWN_BUILD_OPTION_0 } else { diag.UNKNOWN_COMPILER_OPTION_0 }
+}
+
+fn parser_unknown_did_you_mean_message(mode_build: bool) -> diag.Message {
+    if mode_build { diag.UNKNOWN_BUILD_OPTION_0_DID_YOU_MEAN_1 } else { diag.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1 }
+}
+
+pub fn new_command_line_parser(mode_build: bool, extra_decl: Option<CommandLineOption>, current_directory: str) -> CommandLineParser {
+    CommandLineParser {
+        mode_build: mode_build
+        extra_decl: extra_decl.clone()
+        current_directory: current_directory.clone()
+        options: std.OrderedMap.new<str, base.json.Value>()
+        file_names: Vec.new<str>()
+        errors: Diagnostics.new()
+        response_file_stack: std.Set.new<base.path.PathKey>()
+    }
+}
+
+pub fn parse_command_line(command_line: [str], current_directory: str) -> ParsedCommandLine needs { base.vfs.Files } {
+    let parser = new_command_line_parser(false, .None, current_directory)
+    parse_strings(mut parser, command_line)
+    let options_copy = clone_value_map(parser.options)
+    convert_to_options_with_absolute_paths(mut options_copy, true, current_directory)
+    let compiler_options = CompilerOptions {}
+    convert_map_to_compiler_options(options_copy, mut compiler_options)
+    let cs = base.vfs.Files.case_sensitivity()
+    let rooted_names = Vec.new<str>()
+    for name in parser.file_names {
+        rooted_names.push(base.path.to_rooted_file_path(name, current_directory))
+    }
+    let raw_value = options_map_to_value(clone_value_map(parser.options))
+    let diag_names = parser.file_names.clone()
+    let errors = parser.errors
+    let result = new_parsed_command_line(compiler_options, move rooted_names, .None, current_directory, cs)
+    result.root_file_names_for_diagnostics = .Some(diag_names)
+    result.errors = move errors
+    result.raw = raw_value
+    result
+}
+
+pub fn parse_command_line_test_worker(
+    extra_decl: Option<CommandLineOption>,
+    command_line: [str],
+    current_directory: str,
+) -> TestCommandLineParser needs { base.vfs.Files } {
+    let parser = new_command_line_parser(false, extra_decl, current_directory)
+    parse_strings(mut parser, command_line)
+    TestCommandLineParser { file_names: move parser.file_names, options: move parser.options, errors: move parser.errors }
+}
+
+pub fn parse_build_command_line(command_line: [str], current_directory: str) -> ParsedBuildCommandLine needs { base.vfs.Files } {
+    let parser = new_command_line_parser(true, .None, current_directory)
+    parse_strings(mut parser, command_line)
+
+    let compiler_options = CompilerOptions {}
+    for i in 0..parser.options.len() {
+        let key = parser.options.key_view_at(i) ?? ""
+        let value = parser.options.value_view_at(i) ?? base.json.Value.Null
+        let is_build = match build_name_map_get(key) { .Some(o) => o.name == "build", .None => false }
+        let is_compiler = match compiler_option_map_get(key) { .Some(_) => true, .None => false }
+        if is_build || is_compiler {
+            parse_compiler_options_value(key, value, mut compiler_options)
+        }
+    }
+
+    let build_options = BuildOptions {}
+    parse_build_options_map(parser.options, mut build_options)
+    let projects = parser.file_names.clone()
+    if projects.len() == 0 { projects.push(".") }
+    let raw_value = options_map_to_value(clone_value_map(parser.options))
+    let errors = parser.errors
+    let result = ParsedBuildCommandLine {
+        build_options: build_options
+        compiler_options: compiler_options
+        projects: projects
+        errors: move errors
+        raw: raw_value
+        current_directory: current_directory.clone()
+    }
+    if result.build_options.clean.is_true() && result.build_options.force.is_true() {
+        result.errors.add_compiler2(diag.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, "clean", "force")
+    }
+    if result.build_options.clean.is_true() && result.build_options.verbose.is_true() {
+        result.errors.add_compiler2(diag.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, "clean", "verbose")
+    }
+    if result.build_options.clean.is_true() && result.compiler_options.watch.is_true() {
+        result.errors.add_compiler2(diag.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, "clean", "watch")
+    }
+    if result.compiler_options.watch.is_true() && result.build_options.dry.is_true() {
+        result.errors.add_compiler2(diag.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, "watch", "dry")
+    }
+    result
+}
+
+fn clone_value_map(m: std.OrderedMap<str, base.json.Value>) -> std.OrderedMap<str, base.json.Value> {
+    let out = std.OrderedMap.new<str, base.json.Value>()
+    let keys = m.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = m.get_cloned(key.clone()) ?? base.json.Value.Null
+        out.insert(key, clone_value(value))
+    }
+    out
+}
+
+pub fn parse_compiler_options_value(key: view str, value: base.json.Value, mut options: CompilerOptions) {
+    if value is .Null { return }
+    let _ = parse_compiler_options_switch(key, value, mut options)
+}
+
+fn convert_to_options_with_absolute_paths(
+    mut options: std.OrderedMap<str, base.json.Value>,
+    is_compiler_map: bool,
+    cwd: str,
+) {
+    let keys = options.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let val = options.get_cloned(key.clone()) ?? base.json.Value.Null
+        let option = if is_compiler_map { compiler_option_map_get(key) } else { build_name_map_get(key) }
+        if option is .Some(opt) {
+            if convert_option_to_absolute_path(opt, val, cwd) is .Some(v) {
+                options.insert(key, v)
+            }
+        }
+    }
+}
+
+fn convert_option_to_absolute_path(opt: CommandLineOption, value: base.json.Value, cwd: str) -> Option<base.json.Value> {
+    if opt.kind == .List {
+        if opt.elements() is .Some(el_idx) {
+            let el = element_declaration(el_idx)
+            if el.is_file_path {
+                match value {
+                    .Array(items) => {
+                        let out = Vec.new<base.json.Value>()
+                        for item in items {
+                            match item {
+                                .Str(s) => out.push(.Str(base.path.get_normalized_absolute_path(s, cwd))),
+                                _ => out.push(clone_value(item)),
+                            }
+                        }
+                        return .Some(.Array(out))
+                    },
+                    _ => return .None,
+                }
+            }
+        }
+    } else if opt.is_file_path {
+        match value {
+            .Str(s) => return .Some(.Str(base.path.get_normalized_absolute_path(s, cwd))),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+fn parse_build_options_map(options: std.OrderedMap<str, base.json.Value>, mut target: BuildOptions) {
+    let keys = options.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = options.get_cloned(key.clone()) ?? base.json.Value.Null
+        parse_build_options(key, value, mut target)
+    }
+}
+
+fn convert_map_to_compiler_options(options: std.OrderedMap<str, base.json.Value>, mut target: CompilerOptions) {
+    let keys = options.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = options.get_cloned(key.clone()) ?? base.json.Value.Null
+        parse_compiler_options_value(key, value, mut target)
+    }
+}
+
+fn get_input_option_name(input: view str) -> str {
+    if input.starts_with("--") { return input[2..input.len()].clone() }
+    if input.starts_with("-") { return input[1..input.len()].clone() }
+    input.clone()
+}
+
+fn ascii_lower_str(s: view str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+fn parse_strings(mut p: CommandLineParser, args: [str]) needs { base.vfs.Files } {
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i]
+        i += 1
+        if s == "" { continue }
+        let first = s.byte(0)
+        if first == '@' {
+            let file_name = if s.len() > 1 { s[1..s.len()].clone() } else { "" }
+            parse_response_file(mut p, file_name)
+        } else if first == '-' {
+            let input_option_name = get_input_option_name(s)
+            let opt = name_map_get_option_declaration_from_name(p.mode_build, p.extra_decl, input_option_name, true)
+            if opt is .Some(o) {
+                i = parse_option_value(mut p, args, i, o, parser_option_type_mismatch(p.mode_build))
+            } else {
+                create_unknown_option_error(mut p, input_option_name, s, .none())
+            }
+        } else {
+            p.file_names.push(s.clone())
+        }
+    }
+}
+
+fn parse_response_file(mut p: CommandLineParser, file_name: str) needs { base.vfs.Files } {
+    let typed_file_name: str = if file_name != "" {
+        base.path.to_rooted_file_path(file_name, p.current_directory)
+    } else {
+        p.current_directory.clone()
+    }
+    let path = base.vfs.Files.case_sensitivity().path_key(typed_file_name)
+    if p.response_file_stack.contains(path) { return }
+    p.response_file_stack.insert(path.clone())
+    parse_response_file_body(mut p, file_name, typed_file_name)
+    let _ = p.response_file_stack.remove(path)
+}
+
+fn parse_response_file_body(mut p: CommandLineParser, file_name: view str, typed_file_name: str) needs { base.vfs.Files } {
+    let read = base.vfs.Files.read_file(typed_file_name)
+    let file_contents: str = match read {
+        .Some(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? "",
+        .None => {
+            p.errors.add_compiler1(diag.CANNOT_READ_FILE_0, typed_file_name)
+            ""
+        },
+    }
+    if file_contents == "" { return }
+    let text: [u8] = file_contents
+    let text_len: u64 = text.len()
+    let pos: u64 = 0
+    let parsed_args = Vec.new<str>()
+    while pos < text_len {
+        while pos < text_len && text[pos] <= ' ' { pos += 1 }
+        if pos >= text_len { break }
+        let start = pos
+        if text[pos] == '"' {
+            pos += 1
+            while pos < text_len && text[pos] != '"' { pos += 1 }
+            if pos < text_len {
+                parsed_args.push(bytes_to_str(text[start + 1..pos]))
+                pos += 1
+            } else {
+                p.errors.add_compiler1(diag.UNTERMINATED_QUOTED_STRING_IN_RESPONSE_FILE_0, file_name.to_owned())
+            }
+        } else {
+            while pos < text_len && text[pos] > ' ' { pos += 1 }
+            parsed_args.push(bytes_to_str(text[start..pos]))
+        }
+    }
+    parse_strings(mut p, parsed_args.view_of())
+}
+
+fn bytes_to_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+fn trim_white_space_like(s: view str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0
+    let end: u64 = b.len()
+    while start < end && is_white_space_like_byte(b[start]) { start += 1 }
+    while end > start && is_white_space_like_byte(b[end - 1]) { end -= 1 }
+    bytes_to_str(b[start..end])
+}
+
+fn is_white_space_like_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C || c == 0xA0
+}
+
+fn i32_to_str(n: i32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(n.to_i64())
+    b.to_str() ?? ""
+}
+
+/// Go's strconv.Atoi on a 64-bit platform.
+fn go_atoi(s: view str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let i: u64 = 0
+    let negative = false
+    if b[0] == '-' { negative = true; i = 1 }
+    else if b[0] == '+' { i = 1 }
+    if i == b.len() { return .None }
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_u64()
+        if acc > (limit - digit) / 10 { return .None }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    if negative {
+        if acc == 9223372036854775808u64 { return .Some(-9223372036854775807i64 - 1) }
+        return .Some(-acc.to_i64())
+    }
+    .Some(acc.to_i64())
+}
+
+fn parse_option_value(
+    mut p: CommandLineParser,
+    args: [str],
+    i0: u64,
+    opt: CommandLineOption,
+    diag_msg: diag.Message,
+) -> u64 needs { base.vfs.Files } {
+    let i: u64 = i0
+    if opt.name == "runExternalCode" && p.response_file_stack.len() > 0 {
+        p.errors.add_compiler1(diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE, opt.name)
+        if i < args.len() && (args[i] == "true" || args[i] == "false" || args[i] == "null") {
+            return i + 1
+        }
+        return i
+    }
+    if opt.is_tsconfig_only && i <= args.len() {
+        let opt_value: view str = if i < args.len() { args[i] } else { "" }
+        if opt_value == "null" {
+            p.options.insert(opt.name.clone(), .Null)
+            return i + 1
+        } else if opt.kind == .Boolean {
+            if opt_value == "false" {
+                p.options.insert(opt.name.clone(), .Bool(false))
+                return i + 1
+            } else {
+                if opt_value == "true" { i += 1 }
+                p.errors.add_compiler1(diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_FALSE_OR_NULL_ON_COMMAND_LINE, opt.name)
+            }
+        } else {
+            p.errors.add_compiler1(diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_NULL_ON_COMMAND_LINE, opt.name)
+            if opt_value != "" && !opt_value.starts_with("-") { i += 1 }
+        }
+        return i
+    }
+    if i >= args.len() {
+        if opt.kind != .Boolean {
+            p.errors.add_compiler_args(diag_msg, [opt.name.clone(), get_compiler_option_value_type_string(opt)])
+            if opt.kind == .List {
+                p.options.insert(opt.name.clone(), .Array(Vec.new<base.json.Value>()))
+            } else if opt.kind == .Enum {
+                create_diagnostic_for_invalid_enum_type(opt, .none(), mut p.errors)
+            }
+        } else {
+            p.options.insert(opt.name.clone(), .Bool(true))
+        }
+        return i
+    }
+    if args[i] != "null" {
+        match opt.kind {
+            .Number => {
+                match go_atoi(args[i]) {
+                    .Some(num) => {
+                        if num >= opt.min_value.to_i64() {
+                            p.options.insert(opt.name.clone(), .Number(num.to_f64()))
+                        } else {
+                            p.errors.add_compiler2(diag.OPTION_0_REQUIRES_VALUE_TO_BE_GREATER_THAN_1, opt.name, i32_to_str(opt.min_value))
+                        }
+                    },
+                    .None => {
+                        p.errors.add_compiler_args(diag_msg, [opt.name.clone(), "number"])
+                    },
+                }
+                i += 1
+            },
+            .Boolean => {
+                let opt_value = args[i]
+                if opt_value == "false" {
+                    p.options.insert(opt.name.clone(), .Bool(false))
+                } else {
+                    p.options.insert(opt.name.clone(), .Bool(true))
+                }
+                if opt_value == "false" || opt_value == "true" { i += 1 }
+            },
+            .String => {
+                let val = validate_json_option_value(opt, .Str(args[i].clone()), .none(), mut p.errors)
+                if val is .Str(path) && opt.path_kind.is_rooted() && is_network_path_value(path, p.current_directory) {
+                    p.errors.add_compiler1(diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, path)
+                } else if !(val is .Null) {
+                    p.options.insert(opt.name.clone(), val)
+                }
+                i += 1
+            },
+            .List => {
+                let (result, errs) = parse_list_type_option(opt, args[i])
+                let had_errors = errs.len() > 0
+                let result_len = result.len()
+                p.options.insert(opt.name.clone(), .Array(result))
+                p.errors.append(errs)
+                if result_len > 0 || had_errors { i += 1 }
+            },
+            .ListOrElement => { assert false },
+            _ => {
+                let val = convert_json_option_of_enum_type(opt, trim_white_space_like(args[i]), .none(), mut p.errors)
+                p.options.insert(opt.name.clone(), val)
+                i += 1
+            },
+        }
+    } else {
+        p.options.insert(opt.name.clone(), .Null)
+        i += 1
+    }
+    i
+}
+
+fn is_network_path_value(value: view str, base_path: str) -> bool {
+    base.vfs.is_network_path(base.path.get_normalized_absolute_path(value, base_path))
+}
+
+pub fn get_compiler_option_value_type_string(option: CommandLineOption) -> str {
+    match option.kind {
+        .ListOrElement => {
+            if option.elements() is .Some(el) {
+                let e = element_declaration(el)
+                return "${get_compiler_option_value_type_string(e)} or Array"
+            }
+            "listOrElement or Array"
+        },
+        .List => "Array",
+        .String => "string",
+        .Number => "number",
+        .Boolean => "boolean",
+        .Object => "object",
+        .Enum => "enum",
+    }
+}
+
+pub fn validate_json_option_value(opt: CommandLineOption, val: base.json.Value, loc: DiagLoc, mut d: Diagnostics) -> base.json.Value {
+    if val is .Null { return .Null }
+    if opt.extra_validation == .Locale {
+        match val {
+            .Str(s) => {
+                let (_loc, ok) = diag.locale_parse(s)
+                if !ok {
+                    d.add_diag_loc(loc, diag.LOCALE_MUST_BE_AN_IETF_BCP_47_LANGUAGE_TAG_EXAMPLES_COLON_0_1, ["en", "ja-jp"])
+                    return .Null
+                }
+            },
+            _ => {},
+        }
+    }
+    clone_value(val)
+}
+
+fn enum_type_names(opt: CommandLineOption) -> str {
+    let kind = opt.enum_map()
+    let deprecated = opt.deprecated_keys()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    let first = true
+    for i in 0..enum_map_len(kind) {
+        let key = enum_map_key(kind, i)
+        let skip = false
+        for j in 0..deprecated.len() {
+            if deprecated[j] == key { skip = true }
+        }
+        if skip { continue }
+        if !first {
+            out.push_str("', '")
+        }
+        out.push_str(key)
+        first = false
+    }
+    out.push_byte('\'')
+    out.to_str() ?? ""
+}
+
+pub fn create_diagnostic_for_invalid_enum_type(opt: CommandLineOption, loc: DiagLoc, mut d: Diagnostics) {
+    let names = enum_type_names(opt)
+    let _ = d.add_diag_loc(loc, diag.ARGUMENT_FOR_0_OPTION_MUST_BE_COLON_1, ["--${opt.name}", names])
+}
+
+pub fn convert_json_option_of_enum_type(
+    opt: CommandLineOption,
+    value: view str,
+    loc: DiagLoc,
+    mut d: Diagnostics,
+) -> base.json.Value {
+    if value == "" { return .Null }
+    let key = ascii_lower_str(value)
+    let kind = opt.enum_map()
+    if kind == .None { return .Null }
+    match enum_map_lookup(kind, key) {
+        .Some(val) => validate_json_option_value(opt, val, loc, mut d),
+        .None => {
+            create_diagnostic_for_invalid_enum_type(opt, loc, mut d)
+            .Null
+        },
+    }
+}
+
+pub fn parse_list_type_option(opt: CommandLineOption, value0: view str) -> (Vec<base.json.Value>, Diagnostics) {
+    let errors = Diagnostics.new()
+    let value = trim_white_space_like(value0)
+    if value.starts_with("-") {
+        return (Vec.new<base.json.Value>(), errors)
+    }
+    if opt.kind == .ListOrElement && !value.contains(",") {
+        let val = validate_json_option_value(opt, .Str(value), .none(), mut errors)
+        if val is .Null {
+            return (Vec.new<base.json.Value>(), errors)
+        }
+        let out = Vec.new<base.json.Value>()
+        out.push(val)
+        return (out, errors)
+    }
+    if value == "" {
+        return (Vec.new<base.json.Value>(), errors)
+    }
+    let values = split_by_comma(value)
+    let result = Vec.new<base.json.Value>()
+    let elements = opt.elements()
+    if elements is .None {
+        return (result, errors)
+    }
+    let elements_opt = element_declaration(elements ?? 0)
+    match elements_opt.kind {
+        .String => {
+            for i in 0..values.len() {
+                let v = values[i]
+                let val = validate_json_option_value(elements_opt, .Str(v.clone()), .none(), mut errors)
+                match val {
+                    .Str(s) => {
+                        if s != "" { result.push(.Str(s)) }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .Boolean | .Object | .Number => { assert false },
+        _ => {
+            for i in 0..values.len() {
+                let v = trim_white_space_like(values[i].clone())
+                let val = convert_json_option_of_enum_type(elements_opt, v, .none(), mut errors)
+                match val {
+                    .Str(s) => {
+                        if s != "" { result.push(.Str(s)) }
+                    },
+                    _ => {},
+                }
+            }
+        },
+    }
+    (result, errors)
+}
+
+fn split_by_comma(s: view str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == ',' {
+            out.push(bytes_to_str(s[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn create_unknown_option_error(
+    mut p: CommandLineParser,
+    unknown_option: view str,
+    unknown_option_error_text: str,
+    loc: DiagLoc,
+) {
+    if p.mode_build {
+        if compiler_option_map_get(unknown_option) is .Some(other) {
+            let diagnostic = if other.name == "build" {
+                diag.OPTION_BUILD_MUST_BE_THE_FIRST_COMMAND_LINE_ARGUMENT
+            } else {
+                diag.COMPILER_OPTION_0_MAY_NOT_BE_USED_WITH_BUILD
+            }
+            p.errors.add_diag_loc(loc, diagnostic, [unknown_option.to_owned()])
+            return
+        }
+    } else {
+        if build_name_map_get(unknown_option) is .Some(other) {
+            let diagnostic = if other.name == "build" {
+                diag.OPTION_BUILD_MUST_BE_THE_FIRST_COMMAND_LINE_ARGUMENT
+            } else {
+                diag.COMPILER_OPTION_0_MAY_ONLY_BE_USED_WITH_BUILD
+            }
+            p.errors.add_diag_loc(loc, diagnostic, [unknown_option.to_owned()])
+            return
+        }
+    }
+    let error_text: str = if unknown_option_error_text == "" { unknown_option.to_owned() } else { unknown_option_error_text.clone() }
+    if get_spelling_suggestion_option(p.mode_build, p.extra_decl, unknown_option) is .Some(possible) {
+        p.errors.add_diag_loc(loc, parser_unknown_did_you_mean_message(p.mode_build), [error_text, possible.name])
+        return
+    }
+    let _ = p.errors.add_diag_loc(loc, parser_unknown_option_message(p.mode_build), [error_text])
+}
+
+pub fn add_unknown_option_compiler_diag(mut d: Diagnostics, key: view str, loc: DiagLoc) {
+    let _ = d.add_diag_loc(loc, diag.UNKNOWN_COMPILER_OPTION_0, [key.to_owned()])
+}
+
+pub fn options_map_to_value(move m: std.OrderedMap<str, base.json.Value>) -> base.json.Value {
+    let obj = base.json.Object.with_capacity(m.len())
+    let keys = m.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = m.get_cloned(key.clone()) ?? base.json.Value.Null
+        obj.set(key, value)
+    }
+    .Object(obj)
+}

@@ -1,0 +1,123 @@
+/// RawCompilerOptions: JSON/API representation of compiler options with deferred path finalization.
+namespace options
+
+pub struct RawCompilerOptions {
+    pub values: Option<base.json.Object> = .None
+}
+
+pub fn RawCompilerOptions.new() -> RawCompilerOptions {
+    RawCompilerOptions { values: .None }
+}
+
+pub fn RawCompilerOptions.from_json_bytes(data: [u8]) -> Option<RawCompilerOptions> {
+    let parsed: base.json.Value = try {
+        base.json.parse_with(data, base.json.ParseOptions {})?
+    } catch {
+        base.json.JsonError { .. } => return .None,
+    }
+    match parsed {
+        .Null => .Some(RawCompilerOptions { values: .None }),
+        .Object(obj) => .Some(RawCompilerOptions { values: .Some(obj) }),
+        _ => .None,
+    }
+}
+
+pub fn RawCompilerOptions.from_json(text: str) -> Option<RawCompilerOptions> {
+    let bytes: [u8] = text
+    RawCompilerOptions.from_json_bytes(bytes)
+}
+
+pub fn clone_json_object(obj: base.json.Object) -> base.json.Object {
+    let out = base.json.Object.with_capacity(obj.len())
+    for i in 0..obj.len() {
+        if obj.key_view_at(i) is .Some(k) {
+            if obj.value_view_at(i) is .Some(v) {
+                out.set(k.to_owned(), clone_value(v))
+            }
+        }
+    }
+    out
+}
+
+pub fn RawCompilerOptions.marshal_json(o: RawCompilerOptions) -> str {
+    let w = base.json.Writer.new()
+    match o.values {
+        .Some(obj) => {
+            w.write_value(.Object(clone_json_object(obj))) catch { _ => {} }
+        },
+        .None => {
+            w.write_value(.Object(base.json.Object.new())) catch { _ => {} }
+        },
+    }
+    w.finish_str()
+}
+
+pub fn RawCompilerOptions.finalize(o: RawCompilerOptions, base_path: str) -> (CompilerOptions, Diagnostics) {
+    let options = CompilerOptions {}
+    let errors = Diagnostics.new()
+    match o.values {
+        .None => return (options, errors),
+        .Some(obj) => {
+            for i in 0..obj.len() {
+                if obj.key_view_at(i) is .None { continue }
+                let key = match obj.key_view_at(i) { .Some(k) => k.to_owned(), .None => continue }
+                let mut_value: base.json.Value = match obj.value_view_at(i) {
+                    .Some(v) => clone_value(v),
+                    .None => .Null,
+                }
+                let mut_path_kind: PathKind = .None
+                let mut_found_option = false
+                let mut_is_list = false
+                match compiler_option_map_get(key) {
+                    .Some(option) => {
+                        if key != option.name { continue }
+                        mut_found_option = true
+                        mut_path_kind = option.path_kind
+                        if option.kind == .List {
+                            mut_is_list = true
+                            if option.elements() is .Some(el_idx) {
+                                mut_path_kind = element_declaration(el_idx).path_kind
+                            }
+                        }
+                    },
+                    .None => {
+                        if key == "configFilePath" {
+                            mut_path_kind = .File
+                        } else if key == "pathsBasePath" {
+                            mut_path_kind = .Directory
+                        } else if key != "allowNonTsExtensions" && key != "suppressOutputPathCheck" {
+                            continue
+                        }
+                    },
+                }
+                if mut_path_kind.is_rooted() {
+                    if mut_found_option && mut_is_list {
+                        match parse_string_array(mut_value) {
+                            .Some(items) => {
+                                let out = Vec.with_capacity<base.json.Value>(items.len())
+                                for j in 0..items.len() {
+                                    let path = items[j].clone()
+                                    if starts_with_config_dir_template(path) {
+                                        out.push(.Str(get_substituted_path_with_config_dir_template(path, base_path)))
+                                    } else {
+                                        out.push(.Str(base.path.get_normalized_absolute_path(path, base_path)))
+                                    }
+                                }
+                                mut_value = .Array(out)
+                            },
+                            .None => { mut_value = .Null },
+                        }
+                    } else if mut_value is .Str(path) && path != "" {
+                        if starts_with_config_dir_template(path) {
+                            mut_value = .Str(get_substituted_path_with_config_dir_template(path.clone(), base_path))
+                        } else {
+                            mut_value = .Str(base.path.get_normalized_absolute_path(path.clone(), base_path))
+                        }
+                    }
+                }
+                parse_compiler_options_value(key, mut_value, mut options)
+            }
+        },
+    }
+    (options, errors)
+}

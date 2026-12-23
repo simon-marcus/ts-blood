@@ -1,0 +1,547 @@
+/// tsconfig JSON syntax-tree conversion, porting the conversion half of tsconfigparsing.go.
+namespace options
+
+pub struct ConfigConversion {
+    pub enabled: bool = false
+    pub base_path: str = ""
+    pub config_file_name: str = ""
+    pub compiler_options: ParsedCompilerOptions = ParsedCompilerOptions { unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }
+    pub type_acquisition: TypeAcquisition = TypeAcquisition {}
+    pub root_compiler_options: Vec<ast.Node> = []
+    pub extended_config_paths: Vec<str> = []
+    pub errors: Diagnostics
+}
+
+pub fn new_config_conversion(enabled: bool, base_path: str, config_file_name: str) -> ConfigConversion {
+    ConfigConversion {
+        enabled: enabled
+        base_path: base_path.clone()
+        config_file_name: config_file_name.clone()
+        compiler_options: get_default_compiler_options(config_file_name)
+        type_acquisition: get_default_type_acquisition(config_file_name)
+        root_compiler_options: Vec.new<ast.Node>()
+        extended_config_paths: Vec.new<str>()
+        errors: Diagnostics.new()
+    }
+}
+
+pub fn disabled_config_conversion() -> ConfigConversion {
+    ConfigConversion {
+        enabled: false
+        base_path: ""
+        config_file_name: ""
+        compiler_options: get_default_compiler_options("")
+        type_acquisition: get_default_type_acquisition("")
+        root_compiler_options: Vec.new<ast.Node>()
+        extended_config_paths: Vec.new<str>()
+        errors: Diagnostics.new()
+    }
+}
+
+fn node_text(sf: view TsConfigSourceFile, n: ast.Node) -> str {
+    let bytes = sf.file.tree.text_bytes(n, sf.file.atoms)
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+pub fn property_name_text(sf: view TsConfigSourceFile, n: ast.Node) -> Option<str> {
+    match sf.file.tree.try_get_text_of_property_name(n, sf.file.atoms) {
+        .Some(bytes) => .Some(std.text.from_utf8_slice(bytes.view_of()) ?? ""),
+        .None => .None,
+    }
+}
+
+pub fn node_raw_loc(sf: Option<view TsConfigSourceFile>, node: ast.Node, mut d: Diagnostics) -> DiagLoc {
+    match sf {
+        .None => DiagLoc.none(),
+        .Some(s) => {
+            if node.id == 0 { return DiagLoc.none() }
+            let info = s.file.info
+            let file_id = d.ensure_file(info.file_name.clone(), info.text.view_of())
+            let span = s.file.tree.span(node)
+            let length = if span.end >= span.pos { span.end - span.pos } else { 0u32 }
+            DiagLoc { file: file_id, start: span.pos, length: length }
+        },
+    }
+}
+
+pub fn node_loc(sf: Option<view TsConfigSourceFile>, node: ast.Node, mut d: Diagnostics) -> DiagLoc {
+    match sf {
+        .None => DiagLoc.none(),
+        .Some(s) => {
+            if node.id == 0 { return DiagLoc.none() }
+            let info = s.file.info
+            let file_id = d.ensure_file(info.file_name.clone(), info.text.view_of())
+            let span = s.file.tree.span(node)
+            let start = syntax.scan.skip_trivia(info.text.view_of(), span.pos)
+            let length = if span.end >= start { span.end - start } else { 0u32 }
+            DiagLoc { file: file_id, start: start, length: length }
+        },
+    }
+}
+
+pub fn is_compiler_options_value(opt: CommandLineOption, value: base.json.Value) -> bool {
+    if value is .Null { return !opt.disallow_null_or_undefined() }
+    match opt.kind {
+        .List => value is .Array,
+        .ListOrElement => {
+            if value is .Array { return true }
+            if opt.elements() is .Some(el) {
+                return is_compiler_options_value(element_declaration(el), value)
+            }
+            false
+        },
+        .String => value is .Str,
+        .Boolean => value is .Bool,
+        .Number => value is .Number,
+        .Object => value is .Object,
+        .Enum => value is .Str,
+    }
+}
+
+fn normalize_non_list_option_value(opt: CommandLineOption, base_path: str, value: base.json.Value) -> base.json.Value {
+    if opt.path_kind.is_rooted() {
+        let path = base.path.normalize_slashes(value_as_str(value) ?? "")
+        let result: str = if !starts_with_config_dir_template(path) {
+            base.path.get_normalized_absolute_path(path, base_path)
+        } else {
+            path.clone()
+        }
+        let final_path: str = if result == "" { ".".clone() } else { result }
+        return .Str(final_path)
+    }
+    clone_value(value)
+}
+
+pub fn array_element_node(sf: Option<view TsConfigSourceFile>, value_node: ast.Node, index: u64) -> ast.Node {
+    match sf {
+        .None => ast.Node {},
+        .Some(s) => {
+            if value_node.id == 0 { return ast.Node {} }
+            if !(s.file.tree.kind(value_node) is .ArrayLiteralExpression) { return ast.Node {} }
+            let list = s.file.tree.array_literal_expression_elements(value_node)
+            if index < s.file.tree.list_len(list).to_u64() {
+                return s.file.tree.list_at(list, index.to_u32())
+            }
+            ast.Node {}
+        },
+    }
+}
+
+fn convert_json_option_of_list_type(
+    opt: CommandLineOption,
+    values: base.json.Value,
+    base_path: str,
+    property_node: ast.Node,
+    value_node: ast.Node,
+    source_file: Option<view TsConfigSourceFile>,
+    mut d: Diagnostics,
+) -> base.json.Value {
+    if values is .Array(arr) {
+        let out = Vec.new<base.json.Value>()
+        if opt.elements() is .Some(el_idx) {
+            let element = element_declaration(el_idx)
+            for i in 0..arr.len() {
+                let element_node = array_element_node(source_file, value_node, i)
+                let result = convert_json_option_tree(element, clone_value(arr[i]), base_path, property_node, element_node, source_file, mut d)
+                if !opt.list_preserve_falsy_values {
+                    let keep = match result {
+                        .Null => false,
+                        .Bool(b) => b,
+                        .Number(n) => n != 0.0,
+                        .Str(s) => s.len() > 0,
+                        _ => true,
+                    }
+                    if !keep { continue }
+                }
+                out.push(result)
+            }
+        }
+        return .Array(out)
+    }
+    .Null
+}
+
+pub fn convert_json_option_tree(
+    opt: CommandLineOption,
+    value: base.json.Value,
+    base_path: str,
+    property_node: ast.Node,
+    value_node: ast.Node,
+    source_file: Option<view TsConfigSourceFile>,
+    mut d: Diagnostics,
+) -> base.json.Value {
+    if opt.is_command_line_only {
+        let name_node = match source_file {
+            .Some(s) => if property_node.id != 0 { s.file.tree.name(property_node) } else { ast.Node {} },
+            .None => ast.Node {},
+        }
+        let loc = if source_file is .Some(_) && name_node.id != 0 {
+            node_loc(source_file, name_node, mut d)
+        } else {
+            DiagLoc.none()
+        }
+        let _ = d.add_diag_loc(loc, diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE, [opt.name.clone()])
+        return .Null
+    }
+    if is_compiler_options_value(opt, value) {
+        match opt.kind {
+            .List => {
+                return convert_json_option_of_list_type(opt, value, base_path, property_node, value_node, source_file, mut d)
+            },
+            .ListOrElement => {
+                if value is .Array {
+                    return convert_json_option_of_list_type(opt, value, base_path, property_node, value_node, source_file, mut d)
+                }
+                if opt.elements() is .Some(el_idx) {
+                    return convert_json_option_tree(element_declaration(el_idx), value, base_path, property_node, value_node, source_file, mut d)
+                }
+                return .Null
+            },
+            .Enum => {
+                if value is .Null { return .Null }
+                let loc = node_loc(source_file, value_node, mut d)
+                let text = parse_string(value)
+                return convert_json_option_of_enum_type(opt, text, loc, mut d)
+            },
+            _ => {},
+        }
+        let loc = node_loc(source_file, value_node, mut d)
+        let validated = validate_json_option_value(opt, value, loc, mut d)
+        if validated is .Null { return .Null }
+        if validated is .Str(path) && opt.path_kind.is_rooted() && is_network_path_value(path, base_path) {
+            let _ = d.add_diag_loc(loc, diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, [path.clone()])
+            return .Null
+        }
+        return normalize_non_list_option_value(opt, base_path, validated)
+    }
+    let loc = node_loc(source_file, value_node, mut d)
+    let _ = d.add_diag_loc(loc, diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [opt.name.clone(), get_compiler_option_value_type_string(opt)])
+    .Null
+}
+
+fn extra_key_diagnostics(name: view str) -> Option<diag.Message> {
+    match name {
+        "compilerOptions" => .Some(diag.UNKNOWN_COMPILER_OPTION_0),
+        "typeAcquisition" => .Some(diag.UNKNOWN_TYPE_ACQUISITION_OPTION_0),
+        "buildOptions" => .Some(diag.UNKNOWN_BUILD_OPTION_0),
+        _ => .None,
+    }
+}
+
+fn extra_key_did_you_mean_diagnostics(name: view str) -> diag.Message {
+    match name {
+        "compilerOptions" => diag.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1,
+        "typeAcquisition" => diag.UNKNOWN_TYPE_ACQUISITION_OPTION_0_DID_YOU_MEAN_1,
+        "buildOptions" => diag.UNKNOWN_BUILD_OPTION_0_DID_YOU_MEAN_1,
+        _ => diag.Message.none(),
+    }
+}
+
+fn on_property_set(
+    mut c: ConfigConversion,
+    key_text: str,
+    value0: base.json.Value,
+    property_assignment: ast.Node,
+    parent_option: Option<CommandLineOption>,
+    option: Option<CommandLineOption>,
+    source_file: view TsConfigSourceFile,
+) needs { base.vfs.Files } {
+    let mut_value: base.json.Value = clone_value(value0)
+    let mut_is_extends = false
+    let mut_opt_name: str = ""
+    let mut_parent_name: str = ""
+    let mut_parent_element_options: ElementOptionsKind = .None
+    let mut_parent_is_root = false
+    if option is .Some(opt) {
+        mut_opt_name = opt.name.clone()
+        if opt.name == "extends" && opt.kind == .ListOrElement {
+            mut_is_extends = true
+        } else {
+            let initializer = source_file.file.tree.property_assignment_initializer(property_assignment)
+            mut_value = convert_json_option_tree(opt, mut_value, c.base_path, property_assignment, initializer, .Some(source_file), mut c.errors)
+        }
+    }
+    if parent_option is .Some(parent) {
+        mut_parent_name = parent.name.clone()
+        mut_parent_element_options = parent.element_options
+        if parent.name == "undefined" { mut_parent_is_root = true }
+    }
+    if !mut_parent_is_root && mut_parent_name != "" && !(mut_value is .Null) {
+        if option is .Some(opt) && mut_opt_name != "" {
+            if mut_parent_name == "compilerOptions" {
+                c.compiler_options.parse_option(mut_opt_name, mut_value)
+            } else if mut_parent_name == "typeAcquisition" {
+                parse_type_acquisition(mut_opt_name, mut_value, mut c.type_acquisition)
+            }
+        } else if key_text != "" {
+            match extra_key_diagnostics(mut_parent_name) {
+                .Some(unknown_diag) => {
+                    if mut_parent_element_options != .None {
+                        let possible: Option<CommandLineOption> = .None
+                        let mut_possible = possible
+                        match element_options_get(mut_parent_element_options, key_text) {
+                            .Some(found) => { mut_possible = .Some(found) },
+                            .None => {
+                                match element_options_get_spelling_suggestion(mut_parent_element_options, key_text) {
+                                    .Some(found) => { mut_possible = .Some(found) },
+                                    .None => {},
+                                }
+                            },
+                        }
+                        let name_node = source_file.file.tree.name(property_assignment)
+                        let loc = node_loc(.Some(source_file), name_node, mut c.errors)
+                        if mut_possible is .Some(possible_option) && possible_option.name != key_text {
+                            let _ = c.errors.add_diag_loc(loc, extra_key_did_you_mean_diagnostics(mut_parent_name), [key_text.clone(), possible_option.name])
+                        } else {
+                            let _ = c.errors.add_diag_loc(loc, unknown_diag, [key_text.clone()])
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    } else if mut_parent_is_root {
+        if mut_is_extends {
+            let initializer = source_file.file.tree.property_assignment_initializer(property_assignment)
+            let (paths, errs) = get_extends_config_path_or_array(mut_value, c.base_path, c.config_file_name, property_assignment, initializer, .Some(source_file))
+            c.extended_config_paths = paths
+            c.errors.append(errs)
+        } else if option is .None {
+            if key_text == "excludes" {
+                let name_node = source_file.file.tree.name(property_assignment)
+                let loc = node_loc(.Some(source_file), name_node, mut c.errors)
+                let _ = c.errors.add_diag_loc(loc, diag.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE, [])
+            }
+            if is_options_for_compiler_name(key_text) {
+                let name_node = source_file.file.tree.name(property_assignment)
+                c.root_compiler_options.push(name_node)
+            }
+        }
+    }
+}
+
+fn convert_property_value_to_json(
+    value_expression: ast.Node,
+    option: Option<CommandLineOption>,
+    return_value: bool,
+    source_file: Option<view TsConfigSourceFile>,
+    mut conversion: ConfigConversion,
+) -> base.json.Value needs { base.vfs.Files } {
+    match source_file {
+        .None => .Null,
+        .Some(sf) => {
+            let tree = sf.file.tree
+            match tree.kind(value_expression) {
+                .TrueKeyword => .Bool(true),
+                .FalseKeyword => .Bool(false),
+                .NullKeyword => .Null,
+                .StringLiteral => .Str(node_text(sf, value_expression)),
+                .NumericLiteral => {
+                    let text = tree.text_bytes(value_expression, sf.file.atoms)
+                    .Number(base.jsnum.from_string(text.view_of()).value)
+                },
+                .PrefixUnaryExpression => {
+                    if tree.prefix_unary_expression_operator(value_expression) == ast.Kind.MinusToken
+                        && tree.kind(tree.prefix_unary_expression_operand(value_expression)) == ast.Kind.NumericLiteral
+                    {
+                        let operand = tree.prefix_unary_expression_operand(value_expression)
+                        let number = base.jsnum.from_string(tree.text_bytes(operand, sf.file.atoms).view_of()).value
+                        .Number(-number)
+                    } else {
+                        let loc = node_raw_loc(.Some(sf), value_expression, mut conversion.errors)
+                        match option {
+                            .Some(opt) => {
+                                let _ = conversion.errors.add_diag_loc(loc, diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [opt.name.clone(), get_compiler_option_value_type_string(opt)])
+                            },
+                            .None => {
+                                let _ = conversion.errors.add_diag_loc(loc, diag.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL, [])
+                            },
+                        }
+                        .Null
+                    }
+                },
+                .ObjectLiteralExpression => {
+                    convert_object_literal_expression_to_json(value_expression, option, return_value, .Some(sf), mut conversion)
+                },
+                .ArrayLiteralExpression => {
+                    convert_array_literal_expression_to_json(value_expression, option, return_value, .Some(sf), mut conversion)
+                },
+                _ => {
+                    let loc = node_raw_loc(.Some(sf), value_expression, mut conversion.errors)
+                    match option {
+                        .Some(opt) => {
+                            let _ = conversion.errors.add_diag_loc(loc, diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [opt.name.clone(), get_compiler_option_value_type_string(opt)])
+                        },
+                        .None => {
+                            let _ = conversion.errors.add_diag_loc(loc, diag.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL, [])
+                        },
+                    }
+                    .Null
+                },
+            }
+        },
+    }
+}
+
+fn convert_array_literal_expression_to_json(
+    value_expression: ast.Node,
+    element_option: Option<CommandLineOption>,
+    return_value: bool,
+    source_file: Option<view TsConfigSourceFile>,
+    mut conversion: ConfigConversion,
+) -> base.json.Value needs { base.vfs.Files } {
+    match source_file {
+        .None => .Array(Vec.new<base.json.Value>()),
+        .Some(sf) => {
+            let list = sf.file.tree.array_literal_expression_elements(value_expression)
+            let count = sf.file.tree.list_len(list).to_u64()
+            if count == 0 { return .Array(Vec.new<base.json.Value>()) }
+            if !return_value {
+                for i in 0..count {
+                    let element = sf.file.tree.list_at(list, i.to_u32())
+                    let _ = convert_property_value_to_json(element, clone_option(element_option), false, .Some(sf), mut conversion)
+                }
+                return .Null
+            }
+            let out = Vec.new<base.json.Value>()
+            for i in 0..count {
+                let element = sf.file.tree.list_at(list, i.to_u32())
+                let converted = convert_property_value_to_json(element, clone_option(element_option), return_value, .Some(sf), mut conversion)
+                if !(converted is .Null) { out.push(converted) }
+            }
+            .Array(out)
+        },
+    }
+}
+
+fn clone_option(o: Option<CommandLineOption>) -> Option<CommandLineOption> {
+    match o {
+        .Some(v) => .Some(command_line_option_clone(v)),
+        .None => .None,
+    }
+}
+
+fn convert_object_literal_expression_to_json(
+    value_expression: ast.Node,
+    object_option: Option<CommandLineOption>,
+    return_value: bool,
+    source_file: Option<view TsConfigSourceFile>,
+    mut conversion: ConfigConversion,
+) -> base.json.Value needs { base.vfs.Files } {
+    let result = base.json.Object.new()
+    match source_file {
+        .None => return .Object(result),
+        .Some(sf) => {
+            let tree = sf.file.tree
+            let list = tree.object_literal_expression_properties(value_expression)
+            let count = tree.list_len(list).to_u64()
+            for i in 0..count {
+                let element = tree.list_at(list, i.to_u32())
+                if tree.kind(element) != ast.Kind.PropertyAssignment {
+                    let loc = node_raw_loc(.Some(sf), element, mut conversion.errors)
+                    let _ = conversion.errors.add_diag_loc(loc, diag.PROPERTY_ASSIGNMENT_EXPECTED, [])
+                    continue
+                }
+                let token = tree.question_token(element)
+                if token.id != 0 {
+                    let loc = node_raw_loc(.Some(sf), token, mut conversion.errors)
+                    let _ = conversion.errors.add_diag_loc(loc, diag.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, ["?"])
+                }
+                let name_node = tree.name(element)
+                let mut_text_of_key: Option<str> = .None
+                if !tree.is_computed_non_literal_name(name_node) {
+                    mut_text_of_key = property_name_text(sf, name_node)
+                }
+                let key_text: str = match mut_text_of_key {
+                    .Some(k) => k,
+                    .None => "",
+                }
+                let child_option: Option<CommandLineOption> = .None
+                let mut_child = child_option
+                if key_text != "" {
+                    if object_option is .Some(parent) && parent.element_options != .None {
+                        match element_options_get(parent.element_options, key_text) {
+                            .Some(candidate) => {
+                                if candidate.name == key_text { mut_child = .Some(candidate) }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                let initializer = tree.property_assignment_initializer(element)
+                let value = convert_property_value_to_json(initializer, clone_option(mut_child), return_value, .Some(sf), mut conversion)
+                if key_text != "" {
+                    if return_value {
+                        result.set(key_text.clone(), clone_value(value))
+                    }
+                    if conversion.enabled {
+                        on_property_set(mut conversion, key_text, value, element, clone_option(object_option), clone_option(mut_child), sf)
+                    }
+                }
+            }
+            .Object(result)
+        },
+    }
+}
+
+pub fn convert_config_file_to_object(
+    source_file: view TsConfigSourceFile,
+    mut conversion: ConfigConversion,
+) -> base.json.Value needs { base.vfs.Files } {
+    let tree = source_file.file.tree
+    let statements = tree.source_file_statements(source_file.file.info.root)
+    let root_expression = if tree.list_len(statements) > 0 {
+        tree.expression(tree.list_at(statements, 0))
+    } else {
+        ast.Node {}
+    }
+    let root_options: Option<CommandLineOption> = if conversion.enabled {
+        .Some(element_declaration(TSCONFIG_ROOT_OPTIONS_MAP))
+    } else {
+        .None
+    }
+    if root_expression.id == 0 {
+        return .Object(base.json.Object.new())
+    }
+    if tree.kind(root_expression) != ast.Kind.ObjectLiteralExpression {
+        let base_name = if base.path.rooted_file_path_base_name(source_file.file.info.file_name) == "jsconfig.json" {
+            "jsconfig.json"
+        } else {
+            "tsconfig.json"
+        }
+        let loc = node_loc(.Some(source_file), root_expression, mut conversion.errors)
+        let _ = conversion.errors.add_diag_loc(loc, diag.THE_ROOT_VALUE_OF_A_0_FILE_MUST_BE_AN_OBJECT, [base_name])
+        if tree.kind(root_expression) == ast.Kind.ArrayLiteralExpression {
+            let elements = tree.array_literal_expression_elements(root_expression)
+            let count = tree.list_len(elements)
+            for i in 0..count.to_u64() {
+                let element = tree.list_at(elements, i.to_u32())
+                if tree.kind(element) == ast.Kind.ObjectLiteralExpression {
+                    return convert_property_value_to_json(element, clone_option(root_options), true, .Some(source_file), mut conversion)
+                }
+            }
+        }
+        return .Object(base.json.Object.new())
+    }
+    convert_property_value_to_json(root_expression, clone_option(root_options), true, .Some(source_file), mut conversion)
+}
+
+/// convertToObject: syntax tree to raw JSON without notifier or root-object validation.
+pub fn convert_to_object(source_file: view TsConfigSourceFile, mut conversion: ConfigConversion) -> base.json.Value needs { base.vfs.Files } {
+    let tree = source_file.file.tree
+    let statements = tree.source_file_statements(source_file.file.info.root)
+    if tree.list_len(statements) == 0 {
+        return .Object(base.json.Object.new())
+    }
+    let root_expression = tree.expression(tree.list_at(statements, 0))
+    if root_expression.id == 0 {
+        return .Object(base.json.Object.new())
+    }
+    convert_property_value_to_json(root_expression, .None, true, .Some(source_file), mut conversion)
+}
+
+pub fn convert_to_object_with_errors(source_file: view TsConfigSourceFile) -> (base.json.Value, Diagnostics) needs { base.vfs.Files } {
+    let conversion = disabled_config_conversion()
+    let value = convert_to_object(source_file, mut conversion)
+    (value, conversion.errors)
+}

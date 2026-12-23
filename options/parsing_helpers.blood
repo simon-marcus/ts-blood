@@ -1,0 +1,315 @@
+/// Config value helpers, configDir substitution and option merging.
+namespace options
+
+const CONFIG_DIR_TEMPLATE: str = "$${configDir}"
+
+pub fn starts_with_config_dir_template(value: view str) -> bool {
+    if value.len() < CONFIG_DIR_TEMPLATE.len() { return false }
+    let a: [u8] = value
+    let b: [u8] = CONFIG_DIR_TEMPLATE
+    // Go compares strings.ToLower(value) and strings.ToLower(template). The template is ASCII.
+    for i in 0..b.len() {
+        let x = a[i]
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if lx != ly { return false }
+    }
+    true
+}
+
+pub fn get_substituted_path_with_config_dir_template(value: view str, base_path: str) -> str {
+    // tspath.GetNormalizedAbsolutePath(strings.Replace(value, "${configDir}", "./", 1), basePath)
+    let replaced = std.bytes.Bytes.with_capacity(value.len())
+    let found = std.text.find_sub_in(value, 0, value.len(), CONFIG_DIR_TEMPLATE)
+    if found is .Some(index) {
+        replaced.push_bytes(value[0..index])
+        replaced.push_str("./")
+        replaced.push_bytes(value[index + CONFIG_DIR_TEMPLATE.len()..value.len()])
+    } else {
+        replaced.push_str(value)
+    }
+    base.path.get_normalized_absolute_path(replaced.to_str() ?? "", base_path)
+}
+
+pub fn get_substituted_string_array_with_config_dir_template(list: [str], base_path: str) -> Option<Vec<str>> {
+    let any = false
+    for i in 0..list.len() {
+        if starts_with_config_dir_template(list[i]) { any = true }
+    }
+    if !any { return .None }
+    let out = Vec.new<str>()
+    for i in 0..list.len() {
+        if starts_with_config_dir_template(list[i]) {
+            out.push(get_substituted_path_with_config_dir_template(list[i], base_path))
+        } else {
+            out.push(list[i].clone())
+        }
+    }
+    .Some(out)
+}
+
+pub fn compiler_option_contains_config_dir_template(key: view str, value: base.json.Value) -> bool {
+    let option = match compiler_option_map_get(key) { .Some(o) => o, .None => return false }
+    let pk = option.path_kind
+    if option.kind == .List {
+        match option.elements() {
+            .None => return false,
+            .Some(el_idx) => { pk = element_declaration(el_idx).path_kind },
+        }
+    }
+    if !pk.is_rooted() { return false }
+    if option.kind == .List {
+        match parse_string_array(value) {
+            .Some(items) => {
+                for i in 0..items.len() {
+                    if starts_with_config_dir_template(items[i]) { return true }
+                }
+                false
+            },
+            .None => false,
+        }
+    } else {
+        match value {
+            .Str(s) => starts_with_config_dir_template(s),
+            _ => false,
+        }
+    }
+}
+
+pub fn ParsedCompilerOptions.parse_option(mut o: ParsedCompilerOptions, key: view str, value: base.json.Value) {
+    if compiler_option_contains_config_dir_template(key, value) {
+        o.unresolved_paths.insert(key.to_owned(), clone_value(value))
+        return
+    }
+    parse_compiler_options_value(key, value, mut o.compiler_options)
+}
+
+pub fn handle_option_config_dir_template_substitution(mut compiler_options: ParsedCompilerOptions, base_path: str) {
+    if compiler_options.compiler_options.paths is .Some(paths) {
+        let result = Paths.with_capacity(paths.len())
+        let entries = paths.entries()
+        for i in 0..entries.len() {
+            let key = entries[i].0.clone()
+            let mut_items: Option<Vec<str>> = .None
+            match entries[i].1 {
+                .Some(items) => {
+                    let copy = Vec.with_capacity<str>(items.len())
+                    for j in 0..items.len() { copy.push(items[j].clone()) }
+                    mut_items = .Some(copy)
+                },
+                .None => {},
+            }
+            match mut_items {
+                .Some(items) => {
+                    match get_substituted_string_array_with_config_dir_template(items.view_of(), base_path) {
+                        .Some(substituted) => result.set(key, .Some(substituted)),
+                        .None => result.set(key, .Some(items)),
+                    }
+                },
+                .None => result.set(key, .None),
+            }
+        }
+        compiler_options.compiler_options.paths = .Some(result)
+    }
+    let unresolved_keys = compiler_options.unresolved_paths.keys()
+    for i in 0..unresolved_keys.len() {
+        let key = unresolved_keys[i].clone()
+        let value = compiler_options.unresolved_paths.get_cloned(key.clone()) ?? base.json.Value.Null
+        let option = compiler_option_map_get(key)
+        let new_value: base.json.Value = if option is .Some(opt) && opt.kind == .List {
+            let out = Vec.new<base.json.Value>()
+            if parse_string_array(value) is .Some(items) {
+                for j in 0..items.len() {
+                    out.push(.Str(get_substituted_path_with_config_dir_template(items[j], base_path)))
+                }
+            }
+            .Array(out)
+        } else {
+            .Str(get_substituted_path_with_config_dir_template(parse_string(value), base_path))
+        }
+        parse_compiler_options_value(key, new_value, mut compiler_options.compiler_options)
+    }
+    compiler_options.unresolved_paths.clear()
+}
+
+pub fn explicit_null_fields_of(raw_source: base.json.Value) -> std.Set<str> {
+    let out = std.Set.new<str>()
+    if raw_source is .Object(obj) {
+        if obj.get_view("compilerOptions") is .Some(co) {
+            if co is .Object(compiler_options_map) {
+                for i in 0..compiler_options_map.len() {
+                    if compiler_options_map.value_view_at(i) is .Some(v) && v is .Null {
+                        if compiler_options_map.key_view_at(i) is .Some(k) { out.insert(k.to_owned()) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn merge_compiler_options(mut target: CompilerOptions, source: CompilerOptions, raw_source: base.json.Value) -> CompilerOptions {
+    let explicit = explicit_null_fields_of(raw_source)
+    merge_compiler_option_fields(mut target, source, explicit)
+    target.shallow_clone()
+}
+
+pub fn merge_parsed_compiler_options(mut target: ParsedCompilerOptions, source: ParsedCompilerOptions, raw_source: base.json.Value) -> ParsedCompilerOptions {
+    merge_compiler_option_fields(mut target.compiler_options, source.compiler_options, explicit_null_fields_of(raw_source))
+    // Delete keys overridden or explicitly null in raw source, then copy inherited unresolved paths.
+    if raw_source is .Object(obj) {
+        if obj.get_view("compilerOptions") is .Some(co) {
+            if co is .Object(compiler_options_map) {
+                for i in 0..compiler_options_map.len() {
+                    if compiler_options_map.key_view_at(i) is .Some(k) {
+                        let _ = target.unresolved_paths.remove(k.to_owned())
+                    }
+                }
+            }
+        }
+    }
+    let source_keys = source.unresolved_paths.keys()
+    for i in 0..source_keys.len() {
+        let key = source_keys[i].clone()
+        let value = source.unresolved_paths.get_cloned(key.clone()) ?? base.json.Value.Null
+        target.unresolved_paths.insert(key, clone_value(value))
+    }
+    clone_parsed_compiler_options(target)
+}
+
+pub fn clone_parsed_compiler_options(o: ParsedCompilerOptions) -> ParsedCompilerOptions {
+    let unresolved = std.OrderedMap.with_capacity<str, base.json.Value>(o.unresolved_paths.len())
+    let keys = o.unresolved_paths.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = o.unresolved_paths.get_cloned(key.clone()) ?? base.json.Value.Null
+        unresolved.insert(key, clone_value(value))
+    }
+    ParsedCompilerOptions { compiler_options: o.compiler_options.shallow_clone(), unresolved_paths: unresolved }
+}
+
+pub fn merge_existing_options(
+    mut target: ParsedCompilerOptions,
+    existing: Option<CompilerOptions>,
+    existing_raw: Option<std.OrderedMap<str, base.json.Value>>,
+) -> ParsedCompilerOptions {
+    let raw_source: base.json.Value = if existing_raw is .Some(m) {
+        .Object(options_map_to_object(m))
+    } else {
+        .Null
+    }
+    if existing is .Some(existing_options) {
+        merge_compiler_option_fields(mut target.compiler_options, existing_options, explicit_null_fields_of(raw_source))
+    }
+    // Go mergeParsedCompilerOptions deletes raw compilerOptions keys from unresolvedPaths whenever
+    // sourceOptions is non-nil (the wrapper exists even when existingOptions is nil).
+    if existing_raw is .Some(_) {
+        if raw_source is .Object(obj) {
+            if obj.get_view("compilerOptions") is .Some(co) {
+                if co is .Object(compiler_options_map) {
+                    for i in 0..compiler_options_map.len() {
+                        if compiler_options_map.key_view_at(i) is .Some(k) {
+                            let _ = target.unresolved_paths.remove(k.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clone_parsed_compiler_options(target)
+}
+
+pub fn options_map_to_object(m: std.OrderedMap<str, base.json.Value>) -> base.json.Object {
+    let obj = base.json.Object.with_capacity(m.len())
+    let keys = m.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = m.get_cloned(key.clone()) ?? base.json.Value.Null
+        obj.set(key, value)
+    }
+    obj
+}
+
+pub fn json_object_contains(v: base.json.Value, key: view str) -> bool {
+    match v {
+        .Object(obj) => obj.contains(key.to_owned()),
+        _ => false,
+    }
+}
+
+pub fn parse_json_to_string_key(raw: base.json.Value) -> base.json.Value {
+    let result = base.json.Object.with_capacity(11)
+    if raw is .Object(obj) {
+        let fixed = ["include", "exclude", "files", "references", "contentMappers",
+            "extends", "compilerOptions", "excludes", "typeAcquisition"]
+        for i in 0..fixed.len() {
+            let key = fixed[i]
+            if obj.get_view(key) is .Some(v) {
+                result.set(key.clone(), clone_value(v))
+            }
+        }
+    }
+    .Object(result)
+}
+
+pub fn json_object_clone_owned(v: base.json.Value) -> base.json.Object {
+    let out = base.json.Object.with_capacity(0)
+    if v is .Object(obj) {
+        let copy = base.json.Object.with_capacity(obj.len())
+        for i in 0..obj.len() {
+            if obj.key_view_at(i) is .Some(k) {
+                if obj.value_view_at(i) is .Some(val) {
+                    copy.set(k.to_owned(), clone_value(val))
+                }
+            }
+        }
+        return copy
+    }
+    out
+}
+
+pub fn json_object_has_key(v: base.json.Value, key: view str) -> bool {
+    if v is .Object(obj) {
+        return obj.get_view(key).is_some()
+    }
+    false
+}
+
+pub fn json_object_get_cloned(v: base.json.Value, key: view str) -> Option<base.json.Value> {
+    if v is .Object(obj) {
+        match obj.get_view(key) {
+            .Some(val) => return .Some(clone_value(val)),
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn json_object_set_key(v: base.json.Value, key: str, value: base.json.Value) -> base.json.Value {
+    let copy = json_object_clone_owned(v)
+    copy.set(key.clone(), clone_value(value))
+    .Object(copy)
+}
+
+pub fn json_array_clone(v: base.json.Value) -> Option<Vec<base.json.Value>> {
+    match v {
+        .Array(items) => {
+            let out = Vec.with_capacity<base.json.Value>(items.len())
+            for i in 0..items.len() { out.push(clone_value(items[i])) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn clone_vec_str(v: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(v.len())
+    for i in 0..v.len() { out.push(v[i].clone()) }
+    out
+}
+
+pub fn clone_diagnostics_value(d: Diagnostics) -> Diagnostics {
+    let out = Diagnostics.new()
+    out.append(d)
+    out
+}

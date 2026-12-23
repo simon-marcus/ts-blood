@@ -1,0 +1,1479 @@
+/// tsconfig.json parsing and ParsedCommandLine construction, porting tsconfigparsing.go.
+namespace options
+
+pub fn add_diag_at_node(mut errors: Diagnostics, source_file: Option<view TsConfigSourceFile>, node: ast.Node, message: diag.Message, args: [str]) {
+    if source_file is .Some(sf) && node.id != 0 {
+        let loc = node_loc(.Some(sf), node, mut errors)
+        let _ = errors.add_diag_loc(loc, message, args)
+    } else {
+        let _ = errors.add_diag_loc(DiagLoc.none(), message, args)
+    }
+}
+
+fn tsconfig_prop_initializer_node(sf: view TsConfigSourceFile, prop_key: view str) -> ast.Node {
+    let root = tsconfig_object_literal_expression(sf)
+    if root.id == 0 { return ast.Node {} }
+    let prop = find_property_assignment_node(sf.file.tree, sf.file.atoms, root, prop_key)
+    if prop.id == 0 { return ast.Node {} }
+    sf.file.tree.property_assignment_initializer(prop)
+}
+
+pub fn get_tsconfig_prop_array_element_value(sf: view TsConfigSourceFile, prop_key: view str, element_value: view str) -> ast.Node {
+    let initializer = tsconfig_prop_initializer_node(sf, prop_key)
+    if initializer.id == 0 { return ast.Node {} }
+    let tree = sf.file.tree
+    if tree.kind(initializer) != ast.Kind.ArrayLiteralExpression { return ast.Node {} }
+    let elements = tree.array_literal_expression_elements(initializer)
+    let count = tree.list_len(elements).to_u64()
+    for i in 0..count {
+        let element = tree.list_at(elements, i.to_u32())
+        if tree.kind(element) == ast.Kind.StringLiteral {
+            let bytes = tree.text_bytes(element, sf.file.atoms)
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            if text == element_value { return element }
+        }
+    }
+    ast.Node {}
+}
+
+fn create_diagnostic_for_spec(
+    source_file: Option<view TsConfigSourceFile>,
+    spec_key: view str,
+    message: diag.Message,
+    spec: view str,
+    mut errors: Diagnostics,
+) {
+    let node = ast.Node {}
+    if source_file is .Some(sf) {
+        node = get_tsconfig_prop_array_element_value(sf, spec_key, spec)
+    }
+    add_diag_at_node(mut errors, source_file, node, message, [spec.to_owned()])
+}
+
+fn create_diagnostic_at_project_reference_property(
+    source_file: Option<view TsConfigSourceFile>,
+    index: u64,
+    property_name: view str,
+    message: diag.Message,
+    args: [str],
+    mut errors: Diagnostics,
+) {
+    let node = ast.Node {}
+    if source_file is .Some(sf) {
+        let root = tsconfig_object_literal_expression(sf)
+        if root.id != 0 {
+            let prop = find_property_assignment_node(sf.file.tree, sf.file.atoms, root, "references")
+            if prop.id != 0 {
+                let initializer = sf.file.tree.property_assignment_initializer(prop)
+                if sf.file.tree.kind(initializer) == ast.Kind.ArrayLiteralExpression {
+                    let elements = sf.file.tree.array_literal_expression_elements(initializer)
+                    if index < sf.file.tree.list_len(elements).to_u64() {
+                        let element = sf.file.tree.list_at(elements, index.to_u32())
+                        if sf.file.tree.kind(element) == ast.Kind.ObjectLiteralExpression {
+                            let sub = find_property_assignment_initializer(sf.file.tree, sf.file.atoms, element, property_name)
+                            if sub.id != 0 { node = sub } else { node = element }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    add_diag_at_node(mut errors, source_file, node, message, args)
+}
+
+// --- extends resolution -------------------------------------------------------
+
+pub fn get_extends_config_path(
+    extended_config: str,
+    base_path: str,
+    value_expression: ast.Node,
+    source_file: Option<view TsConfigSourceFile>,
+) -> (str, Diagnostics) needs { base.vfs.Files } {
+    let extended_config_norm = base.path.normalize_slashes(extended_config)
+    let errors = Diagnostics.new()
+    if is_network_path_value(extended_config_norm, base_path) {
+        add_diag_at_node(mut errors, source_file, value_expression, diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, [extended_config_norm.clone()])
+        return ("", errors)
+    }
+    if base.path.is_rooted_disk_path(extended_config_norm)
+        || extended_config_norm.starts_with("./")
+        || extended_config_norm.starts_with("../")
+    {
+        let extended_config_path = base.path.to_rooted_file_path(extended_config_norm.clone(), base_path)
+        if !base.vfs.Files.file_exists(extended_config_path) && !base.path.rooted_file_path_extension_is(extended_config_path, ".json") {
+            let with_json = base.path.rooted_file_path_append_suffix(extended_config_path, ".json")
+            if !base.vfs.Files.file_exists(with_json) {
+                add_diag_at_node(mut errors, source_file, value_expression, diag.FILE_0_NOT_FOUND, [extended_config_norm.clone()])
+                return ("", errors)
+            }
+            return (with_json, errors)
+        }
+        return (extended_config_path, errors)
+    }
+    let containing_file = base.path.rooted_directory_path_resolve_file(base_path, "tsconfig.json")
+    let resolved = resolve.resolve_config(extended_config_norm, containing_file)
+    if resolved.is_resolved() {
+        return (resolved.resolved_file_name, errors)
+    }
+    if extended_config_norm == "" {
+        add_diag_at_node(mut errors, source_file, value_expression, diag.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, ["extends".clone()])
+    } else {
+        add_diag_at_node(mut errors, source_file, value_expression, diag.FILE_0_NOT_FOUND, [extended_config_norm.clone()])
+    }
+    ("", errors)
+}
+
+pub fn get_extends_config_path_or_array(
+    value: base.json.Value,
+    base_path: str,
+    config_file_name: str,
+    property_node: ast.Node,
+    value_node: ast.Node,
+    source_file: Option<view TsConfigSourceFile>,
+) -> (Vec<str>, Diagnostics) needs { base.vfs.Files } {
+    let extended_config_paths = Vec.new<str>()
+    let errors = Diagnostics.new()
+    let new_base = if config_file_name != "" {
+        base.path.rooted_file_path_directory(config_file_name)
+    } else {
+        base_path.clone()
+    }
+    if value is .Null {
+        let extends_opt = element_declaration(EXTENDS_OPTION_DECLARATION)
+        let _ = convert_json_option_tree(extends_opt, .Null, base_path, property_node, value_node, source_file, mut errors)
+        return (extended_config_paths, errors)
+    }
+    if value is .Str(s) {
+        let (path, errs) = get_extends_config_path(s.clone(), new_base, value_node, source_file)
+        if path != "" { extended_config_paths.push(path) }
+        errors.append(errs)
+        return (extended_config_paths, errors)
+    }
+    if value is .Array(items) {
+        let element_opt = element_declaration(EXTENDS_ELEMENT_DECLARATION)
+        let root_opt = element_declaration(EXTENDS_OPTION_DECLARATION)
+        for i in 0..items.len() {
+            let element = items[i]
+            let expression = array_element_node(source_file, value_node, i)
+            if element is .Str(file_name) {
+                let (path, errs) = get_extends_config_path(file_name.clone(), new_base, expression, source_file)
+                if path != "" { extended_config_paths.push(path) }
+                errors.append(errs)
+            } else {
+                let _ = convert_json_option_tree(element_opt, clone_value(element), base_path, property_node, expression, source_file, mut errors)
+            }
+        }
+        let _ = root_opt
+        return (extended_config_paths, errors)
+    }
+    let extends_opt = element_declaration(EXTENDS_OPTION_DECLARATION)
+    let _ = convert_json_option_tree(extends_opt, value, base_path, property_node, value_node, source_file, mut errors)
+    (extended_config_paths, errors)
+}
+
+// --- source file parsing ------------------------------------------------------
+
+pub fn new_tsconfig_source_file_from_file_path_bytes(config_file_name: str, path_key: str, config_source_text: [u8]) -> TsConfigSourceFile {
+    let source_file = syntax.parse.parse_source_file(
+        config_source_text,
+        ast.ParseOptions { script_kind: syntax.parse.JSON },
+        config_file_name.clone(),
+        path_key.clone(),
+    )
+    TsConfigSourceFile { file: source_file, extended_source_files: Vec.new<str>(), config_file_specs: .None }
+}
+
+pub fn new_tsconfig_source_file_from_file_path(config_file_name: str, path_key: str, config_source_text: str) -> TsConfigSourceFile {
+    new_tsconfig_source_file_from_file_path_bytes(config_file_name, path_key, config_source_text)
+}
+
+fn diagnostics_from_source_file_parse_diagnostics(sf: view TsConfigSourceFile) -> Diagnostics {
+    let errors = Diagnostics.new()
+    if sf.file.info.diagnostics.len() == 0 { return errors }
+    let file_id = errors.ensure_file(sf.file.info.file_name.clone(), sf.file.info.text.view_of())
+    for i in 0..sf.file.info.diagnostics.len() {
+        let d = sf.file.info.diagnostics[i]
+        let _ = errors.add_ast_diagnostic(file_id, d)
+    }
+    errors
+}
+
+pub fn parse_config_file_text_to_json(file_name: str, path_key: str, json_text: str) -> (base.json.Value, Diagnostics) needs { base.vfs.Files } {
+    let sf = new_tsconfig_source_file_from_file_path(file_name, path_key, json_text)
+    let conversion = disabled_config_conversion()
+    let config = convert_config_file_to_object(sf, mut conversion)
+    let mut_errors = conversion.errors
+    if sf.file.info.diagnostics.len() > 0 {
+        let errors = Diagnostics.new()
+        let file_id = errors.ensure_file(sf.file.info.file_name.clone(), sf.file.info.text.view_of())
+        let _ = errors.add_ast_diagnostic(file_id, sf.file.info.diagnostics[0])
+        return (config, errors)
+    }
+    (config, mut_errors)
+}
+
+fn parse_own_config_of_json_source_file(
+    source_file: view TsConfigSourceFile,
+    base_path: str,
+    config_file_name: str,
+) -> (ParsedConfig, Diagnostics) needs { base.vfs.Files } {
+    let conversion = new_config_conversion(true, base_path, config_file_name)
+    let raw = convert_config_file_to_object(source_file, mut conversion)
+    if conversion.root_compiler_options.len() != 0 && json_object_has_key(raw, "compilerOptions") == false {
+        let name_node = conversion.root_compiler_options[0]
+        let name_text = match property_name_text(source_file, name_node) {
+            .Some(t) => t,
+            .None => "",
+        }
+        let loc = node_loc(.Some(source_file), name_node, mut conversion.errors)
+        let _ = conversion.errors.add_diag_loc(loc, diag.X_0_SHOULD_BE_SET_INSIDE_THE_COMPILEROPTIONS_OBJECT_OF_THE_CONFIG_JSON_FILE, [name_text])
+    }
+    let config = ParsedConfig {
+        raw: raw
+        options: .Some(conversion.compiler_options)
+        type_acquisition: .Some(conversion.type_acquisition)
+        extended_config_paths: conversion.extended_config_paths
+        content_mappers_config_file: config_file_name.clone()
+        content_mapper_source_file: .None
+        extended_source_files: Vec.new<str>()
+    }
+    (config, conversion.errors)
+}
+
+// --- JSON-API option conversion -----------------------------------------------
+
+fn add_json_unknown_option_error(
+    mut errors: Diagnostics,
+    key: str,
+    unknown_message: diag.Message,
+    did_you_mean_message: diag.Message,
+    suggestion: Option<CommandLineOption>,
+) {
+    match suggestion {
+        .Some(possible) => {
+            let _ = errors.add_diag_loc(DiagLoc.none(), did_you_mean_message, [key.clone(), possible.name.clone()])
+        },
+        .None => {
+            let _ = errors.add_diag_loc(DiagLoc.none(), unknown_message, [key.clone()])
+        },
+    }
+}
+
+fn convert_compiler_options_from_json_worker(
+    json_options: base.json.Value,
+    base_path: str,
+    config_file_name: str,
+) -> (ParsedCompilerOptions, Diagnostics) needs { base.vfs.Files } {
+    let options = get_default_compiler_options(config_file_name)
+    let errors = Diagnostics.new()
+    if json_options is .Object(json_map) {
+        for i in 0..json_map.len() {
+            if json_map.key_view_at(i) is .Some(k_view) {
+                let key = k_view.to_owned()
+                let value = match json_map.value_view_at(i) {
+                    .Some(v) => clone_value(v),
+                    .None => base.json.Value.Null,
+                }
+                match compiler_option_map_get(key) {
+                    .Some(opt) => {
+                        if opt.name != key {
+                            let _ = errors.add_diag_loc(DiagLoc.none(), diag.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1, [key, opt.name])
+                            continue
+                        }
+                        let converted = convert_json_option_tree(opt, value, base_path, ast.Node {}, ast.Node {}, .None, mut errors)
+                        options.parse_option(opt.name.clone(), converted)
+                    },
+                    .None => {
+                        let suggestion = compiler_option_spelling_suggestion(key)
+                        add_json_unknown_option_error(mut errors, key, diag.UNKNOWN_COMPILER_OPTION_0, diag.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1, suggestion)
+                    },
+                }
+            }
+        }
+    }
+    if config_file_name != "" {
+        options.compiler_options.config_file_path = config_file_name.clone()
+    }
+    (options, errors)
+}
+
+fn convert_type_acquisition_from_json_worker(
+    json_options: base.json.Value,
+    base_path: str,
+    config_file_name: str,
+) -> (TypeAcquisition, Diagnostics) {
+    let options = get_default_type_acquisition(config_file_name)
+    let errors = Diagnostics.new()
+    if json_options is .Object(json_map) {
+        for i in 0..json_map.len() {
+            if json_map.key_view_at(i) is .Some(k_view) {
+                let key = k_view.to_owned()
+                let value = match json_map.value_view_at(i) {
+                    .Some(v) => clone_value(v),
+                    .None => base.json.Value.Null,
+                }
+                match type_acquisition_map_get(key) {
+                    .Some(opt) => {
+                        if opt.name != key {
+                            let _ = errors.add_diag_loc(DiagLoc.none(), diag.UNKNOWN_TYPE_ACQUISITION_OPTION_0_DID_YOU_MEAN_1, [key, opt.name])
+                            continue
+                        }
+                        let converted = convert_json_option_tree(opt, value, base_path, ast.Node {}, ast.Node {}, .None, mut errors)
+                        parse_type_acquisition(opt.name.clone(), converted, mut options)
+                    },
+                    .None => {
+                        let suggestion = element_options_get_spelling_suggestion(.TypeAcquisition, key)
+                        add_json_unknown_option_error(mut errors, key, diag.UNKNOWN_TYPE_ACQUISITION_OPTION_0, diag.UNKNOWN_TYPE_ACQUISITION_OPTION_0_DID_YOU_MEAN_1, suggestion)
+                    },
+                }
+            }
+        }
+    }
+    (options, errors)
+}
+
+fn parse_own_config_of_json(
+    json: base.json.Value,
+    base_path: str,
+    config_file_name: str,
+) -> (ParsedConfig, Diagnostics) needs { base.vfs.Files } {
+    let errors = Diagnostics.new()
+    let raw_obj = json_object_clone_owned(json)
+    if raw_obj.get_view("excludes").is_some() {
+        errors.add_compiler(diag.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE)
+    }
+    let compiler_json = match raw_obj.get_view("compilerOptions") {
+        .Some(v) => clone_value(v),
+        .None => base.json.Value.Null,
+    }
+    let (options, comp_errors) = convert_compiler_options_from_json_worker(compiler_json, base_path, config_file_name)
+    errors.append(comp_errors)
+    let type_acq_json = match raw_obj.get_view("typeAcquisition") {
+        .Some(v) => clone_value(v),
+        .None => base.json.Value.Null,
+    }
+    let (type_acq, ta_errors) = convert_type_acquisition_from_json_worker(type_acq_json, base_path, config_file_name)
+    errors.append(ta_errors)
+    if raw_obj.get_view("compileOnSave") is .Some(v) {
+        let compile_on_save_opt = element_declaration(COMPILE_ON_SAVE_COMMAND_LINE_OPTION)
+        let converted = convert_json_option_tree(compile_on_save_opt, clone_value(v), base_path, ast.Node {}, ast.Node {}, .None, mut errors)
+        raw_obj.set("compileOnSave".clone(), converted)
+    }
+    let extended_config_paths = Vec.new<str>()
+    if raw_obj.get_view("extends") is .Some(v) {
+        let extends_value = clone_value(v)
+        let should_call = match extends_value {
+            .Null => false,
+            .Str(s) => s != "",
+            _ => true,
+        }
+        if should_call {
+            let (paths, errs) = get_extends_config_path_or_array(extends_value, base_path, config_file_name, ast.Node {}, ast.Node {}, .None)
+            for i in 0..paths.len() { extended_config_paths.push(paths[i].clone()) }
+            errors.append(errs)
+        }
+    }
+    let config = ParsedConfig {
+        raw: .Object(raw_obj)
+        options: .Some(options)
+        type_acquisition: .Some(type_acq)
+        extended_config_paths: extended_config_paths
+        content_mappers_config_file: config_file_name.clone()
+        content_mapper_source_file: .None
+        extended_source_files: Vec.new<str>()
+    }
+    (config, errors)
+}
+
+fn parse_own_config_of_json_source_file_checked(
+    source_file: view TsConfigSourceFile,
+    base_path: str,
+    config_file_name: str,
+) -> (ParsedConfig, Diagnostics) needs { base.vfs.Files } {
+    parse_own_config_of_json_source_file(source_file, base_path, config_file_name)
+}
+
+struct ExtendsResult {
+    options: ParsedCompilerOptions = ParsedCompilerOptions { compiler_options: CompilerOptions {}, unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }
+    include: Option<base.json.Value> = .None
+    exclude: Option<base.json.Value> = .None
+    files: Option<base.json.Value> = .None
+    content_mappers: Option<Vec<base.json.Value>> = .None
+    content_mappers_config_file: str = ""
+    content_mapper_source_file: Option<TsConfigSourceFile> = .None
+    compile_on_save: bool = false
+    extended_source_files: Vec<str> = []
+}
+
+fn insert_sorted_str(list: Vec<str>, item: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(list.len() + 1)
+    let inserted = false
+    for i in 0..list.len() {
+        if !inserted && base.path.compare_strings_case_sensitive(item, list[i]) < 0 {
+            out.push(item.clone())
+            inserted = true
+        }
+        out.push(list[i].clone())
+    }
+    if !inserted { out.push(item.clone()) }
+    out
+}
+
+fn rebase_extended_specs(
+    specs: Vec<base.json.Value>,
+    extended_config_path: str,
+    base_path: str,
+    cs: base.path.CaseSensitivity,
+) -> Vec<base.json.Value> {
+    let extended_dir = base.path.rooted_file_path_directory(extended_config_path)
+    let relative_difference = base.path.convert_to_relative_path(extended_dir, base_path, cs)
+    let out = Vec.with_capacity<base.json.Value>(specs.len())
+    for i in 0..specs.len() {
+        let value = specs[i]
+        if value is .Str(spec) {
+            if !starts_with_config_dir_template(spec) && !base.path.is_rooted_disk_path(spec) {
+                let combined = base.path.combine_paths(relative_difference.clone(), [spec.clone()])
+                out.push(.Str(combined))
+                continue
+            }
+        }
+        out.push(clone_value(value))
+    }
+    out
+}
+
+fn json_object_clone_from_view(obj: view base.json.Object) -> base.json.Object {
+    let copy = base.json.Object.with_capacity(obj.len())
+    for i in 0..obj.len() {
+        if obj.key_view_at(i) is .Some(k) {
+            if obj.value_view_at(i) is .Some(val) {
+                copy.set(k.to_owned(), clone_value(val))
+            }
+        }
+    }
+    copy
+}
+
+fn parse_config_impl(
+    json: Option<base.json.Value>,
+    source_file: Option<view TsConfigSourceFile>,
+    base_path: str,
+    config_file_name: str,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> (ParsedConfig, Diagnostics) needs { base.vfs.Files } {
+    let cs: base.path.CaseSensitivity = base.vfs.Files.case_sensitivity()
+    let resolved_path: base.path.PathKey = if config_file_name != "" {
+        cs.path_key(config_file_name)
+    } else {
+        cs.path_key(base_path)
+    }
+    let errors = Diagnostics.new()
+    let stack_index = find_path_index(resolution_stack, resolved_path)
+    if stack_index is .Some(index) {
+        let parts = Vec.new<str>()
+        for i in index..resolution_stack.len() {
+            parts.push(resolution_stack[i].as_string().to_owned())
+        }
+        parts.push(resolved_path.as_string().to_owned())
+        let joined = join_with_separator(parts, " -> ")
+        errors.add_compiler1(diag.CIRCULARITY_DETECTED_WHILE_RESOLVING_CONFIGURATION_COLON_0, joined)
+        if json is .Some(json_val) {
+            let result = ParsedConfig {
+                raw: clone_value(json_val)
+                options: .None
+                type_acquisition: .None
+                extended_config_paths: Vec.new<str>()
+                content_mappers_config_file: ""
+                content_mapper_source_file: .None
+                extended_source_files: Vec.new<str>()
+            }
+            return (result, errors)
+        }
+        if source_file is .Some(sf) {
+            let (raw_result, conv_errs) = convert_to_object_with_errors(sf)
+            errors.append(conv_errs)
+            let result = ParsedConfig {
+                raw: raw_result
+                options: .None
+                type_acquisition: .None
+                extended_config_paths: Vec.new<str>()
+                content_mappers_config_file: ""
+                content_mapper_source_file: .None
+                extended_source_files: Vec.new<str>()
+            }
+            return (result, errors)
+        }
+        let result = ParsedConfig {
+            raw: .Object(base.json.Object.new())
+            options: .None
+            type_acquisition: .None
+            extended_config_paths: Vec.new<str>()
+            content_mappers_config_file: ""
+            content_mapper_source_file: .None
+            extended_source_files: Vec.new<str>()
+        }
+        return (result, errors)
+    }
+
+    let own_config: ParsedConfig = ParsedConfig { raw: .Null, options: .None, type_acquisition: .None, extended_config_paths: Vec.new<str>(), content_mappers_config_file: "", content_mapper_source_file: .None, extended_source_files: Vec.new<str>() }
+    let own_errors: Diagnostics = Diagnostics.new()
+    if json is .Some(json_val) {
+        let (cfg, errs) = parse_own_config_of_json(json_val, base_path, config_file_name)
+        own_config = cfg
+        own_errors = errs
+    } else {
+        match source_file {
+            .Some(sf) => {
+                let (cfg, errs) = parse_own_config_of_json_source_file_checked(sf, base_path, config_file_name)
+                own_config = cfg
+                own_errors = errs
+            },
+            .None => {
+                own_errors = Diagnostics.new()
+            },
+        }
+    }
+    errors.append(own_errors)
+    if source_file is .Some(sf) {
+        own_config.content_mapper_source_file = .Some(clone_tsconfig_source_file(sf))
+    }
+    if own_config.options is .Some(_) {
+        set_paths_base_path(mut own_config, base_path)
+    }
+
+    if own_config.extended_config_paths.len() != 0 {
+        let stack = clone_path_keys(resolution_stack)
+        stack.push(resolved_path.clone())
+        let result = ExtendsResult {}
+        for i in 0..own_config.extended_config_paths.len() {
+            let extended_config_path = own_config.extended_config_paths[i].clone()
+            let (extended_config, ext_errors, ext_source_files) = get_extended_config(
+                source_file,
+                extended_config_path.clone(),
+                stack,
+                extended_config_cache,
+            )
+            errors.append(ext_errors)
+            if source_file is .Some(_) {
+                for j in 0..ext_source_files.len() {
+                    let name = ext_source_files[j].clone()
+                    if !result.extended_source_files.contains(name.clone()) {
+                        result.extended_source_files.push(name)
+                    }
+                }
+            }
+            if extended_config is .Some(ext_cfg) && ext_cfg.options is .Some(ext_opt) {
+                let extends_raw = clone_value(ext_cfg.raw)
+                let extended_dir = base.path.rooted_file_path_directory(extended_config_path)
+                let rel_diff = base.path.convert_to_relative_path(extended_dir, base_path, cs)
+                // include/exclude/files inheritance
+                let prop_names = ["include", "exclude", "files"]
+                for pi in 0..3 {
+                    let prop = prop_names[pi]
+                    if raw_has_property(own_config.raw, prop) { continue }
+                    if extends_raw is .Object(ext_obj) {
+                        if ext_obj.get_view(prop) is .Some(v) {
+                            if json_array_clone(clone_value(v)) is .Some(slice) {
+                                let rebased = rebase_extended_specs_with_diff(slice, rel_diff.clone())
+                                let wrapped: base.json.Value = .Array(rebased)
+                                if pi == 0 { result.include = .Some(wrapped) }
+                                else if pi == 1 { result.exclude = .Some(wrapped) }
+                                else { result.files = .Some(wrapped) }
+                            }
+                        }
+                    }
+                }
+                if extends_raw is .Object(ext_obj) && ext_obj.get_view("contentMappers").is_some() {
+                    result.content_mapper_source_file = ext_cfg.content_mapper_source_file.clone()
+                    result.content_mappers_config_file = ext_cfg.content_mappers_config_file.clone()
+                    if ext_obj.get_view("contentMappers") is .Some(cm_val) {
+                        if json_array_clone(clone_value(cm_val)) is .Some(cm_slice) {
+                            let mapped = Vec.with_capacity<base.json.Value>(cm_slice.len())
+                            for mi in 0..cm_slice.len() {
+                                let mv = cm_slice[mi]
+                                if mv is .Object(mapper_obj) && mapper_obj.get_view("include") is .Some(inc_val) {
+                                    if json_array_clone(clone_value(inc_val)) is .Some(inc_slice) {
+                                        let rebased = rebase_extended_specs_with_diff(inc_slice, rel_diff.clone())
+                                        let mapper_copy = json_object_clone_from_view(mapper_obj)
+                                        mapper_copy.set("include".clone(), .Array(rebased))
+                                        mapped.push(.Object(mapper_copy))
+                                        continue
+                                    }
+                                }
+                                mapped.push(clone_value(mv))
+                            }
+                            result.content_mappers = .Some(mapped)
+                        }
+                    }
+                }
+                if extends_raw is .Object(ext_obj) && ext_obj.get_view("compileOnSave") is .Some(cs_val) {
+                    if cs_val is .Bool(b) { result.compile_on_save = b }
+                }
+                result.options = merge_parsed_compiler_options(mut result.options, ext_opt, extends_raw)
+            }
+        }
+        if result.include is .Some(v) {
+            own_config.raw = json_object_set_key(own_config.raw, "include".clone(), clone_value(v))
+        }
+        if result.exclude is .Some(v) {
+            own_config.raw = json_object_set_key(own_config.raw, "exclude".clone(), clone_value(v))
+        }
+        if result.files is .Some(v) {
+            own_config.raw = json_object_set_key(own_config.raw, "files".clone(), clone_value(v))
+        }
+        if result.content_mappers is .Some(cmappers) && !raw_has_property(own_config.raw, "contentMappers") {
+            let vals = Vec.with_capacity<base.json.Value>(cmappers.len())
+            for i in 0..cmappers.len() { vals.push(clone_value(cmappers[i])) }
+            own_config.raw = json_object_set_key(own_config.raw, "contentMappers".clone(), .Array(vals))
+            own_config.content_mappers_config_file = result.content_mappers_config_file.clone()
+            own_config.content_mapper_source_file = match result.content_mapper_source_file {
+                .Some(sf) => .Some(clone_tsconfig_source_file(sf)),
+                .None => .None,
+            }
+        }
+        if result.compile_on_save && !raw_has_property(own_config.raw, "compileOnSave") {
+            own_config.raw = json_object_set_key(own_config.raw, "compileOnSave".clone(), .Bool(true))
+        }
+        if source_file is .Some(sf) && result.extended_source_files.len() != 0 {
+            let updated = clone_vec_str(sf.extended_source_files)
+            let mut_list = updated
+            for i in 0..result.extended_source_files.len() {
+                let name = result.extended_source_files[i].clone()
+                let name_key = cs.path_key(name.clone())
+                if name_key != resolved_path {
+                    mut_list = insert_sorted_str(mut_list, name)
+                }
+            }
+            own_config.extended_source_files = mut_list
+        }
+        if own_config.options is .Some(own_opt) {
+            own_config.options = .Some(merge_parsed_compiler_options(mut result.options, own_opt, own_config.raw))
+        } else {
+            own_config.options = .Some(merge_parsed_compiler_options(mut result.options, ParsedCompilerOptions { compiler_options: CompilerOptions {}, unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }, own_config.raw))
+        }
+    }
+    (own_config, errors)
+}
+
+fn find_path_index(stack: Vec<base.path.PathKey>, key: base.path.PathKey) -> Option<u64> {
+    for i in 0..stack.len() {
+        if stack[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+fn clone_path_keys(v: Vec<base.path.PathKey>) -> Vec<base.path.PathKey> {
+    let out = Vec.with_capacity<base.path.PathKey>(v.len())
+    for i in 0..v.len() { out.push(v[i].clone()) }
+    out
+}
+
+pub fn join_with_separator(values: Vec<str>, sep: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(values[i])
+    }
+    out.to_str() ?? ""
+}
+
+fn raw_has_property(raw: base.json.Value, prop: view str) -> bool {
+    if raw is .Object(obj) {
+        return obj.get_view(prop).is_some()
+    }
+    false
+}
+
+fn rebase_extended_specs_with_diff(specs: Vec<base.json.Value>, relative_difference: str) -> Vec<base.json.Value> {
+    let out = Vec.with_capacity<base.json.Value>(specs.len())
+    for i in 0..specs.len() {
+        let value = specs[i]
+        if value is .Str(spec) {
+            if !starts_with_config_dir_template(spec) && !base.path.is_rooted_disk_path(spec) {
+                out.push(.Str(base.path.combine_paths(relative_difference.clone(), [spec.clone()])))
+                continue
+            }
+        }
+        out.push(clone_value(value))
+    }
+    out
+}
+
+fn set_paths_base_path(mut config: ParsedConfig, base_path: str) {
+    if config.options is .Some(opt) {
+        let updated = clone_parsed_compiler_options(opt)
+        if updated.compiler_options.paths is .Some(_) {
+            updated.compiler_options.paths_base_path = base_path.clone()
+        }
+        config.options = .Some(updated)
+    }
+}
+
+// --- extended config cache and reading ---------------------------------------
+
+pub struct ExtendedConfigCache {
+    pub state: std.sync.Shared<std.sync.Mutex<std.Map<base.path.PathKey, ExtendedConfigCacheEntry>>>
+}
+
+pub fn new_extended_config_cache() -> ExtendedConfigCache {
+    ExtendedConfigCache { state: std.sync.Shared.new_mutex<std.Map<base.path.PathKey, ExtendedConfigCacheEntry>>(std.Map.new<base.path.PathKey, ExtendedConfigCacheEntry>()) }
+}
+
+pub fn close_extended_config_cache(move cache: ExtendedConfigCache) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+
+pub fn clone_parsed_config(c: ParsedConfig) -> ParsedConfig {
+    ParsedConfig {
+        raw: clone_value(c.raw)
+        options: match c.options {
+            .Some(o) => .Some(clone_parsed_compiler_options(o)),
+            .None => .None,
+        }
+        type_acquisition: match c.type_acquisition {
+            .Some(t) => .Some(t.shallow_clone()),
+            .None => .None,
+        }
+        extended_config_paths: clone_vec_str(c.extended_config_paths)
+        content_mappers_config_file: c.content_mappers_config_file.clone()
+        content_mapper_source_file: match c.content_mapper_source_file {
+            .Some(sf) => .Some(clone_tsconfig_source_file(sf)),
+            .None => .None,
+        }
+        extended_source_files: clone_vec_str(c.extended_source_files)
+    }
+}
+
+pub fn clone_extended_config_entry(e: ExtendedConfigCacheEntry) -> ExtendedConfigCacheEntry {
+    ExtendedConfigCacheEntry {
+        extended_result: match e.extended_result {
+            .Some(sf) => .Some(clone_tsconfig_source_file(sf)),
+            .None => .None,
+        }
+        extended_config: match e.extended_config {
+            .Some(c) => .Some(clone_parsed_config(c)),
+            .None => .None,
+        }
+        errors: clone_diagnostics_value(e.errors)
+    }
+}
+
+pub fn ExtendedConfigCache.lookup_entry(cache: view ExtendedConfigCache, path: base.path.PathKey) -> Option<ExtendedConfigCacheEntry> {
+    std.sync.Shared.with_mutex<std.Map<base.path.PathKey, ExtendedConfigCacheEntry>, Option<ExtendedConfigCacheEntry>>(cache.state, |mut s: std.Map<base.path.PathKey, ExtendedConfigCacheEntry>| -> Option<ExtendedConfigCacheEntry> {
+        match s.lookup(path.clone()) {
+            .Some(entry) => .Some(clone_extended_config_entry(entry)),
+            .None => .None,
+        }
+    })
+}
+
+pub fn ExtendedConfigCache.store_entry(cache: view ExtendedConfigCache, path: base.path.PathKey, entry: ExtendedConfigCacheEntry) -> ExtendedConfigCacheEntry {
+    let existing = std.sync.Shared.with_mutex<std.Map<base.path.PathKey, ExtendedConfigCacheEntry>, Option<ExtendedConfigCacheEntry>>(cache.state, |mut s: std.Map<base.path.PathKey, ExtendedConfigCacheEntry>| -> Option<ExtendedConfigCacheEntry> {
+        match s.lookup(path.clone()) {
+            .Some(e) => .Some(clone_extended_config_entry(e)),
+            .None => {
+                let copy = clone_extended_config_entry(entry)
+                s.insert(path.clone(), copy)
+                .None
+            },
+        }
+    })
+    match existing {
+        .Some(e) => e,
+        .None => entry,
+    }
+}
+
+pub fn read_json_config_file(file_name: str, path: base.path.PathKey) -> (TsConfigSourceFile, Diagnostics) needs { base.vfs.Files } {
+    let path_key = path.as_string().to_owned()
+    match base.vfs.Files.read_file(file_name) {
+        .Some(bytes) => (new_tsconfig_source_file_from_file_path_bytes(file_name, path_key, bytes.view_of()), Diagnostics.new()),
+        .None => {
+            let errors = Diagnostics.new()
+            errors.add_compiler1(diag.CANNOT_READ_FILE_0, file_name.clone())
+            let empty_bytes: [u8] = []
+            let sf = new_tsconfig_source_file_from_file_path_bytes(file_name, path_key, empty_bytes)
+            (sf, errors)
+        },
+    }
+}
+
+pub fn parse_extended_config(
+    file_name: str,
+    path: base.path.PathKey,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> ExtendedConfigCacheEntry needs { base.vfs.Files } {
+    let (sf, read_errors) = read_json_config_file(file_name, path)
+    if read_errors.len() > 0 {
+        return ExtendedConfigCacheEntry { extended_result: .Some(sf), extended_config: .None, errors: read_errors }
+    }
+    if sf.file.info.diagnostics.len() > 0 {
+        let parse_errors = diagnostics_from_source_file_parse_diagnostics(sf)
+        return ExtendedConfigCacheEntry { extended_result: .Some(sf), extended_config: .None, errors: parse_errors }
+    }
+    let directory = base.path.rooted_file_path_directory(file_name)
+    let (parsed, parse_errors) = parse_config_impl(.None, .Some(sf), directory, file_name, resolution_stack, extended_config_cache)
+    if parsed.extended_source_files.len() > 0 {
+        sf.extended_source_files = clone_vec_str(parsed.extended_source_files)
+    }
+    ExtendedConfigCacheEntry { extended_result: .Some(sf), extended_config: .Some(parsed), errors: parse_errors }
+}
+
+
+pub fn get_extended_config(
+    source_file: Option<view TsConfigSourceFile>,
+    extended_config_file_name: str,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> (Option<ParsedConfig>, Diagnostics, Vec<str>) needs { base.vfs.Files } {
+    let cs: base.path.CaseSensitivity = base.vfs.Files.case_sensitivity()
+    let extended_config_path = cs.path_key(extended_config_file_name.clone())
+    let in_stack = find_path_index(resolution_stack, extended_config_path.clone()).is_some()
+    let entry: ExtendedConfigCacheEntry = ExtendedConfigCacheEntry { extended_result: .None, extended_config: .None, errors: Diagnostics.new() }
+    if extended_config_cache is .Some(cache) && !in_stack {
+        match cache.lookup_entry(extended_config_path.clone()) {
+            .Some(existing) => {
+                entry = existing
+            },
+            .None => {
+                let computed = parse_extended_config(extended_config_file_name, extended_config_path.clone(), resolution_stack, extended_config_cache)
+                entry = cache.store_entry(extended_config_path.clone(), computed)
+            },
+        }
+    } else {
+        entry = parse_extended_config(extended_config_file_name, extended_config_path.clone(), resolution_stack, extended_config_cache)
+    }
+    let names = Vec.new<str>()
+    if source_file is .Some(_) {
+        if entry.extended_result is .Some(sf) {
+            names.push(sf.file.info.file_name.clone())
+            for i in 0..sf.extended_source_files.len() {
+                names.push(sf.extended_source_files[i].clone())
+            }
+        }
+    }
+    let errors = clone_diagnostics_value(entry.errors)
+    let config: Option<ParsedConfig> = entry.extended_config
+    (config, errors, names)
+}
+
+// --- worker -------------------------------------------------------------------
+
+struct PropOfRaw {
+    slice_value: Option<Vec<base.json.Value>> = .None
+    wrong_value: str = "no-prop"
+}
+
+fn value_matches_element_check(v: base.json.Value, check_string: bool) -> bool {
+    if check_string {
+        v is .Str(_)
+    } else {
+        v is .Object(_)
+    }
+}
+
+fn get_prop_from_raw(
+    raw_config: base.json.Value,
+    prop: str,
+    check_string: bool,
+    check_object: bool,
+    source_file_is_none: bool,
+    mut errors: Diagnostics,
+) -> PropOfRaw {
+    let _ = check_object
+    if raw_config is .Object(obj) {
+        if obj.get_view(prop) is .Some(v) && !(v is .Null) {
+            if v is .Array(items) {
+                if source_file_is_none {
+                    let valid = true
+                    for i in 0..items.len() {
+                        if !value_matches_element_check(items[i], check_string) { valid = false }
+                    }
+                    if !valid {
+                        let type_name = if check_string { "string" } else { "object" }
+                        errors.add_compiler_args(diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [prop.clone(), type_name.clone()])
+                    }
+                }
+                let copied = Vec.with_capacity<base.json.Value>(items.len())
+                for i in 0..items.len() { copied.push(clone_value(items[i])) }
+                return PropOfRaw { slice_value: .Some(copied), wrong_value: "" }
+            } else if source_file_is_none {
+                errors.add_compiler_args(diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [prop.clone(), "Array".clone()])
+                return PropOfRaw { slice_value: .None, wrong_value: "not-array" }
+            }
+        }
+    }
+    PropOfRaw { slice_value: .None, wrong_value: "no-prop" }
+}
+
+fn invalid_trailing_recursion(spec: str) -> bool {
+    let s = if spec.ends_with("/") { spec[0..spec.len() - 1].clone() } else { spec.clone() }
+    s == "**" || s.ends_with("/**")
+}
+
+fn invalid_dot_dot_after_recursive_wildcard(s: str) -> bool {
+    let wildcard_index: i64 = if s.starts_with("**/") {
+        0i64
+    } else {
+        match find_sub_index(s, "/**/") {
+            .Some(idx) => idx.to_i64(),
+            .None => -1i64,
+        }
+    }
+    if wildcard_index == -1 { return false }
+    let last_dot_index: i64 = if s.ends_with("/..") {
+        s.len().to_i64()
+    } else {
+        match find_last_sub_index(s, "/../") {
+            .Some(idx) => idx.to_i64(),
+            .None => -1i64,
+        }
+    }
+    last_dot_index > wildcard_index
+}
+
+pub fn find_sub_index(s: view str, needle: view str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 { return .Some(0) }
+    if m > n { return .None }
+    let i: u64 = 0
+    while i + m <= n {
+        if std.text.eq_fold(s[i..i + m], needle) == false {
+            // eq_fold ignores case; find_sub should be case-sensitive
+        }
+        if s[i..i + m] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_last_sub_index(s: view str, needle: view str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 { return .Some(n) }
+    if m > n { return .None }
+    let i: i64 = (n - m).to_i64()
+    while i >= 0 {
+        let at = i.to_u64()
+        if s[at..at + m] == needle { return .Some(at) }
+        i -= 1
+    }
+    .None
+}
+
+fn spec_to_diagnostic(spec: str, disallow_trailing_recursion: bool, base_path: str) -> Option<diag.Message> {
+    let normalized = base.path.get_normalized_absolute_path(spec.clone(), base_path)
+    if normalized.starts_with("//") {
+        return .Some(diag.NETWORK_PATH_0_IS_NOT_SUPPORTED)
+    }
+    if disallow_trailing_recursion && invalid_trailing_recursion(spec.clone()) {
+        return .Some(diag.FILE_SPECIFICATION_CANNOT_END_IN_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0)
+    }
+    if invalid_dot_dot_after_recursive_wildcard(spec) {
+        return .Some(diag.FILE_SPECIFICATION_CANNOT_CONTAIN_A_PARENT_DIRECTORY_THAT_APPEARS_AFTER_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0)
+    }
+    .None
+}
+
+fn validate_specs(
+    specs: Vec<base.json.Value>,
+    disallow_trailing_recursion: bool,
+    base_path: str,
+    source_file: Option<view TsConfigSourceFile>,
+    spec_key: str,
+    mut errors: Diagnostics,
+) -> Vec<str> {
+    let final_specs = Vec.new<str>()
+    for i in 0..specs.len() {
+        if specs[i] is .Str(spec_owned) {
+            let spec = spec_owned.clone()
+            match spec_to_diagnostic(spec.clone(), disallow_trailing_recursion, base_path) {
+                .Some(message) => {
+                    create_diagnostic_for_spec(source_file, spec_key, message, spec, mut errors)
+                },
+                .None => {
+                    final_specs.push(spec)
+                },
+            }
+        }
+    }
+    final_specs
+}
+
+fn wrap_specs_value(v: Option<Vec<base.json.Value>>) -> Option<base.json.Value> {
+    match v {
+        .Some(items) => {
+            let out = Vec.with_capacity<base.json.Value>(items.len())
+            for i in 0..items.len() { out.push(clone_value(items[i])) }
+            .Some(.Array(out))
+        },
+        .None => .None,
+    }
+}
+
+fn get_raw_compile_on_save(raw_config: base.json.Value) -> bool {
+    if raw_config is .Object(obj) {
+        if obj.get_view("compileOnSave") is .Some(v) {
+            if v is .Bool(b) { return b }
+        }
+    }
+    false
+}
+
+fn raw_has_non_null_property(raw_config: base.json.Value, prop: view str) -> bool {
+    if raw_config is .Object(obj) {
+        if obj.get_view(prop) is .Some(v) {
+            return !(v is .Null)
+        }
+    }
+    false
+}
+
+pub fn stringify_json_value(v: base.json.Value) -> str {
+    let w = base.json.Writer.new()
+    w.write_value(clone_value(v)) catch { _ => {} }
+    w.finish_str()
+}
+
+struct ProjectReferenceParseResult {
+    path: str = ""
+    has_path: bool = false
+    path_valid: bool = false
+    has_circular: bool = false
+    circular_valid: bool = false
+    circular: bool = false
+}
+
+fn parse_project_reference(json: base.json.Value) -> Option<ProjectReferenceParseResult> {
+    if json is .Object(obj) {
+        let result = ProjectReferenceParseResult {}
+        if obj.get_view("path") is .Some(v) {
+            result.has_path = true
+            if v is .Str(s) {
+                result.path = s.clone()
+                result.path_valid = true
+            }
+        }
+        if obj.get_view("circular") is .Some(v) {
+            result.has_circular = true
+            if v is .Bool(b) {
+                result.circular = b
+                result.circular_valid = true
+            }
+        }
+        return .Some(result)
+    }
+    .None
+}
+
+fn is_network_path_value2(value: view str, base_path: str) -> bool {
+    base.vfs.is_network_path(base.path.get_normalized_absolute_path(value, base_path))
+}
+
+fn parse_json_config_file_content_core(
+    json: Option<base.json.Value>,
+    source_file: Option<view TsConfigSourceFile>,
+    host: ParseConfigHost,
+    base_path: str,
+    existing_options: Option<CompilerOptions>,
+    existing_options_raw: Option<std.OrderedMap<str, base.json.Value>>,
+    config_file_name: str,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> (ParsedCommandLine, Vec<str>) needs { base.vfs.Files } {
+    let base_directory = base_path.clone()
+    let base_path_for_file_names = if config_file_name != "" {
+        base.path.rooted_file_path_directory(config_file_name)
+    } else {
+        base_directory.clone()
+    }
+    let (parsed_config, parse_errors) = parse_config_impl(json, source_file, base_directory, config_file_name, resolution_stack, extended_config_cache)
+    let errors = parse_errors
+    if parsed_config.options is .Some(opt) {
+        parsed_config.options = .Some(merge_existing_options(mut opt, existing_options, existing_options_raw))
+    } else {
+        let empty_opt = ParsedCompilerOptions { compiler_options: CompilerOptions {}, unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }
+        parsed_config.options = .Some(merge_existing_options(mut empty_opt, existing_options, existing_options_raw))
+    }
+    if parsed_config.options is .Some(opt) {
+        let updated = clone_parsed_compiler_options(opt)
+        handle_option_config_dir_template_substitution(mut updated, base_path_for_file_names)
+        if config_file_name != "" {
+            updated.compiler_options.config_file_path = config_file_name.clone()
+        }
+        parsed_config.options = .Some(updated)
+    }
+    let raw_config = parse_json_to_string_key(parsed_config.raw)
+    let source_is_none = source_file is .None
+    let references_of_raw = get_prop_from_raw(raw_config, "references", false, true, source_is_none, mut errors)
+    let file_specs = get_prop_from_raw(raw_config, "files", true, false, source_is_none, mut errors)
+    if file_specs.slice_value is .Some(file_items) {
+        let has_zero_or_no_references = references_of_raw.wrong_value == "no-prop"
+            || references_of_raw.wrong_value == "not-array"
+            || match references_of_raw.slice_value {
+                .Some(refs) => refs.len() == 0,
+                .None => true,
+            }
+        let has_extends = raw_has_non_null_property(raw_config, "extends")
+        if file_items.len() == 0 && has_zero_or_no_references && !has_extends {
+            if source_file is .Some(sf) {
+                let file_name = if config_file_name != "" { config_file_name.clone() } else { "tsconfig.json".clone() }
+                let root = tsconfig_object_literal_expression(sf)
+                let prop = find_property_assignment_node(sf.file.tree, sf.file.atoms, root, "files")
+                let node = if prop.id != 0 { sf.file.tree.property_assignment_initializer(prop) } else { ast.Node {} }
+                add_diag_at_node(mut errors, source_file, node, diag.THE_FILES_LIST_IN_CONFIG_FILE_0_IS_EMPTY, [file_name])
+            } else {
+                errors.add_compiler1(diag.THE_FILES_LIST_IN_CONFIG_FILE_0_IS_EMPTY, config_file_name.clone())
+            }
+        }
+    }
+    let include_specs = get_prop_from_raw(raw_config, "include", true, false, source_is_none, mut errors)
+    let exclude_raw = get_prop_from_raw(raw_config, "exclude", true, false, source_is_none, mut errors)
+    let is_default_include_spec = false
+    let mut_exclude = exclude_raw
+    if mut_exclude.wrong_value == "no-prop" && parsed_config.options is .Some(opt) {
+        let out_dir = opt.compiler_options.out_dir.clone()
+        let declaration_dir = opt.compiler_options.declaration_dir.clone()
+        if out_dir != "" || declaration_dir != "" {
+            let values = Vec.new<base.json.Value>()
+            if out_dir != "" { values.push(.Str(out_dir)) }
+            if declaration_dir != "" { values.push(.Str(declaration_dir)) }
+            mut_exclude = PropOfRaw { slice_value: .Some(values), wrong_value: "" }
+        }
+    }
+    let mut_include = include_specs
+    let mut_is_default = false
+    if file_specs.slice_value is .None && mut_include.slice_value is .None {
+        let values = Vec.new<base.json.Value>()
+        values.push(.Str("**/*".clone()))
+        mut_include = PropOfRaw { slice_value: .Some(values), wrong_value: "" }
+        mut_is_default = true
+    }
+    let validated_include_before = Vec.new<str>()
+    let validated_include = Vec.new<str>()
+    if mut_include.slice_value is .Some(items) {
+        let before = validate_specs(items, true, base_path_for_file_names, source_file, "include".clone(), mut errors)
+        for i in 0..before.len() { validated_include_before.push(before[i].clone()) }
+        match get_substituted_string_array_with_config_dir_template(validated_include_before.view_of(), base_path_for_file_names) {
+            .Some(substituted) => { for i in 0..substituted.len() { validated_include.push(substituted[i].clone()) } },
+            .None => { for i in 0..validated_include_before.len() { validated_include.push(validated_include_before[i].clone()) } },
+        }
+    }
+    let validated_exclude = Vec.new<str>()
+    if mut_exclude.slice_value is .Some(items) {
+        let before = validate_specs(items, false, base_path_for_file_names, source_file, "exclude".clone(), mut errors)
+        match get_substituted_string_array_with_config_dir_template(before.view_of(), base_path_for_file_names) {
+            .Some(substituted) => { for i in 0..substituted.len() { validated_exclude.push(substituted[i].clone()) } },
+            .None => { for i in 0..before.len() { validated_exclude.push(before[i].clone()) } },
+        }
+    }
+    let validated_files_before = Vec.new<str>()
+    let validated_files = Vec.new<str>()
+    if file_specs.slice_value is .Some(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(spec) {
+                if is_network_path_value2(spec, base_path_for_file_names) {
+                    create_diagnostic_for_spec(source_file, "files".clone(), diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, spec, mut errors)
+                    continue
+                }
+                validated_files_before.push(spec.clone())
+            }
+        }
+        match get_substituted_string_array_with_config_dir_template(validated_files_before.view_of(), base_path_for_file_names) {
+            .Some(substituted) => { for i in 0..substituted.len() { validated_files.push(substituted[i].clone()) } },
+            .None => { for i in 0..validated_files_before.len() { validated_files.push(validated_files_before[i].clone()) } },
+        }
+    }
+    let cs: base.path.CaseSensitivity = base.vfs.Files.case_sensitivity()
+    let validated_file_names = Vec.with_capacity<str>(validated_files.len())
+    let file_spec_by_path: std.OrderedMap<base.path.PathKey, str> = std.OrderedMap.new<base.path.PathKey, str>()
+    for i in 0..validated_files.len() {
+        let spec = validated_files[i].clone()
+        let file_name = if spec == "" {
+            base_path_for_file_names.clone()
+        } else {
+            base.path.to_rooted_file_path(spec.clone(), base_path_for_file_names)
+        }
+        validated_file_names.push(file_name.clone())
+        let path_key = cs.path_key(file_name.clone())
+        if !file_spec_by_path.contains(path_key.clone()) {
+            let before_spec = if i < validated_files_before.len() { validated_files_before[i].clone() } else { spec.clone() }
+            file_spec_by_path.insert(path_key, before_spec)
+        }
+    }
+    let config_file_specs = ConfigFileSpecs {
+        files_specs: wrap_specs_value(file_specs.slice_value)
+        include_specs: wrap_specs_value(mut_include.slice_value)
+        exclude_specs: wrap_specs_value(mut_exclude.slice_value)
+        validated_files_spec: clone_vec_str(validated_files)
+        validated_file_names: clone_vec_str(validated_file_names)
+        file_spec_by_path: file_spec_by_path
+        validated_include_specs: clone_vec_str(validated_include)
+        validated_exclude_specs: clone_vec_str(validated_exclude)
+        validated_files_spec_before_substitution: clone_vec_str(validated_files_before)
+        validated_include_specs_before_substitution: clone_vec_str(validated_include_before)
+        is_default_include_spec: mut_is_default
+    }
+
+    // content mappers
+    let content_mappers_of_raw = get_prop_from_raw(raw_config, "contentMappers", false, true, source_is_none, mut errors)
+    let raw_cm_elements = match content_mappers_of_raw.slice_value {
+        .Some(v) => v,
+        .None => Vec.new<base.json.Value>(),
+    }
+    let containing_file = if parsed_config.content_mappers_config_file != "" {
+        parsed_config.content_mappers_config_file.clone()
+    } else if config_file_name != "" {
+        config_file_name.clone()
+    } else {
+        base.path.rooted_directory_path_resolve_file(base_path_for_file_names, "tsconfig.json")
+    }
+    let cm_source_file: Option<TsConfigSourceFile> = match parsed_config.content_mapper_source_file {
+        .Some(sf) => .Some(clone_tsconfig_source_file(sf)),
+        .None => .None,
+    }
+    let rewrite_relative = match parsed_config.options {
+        .Some(opt) => opt.compiler_options.rewrite_relative_import_extensions.is_true(),
+        .None => false,
+    }
+    let (content_mappers_opt, content_mapper_extensions) = process_content_mappers(
+        raw_cm_elements,
+        cm_source_file,
+        base_path_for_file_names,
+        containing_file,
+        host,
+        rewrite_relative,
+        mut errors,
+    )
+    let options_for_files = match parsed_config.options {
+        .Some(opt) => opt.compiler_options.shallow_clone(),
+        .None => CompilerOptions {},
+    }
+    let mapper_matcher_opt: Option<resolve.ContentMapperFileMatcher> = match content_mappers_opt {
+        .Some(items) => .Some(build_content_mapper_file_matcher(items.view_of(), base_path_for_file_names, cs)),
+        .None => .None,
+    }
+    let (file_names, literal_file_names_len) = get_file_names_from_config_specs(
+        config_file_specs,
+        base_path_for_file_names,
+        options_for_files,
+        content_mapper_extensions.view_of(),
+        mapper_matcher_opt,
+    )
+    if file_names.len() == 0
+        && !json_object_has_key(raw_config, "files")
+        && !json_object_has_key(raw_config, "references")
+        && resolution_stack.len() == 0
+    {
+        let include_val: base.json.Value = match config_file_specs.include_specs {
+            .Some(v) => clone_value(v),
+            .None => .Array(Vec.new<base.json.Value>()),
+        }
+        let exclude_val: base.json.Value = match config_file_specs.exclude_specs {
+            .Some(v) => clone_value(v),
+            .None => .Array(Vec.new<base.json.Value>()),
+        }
+        let include_json = stringify_json_value(include_val)
+        let exclude_json = stringify_json_value(exclude_val)
+        errors.add_compiler_args(diag.NO_INPUTS_WERE_FOUND_IN_CONFIG_FILE_0_SPECIFIED_INCLUDE_PATHS_WERE_1_AND_EXCLUDE_PATHS_WERE_2, [config_file_name.clone(), include_json, exclude_json])
+    }
+
+    // project references
+    let new_refs_of_raw = get_prop_from_raw(raw_config, "references", false, true, source_is_none, mut errors)
+    let project_references: Option<Vec<ProjectReference>> = .None
+    if new_refs_of_raw.slice_value is .Some(ref_values) {
+        let refs = Vec.new<ProjectReference>()
+        for index in 0..ref_values.len() {
+            let reference = ref_values[index]
+            match parse_project_reference(reference) {
+                .Some(parsed_ref) => {
+                    if !parsed_ref.has_path || !parsed_ref.path_valid {
+                        create_diagnostic_at_project_reference_property(source_file, index, "path".clone(), diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, ["reference.path".clone(), "string".clone()], mut errors)
+                        continue
+                    }
+                    if parsed_ref.path == "" {
+                        create_diagnostic_at_project_reference_property(source_file, index, "path".clone(), diag.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, ["reference.path".clone()], mut errors)
+                        continue
+                    }
+                    if is_network_path_value2(parsed_ref.path, base_path_for_file_names) {
+                        create_diagnostic_at_project_reference_property(source_file, index, "path".clone(), diag.NETWORK_PATH_0_IS_NOT_SUPPORTED, [parsed_ref.path.clone()], mut errors)
+                        continue
+                    }
+                    if parsed_ref.has_circular && !parsed_ref.circular_valid {
+                        create_diagnostic_at_project_reference_property(source_file, index, "circular".clone(), diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, ["reference.circular".clone(), "boolean".clone()], mut errors)
+                    }
+                    refs.push(ProjectReference {
+                        path: base.path.to_rooted_path(parsed_ref.path.clone(), base_path_for_file_names)
+                        original_path: parsed_ref.path.clone()
+                        circular: parsed_ref.circular
+                    })
+                },
+                .None => {},
+            }
+        }
+        project_references = .Some(refs)
+    }
+    let compile_on_save = get_raw_compile_on_save(raw_config)
+    let parsed_options = ParsedOptions {
+        compiler_options: options_for_files
+        type_acquisition: match parsed_config.type_acquisition {
+            .Some(t) => .Some(t.shallow_clone()),
+            .None => .None,
+        }
+        file_names: .Some(file_names)
+        project_references: project_references
+        content_mappers: content_mappers_opt
+    }
+    let result = ParsedCommandLine {
+        parsed_config: parsed_options
+        config_file: .None
+        errors: errors
+        raw: clone_value(parsed_config.raw)
+        compile_on_save: .Some(compile_on_save)
+        config_file_specs: .Some(config_file_specs.copy_of())
+        base_directory: base_path_for_file_names.clone()
+        case_sensitivity: cs
+        wildcard_directories: .None
+        include_globs: .None
+        literal_file_names_len: literal_file_names_len
+        root_file_names_for_diagnostics: .None
+        resolved_project_reference_paths: .None
+        common_source_directory: .None
+        file_paths: .None
+    }
+    (result, clone_vec_str(parsed_config.extended_source_files))
+}
+
+pub fn normalize_json_value(v: base.json.Value) -> base.json.Value {
+    match v {
+        .Object(obj) => {
+            let out = base.json.Object.with_capacity(obj.len())
+            for i in 0..obj.len() {
+                if obj.key_view_at(i) is .Some(k) {
+                    if obj.value_view_at(i) is .Some(val) {
+                        out.set(k.to_owned(), normalize_json_value(clone_value(val)))
+                    }
+                }
+            }
+            .Object(out)
+        },
+        .Array(items) => {
+            let out = Vec.with_capacity<base.json.Value>(items.len())
+            for i in 0..items.len() { out.push(normalize_json_value(clone_value(items[i]))) }
+            .Array(out)
+        },
+        _ => clone_value(v),
+    }
+}
+
+pub fn parse_json_source_file_config_file_content(
+    move source_file: TsConfigSourceFile,
+    host: ParseConfigHost,
+    base_path: str,
+    existing_options: Option<CompilerOptions>,
+    existing_options_raw: Option<std.OrderedMap<str, base.json.Value>>,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> ParsedCommandLine needs { base.vfs.Files } {
+    let config_file_name = source_file.file.info.file_name.clone()
+    let (result, extended_names) = parse_json_config_file_content_core(
+        .None,
+        .Some(source_file),
+        host,
+        base_path,
+        existing_options,
+        existing_options_raw,
+        config_file_name,
+        resolution_stack,
+        extended_config_cache,
+    )
+    if extended_names.len() > 0 {
+        source_file.extended_source_files = extended_names
+    }
+    result.config_file = .Some(source_file)
+    result
+}
+
+pub fn parse_json_config_file_content(
+    json: base.json.Value,
+    host: ParseConfigHost,
+    base_path: str,
+    existing_options: Option<CompilerOptions>,
+    config_file_name: str,
+    resolution_stack: Vec<base.path.PathKey>,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> ParsedCommandLine needs { base.vfs.Files } {
+    let normalized = normalize_json_value(json)
+    let json_object: base.json.Value = if normalized is .Object(_) {
+        normalized
+    } else {
+        .Object(base.json.Object.new())
+    }
+    let (result, _extended_names) = parse_json_config_file_content_core(
+        .Some(json_object),
+        .None,
+        host,
+        base_path,
+        existing_options,
+        .None,
+        config_file_name,
+        resolution_stack,
+        extended_config_cache,
+    )
+    result
+}
+
+pub fn try_read_file_bytes(file_name: str) -> (Option<Vec<u8>>, Diagnostics) needs { base.vfs.Files } {
+    let errors = Diagnostics.new()
+    match base.vfs.Files.read_file(file_name) {
+        .Some(bytes) => (.Some(bytes), errors),
+        .None => {
+            errors.add_compiler1(diag.CANNOT_READ_FILE_0, file_name.clone())
+            (.None, errors)
+        },
+    }
+}
+
+pub fn get_parsed_command_line_of_config_file(
+    config_file_name: str,
+    options: Option<CompilerOptions>,
+    options_raw: Option<std.OrderedMap<str, base.json.Value>>,
+    host: ParseConfigHost,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> (Option<ParsedCommandLine>, Diagnostics) needs { base.vfs.Files } {
+    let path = base.vfs.Files.case_sensitivity().path_key(config_file_name.clone())
+    get_parsed_command_line_of_config_file_path(config_file_name, path, options, options_raw, host, extended_config_cache)
+}
+
+pub fn get_parsed_command_line_of_config_file_path(
+    config_file_name: str,
+    path: base.path.PathKey,
+    options: Option<CompilerOptions>,
+    options_raw: Option<std.OrderedMap<str, base.json.Value>>,
+    host: ParseConfigHost,
+    extended_config_cache: Option<view ExtendedConfigCache>,
+) -> (Option<ParsedCommandLine>, Diagnostics) needs { base.vfs.Files } {
+    let (content, read_errors) = try_read_file_bytes(config_file_name)
+    if read_errors.len() > 0 {
+        return (Option<ParsedCommandLine>.None, read_errors)
+    }
+    let bytes = match content {
+        .Some(b) => b,
+        .None => Vec.new<u8>(),
+    }
+    let sf = new_tsconfig_source_file_from_file_path_bytes(config_file_name.clone(), path.as_string().to_owned(), bytes.view_of())
+    let base_path = base.path.rooted_file_path_directory(config_file_name)
+    let parsed = parse_json_source_file_config_file_content(
+        move sf,
+        host,
+        base_path,
+        options,
+        options_raw,
+        Vec.new<base.path.PathKey>(),
+        extended_config_cache,
+    )
+    (Option<ParsedCommandLine>.Some(parsed), Diagnostics.new())
+}

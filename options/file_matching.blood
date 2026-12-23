@@ -1,0 +1,260 @@
+/// Include/exclude wildcard file matching and extension priority helpers.
+namespace options
+
+pub fn flatten_extension_groups(groups: Vec<Vec<str>>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..groups.len() {
+        let group = groups[i]
+        for j in 0..group.len() { out.push(group[j].clone()) }
+    }
+    out
+}
+
+pub fn clone_extension_groups(groups: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out = Vec.with_capacity<Vec<str>>(groups.len())
+    for i in 0..groups.len() {
+        let group = groups[i]
+        let copy = Vec.with_capacity<str>(group.len())
+        for j in 0..group.len() { copy.push(group[j].clone()) }
+        out.push(copy)
+    }
+    out
+}
+
+pub fn extension_groups_equal(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> bool {
+    let fa = flatten_extension_groups(a)
+    let fb = flatten_extension_groups(b)
+    string_slices_equal(fa.view_of(), fb.view_of())
+}
+
+pub fn get_supported_extensions(options: CompilerOptions, extra_extensions: [str]) -> Vec<Vec<str>> {
+    let builtins: Vec<Vec<str>> = if options.get_allow_js() {
+        base.path.all_supported_extensions()
+    } else {
+        base.path.supported_ts_extensions()
+    }
+    if extra_extensions.len() == 0 { return builtins }
+    let flat_builtins = flatten_extension_groups(builtins)
+    let extra_groups: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for i in 0..extra_extensions.len() {
+        let ext = extra_extensions[i]
+        if !flat_builtins.contains(ext.clone()) {
+            let group = Vec.new<str>()
+            group.push(ext.clone())
+            extra_groups.push(group)
+        }
+    }
+    if extra_groups.len() == 0 { return builtins }
+    let result = clone_extension_groups(builtins)
+    for i in 0..extra_groups.len() { result.push(extra_groups[i].clone()) }
+    result
+}
+
+pub fn get_supported_extensions_with_json_if_resolve_json_module(
+    options: CompilerOptions,
+    supported_extensions: Vec<Vec<str>>,
+) -> Vec<Vec<str>> {
+    if !options.get_resolve_json_module() {
+        return clone_extension_groups(supported_extensions)
+    }
+    if extension_groups_equal(supported_extensions, base.path.all_supported_extensions()) {
+        return base.path.all_supported_extensions_with_json()
+    }
+    if extension_groups_equal(supported_extensions, base.path.supported_ts_extensions()) {
+        return base.path.supported_ts_extensions_with_json()
+    }
+    let result = clone_extension_groups(supported_extensions)
+    let json_group = Vec.new<str>()
+    json_group.push(".json".clone())
+    result.push(json_group)
+    result
+}
+
+struct ExtensionSiblings {
+    file: str
+    key: base.path.PathKey
+    ext: str
+    has_key: bool
+    cs: base.path.CaseSensitivity
+}
+
+fn new_extension_siblings(file: str, key: base.path.PathKey, cs: base.path.CaseSensitivity) -> ExtensionSiblings {
+    let ext = base.path.try_get_extension_from_path(file).to_owned()
+    if ext == "" || base.path.is_encoded_dynamic_file_name(file) || !key.as_string().ends_with(ext) {
+        return ExtensionSiblings { file: file.clone(), key: key.clone(), ext: "", has_key: false, cs: cs }
+    }
+    ExtensionSiblings { file: file.clone(), key: key.clone(), ext: ext, has_key: true, cs: cs }
+}
+
+fn ExtensionSiblings.sibling_key(s: ExtensionSiblings, ext: view str) -> base.path.PathKey {
+    if s.has_key {
+        return s.key.replace_canonical_extension(s.ext, ext)
+    }
+    let changed = base.path.rooted_file_path_change_extension(s.file, ext)
+    s.cs.path_key(changed)
+}
+
+fn map_contains_path(m: std.OrderedMap<base.path.PathKey, str>, key: base.path.PathKey) -> bool {
+    m.contains(key)
+}
+
+fn has_file_key(
+    literal_map: std.OrderedMap<base.path.PathKey, str>,
+    wildcard_map: std.OrderedMap<base.path.PathKey, str>,
+    key: base.path.PathKey,
+) -> bool {
+    literal_map.contains(key.clone()) || wildcard_map.contains(key)
+}
+
+fn has_file_with_higher_priority_extension(
+    siblings: ExtensionSiblings,
+    extensions: Vec<Vec<str>>,
+    literal_map: std.OrderedMap<base.path.PathKey, str>,
+    wildcard_map: std.OrderedMap<base.path.PathKey, str>,
+) -> bool {
+    let file = siblings.file
+    for gi in 0..extensions.len() {
+        let group = extensions[gi]
+        if !base.path.rooted_file_path_extension_is_one_of(file, group.view_of()) { continue }
+        for ei in 0..group.len() {
+            let ext = group[ei]
+            if base.path.rooted_file_path_extension_is(file, ext)
+                && (ext != base.path.EXTENSION_TS || !base.path.rooted_file_path_extension_is(file, base.path.EXTENSION_DTS))
+            {
+                return false
+            }
+            let sib_key = siblings.sibling_key(ext)
+            if has_file_key(literal_map, wildcard_map, sib_key.clone()) {
+                if ext == base.path.EXTENSION_DTS
+                    && (base.path.rooted_file_path_extension_is(file, base.path.EXTENSION_JS)
+                        || base.path.rooted_file_path_extension_is(file, base.path.EXTENSION_JSX))
+                {
+                    continue
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn remove_wildcard_files_with_lower_priority_extension(
+    siblings: ExtensionSiblings,
+    mut wildcard_files: std.OrderedMap<base.path.PathKey, str>,
+    extensions: Vec<Vec<str>>,
+) {
+    let file = siblings.file
+    let gi: i64 = extensions.len().to_i64() - 1
+    while gi >= 0 {
+        let group = extensions[gi.to_u64()]
+        if base.path.rooted_file_path_extension_is_one_of(file, group.view_of()) {
+            let ei: i64 = group.len().to_i64() - 1
+            while ei >= 0 {
+                let ext = group[ei.to_u64()]
+                if base.path.rooted_file_path_extension_is(file, ext) { return }
+                let sib_key = siblings.sibling_key(ext)
+                let _ = wildcard_files.remove(sib_key)
+                ei -= 1
+            }
+        }
+        gi -= 1
+    }
+}
+
+pub fn get_file_names_from_config_specs(
+    config_file_specs: ConfigFileSpecs,
+    base_path: str,
+    options: CompilerOptions,
+    extra_extensions: [str],
+    mapper_matcher: Option<resolve.ContentMapperFileMatcher>,
+) -> (Vec<str>, u64) needs { base.vfs.Files } {
+    let cs: base.path.CaseSensitivity = base.vfs.Files.case_sensitivity()
+    let literal_file_map: std.OrderedMap<base.path.PathKey, str> = std.OrderedMap.new<base.path.PathKey, str>()
+    let wildcard_file_map: std.OrderedMap<base.path.PathKey, str> = std.OrderedMap.new<base.path.PathKey, str>()
+    let wildcard_json_file_map: std.OrderedMap<base.path.PathKey, str> = std.OrderedMap.new<base.path.PathKey, str>()
+    let supported_extensions = get_supported_extensions(options, extra_extensions)
+    let supported_with_json = get_supported_extensions_with_json_if_resolve_json_module(options, clone_extension_groups(supported_extensions))
+
+    for i in 0..config_file_specs.validated_file_names.len() {
+        let file_name = config_file_specs.validated_file_names[i].clone()
+        if content_mapper_matcher_is_unclaimed(mapper_matcher, file_name) { continue }
+        literal_file_map.insert(cs.path_key(file_name.clone()), file_name)
+    }
+
+    if config_file_specs.validated_include_specs.len() > 0 {
+        let flat_extensions = flatten_extension_groups(supported_with_json)
+        let files: Vec<str> = if options.single_threaded.is_true() {
+            base.vfs.read_directory_single_threaded(
+                base_path,
+                flat_extensions.view_of(),
+                config_file_specs.validated_exclude_specs.view_of(),
+                config_file_specs.validated_include_specs.view_of(),
+                base.vfs.UNLIMITED_DEPTH,
+            )
+        } else {
+            base.vfs.read_directory(
+                base_path,
+                flat_extensions.view_of(),
+                config_file_specs.validated_exclude_specs.view_of(),
+                config_file_specs.validated_include_specs.view_of(),
+                base.vfs.UNLIMITED_DEPTH,
+            )
+        }
+        let json_matcher_computed = false
+        let json_matcher: Option<base.vfs.SpecMatcher> = .None
+        for fi in 0..files.len() {
+            let file = files[fi].clone()
+            if content_mapper_matcher_is_unclaimed(mapper_matcher, file) { continue }
+            if base.path.rooted_file_path_extension_is(file, base.path.EXTENSION_JSON) {
+                if !json_matcher_computed {
+                    json_matcher_computed = true
+                    let json_includes = Vec.new<str>()
+                    for si in 0..config_file_specs.validated_include_specs.len() {
+                        let spec = config_file_specs.validated_include_specs[si]
+                        if spec.ends_with(".json") { json_includes.push(spec.clone()) }
+                    }
+                    json_matcher = base.vfs.new_spec_matcher(json_includes.view_of(), base_path, .Files, cs)
+                }
+                let include_index: i64 = match json_matcher {
+                    .Some(m) => m.match_file_name_index(file),
+                    .None => -1i64,
+                }
+                if include_index != -1 {
+                    let key = cs.path_key(file.clone())
+                    if !literal_file_map.contains(key.clone()) && !wildcard_json_file_map.contains(key.clone()) {
+                        wildcard_json_file_map.insert(key, file)
+                    }
+                }
+                continue
+            }
+            let key = cs.path_key(file.clone())
+            let siblings = new_extension_siblings(file.clone(), key.clone(), cs)
+            if has_file_with_higher_priority_extension(siblings, supported_extensions, literal_file_map, wildcard_file_map) { continue }
+            remove_wildcard_files_with_lower_priority_extension(siblings, mut wildcard_file_map, supported_extensions)
+            if !literal_file_map.contains(key.clone()) && !wildcard_file_map.contains(key.clone()) {
+                wildcard_file_map.insert(key, file)
+            }
+        }
+    }
+    let files_out = Vec.with_capacity<str>(literal_file_map.len() + wildcard_file_map.len() + wildcard_json_file_map.len())
+    for map_name in 0..3 {
+        let m = map_name
+        if m == 0 {
+            let keys = literal_file_map.keys()
+            for i in 0..keys.len() {
+                if literal_file_map.get_cloned(keys[i].clone()) is .Some(v) { files_out.push(v) }
+            }
+        } else if m == 1 {
+            let keys = wildcard_file_map.keys()
+            for i in 0..keys.len() {
+                if wildcard_file_map.get_cloned(keys[i].clone()) is .Some(v) { files_out.push(v) }
+            }
+        } else {
+            let keys = wildcard_json_file_map.keys()
+            for i in 0..keys.len() {
+                if wildcard_json_file_map.get_cloned(keys[i].clone()) is .Some(v) { files_out.push(v) }
+            }
+        }
+    }
+    (files_out, literal_file_map.len())
+}

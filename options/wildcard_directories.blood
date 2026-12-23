@@ -1,0 +1,108 @@
+/// Wildcard directory computation, porting tsoptions/wildcarddirectories.go.
+namespace options
+
+struct WildcardDirectoryMatch {
+    path: str
+    recursive: bool
+}
+
+pub fn get_wildcard_directories(
+    include: [str],
+    exclude: [str],
+    current_directory: str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> Option<std.OrderedMap<str, bool>> {
+    if include.len() == 0 { return .None }
+    let exclude_matcher = base.vfs.new_spec_matcher(exclude, current_directory, .Exclude, case_sensitivity)
+    let wildcard_directories = std.OrderedMap.new<str, bool>()
+    let key_paths = Vec.new<(base.path.PathKey, str)>()
+    let recursive_keys = Vec.new<base.path.PathKey>()
+
+    for file_i in 0..include.len() {
+        let file = include[file_i]
+        let spec = base.path.normalize_path(base.path.combine_paths(current_directory, [file.clone()]))
+        if exclude_matcher is .Some(m) {
+            if m.match_string(spec) { continue }
+        }
+        if get_wildcard_directory_from_spec(spec) is .Some(matched) {
+            let mut_path: str = matched.path
+            if mut_path == "" {
+                mut_path = base.path.rooted_directory_path_from_normalized(spec[0..base.path.get_root_length(spec)])
+            }
+            let path = mut_path
+            let key = case_sensitivity.path_key(path)
+            let recursive = matched.recursive
+            let exists_path = false
+            let existing_index: u64 = 0
+            for k in 0..key_paths.len() {
+                if key_paths[k].0 == key {
+                    exists_path = true
+                    existing_index = k
+                    break
+                }
+            }
+            let existing_path = if exists_path { key_paths[existing_index].1.clone() } else { "" }
+            let existing_recursive = if exists_path { wildcard_directories.get_cloned(existing_path.clone()) ?? false } else { false }
+            if !exists_path || (!existing_recursive && recursive) {
+                let path_to_use = if exists_path { existing_path } else { path.clone() }
+                wildcard_directories.insert(path_to_use, recursive)
+                if !exists_path { key_paths.push((key.clone(), path)) }
+                if recursive { recursive_keys.push(key.clone()) }
+            }
+        }
+        // Remove subpaths under an existing recursively watched directory.
+        let paths = wildcard_directories.keys()
+        for j in 0..paths.len() {
+            let path = paths[j].clone()
+            for r in 0..recursive_keys.len() {
+                let recursive_key = recursive_keys[r]
+                let key = case_sensitivity.path_key(path)
+                if key != recursive_key && recursive_key.contains_path(key) {
+                    let _ = wildcard_directories.remove(path.clone())
+                }
+            }
+        }
+    }
+    .Some(wildcard_directories)
+}
+
+fn last_index_slash_before(s: view str, limit: u64) -> i64 {
+    let at: u64 = limit
+    while at > 0 {
+        at -= 1
+        if s.byte(at) == '/' { return at.to_i64() }
+    }
+    -1
+}
+
+fn last_index_slash(s: view str) -> i64 {
+    last_index_slash_before(s, s.len())
+}
+
+fn get_wildcard_directory_from_spec(spec: view str) -> Option<WildcardDirectoryMatch> {
+    let star = std.text.find_byte_in(spec, 0, spec.len(), '*')
+    let q = std.text.find_byte_in(spec, 0, spec.len(), '?')
+    let first_wildcard: i64 = if star < q { star.to_i64() } else if q < spec.len() { q.to_i64() } else { -1 }
+    if first_wildcard != -1 {
+        let last_sep_before = last_index_slash_before(spec, first_wildcard.to_u64())
+        if last_sep_before != -1 {
+            let before = spec[0..last_sep_before.to_u64()]
+            let path: str = if before != "" { base.path.rooted_directory_path_from_absolute(before) } else { "" }
+            let last_sep = last_index_slash(spec)
+            let recursive = first_wildcard < last_sep
+            return .Some(WildcardDirectoryMatch { path: path, recursive: recursive })
+        }
+    }
+    let last_slash = last_index_slash(spec)
+    if last_slash != -1 {
+        let last_segment = spec[(last_slash + 1).to_u64()..]
+        if base.vfs.is_implicit_glob(last_segment) {
+            let trimmed = base.path.remove_trailing_directory_separator(spec)
+            return .Some(WildcardDirectoryMatch {
+                path: base.path.rooted_directory_path_from_absolute(trimmed)
+                recursive: true
+            })
+        }
+    }
+    .None
+}

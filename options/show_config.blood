@@ -1,0 +1,222 @@
+/// --showConfig serialization, porting tsoptions/showconfig.go.
+namespace options
+
+pub struct TSConfig {
+    pub compiler_options: std.OrderedMap<str, base.json.Value>
+    pub references: Option<Vec<base.json.Value>> = .None
+    pub files: Option<Vec<str>> = .None
+    pub include: Option<Vec<str>> = .None
+    pub exclude: Option<Vec<str>> = .None
+    pub compile_on_save: Option<bool> = .None
+}
+
+pub fn write_tsconfig_json(mut w: base.json.Writer, c: TSConfig) {
+    w.begin_object()
+    w.key(b"compilerOptions")
+    let obj = base.json.Object.with_capacity(c.compiler_options.len())
+    let keys = c.compiler_options.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = c.compiler_options.get_cloned(key.clone()) ?? base.json.Value.Null
+        obj.set(key, value)
+    }
+    w.write_value(.Object(obj)) catch { _ => {} }
+    if c.references is .Some(refs) {
+        w.key(b"references")
+        w.begin_array()
+        for i in 0..refs.len() {
+            w.write_value(refs[i]) catch { _ => {} }
+        }
+        w.end_array()
+    }
+    if c.files is .Some(files) { w.key(b"files"); write_strs(mut w, files) }
+    if c.include is .Some(include) { w.key(b"include"); write_strs(mut w, include) }
+    if c.exclude is .Some(exclude) { w.key(b"exclude"); write_strs(mut w, exclude) }
+    if c.compile_on_save is .Some(value) {
+        w.key(b"compileOnSave")
+        w.bool(value)
+    }
+    w.end_object()
+}
+
+fn write_strs(mut w: base.json.Writer, values: [str]) {
+    w.begin_array()
+    for item in values { w.str_bytes(item) }
+    w.end_array()
+}
+
+fn implied_names() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("Module")
+    out.push("ModuleResolution")
+    out.push("ModuleDetection")
+    out.push("IsolatedModules")
+    out.push("PreserveConstEnums")
+    out.push("Declaration")
+    out.push("DeclarationMap")
+    out.push("Incremental")
+    out.push("UseDefineForClassFields")
+    out.push("ResolvePackageJsonExports")
+    out.push("ResolvePackageJsonImports")
+    out.push("ResolveJsonModule")
+    out.push("AllowJs")
+    out.push("AllowImportingTsExtensions")
+    out
+}
+
+fn implied_dependencies(name: view str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match name {
+        "Module" => { out.push("Target") },
+        "ModuleResolution" => { out.push("Module"); out.push("Target") },
+        "ModuleDetection" => { out.push("Module"); out.push("Target") },
+        "IsolatedModules" => { out.push("VerbatimModuleSyntax") },
+        "PreserveConstEnums" => { out.push("IsolatedModules"); out.push("VerbatimModuleSyntax") },
+        "Declaration" => { out.push("Composite") },
+        "DeclarationMap" => { out.push("Declaration"); out.push("Composite") },
+        "Incremental" => { out.push("Composite") },
+        "UseDefineForClassFields" => { out.push("Target"); out.push("Module") },
+        "ResolvePackageJsonExports" => { out.push("ModuleResolution"); out.push("Module"); out.push("Target") },
+        "ResolvePackageJsonImports" => { out.push("ModuleResolution"); out.push("ResolvePackageJsonExports"); out.push("Module"); out.push("Target") },
+        "ResolveJsonModule" => { out.push("ModuleResolution"); out.push("Module"); out.push("Target") },
+        "AllowJs" => { out.push("CheckJs") },
+        "AllowImportingTsExtensions" => { out.push("RewriteRelativeImportExtensions") },
+        _ => {},
+    }
+    out
+}
+
+fn implied_enum_value(name: view str, o: CompilerOptions) -> i32 {
+    match name {
+        "Module" => o.get_emit_module_kind().value(),
+        "ModuleResolution" => o.get_module_resolution_kind().value(),
+        "ModuleDetection" => o.get_emit_module_detection_kind().value(),
+        _ => 0,
+    }
+}
+
+fn implied_bool_value(name: view str, o: CompilerOptions) -> bool {
+    match name {
+        "IsolatedModules" => o.get_isolated_modules(),
+        "PreserveConstEnums" => o.should_preserve_const_enums(),
+        "Declaration" => o.get_emit_declarations(),
+        "DeclarationMap" => o.get_are_declaration_maps_enabled(),
+        "Incremental" => o.is_incremental(),
+        "UseDefineForClassFields" => o.get_use_define_for_class_fields(),
+        "ResolvePackageJsonExports" => o.get_resolve_package_json_exports(),
+        "ResolvePackageJsonImports" => o.get_resolve_package_json_imports(),
+        "ResolveJsonModule" => o.get_resolve_json_module(),
+        "AllowJs" => o.get_allow_js(),
+        "AllowImportingTsExtensions" => o.get_allow_importing_ts_extensions(),
+        _ => false,
+    }
+}
+
+fn is_enum_implied(name: view str) -> bool {
+    name == "Module" || name == "ModuleResolution" || name == "ModuleDetection"
+}
+
+fn serialize_implied_enum(name: view str, value: i32) -> str {
+    match name {
+        "Module" => serialize_module_kind_enum(module_kind_cast(value)),
+        "ModuleResolution" => serialize_module_resolution_kind_enum(module_resolution_kind_cast(value)),
+        "ModuleDetection" => serialize_module_detection_kind_enum(module_detection_kind_cast(value)),
+        _ => "",
+    }
+}
+
+fn add_implied_options(
+    mut option_map: std.OrderedMap<str, base.json.Value>,
+    options: CompilerOptions,
+) {
+    let provided = std.Set.new<str>()
+    let keys = option_map.keys()
+    for i in 0..keys.len() { provided.insert(keys[i].clone()) }
+    let default_options = CompilerOptions {}
+
+    let names = implied_names()
+    for i in 0..names.len() {
+        let name = names[i]
+        let option_decl = match compiler_option_map_get(name) { .Some(d) => d, .None => continue }
+        if provided.contains(option_decl.name.clone()) { continue }
+        let any_dep = false
+        let deps = implied_dependencies(name)
+        for j in 0..deps.len() {
+            if compiler_option_map_get(deps[j]) is .Some(dep_decl) {
+                if provided.contains(dep_decl.name) {
+                    any_dep = true
+                    break
+                }
+            }
+        }
+        if !any_dep { continue }
+        if is_enum_implied(name) {
+            let implied = implied_enum_value(name, options)
+            let default_val = implied_enum_value(name, default_options)
+            if implied == default_val { continue }
+            let text = serialize_implied_enum(name, implied)
+            if text != "" { option_map.insert(option_decl.name, .Str(text)) }
+        } else {
+            let implied = implied_bool_value(name, options)
+            let default_val = implied_bool_value(name, default_options)
+            if implied == default_val { continue }
+            option_map.insert(option_decl.name, .Bool(implied))
+        }
+    }
+}
+
+pub fn convert_to_tsconfig(config_parse_result: ParsedCommandLine, config_file_name0: str) -> TSConfig {
+    let config_file_name = if config_file_name0 == "" {
+        base.path.rooted_directory_path_resolve_file(config_parse_result.base_directory, "tsconfig.json")
+    } else {
+        config_file_name0.clone()
+    }
+    let cs = config_parse_result.case_sensitivity
+    let files_vec = Vec.new<str>()
+    let names = config_parse_result.file_names()
+    for i in 0..names.len() {
+        let f = names[i]
+        match cs.relative_path_from_file(config_file_name, f) {
+            .Some(relative) => files_vec.push(base.path.relative_path_as_module_specifier(relative)),
+            .None => files_vec.push(f.clone()),
+        }
+    }
+    let option_map = serialize_compiler_options(config_parse_result.parsed_config.compiler_options, config_file_name, cs)
+    let remove_names = ["showConfig", "configFile", "configFilePath", "help", "init",
+        "listFilesOnly", "listEmittedFiles", "project", "build", "version"]
+    for k in remove_names { let _ = option_map.remove(k.clone()) }
+    add_implied_options(mut option_map, config_parse_result.parsed_config.compiler_options)
+
+    let config = TSConfig { compiler_options: option_map }
+    if config_parse_result.parsed_config.project_references is .Some(refs) {
+        if refs.len() > 0 {
+            let arr = Vec.new<base.json.Value>()
+            for i in 0..refs.len() {
+                let r = refs[i]
+                let obj = base.json.Object.new()
+                obj.set("path", .Str(r.original_path.clone()))
+                if r.circular { obj.set("circular", .Bool(true)) }
+                arr.push(.Object(obj))
+            }
+            config.references = .Some(arr)
+        }
+    }
+    if files_vec.len() > 0 { config.files = .Some(files_vec) }
+    if config_parse_result.get_config_file_specs() is .Some(specs) {
+        if specs.validated_include_specs.len() > 0 {
+            let include = Vec.new<str>()
+            for i in 0..specs.validated_include_specs.len() { include.push(specs.validated_include_specs[i].clone()) }
+            let is_default = include.len() == 1 && include[0] == "**/*"
+            if !is_default { config.include = .Some(include) }
+        }
+        if specs.validated_exclude_specs.len() > 0 {
+            let exclude = Vec.new<str>()
+            for i in 0..specs.validated_exclude_specs.len() { exclude.push(specs.validated_exclude_specs[i].clone()) }
+            config.exclude = .Some(exclude)
+        }
+    }
+    if config_parse_result.compile_on_save is .Some(true) {
+        config.compile_on_save = .Some(true)
+    }
+    config
+}
