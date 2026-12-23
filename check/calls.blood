@@ -35,52 +35,268 @@ pub fn Checker.resolve_signature(mut c: Checker, p: ast.Program, node: ast.Node,
 
 // checker.go:8716
 pub fn Checker.resolve_call_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveCallExpression")
+    let expr = p.expression(node)
+    let args = p.arguments(node)
+    if p.kind(expr) == .SuperKeyword {
+        let super_type = c.check_super_expression(p, expr)
+        if c.is_type_any(p, super_type) {
+            for i in 0..p.list_len(args) { let _ = c.check_expression(p, p.list_at(args, i)) }
+            return c.any_signature
+        }
+        if !c.is_error_type(p, super_type) {
+            let heritage = p.tree.get_class_extends_heritage_element(p.tree.get_containing_class(node))
+            if heritage.id != 0 {
+                let constructors = c.get_instantiated_constructors_for_type_arguments(p, super_type, nodes_of(p, p.type_arguments(heritage)), heritage)
+                return c.resolve_call(p, node, constructors, check_mode, ast.SIG_NONE, diag.Message.none())
+            }
+        }
+        return c.resolve_untyped_call(p, node)
+    }
+    if p.tree.is_import_call(node) { return c.resolve_untyped_call(p, node) }
+    let flags = ast.SIG_NONE
+    let t = c.check_expression(p, expr)
+    if is_call_chain(p, node) {
+        let non_optional = c.get_optional_expression_type(p, t, expr)
+        if non_optional != t { flags = if p.tree.is_outermost_optional_chain(node) { ast.SIG_IS_OUTER_CALL_CHAIN } else { ast.SIG_IS_INNER_CALL_CHAIN } }
+        t = non_optional
+    }
+    t = c.check_non_null_type_with_reporter(p, t, expr, { c, p, node, facts => c.report_cannot_invoke_possibly_null_or_undefined_error(p, node, facts) })
+    if t == c.silent_never_type { return c.silent_never_signature }
+    let apparent = c.get_apparent_type(p, t)
+    if c.is_error_type(p, apparent) { return c.resolve_error_call(p, node) }
+    let calls = c.get_signatures_of_type(p, apparent, .Call)
+    let constructors = c.get_signatures_of_type(p, apparent, .Construct).len()
+    if c.is_untyped_function_call(p, t, apparent, calls.len(), constructors) {
+        if !c.is_error_type(p, t) && p.type_arguments(node).id != 0 {
+            let _ = c.error(p, node, diag.UNTYPED_FUNCTION_CALLS_MAY_NOT_ACCEPT_TYPE_ARGUMENTS, [])
+        }
+        return c.resolve_untyped_call(p, node)
+    }
+    if calls.len() == 0 {
+        if constructors != 0 {
+            let text = c.type_to_string(p, t, ast.Node {})
+            let _ = c.error(p, node, diag.VALUE_OF_TYPE_0_IS_NOT_CALLABLE_DID_YOU_MEAN_TO_INCLUDE_NEW, [.Text(text)])
+        } else {
+            let related = Diagnostic {}
+            if p.list_len(args) == 1 {
+                let options = syntax.scan.SkipTriviaOptions.default()
+                options.stop_after_line_break = true
+                let pos = syntax.scan.skip_trivia_ex(p.file_of(node).text, p.span(expr).end, options)
+                if base.text.is_line_break(p.file_of(node).text[pos.to_u64() - 1].to_u32()) {
+                    related = c.new_diagnostic_for_node(p, expr, diag.ARE_YOU_MISSING_A_SEMICOLON, [])
+                }
+            }
+            c.invocation_error(p, expr, apparent, .Call, related)
+        }
+        return c.resolve_error_call(p, node)
+    }
+    if (check_mode & ast.MODE_SKIP_GENERIC_FUNCTIONS) != 0 && p.list_len(p.type_arguments(node)) == 0 {
+        for i in 0..calls.len() {
+            if c.is_generic_function_returning_function(p, calls.at(c, i)) {
+                c.skipped_generic_function(p, node, check_mode)
+                return c.resolving_signature
+            }
+        }
+    }
+    c.resolve_call(p, node, calls, check_mode, flags, diag.Message.none())
 }
 
 // checker.go:8820
 pub fn Checker.resolve_new_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveNewExpression")
+    let expr = p.expression(node)
+    let t = c.check_non_null_expression(p, expr)
+    if t == c.silent_never_type { return c.silent_never_signature }
+    t = c.get_apparent_type(p, t)
+    if c.is_error_type(p, t) { return c.resolve_error_call(p, node) }
+    if c.is_type_any(p, t) {
+        if p.list_len(p.type_arguments(node)) != 0 { let _ = c.error(p, node, diag.UNTYPED_FUNCTION_CALLS_MAY_NOT_ACCEPT_TYPE_ARGUMENTS, []) }
+        return c.resolve_untyped_call(p, node)
+    }
+    let constructors = c.get_signatures_of_type(p, t, .Construct)
+    if constructors.len() != 0 {
+        let err = c.get_constructor_accessibility_error(p, node, constructors, ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER)
+        if err.kind != 0 {
+            if (err.kind & ast.MF_PRIVATE) != 0 {
+                let text = c.type_to_string(p, err.declaring_class, ast.Node {})
+                let _ = c.error(p, node, diag.CONSTRUCTOR_OF_CLASS_0_IS_PRIVATE_AND_ONLY_ACCESSIBLE_WITHIN_THE_CLASS_DECLARATION, [.Text(text)])
+            }
+            if (err.kind & ast.MF_PROTECTED) != 0 {
+                let text = c.type_to_string(p, err.declaring_class, ast.Node {})
+                let _ = c.error(p, node, diag.CONSTRUCTOR_OF_CLASS_0_IS_PROTECTED_AND_ONLY_ACCESSIBLE_WITHIN_THE_CLASS_DECLARATION, [.Text(text)])
+            }
+            return c.resolve_error_call(p, node)
+        }
+        if c.some_signature(p, constructors, { c, p, sig => (c.signature(sig).flags & ast.SIG_ABSTRACT) != 0 }) {
+            let _ = c.error(p, node, diag.CANNOT_CREATE_AN_INSTANCE_OF_AN_ABSTRACT_CLASS, [])
+            return c.resolve_error_call(p, node)
+        }
+        if c.type_symbol(t).id != 0 {
+            let value = c.get_class_like_declaration_of_symbol(p, c.type_symbol(t))
+            if value.id != 0 && p.tree.has_modifier(value, ast.MF_ABSTRACT) {
+                let _ = c.error(p, node, diag.CANNOT_CREATE_AN_INSTANCE_OF_AN_ABSTRACT_CLASS, [])
+                return c.resolve_error_call(p, node)
+            }
+        }
+        return c.resolve_call(p, node, constructors, check_mode, ast.SIG_NONE, diag.Message.none())
+    }
+    let calls = c.get_signatures_of_type(p, t, .Call)
+    if calls.len() != 0 {
+        let sig = c.resolve_call(p, node, calls, check_mode, ast.SIG_NONE, diag.Message.none())
+        if !c.no_implicit_any {
+            if c.signature(sig).declaration.id != 0 && c.get_return_type_of_signature(p, sig) != c.void_type {
+                let _ = c.error(p, node, diag.ONLY_A_VOID_FUNCTION_CAN_BE_CALLED_WITH_THE_NEW_KEYWORD, [])
+            }
+            if c.get_this_type_of_signature(p, sig) == c.void_type {
+                let _ = c.error(p, node, diag.A_FUNCTION_THAT_IS_CALLED_WITH_THE_NEW_KEYWORD_CANNOT_HAVE_A_THIS_TYPE_THAT_IS_VOID, [])
+            }
+        }
+        return sig
+    }
+    c.invocation_error(p, expr, t, .Construct, Diagnostic {})
+    c.resolve_error_call(p, node)
 }
 
 // checker.go:8905
 pub fn Checker.get_constructor_accessibility_error(mut c: Checker, p: ast.Program, node: ast.Node, signatures: Sigs, modifiers_mask: u32) -> ConstructorAccessibilityError {
-    base.todo("check: getConstructorAccessibilityError")
+    for i in 0..signatures.len() {
+        let decl = c.signature(signatures.at(c, i)).declaration
+        if decl.id == 0 { continue }
+        let modifiers = get_selected_modifier_flags(p, decl, modifiers_mask)
+        if modifiers == 0 || p.kind(decl) != .Constructor { continue }
+        let symbol = p.symbol(p.parent(decl))
+        let class_decl = c.get_class_like_declaration_of_symbol(p, symbol)
+        if !c.is_node_within_class(p, node, class_decl) {
+            let containing = p.tree.get_containing_class(node)
+            if containing.id != 0 && (modifiers & ast.MF_PROTECTED) != 0 {
+                let t = c.get_type_of_node(p, containing)
+                if c.type_has_protected_accessible_base(p, symbol, t) { continue }
+            }
+            return ConstructorAccessibilityError { kind: modifiers, declaring_class: c.get_declared_type_of_symbol(p, symbol) }
+        }
+    }
+    ConstructorAccessibilityError {}
 }
 
 // checker.go:8935
 pub fn Checker.type_has_protected_accessible_base(mut c: Checker, p: ast.Program, target: ast.Sym, t: ast.Ty) -> bool {
-    base.todo("check: typeHasProtectedAccessibleBase")
+    let bases = c.get_base_types(p, c.get_target_type(p, t))
+    if bases.len() == 0 { return false }
+    let first = bases.at(c, 0)
+    if (c.flags(first) & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(first)
+        let (mixins, _) = c.find_mixins(p, types)
+        for i in 0..types.len() {
+            let member = types.at(c, i)
+            if !mixins[i.to_u64()] && (c.object_flags(member) & (ast.OF_CLASS | ast.OF_INTERFACE)) != 0 {
+                if c.type_symbol(member) == target || c.type_has_protected_accessible_base(p, target, member) { return true }
+            }
+        }
+        return false
+    }
+    c.type_symbol(first) == target || c.type_has_protected_accessible_base(p, target, first)
 }
 
 // checker.go:8965
 pub fn Checker.some_signature(mut c: Checker, p: ast.Program, signatures: Sigs, f: (mut Checker, ast.Program, ast.Sig) -> bool) -> bool {
-    base.todo("check: someSignature")
+    for i in 0..signatures.len() {
+        let sig = signatures.at(c, i)
+        match c.sig_extra(sig).composite {
+            .Union(parts) => {
+                for j in 0..parts.len() { let part = parts.at(c, j); if f(mut c, p, part) { return true } }
+            },
+            .None => { if f(mut c, p, sig) { return true } },
+            .Intersection(_) => ()
+        }
+    }
+    false
 }
 
 // checker.go:8974
 pub fn Checker.resolve_tagged_template_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveTaggedTemplateExpression")
+    let tag = p.tagged_template_expression_tag(node)
+    let t = c.check_expression(p, tag)
+    let apparent = c.get_apparent_type(p, t)
+    if c.is_error_type(p, apparent) { return c.resolve_error_call(p, node) }
+    let calls = c.get_signatures_of_type(p, apparent, .Call)
+    let constructors = c.get_signatures_of_type(p, apparent, .Construct).len()
+    if c.is_untyped_function_call(p, t, apparent, calls.len(), constructors) { return c.resolve_untyped_call(p, node) }
+    if calls.len() == 0 {
+        if p.kind(p.parent(node)) == .ArrayLiteralExpression {
+            let _ = c.error(p, tag, diag.IT_IS_LIKELY_THAT_YOU_ARE_MISSING_A_COMMA_TO_SEPARATE_THESE_TWO_TEMPLATE_EXPRESSIONS_THEY_FORM_A_TAGGED_TEMPLATE_EXPRE_ea8bfddab, [])
+            return c.resolve_error_call(p, node)
+        }
+        c.invocation_error(p, tag, apparent, .Call, Diagnostic {})
+        return c.resolve_error_call(p, node)
+    }
+    c.resolve_call(p, node, calls, check_mode, ast.SIG_NONE, diag.Message.none())
 }
 
 // checker.go:8998
 pub fn Checker.resolve_decorator(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveDecorator")
+    if !p.tree.can_have_decorators(p.parent(node)) { return c.resolve_error_call(p, node) }
+    let expr = p.expression(node)
+    let t = c.check_expression(p, expr)
+    let apparent = c.get_apparent_type(p, t)
+    if c.is_error_type(p, apparent) { return c.resolve_error_call(p, node) }
+    let calls = c.get_signatures_of_type(p, apparent, .Call)
+    let constructors = c.get_signatures_of_type(p, apparent, .Construct).len()
+    if c.is_untyped_function_call(p, t, apparent, calls.len(), constructors) { return c.resolve_untyped_call(p, node) }
+    if c.is_potentially_uncalled_decorator(p, node, calls) && p.kind(expr) != .ParenthesizedExpression {
+        let text = c.text(syntax.scan.get_text_of_node_from_source_text(p.tree, p.file_of(expr).text, expr, false))
+        let _ = c.error(p, node, diag.X_0_ACCEPTS_TOO_FEW_ARGUMENTS_TO_BE_USED_AS_A_DECORATOR_HERE_DID_YOU_MEAN_TO_CALL_IT_FIRST_AND_WRITE_0, [.Text(text)])
+        return c.resolve_error_call(p, node)
+    }
+    let head = c.get_diagnostic_head_message_for_decorator_resolution(p, node)
+    if calls.len() == 0 {
+        let d = c.new_diagnostic_chain(c.invocation_error_details(p, expr, apparent, .Call), head, [])
+        let reported = c.add_diagnostic(p, d)
+        c.invocation_error_recovery(p, apparent, .Call, reported)
+        return c.resolve_error_call(p, node)
+    }
+    if c.get_decorator_call_signature(p, node).id == 0 { return c.resolve_error_call(p, node) }
+    c.resolve_call(p, node, calls, check_mode, ast.SIG_NONE, head)
 }
 
 // checker.go:9034
 pub fn Checker.is_potentially_uncalled_decorator(mut c: Checker, p: ast.Program, decorator: ast.Node, signatures: Sigs) -> bool {
-    base.todo("check: isPotentiallyUncalledDecorator")
+    if signatures.len() == 0 { return false }
+    for i in 0..signatures.len() {
+        let sig = signatures.at(c, i)
+        if c.signature(sig).min_argument_count != 0 || c.signature_has_rest_parameter(p, sig) || c.signature(sig).parameters.len() >= c.get_decorator_argument_count(p, decorator, sig) { return false }
+    }
+    true
 }
 
 // checker.go:9041
 pub fn Checker.get_diagnostic_head_message_for_decorator_resolution(c: Checker, p: ast.Program, node: ast.Node) -> diag.Message {
-    base.todo("check: getDiagnosticHeadMessageForDecoratorResolution")
+    match p.kind(p.parent(node)) {
+        .ClassDeclaration | .ClassExpression => diag.UNABLE_TO_RESOLVE_SIGNATURE_OF_CLASS_DECORATOR_WHEN_CALLED_AS_AN_EXPRESSION,
+        .Parameter => diag.UNABLE_TO_RESOLVE_SIGNATURE_OF_PARAMETER_DECORATOR_WHEN_CALLED_AS_AN_EXPRESSION,
+        .PropertyDeclaration => diag.UNABLE_TO_RESOLVE_SIGNATURE_OF_PROPERTY_DECORATOR_WHEN_CALLED_AS_AN_EXPRESSION,
+        .MethodDeclaration | .GetAccessor | .SetAccessor => diag.UNABLE_TO_RESOLVE_SIGNATURE_OF_METHOD_DECORATOR_WHEN_CALLED_AS_AN_EXPRESSION,
+        _ => { assert false; diag.Message.none() }
+    }
 }
 
 // checker.go:9055
 pub fn Checker.resolve_instanceof_expression(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Sig {
-    base.todo("check: resolveInstanceofExpression")
+    let right = p.binary_expression_right(node)
+    let t = c.check_expression(p, right)
+    if !c.is_type_any(p, t) {
+        let method = c.get_symbol_has_instance_method_of_object_type(p, t)
+        if method.id != 0 {
+            let apparent = c.get_apparent_type(p, method)
+            if c.is_error_type(p, apparent) { return c.resolve_error_call(p, node) }
+            let calls = c.get_signatures_of_type(p, apparent, .Call)
+            let constructors = c.get_signatures_of_type(p, apparent, .Construct)
+            if c.is_untyped_function_call(p, method, apparent, calls.len(), constructors.len()) { return c.resolve_untyped_call(p, node) }
+            if calls.len() != 0 { return c.resolve_call(p, node, calls, check_mode, ast.SIG_NONE, diag.Message.none()) }
+        } else if !(c.type_has_call_or_construct_signatures(p, t) || c.is_type_subtype_of(p, t, c.global_function_type)) {
+            let _ = c.error(p, right, diag.THE_RIGHT_HAND_SIDE_OF_AN_INSTANCEOF_EXPRESSION_MUST_BE_EITHER_OF_TYPE_ANY_A_CLASS_FUNCTION_OR_OTHER_TYPE_ASSIGNABLE_T_7ca68bc96, [])
+            return c.resolve_error_call(p, node)
+        }
+    }
+    c.any_signature
 }
 
 // checker.go:9099
