@@ -1,0 +1,67 @@
+namespace cli
+
+/// Mapper packages are resolved and validated by the config parser.
+fn configure_mappers(mut cfg: program.Config, parsed: options.ParsedCommandLine) {
+    let .Some(mappers) = parsed.parsed_config.content_mappers else { return }
+    cfg.mappers = .Some(resolve.ContentMapperResolution {
+        extensions: parsed.content_mapper_extensions(), file_matcher: parsed.content_mapper_file_matcher_option()
+    })
+    for m in mappers {
+        cfg.mapper_names.push(m.package.clone())
+        cfg.mapper_ids.push(if m.version == "" { m.name.clone() } else { "${m.name}@${m.version}" })
+        for ext in m.output_extensions.keys() {
+            let target = m.output_extensions.get_cloned(ext.clone()) ?? ""
+            if target != "" && target != ext {
+                cfg.rewrites.push(base.path.ExtensionRewrite { source: ext.clone(), target: move target, runtime: true })
+            }
+        }
+    }
+}
+
+/// In-process handlers from internal/testutil/contentmappertest. Only the
+/// memory replay host opts into these. Never execute a fixture command.
+struct TestMapperHost {
+    commands: Vec<str> = []
+}
+
+priv fn copy_text(text: [u8]) -> Vec<u8> { [b for b in text] }
+
+priv fn mapped_text(text: [u8]) -> program.MappedOutput {
+    let output = program.MappedOutput { text: [b for b in text] }
+    let span = ast.Span { pos: 0, end: text.len().to_u32() }
+    if span.end > 0 {
+        output.segments.push(ast.SpanMapSegment { virtual_span: span, original_span: span, kind: 0, features: 1048575 })
+    }
+    output
+}
+
+impl program.MapperHost for TestMapperHost {
+    fn transform(host: TestMapperHost, index: u64, path: str, text: [u8]) -> program.Transform {
+        let command = if index < host.commands.len() { host.commands[index].clone() } else { "" }
+        if command == "verbatim-mapper" || command == "dynamic-verbatim-mapper" {
+            return program.Transform { output: mapped_text(text) }
+        }
+        if command == "supplemental-mapper" {
+            return program.Transform { output: program.MappedOutput { text: copy_text("export {};") }, supplemental: [mapped_text(text)] }
+        }
+        if command == "synthesizing-mapper" {
+            return program.Transform { output: program.MappedOutput { text: copy_text("export const el = jsxRuntime(Widget);\n") } }
+        }
+        if command == "failing-mapper" {
+            return program.Transform { failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC,
+                message: diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST }) }
+        }
+        program.Transform { initialize_failed: true, failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC,
+            message: diag.THE_CONTENT_MAPPER_COMMAND_0_COULD_NOT_BE_STARTED_COLON_1,
+            args: [command.clone(), "contentmappertest: unknown mapper command [$command]"] }) }
+    }
+}
+
+fn load_program(cfg: program.Config, parsed: options.ParsedCommandLine, testing: bool) -> program.Program needs { base.vfs.Files, std.tasks.Tasks } {
+    if testing && parsed.parsed_config.content_mappers is .Some(mappers) {
+        let host = TestMapperHost {}
+        for m in mappers { host.commands.push(if m.exec.is_empty() { "" } else { m.exec[0].clone() }) }
+        return program.load_with_mapper(host,cfg)
+    }
+    program.load(cfg)
+}
