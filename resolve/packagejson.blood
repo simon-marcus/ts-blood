@@ -1,0 +1,842 @@
+/// Port of internal/packagejson: package.json fields, exports/imports, version paths and the package info cache.
+namespace resolve
+
+@derive(Copy, Eq, Show)
+pub enum JSONValueType {
+    NotPresent
+    Null
+    String
+    Number
+    Boolean
+    Array
+    Object
+}
+
+pub fn JSONValueType.as_str(t: JSONValueType) -> str {
+    match t {
+        .NotPresent => "not present",
+        .Null => "null",
+        .String => "string",
+        .Number => "number",
+        .Boolean => "boolean",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+/// A present-or-absent JSON value matching packagejson.JSONValue.
+pub struct JSONValue {
+    pub present: bool = false
+    pub value: base.json.Value = .Null
+}
+
+pub fn JSONValue.absent() -> JSONValue {
+    JSONValue { present: false, value: .Null }
+}
+
+pub fn JSONValue.of(move value: base.json.Value) -> JSONValue {
+    JSONValue { present: true, value }
+}
+
+pub fn JSONValue.value_type(v: JSONValue) -> JSONValueType {
+    if !v.present { return .NotPresent }
+    match v.value {
+        .Null => .Null,
+        .Bool(_) => .Boolean,
+        .Number(_) => .Number,
+        .Str(_) => .String,
+        .Array(_) => .Array,
+        .Object(_) => .Object,
+    }
+}
+
+pub fn JSONValue.is_present(v: JSONValue) -> bool {
+    v.present
+}
+
+pub fn JSONValue.is_falsy(v: JSONValue) -> bool {
+    if !v.present { return true }
+    base.json.Value.is_falsy(v.value)
+}
+
+pub fn JSONValue.as_object_view(v: JSONValue) -> Option<view base.json.Object> {
+    if !v.present { return .None }
+    base.json.Value.as_object_view(v.value)
+}
+
+pub fn JSONValue.as_array_view(v: JSONValue) -> Option<view Vec<base.json.Value>> {
+    if !v.present { return .None }
+    base.json.Value.as_array_view(v.value)
+}
+
+pub fn JSONValue.as_str_view(v: JSONValue) -> Option<view str> {
+    if !v.present { return .None }
+    base.json.Value.as_str_view(v.value)
+}
+
+/// Exports or imports field, whose object kind is derived from its keys.
+pub struct ExportsOrImports {
+    pub present: bool = false
+    pub value: base.json.Value = .Null
+}
+
+pub fn ExportsOrImports.absent() -> ExportsOrImports {
+    ExportsOrImports { present: false, value: .Null }
+}
+
+pub fn ExportsOrImports.of(move value: base.json.Value) -> ExportsOrImports {
+    ExportsOrImports { present: true, value }
+}
+
+pub fn ExportsOrImports.value_type(e: ExportsOrImports) -> JSONValueType {
+    if !e.present { return .NotPresent }
+    match e.value {
+        .Null => .Null,
+        .Bool(_) => .Boolean,
+        .Number(_) => .Number,
+        .Str(_) => .String,
+        .Array(_) => .Array,
+        .Object(_) => .Object,
+    }
+}
+
+pub fn ExportsOrImports.is_present(e: ExportsOrImports) -> bool {
+    e.present
+}
+
+pub fn ExportsOrImports.is_falsy(e: ExportsOrImports) -> bool {
+    if !e.present { return true }
+    base.json.Value.is_falsy(e.value)
+}
+
+pub fn ExportsOrImports.as_object_view(e: ExportsOrImports) -> Option<view base.json.Object> {
+    if !e.present { return .None }
+    base.json.Value.as_object_view(e.value)
+}
+
+pub fn ExportsOrImports.as_array_view(e: ExportsOrImports) -> Option<view Vec<base.json.Value>> {
+    if !e.present { return .None }
+    base.json.Value.as_array_view(e.value)
+}
+
+pub fn ExportsOrImports.as_str_view(e: ExportsOrImports) -> Option<view str> {
+    if !e.present { return .None }
+    base.json.Value.as_str_view(e.value)
+}
+
+// 0 unknown, 1 subpaths, 2 conditions, 3 imports, 4 invalid
+pub fn exports_object_kind(v: base.json.Value) -> u8 {
+    match base.json.Value.as_object_view(v) {
+        .Some(obj) => {
+            if obj.len() > 0 {
+                let seen_dot: bool = false
+                let seen_hash: bool = false
+                let seen_other: bool = false
+                for i in 0..obj.len() {
+                    let .Some(k) = obj.key_view_at(i) else { continue }
+                    if k.len() > 0 {
+                        let c: u8 = k.byte(0)
+                        if c == '.' { seen_dot = true }
+                        if c == '#' { seen_hash = true }
+                        if c != '.' && c != '#' { seen_other = true }
+                        if seen_other && (seen_dot || seen_hash) { return 4u8 }
+                    }
+                }
+                if seen_dot { return 1u8 }
+                if seen_hash { return 3u8 }
+            }
+            2u8
+        },
+        .None => 0u8,
+    }
+}
+
+pub fn ExportsOrImports.is_subpaths(e: ExportsOrImports) -> bool {
+    if !e.present { return false }
+    exports_object_kind(e.value) == 1u8
+}
+
+pub fn ExportsOrImports.is_imports(e: ExportsOrImports) -> bool {
+    if !e.present { return false }
+    exports_object_kind(e.value) == 3u8
+}
+
+pub fn ExportsOrImports.is_conditions(e: ExportsOrImports) -> bool {
+    if !e.present { return false }
+    exports_object_kind(e.value) == 2u8
+}
+
+// --- Expected fields ---
+
+pub struct ExpectedStr {
+    pub actual_json_type: str = ""
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: str = ""
+}
+
+pub fn ExpectedStr.is_present(e: ExpectedStr) -> bool {
+    e.actual_json_type != ""
+}
+
+pub fn ExpectedStr.is_valid(e: ExpectedStr) -> bool {
+    e.valid
+}
+
+pub fn ExpectedStr.get_value(e: ExpectedStr) -> Option<view str> {
+    if e.valid { .Some(e.value) } else { .None }
+}
+
+pub fn ExpectedStr.expected_json_type(e: ExpectedStr) -> str {
+    "string"
+}
+
+pub fn ExpectedStr.actual_type(e: ExpectedStr) -> str {
+    e.actual_json_type.clone()
+}
+
+pub struct ExpectedBool {
+    pub actual_json_type: str = ""
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: bool = false
+}
+
+pub fn ExpectedBool.is_present(e: ExpectedBool) -> bool {
+    e.actual_json_type != ""
+}
+
+pub fn ExpectedBool.is_valid(e: ExpectedBool) -> bool {
+    e.valid
+}
+
+pub fn ExpectedBool.get_value(e: ExpectedBool) -> Option<bool> {
+    if e.valid { .Some(e.value) } else { .None }
+}
+
+pub struct ExpectedVecStr {
+    pub actual_json_type: str = ""
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: Vec<str> = []
+}
+
+pub fn ExpectedVecStr.is_present(e: ExpectedVecStr) -> bool {
+    e.actual_json_type != ""
+}
+
+pub fn ExpectedVecStr.is_valid(e: ExpectedVecStr) -> bool {
+    e.valid
+}
+
+pub fn ExpectedVecStr.get_value(e: ExpectedVecStr) -> Option<view Vec<str>> {
+    if e.valid { .Some(e.value) } else { .None }
+}
+
+pub struct ExpectedStrMap {
+    pub actual_json_type: str = ""
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+}
+
+pub fn ExpectedStrMap.is_present(e: ExpectedStrMap) -> bool {
+    e.actual_json_type != ""
+}
+
+pub fn ExpectedStrMap.is_valid(e: ExpectedStrMap) -> bool {
+    e.valid
+}
+
+pub fn ExpectedStrMap.get_value(e: ExpectedStrMap) -> Option<view std.OrderedMap<str, str>> {
+    if e.valid { .Some(e.value) } else { .None }
+}
+
+pub fn ExpectedStrMap.has_key(e: ExpectedStrMap, name: view str) -> bool {
+    if !e.valid { return false }
+    e.value.contains(name.to_owned())
+}
+
+pub fn ExpectedStrMap.len(e: ExpectedStrMap) -> u64 {
+    if !e.valid { return 0 }
+    e.value.len()
+}
+
+pub fn ExpectedStrMap.get(e: ExpectedStrMap, name: view str) -> Option<str> {
+    if !e.valid { return .None }
+    e.value.get_cloned(name.to_owned())
+}
+
+pub fn ExpectedStrMap.keys_sorted(e: ExpectedStrMap) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if !e.valid { return out }
+    for i in 0..e.value.len() {
+        let .Some(k) = e.value.key_view_at(i) else { continue }
+        out.push(k.to_owned())
+    }
+    out.sort()
+    out
+}
+
+pub struct ContentMapperFields {
+    pub extensions: ExpectedVecStr = ExpectedVecStr {}
+    pub exec: ExpectedVecStr = ExpectedVecStr {}
+    pub compiler_options: ExpectedVecStr = ExpectedVecStr {}
+    pub dynamic_config: ExpectedBool = ExpectedBool {}
+    pub output_extensions: ExpectedStrMap = ExpectedStrMap {}
+}
+
+pub struct ExpectedContentMapper {
+    pub actual_json_type: str = ""
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: ContentMapperFields = ContentMapperFields {}
+}
+
+pub fn ExpectedContentMapper.is_present(e: ExpectedContentMapper) -> bool {
+    e.actual_json_type != ""
+}
+
+pub fn ExpectedContentMapper.is_valid(e: ExpectedContentMapper) -> bool {
+    e.valid
+}
+
+pub struct HeaderFields {
+    pub name: ExpectedStr = ExpectedStr {}
+    pub version: ExpectedStr = ExpectedStr {}
+    pub type_field: ExpectedStr = ExpectedStr {}
+}
+
+pub struct PathFields {
+    pub tsconfig: ExpectedStr = ExpectedStr {}
+    pub main: ExpectedStr = ExpectedStr {}
+    pub types: ExpectedStr = ExpectedStr {}
+    pub typings: ExpectedStr = ExpectedStr {}
+    pub types_versions: JSONValue = JSONValue {}
+    pub imports: ExportsOrImports = ExportsOrImports {}
+    pub exports: ExportsOrImports = ExportsOrImports {}
+}
+
+pub struct DependencyFields {
+    pub dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub dev_dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub peer_dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub optional_dependencies: ExpectedStrMap = ExpectedStrMap {}
+}
+
+pub fn DependencyFields.has_dependency(d: DependencyFields, name: view str) -> bool {
+    if d.dependencies.has_key(name) { return true }
+    if d.dev_dependencies.has_key(name) { return true }
+    if d.peer_dependencies.has_key(name) { return true }
+    d.optional_dependencies.has_key(name)
+}
+
+pub struct Fields {
+    pub name: ExpectedStr = ExpectedStr {}
+    pub version: ExpectedStr = ExpectedStr {}
+    pub type_field: ExpectedStr = ExpectedStr {}
+    pub tsconfig: ExpectedStr = ExpectedStr {}
+    pub main: ExpectedStr = ExpectedStr {}
+    pub types: ExpectedStr = ExpectedStr {}
+    pub typings: ExpectedStr = ExpectedStr {}
+    pub types_versions: JSONValue = JSONValue {}
+    pub imports: ExportsOrImports = ExportsOrImports {}
+    pub exports: ExportsOrImports = ExportsOrImports {}
+    pub dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub dev_dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub peer_dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub optional_dependencies: ExpectedStrMap = ExpectedStrMap {}
+    pub content_mapper: ExpectedContentMapper = ExpectedContentMapper {}
+}
+
+pub fn Fields.empty() -> Fields {
+    Fields {}
+}
+
+// --- JSON field extraction ---
+
+fn json_object_get(v: base.json.Value, key: view str) -> Option<base.json.Value> {
+    match base.json.Value.get_view(v, key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+fn json_type_name(v: base.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Number(_) => "number",
+        .Str(_) => "string",
+        .Array(_) => "array",
+        .Object(_) => "object",
+    }
+}
+
+fn parse_expected_str(obj: base.json.Value, key: view str) -> ExpectedStr {
+    let .Some(raw) = json_object_get(obj, key) else { return ExpectedStr {} }
+    let ty: str = json_type_name(raw)
+    if raw is .Null {
+        return ExpectedStr { actual_json_type: ty, null: true, valid: false, value: "" }
+    }
+    match raw {
+        .Str(s) => ExpectedStr { actual_json_type: ty, null: false, valid: true, value: s },
+        _ => ExpectedStr { actual_json_type: ty, null: false, valid: false, value: "" },
+    }
+}
+
+fn parse_expected_bool(obj: base.json.Value, key: view str) -> ExpectedBool {
+    let .Some(raw) = json_object_get(obj, key) else { return ExpectedBool {} }
+    let ty: str = json_type_name(raw)
+    if raw is .Null {
+        return ExpectedBool { actual_json_type: ty, null: true, valid: false, value: false }
+    }
+    match raw {
+        .Bool(b) => ExpectedBool { actual_json_type: ty, null: false, valid: true, value: b },
+        _ => ExpectedBool { actual_json_type: ty, null: false, valid: false, value: false },
+    }
+}
+
+fn parse_expected_vec_str(obj: base.json.Value, key: view str) -> ExpectedVecStr {
+    let .Some(raw) = json_object_get(obj, key) else { return ExpectedVecStr {} }
+    let ty: str = json_type_name(raw)
+    if raw is .Null {
+        return ExpectedVecStr { actual_json_type: ty, null: true, valid: false, value: [] }
+    }
+    match base.json.Value.as_array_view(raw) {
+        .Some(arr) => {
+            let out: Vec<str> = Vec.with_capacity<str>(arr.len())
+            let ok: bool = true
+            for i in 0..arr.len() {
+                let .Some(el) = arr.get_view(i) else { continue }
+                match el {
+                    .Str(s) => out.push(s.clone()),
+                    _ => { ok = false; break }
+                }
+            }
+            if ok {
+                ExpectedVecStr { actual_json_type: ty, null: false, valid: true, value: out }
+            } else {
+                ExpectedVecStr { actual_json_type: ty, null: false, valid: false, value: [] }
+            }
+        },
+        .None => ExpectedVecStr { actual_json_type: ty, null: false, valid: false, value: [] },
+    }
+}
+
+fn parse_expected_str_map(obj: base.json.Value, key: view str) -> ExpectedStrMap {
+    let .Some(raw) = json_object_get(obj, key) else { return ExpectedStrMap {} }
+    let ty: str = json_type_name(raw)
+    if raw is .Null {
+        return ExpectedStrMap { actual_json_type: ty, null: true, valid: false, value: std.OrderedMap.new<str, str>() }
+    }
+    match base.json.Value.as_object_view(raw) {
+        .Some(map) => {
+            let out: std.OrderedMap<str, str> = std.OrderedMap.with_capacity<str, str>(map.len())
+            let ok: bool = true
+            for i in 0..map.len() {
+                let .Some(k) = map.key_view_at(i) else { continue }
+                let .Some(v) = map.value_view_at(i) else { continue }
+                match v {
+                    .Str(s) => out.insert(k.to_owned(), s.clone()),
+                    _ => { ok = false; break }
+                }
+            }
+            if ok {
+                ExpectedStrMap { actual_json_type: ty, null: false, valid: true, value: out }
+            } else {
+                ExpectedStrMap { actual_json_type: ty, null: false, valid: false, value: std.OrderedMap.new<str, str>() }
+            }
+        },
+        .None => ExpectedStrMap { actual_json_type: ty, null: false, valid: false, value: std.OrderedMap.new<str, str>() },
+    }
+}
+
+fn parse_content_mapper_fields(v: base.json.Value) -> ContentMapperFields {
+    ContentMapperFields {
+        extensions: parse_expected_vec_str(v, "extensions"),
+        exec: parse_expected_vec_str(v, "exec"),
+        compiler_options: parse_expected_vec_str(v, "compilerOptions"),
+        dynamic_config: parse_expected_bool(v, "dynamicConfig"),
+        output_extensions: parse_expected_str_map(v, "outputExtensions"),
+    }
+}
+
+fn parse_expected_content_mapper(obj: base.json.Value, key: view str) -> ExpectedContentMapper {
+    let .Some(raw) = json_object_get(obj, key) else { return ExpectedContentMapper {} }
+    let ty: str = json_type_name(raw)
+    if raw is .Null {
+        return ExpectedContentMapper { actual_json_type: ty, null: true, valid: false, value: ContentMapperFields {} }
+    }
+    match base.json.Value.as_object_view(raw) {
+        .Some(_) => ExpectedContentMapper {
+            actual_json_type: ty,
+            null: false,
+            valid: true,
+            value: parse_content_mapper_fields(raw),
+        },
+        .None => ExpectedContentMapper { actual_json_type: ty, null: false, valid: false, value: ContentMapperFields {} },
+    }
+}
+
+fn parse_optional_json(obj: base.json.Value, key: view str) -> JSONValue {
+    match json_object_get(obj, key) {
+        .Some(v) => JSONValue { present: true, value: v },
+        .None => JSONValue { present: false, value: .Null },
+    }
+}
+
+fn parse_optional_exports(obj: base.json.Value, key: view str) -> ExportsOrImports {
+    match json_object_get(obj, key) {
+        .Some(v) => ExportsOrImports { present: true, value: v },
+        .None => ExportsOrImports { present: false, value: .Null },
+    }
+}
+
+/// Parses package.json bytes. The bool is Go's `err == nil`; on error the fields are empty.
+pub fn parse_package_json(data: [u8]) -> (Fields, bool) {
+    let root: base.json.Value = try {
+        base.json.parse_with(data, base.json.ParseOptions { allow_duplicate_names: true })?
+    } catch {
+        base.json.JsonError { .. } => return (Fields {}, false),
+    }
+    if !(root is .Object(_)) {
+        return (Fields {}, false)
+    }
+    let ts_raw: base.json.Value = match json_object_get(root, "typescript") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let content_mapper: ExpectedContentMapper = match base.json.Value.as_object_view(ts_raw) {
+        .Some(ts_obj) => {
+            // TypeScript field must be an object; its contentMapper is an Expected<ContentMapperFields>.
+            parse_expected_content_mapper(ts_raw, "contentMapper")
+        },
+        .None => ExpectedContentMapper {},
+    }
+    let fields = Fields {
+        name: parse_expected_str(root, "name"),
+        version: parse_expected_str(root, "version"),
+        type_field: parse_expected_str(root, "type"),
+        tsconfig: parse_expected_str(root, "tsconfig"),
+        main: parse_expected_str(root, "main"),
+        types: parse_expected_str(root, "types"),
+        typings: parse_expected_str(root, "typings"),
+        types_versions: parse_optional_json(root, "typesVersions"),
+        imports: parse_optional_exports(root, "imports"),
+        exports: parse_optional_exports(root, "exports"),
+        dependencies: parse_expected_str_map(root, "dependencies"),
+        dev_dependencies: parse_expected_str_map(root, "devDependencies"),
+        peer_dependencies: parse_expected_str_map(root, "peerDependencies"),
+        optional_dependencies: parse_expected_str_map(root, "optionalDependencies"),
+        content_mapper,
+    }
+    (fields, true)
+}
+
+// --- PackageJson and version paths ---
+
+pub struct DiagAndArgs {
+    pub message: diag.Message
+    pub args: Vec<str>
+}
+
+pub struct VersionPaths {
+    pub exists: bool = false
+    pub version: str = ""
+    pub paths: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+}
+
+pub fn VersionPaths.exists(v: VersionPaths) -> bool {
+    v.exists
+}
+
+pub fn VersionPaths.get_paths(v: VersionPaths) -> Option<view std.OrderedMap<str, Vec<str>>> {
+    if v.exists { .Some(v.paths) } else { .None }
+}
+
+pub struct VersionPathsResult {
+    pub version_paths: VersionPaths
+    pub traces: Vec<DiagAndArgs>
+}
+
+fn type_script_version() -> base.semver.Version {
+    base.semver.must_parse(base.TS_VERSION)
+}
+
+fn version_major_minor() -> str {
+    let v: view str = base.TS_VERSION
+    let first: u64 = std.text.find_byte_in(v, 0, v.len(), '.')
+    if first == v.len() { return v.to_owned() }
+    let second: u64 = std.text.find_byte_in(v, first + 1, v.len(), '.')
+    let end: u64 = if second < v.len() { second } else { v.len() }
+    let out: str = v[0..end]
+    out
+}
+
+pub fn version() -> str {
+    base.TS_VERSION
+}
+
+pub fn PackageJson.get_version_paths(p: PackageJson) -> VersionPathsResult {
+    let traces: Vec<DiagAndArgs> = Vec.new<DiagAndArgs>()
+    let tv: JSONValue = p.fields.types_versions
+    let t: JSONValueType = tv.value_type()
+    if t is .NotPresent {
+        traces.push(DiagAndArgs {
+            message: diag.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD,
+            args: ["typesVersions"],
+        })
+        return VersionPathsResult { version_paths: VersionPaths {}, traces }
+    }
+    if t != .Object {
+        traces.push(DiagAndArgs {
+            message: diag.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2,
+            args: ["typesVersions", "object", t.as_str()],
+        })
+        return VersionPathsResult { version_paths: VersionPaths {}, traces }
+    }
+    traces.push(DiagAndArgs {
+        message: diag.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_FIELD_WITH_VERSION_SPECIFIC_PATH_MAPPINGS,
+        args: ["typesVersions"],
+    })
+    let .Some(obj) = tv.as_object_view() else {
+        return VersionPathsResult { version_paths: VersionPaths {}, traces }
+    }
+    let ts_version: base.semver.Version = type_script_version()
+    for i in 0..obj.len() {
+        let .Some(k) = obj.key_view_at(i) else { continue }
+        let .Some(raw_val) = obj.value_view_at(i) else { continue }
+        let val: JSONValue = JSONValue { present: true, value: raw_val.to_owned() }
+        let range_opt: Option<base.semver.VersionRange> = base.semver.try_parse_version_range(k)
+        let .Some(key_range) = range_opt else {
+            traces.push(DiagAndArgs {
+                message: diag.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_IS_NOT_A_VALID_SEMVER_RANGE,
+                args: [k.to_owned()],
+            })
+            continue
+        }
+        if key_range.test(ts_version) {
+            if val.value_type() != .Object {
+                traces.push(DiagAndArgs {
+                    message: diag.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2,
+                    args: ["typesVersions['${k}']", "object", val.value_type().as_str()],
+                })
+                return VersionPathsResult { version_paths: VersionPaths {}, traces }
+            }
+            let paths: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new<str, Vec<str>>()
+            let .Some(paths_obj) = val.as_object_view() else {
+                return VersionPathsResult { version_paths: VersionPaths {}, traces }
+            }
+            for j in 0..paths_obj.len() {
+                let .Some(pk) = paths_obj.key_view_at(j) else { continue }
+                let .Some(pv) = paths_obj.value_view_at(j) else { continue }
+                let .Some(arr) = base.json.Value.as_array_view(pv) else { continue }
+                let slice: Vec<str> = Vec.with_capacity<str>(arr.len())
+                for n in 0..arr.len() {
+                    let .Some(el) = arr.get_view(n) else { continue }
+                    match el {
+                        .Str(s) => slice.push(s.clone()),
+                        _ => slice.push(""),
+                    }
+                }
+                paths.insert(pk.to_owned(), move slice)
+            }
+            return VersionPathsResult {
+                version_paths: VersionPaths { exists: true, version: k.to_owned(), paths },
+                traces,
+            }
+        }
+    }
+    traces.push(DiagAndArgs {
+        message: diag.X_PACKAGE_JSON_DOES_NOT_HAVE_A_TYPESVERSIONS_ENTRY_THAT_MATCHES_VERSION_0,
+        args: [version_major_minor()],
+    })
+    VersionPathsResult { version_paths: VersionPaths {}, traces }
+}
+
+pub struct PackageJson {
+    pub fields: Fields = Fields {}
+    pub parseable: bool = false
+}
+
+/// Builds a PackageJson from raw bytes.
+pub fn package_json_from_bytes(data: [u8]) -> PackageJson {
+    let (fields, ok) = parse_package_json(data)
+    PackageJson { fields, parseable: ok }
+}
+
+// --- Package directory and cache ---
+
+pub struct PackageDirectory {
+    pub name: str
+    pub key: base.path.PathKey
+}
+
+pub fn new_package_directory(directory: view str, case_sensitivity: base.path.CaseSensitivity) -> PackageDirectory {
+    PackageDirectory { name: directory.to_owned(), key: case_sensitivity.path_key(directory) }
+}
+
+pub fn PackageDirectory.as_str(p: PackageDirectory) -> view str {
+    p.name
+}
+
+pub fn PackageDirectory.path_key(p: PackageDirectory) -> base.path.PathKey {
+    p.key.clone()
+}
+
+pub fn PackageDirectory.parent(p: PackageDirectory) -> PackageDirectory {
+    let parent_path: str = base.path.rooted_path_directory(p.name)
+    if parent_path == p.name { return PackageDirectory { name: p.name.clone(), key: p.key.clone() } }
+    PackageDirectory { name: parent_path, key: p.key.parent() }
+}
+
+pub fn PackageDirectory.resolve_file(p: PackageDirectory, path: view str) -> str {
+    base.path.rooted_directory_path_resolve_file(p.name, path)
+}
+
+pub fn PackageDirectory.resolve_directory(p: PackageDirectory, path: view str) -> str {
+    base.path.rooted_directory_path_resolve_directory(p.name, path)
+}
+
+/// Calls callback for directory and its ancestors, stopping at global_cache.
+pub fn for_each_ancestor_directory_stopping_at_global_cache<T>(
+    global_cache: view str,
+    directory: PackageDirectory,
+    callback: (PackageDirectory) -> Option<T>,
+) -> Option<T> {
+    let current: PackageDirectory = directory.clone()
+    while true {
+        let result: Option<T> = callback(current)
+        if result is .Some { return result }
+        if current.name == global_cache { return .None }
+        let parent: PackageDirectory = current.parent()
+        if parent.name == current.name { return .None }
+        current = parent
+    }
+    .None
+}
+
+pub struct InfoCacheEntry {
+    pub package_directory: PackageDirectory
+    pub directory_exists: bool = false
+    pub contents: Option<PackageJson> = .None
+}
+
+pub fn InfoCacheEntry.exists(e: InfoCacheEntry) -> bool {
+    match e.contents {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn InfoCacheEntry.get_contents(e: InfoCacheEntry) -> Option<PackageJson> {
+    match e.contents {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+}
+
+pub fn InfoCacheEntry.with_package_directory(e: InfoCacheEntry, package_directory: PackageDirectory) -> InfoCacheEntry {
+    if e.package_directory.name == package_directory.name && e.package_directory.key == package_directory.key {
+        return InfoCacheEntry { package_directory: e.package_directory.clone(), directory_exists: e.directory_exists, contents: e.contents.clone() }
+    }
+    InfoCacheEntry {
+        package_directory: package_directory.clone(),
+        directory_exists: e.directory_exists,
+        contents: e.contents.clone(),
+    }
+}
+
+pub struct InfoCacheState {
+    pub case_sensitivity: base.path.CaseSensitivity
+    pub entries: Map<base.path.PathKey, InfoCacheEntry>
+}
+
+/// Thread-safe package.json info cache, with first-writer-wins entries.
+pub struct InfoCache {
+    pub state: std.sync.Shared<std.sync.Mutex<InfoCacheState>>
+}
+
+pub fn new_info_cache(case_sensitivity: base.path.CaseSensitivity) -> InfoCache {
+    InfoCache {
+        state: std.sync.Shared.new_mutex<InfoCacheState>(InfoCacheState {
+            case_sensitivity,
+            entries: Map.new<base.path.PathKey, InfoCacheEntry>(),
+        }),
+    }
+}
+
+pub fn InfoCache.close(move cache: InfoCache) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+
+pub fn InfoCache.case_sensitivity(cache: InfoCache) -> base.path.CaseSensitivity {
+    std.sync.Shared.with_mutex<InfoCacheState, base.path.CaseSensitivity>(cache.state, |mut s: InfoCacheState| -> base.path.CaseSensitivity {
+        s.case_sensitivity
+    })
+}
+
+pub fn InfoCache.package_directory(cache: InfoCache, directory: view str) -> PackageDirectory {
+    let cs: base.path.CaseSensitivity = cache.case_sensitivity()
+    new_package_directory(directory, cs)
+}
+
+pub fn InfoCache.get(cache: InfoCache, directory: PackageDirectory) -> Option<InfoCacheEntry> {
+    std.sync.Shared.with_mutex<InfoCacheState, Option<InfoCacheEntry>>(cache.state, |mut s: InfoCacheState| -> Option<InfoCacheEntry> {
+        match s.entries.lookup(directory.key.clone()) {
+            .Some(e) => .Some(e.clone()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn InfoCache.set(cache: InfoCache, directory: PackageDirectory, entry: InfoCacheEntry) -> InfoCacheEntry {
+    let result: Option<InfoCacheEntry> = std.sync.Shared.with_mutex<InfoCacheState, Option<InfoCacheEntry>>(cache.state, |mut s: InfoCacheState| -> Option<InfoCacheEntry> {
+        match s.entries.lookup(directory.key.clone()) {
+            .Some(existing) => .Some(existing.clone()),
+            .None => {
+                let copy: InfoCacheEntry = entry.clone()
+                s.entries.insert(directory.key.clone(), move copy)
+                .None
+            },
+        }
+    })
+    match result {
+        .Some(existing) => existing,
+        .None => entry,
+    }
+}
+
+pub fn InfoCache.entries(cache: InfoCache) -> Vec<(base.path.PathKey, InfoCacheEntry)> {
+    std.sync.Shared.with_mutex<InfoCacheState, Vec<(base.path.PathKey, InfoCacheEntry)>>(cache.state, |mut s: InfoCacheState| -> Vec<(base.path.PathKey, InfoCacheEntry)> {
+        s.entries.entries()
+    })
+}
+
+pub struct InfoCacheSnapshot {
+    pub case_sensitivity: base.path.CaseSensitivity
+    pub entries: Vec<(base.path.PathKey, InfoCacheEntry)>
+}
+
+pub fn InfoCache.snapshot(cache: InfoCache) -> InfoCacheSnapshot {
+    InfoCacheSnapshot {
+        case_sensitivity: cache.case_sensitivity(),
+        entries: cache.entries(),
+    }
+}
+
+/// Copies the cache table without sharing live entries, matching Go's Clone isolation.
+pub fn InfoCache.clone_snapshot(cache: InfoCache) -> InfoCache {
+    let snap: InfoCacheSnapshot = cache.snapshot()
+    let state: InfoCacheState = InfoCacheState {
+        case_sensitivity: snap.case_sensitivity,
+        entries: Map.new<base.path.PathKey, InfoCacheEntry>(),
+    }
+    for i in 0..snap.entries.len() {
+        let k: base.path.PathKey = snap.entries[i].0.clone()
+        let e: InfoCacheEntry = snap.entries[i].1.clone()
+        state.entries.insert(move k, move e)
+    }
+    InfoCache { state: std.sync.Shared.new_mutex<InfoCacheState>(move state) }
+}

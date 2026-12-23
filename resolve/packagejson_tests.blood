@@ -1,0 +1,185 @@
+/// Port of internal/packagejson tests.
+namespace resolve
+
+test "expected fields" {
+    let (f, ok) = parse_package_json(b"{\n\t\t\"name\": \"test\",\n\t\t\"version\": 2,\n\t\t\"exports\": null\n\t}")
+    assert ok
+    assert f.name.valid && f.name.value == "test"
+    assert !f.version.valid && f.version.value == ""
+    assert f.exports.present && f.exports.is_falsy()
+    assert !f.main.is_present()
+}
+
+test "json value is falsy" {
+    let cases = ["0", "-0", "0.0", "1", "-0.5", "null", "false", "\"\"", "\"0\"", "[]", "{}"]
+    let want = [true, true, true, false, false, true, true, true, false, false, false]
+    for i in 0..cases.len() {
+        let raw = base.json.parse(cases[i])?
+        let v = JSONValue { present: true, value: raw }
+        assert v.is_falsy() == want[i]
+    }
+}
+
+test "exports or imports" {
+    let (f, ok) = parse_package_json(b"{\n\t\t\"imports\": {\n\t\t\t\"#foo\": {\n\t\t\t\t\"import\": \"./foo.ts\"\n\t\t\t}\n\t\t},\n\t\t\"exports\": {\n\t\t\t\".\": {\n\t\t\t\t\"import\": \"./test.ts\",\n\t\t\t\t\"default\": \"./test.ts\"\n\t\t\t},\n\t\t\t\"./test\": [\n\t\t\t\t\"./test1.ts\",\n\t\t\t\t\"./test2.ts\",\n\t\t\t\tnull\n\t\t\t],\n\t\t\t\"./null\": null\n\t\t}\n\t}")
+    assert ok
+    assert f.exports.is_subpaths()
+    let .Some(eobj) = f.exports.as_object_view() else { assert false; return }
+    assert eobj.len() == 3
+    let .Some(dot) = eobj.get_view(".") else { assert false; return }
+    assert exports_object_kind(dot) == 2u8
+    let .Some(dot_obj) = base.json.Value.as_object_view(dot) else { assert false; return }
+    let .Some(imp) = dot_obj.get_view("import") else { assert false; return }
+    assert (imp is .Str(_))
+    let .Some(test_val) = eobj.get_view("./test") else { assert false; return }
+    let .Some(arr) = base.json.Value.as_array_view(test_val) else { assert false; return }
+    assert arr.len() == 3
+    assert (arr[2] is .Null)
+    assert f.imports.is_imports()
+    let .Some(iobj) = f.imports.as_object_view() else { assert false; return }
+    assert iobj.len() == 1
+    let .Some(foo) = iobj.get_view("#foo") else { assert false; return }
+    assert exports_object_kind(foo) == 2u8
+}
+
+test "parse package json fields" {
+    let (f, ok) = parse_package_json(b"{\n\t\t\t\t\"name\": \"test-package\",\n\t\t\t\t\"name\": \"test-package\",\n\t\t\t\t\"version\": \"1.0.0\"\n\t\t\t}")
+    assert ok
+    assert f.name.valid && f.name.value == "test-package"
+    assert f.version.valid && f.version.value == "1.0.0"
+
+    let (f2, ok2) = parse_package_json(b"{\n\t\t\t\t\"name\": \"test-package\",\n\t\t\t\t\"typescript\": {\n\t\t\t\t\t\"contentMapper\": { \"exec\": [\"mapper\"], \"dynamicConfig\": true, \"outputExtensions\": { \".astro\": \".js\" } }\n\t\t\t\t}\n\t\t\t}")
+    assert ok2
+    assert f2.name.valid && f2.name.value == "test-package"
+    assert f2.content_mapper.valid
+    assert f2.content_mapper.value.exec.valid
+    assert f2.content_mapper.value.exec.value.len() == 1 && f2.content_mapper.value.exec.value[0] == "mapper"
+    assert f2.content_mapper.value.dynamic_config.valid && f2.content_mapper.value.dynamic_config.value
+    assert f2.content_mapper.value.output_extensions.valid
+    assert f2.content_mapper.value.output_extensions.value.get_cloned(".astro").is_some()
+
+    let (f3, ok3) = parse_package_json(b"{ \"name\": \"test-package\", \"typescript\": \"invalid\" }")
+    assert ok3
+    assert f3.name.valid && f3.name.value == "test-package"
+    assert !f3.content_mapper.is_present()
+}
+
+test "package directory" {
+    let directory = new_package_directory("/package", .CaseSensitive)
+    assert directory.name == "/package"
+    assert directory.key.as_string() == "/package"
+    assert directory.parent().name == "/"
+    assert directory.parent().key.as_string() == "/"
+}
+
+test "package directory cache identity preserves presentation" {
+    let cache = new_info_cache(.CaseInsensitive)
+    let upper = cache.package_directory("/Repo/Package")
+    let lower = cache.package_directory("/repo/package")
+    assert upper.key == lower.key
+    let entry = InfoCacheEntry {
+        package_directory: upper.clone(),
+        directory_exists: true,
+        contents: .Some(PackageJson {}),
+    }
+    let _stored = cache.set(upper.clone(), entry)
+    let got = cache.get(lower.clone())
+    assert got.is_some()
+    let .Some(g) = got else { assert false; return }
+    assert g.exists()
+    let corrected = g.with_package_directory(lower.clone())
+    assert corrected.package_directory.name == "/repo/package"
+    assert corrected.package_directory.key == upper.key
+    assert g.package_directory.name == "/Repo/Package"
+    cache.close()
+}
+
+test "for each ancestor directory stopping at global cache" {
+    let cache = new_info_cache(.CaseInsensitive)
+    let start = cache.package_directory("/Repo/Project/src")
+    let names: Vec<str> = Vec.new<str>()
+    let keys: Vec<str> = Vec.new<str>()
+    for_each_ancestor_directory_stopping_at_global_cache("/Repo", start, |directory: PackageDirectory| -> Option<()> {
+        names.push(directory.name.clone())
+        keys.push(directory.key.as_string().to_owned())
+        .None
+    })
+    assert names.len() == 3
+    assert names[0] == "/Repo/Project/src" && names[1] == "/Repo/Project" && names[2] == "/Repo"
+    assert keys[0] == "/repo/project/src" && keys[1] == "/repo/project" && keys[2] == "/repo"
+    cache.close()
+}
+
+fn test_entry(cache: InfoCache, name: str, exists: bool) -> InfoCacheEntry {
+    let pd = cache.package_directory("/${name}")
+    let contents: Option<PackageJson> = if exists { .Some(PackageJson {}) } else { .None }
+    InfoCacheEntry { package_directory: pd, directory_exists: exists, contents }
+}
+
+fn entry_signature(e: InfoCacheEntry) -> (str, bool, bool) {
+    (e.package_directory.name.clone(), e.directory_exists, e.exists())
+}
+
+test "info cache clone isolation" {
+    let gen1 = new_info_cache(.CaseSensitive)
+    let a = test_entry(gen1, "a", true)
+    let missing = test_entry(gen1, "missing", false)
+    let b = test_entry(gen1, "b", true)
+    let c = test_entry(gen1, "c", true)
+
+    let sa = gen1.set(a.package_directory.clone(), a)
+    assert sa.exists()
+    let sm = gen1.set(missing.package_directory.clone(), missing)
+    assert !sm.exists()
+
+    let gen2 = gen1.clone_snapshot()
+    let sb = gen2.set(b.package_directory.clone(), b)
+    assert sb.exists()
+    let gen3 = gen2.clone_snapshot()
+    let sc = gen1.set(c.package_directory.clone(), c)
+    assert sc.exists()
+
+    assert gen1.get(gen1.package_directory("/c")).is_some()
+    assert gen1.get(gen1.package_directory("/b")).is_none()
+    assert gen2.get(gen2.package_directory("/b")).is_some()
+    assert gen2.get(gen2.package_directory("/c")).is_none()
+    assert gen3.get(gen3.package_directory("/b")).is_some()
+    assert gen3.get(gen3.package_directory("/c")).is_none()
+    assert gen3.get(gen3.package_directory("/missing")).is_some()
+    gen1.close()
+    gen2.close()
+    gen3.close()
+}
+
+test "info cache first writer wins" {
+    let first_cache = new_info_cache(.CaseSensitive)
+    let first = test_entry(first_cache, "a", true)
+    let second = test_entry(first_cache, "a", false)
+    let cache = new_info_cache(.CaseSensitive)
+    let r1 = cache.set(first.package_directory.clone(), first)
+    assert r1.exists()
+    let r2 = cache.set(second.package_directory.clone(), second)
+    assert r2.exists()
+    let clone = cache.clone_snapshot()
+    let r3 = clone.set(second.package_directory.clone(), second)
+    assert r3.exists()
+    let got = clone.get(clone.package_directory("/a"))
+    assert got.is_some()
+    cache.close()
+    clone.close()
+    first_cache.close()
+}
+
+test "package json version paths traces" {
+    let pkg = package_json_from_bytes(b"{\"name\":\"p\",\"typesVersions\":{\">=99.0.0\":{\"*\":[\"bad/*\"]},\"*\":{\"*\":[\"ts3.1/*\"]}}}")
+    let result = pkg.get_version_paths()
+    assert result.version_paths.exists
+    assert result.version_paths.version == "*"
+    assert result.traces.len() == 1
+    let paths = result.version_paths.get_paths()
+    assert paths.is_some()
+    let pkg2 = package_json_from_bytes(b"{\"name\":\"p\"}")
+    let r2 = pkg2.get_version_paths()
+    assert !r2.version_paths.exists
+    assert r2.traces.len() == 1
+}
