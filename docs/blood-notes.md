@@ -86,3 +86,10 @@ On an arm64 Mac, even a main calling `std.os.host_cpu()` can fail to link with
 `blood build --target x86_64-apple-darwin` (unsupported relocation with subtraction
 expression between shards). Add `--lto full`. Run `GOARCH=amd64 tools/base_oracle/run.sh`
 with Rosetta to compare two amd64 executables.
+
+## Repeated access to an enum payload can copy a whole subtree
+
+In a `match v` over a borrowed JSON value, `.Object(o) => { for i in 0..o.len() { ... o.value_view_at(i) ... } }`
+copied the object before the loop. Bind `let obj: view Object = o` and use `obj` in the loop.
+On 1,000 nested one-key objects this brought marshal allocations down from 2,502,517 to 17.
+Use a `view Value` for array elements as well.
