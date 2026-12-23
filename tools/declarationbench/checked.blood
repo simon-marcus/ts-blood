@@ -1,8 +1,28 @@
 namespace declarationbench
 
+struct Emitted {
+    text: Vec<u8>
+    map: Vec<u8>
+    diagnostics: Vec<ast.FileDiagnostic>
+    ns: u64
+}
+
+fn emit_once(p: program.Program,cfg: program.Config,mut checker: check.Checker,file: u32) -> Emitted {
+    let start = std.perf.now_ns()
+    let c = emit.EmitContext.new(p.syntax)
+    let host = program.EmitHost { p,cfg }
+    let (root,diagnostics) = host.transform_declarations(mut checker,mut c,file,"/out.d.ts",program.EmitOptions {})
+    let printer = emit.printer.Printer.new(emit.printer.Options { only_print_jsdoc_style: true, omit_brace_source_map_positions: true, no_emit_helpers: true, target: .ESNext })
+    let gen = emit.sourcemap.Generator.new("out.d.ts","","/",.CaseSensitive)
+    let text = printer.emit_file_with_source_map(emit.printer.Source.new(p.syntax,c),root,mut gen)
+    let map = gen.to_json_bytes()
+    Emitted { text: move text,map: move map,diagnostics: move diagnostics,ns: std.perf.now_ns()-start }
+}
+
 /// Each file is a program of its own with lib.es2022.d.ts, and the resolver is the checker.
+/// `repeat` emits so often with the same checker, 0 only loads and binds: for the instruction counts of the emit.
 /// "INDEX/COUNT" takes every COUNT-th file, a path only that one and prints both texts.
-fn run_checked(data: [u8],wanted: [u8],pack: harness.Pack,go: harness.Pack,only: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn run_checked(data: [u8],wanted: [u8],pack: harness.Pack,go: harness.Pack,only: str,repeat: u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let slash = std.text.find(only,"/") ?? 0
     let share = std.text.parse_u64(only[..slash]) ?? 0
     let count = if only == "" || only.starts_with("/") { 1u64 } else { std.text.parse_u64(only[slash+1..]) ?? 1 }
@@ -43,17 +63,17 @@ fn run_checked(data: [u8],wanted: [u8],pack: harness.Pack,go: harness.Pack,only:
             continue
         }
         let checkers = p.create_checkers(cfg)
-        let start = std.perf.now_ns()
-        let c = emit.EmitContext.new(p.syntax)
-        let host = program.EmitHost { p,cfg }
-        let (root,diags) = host.transform_declarations(mut checkers[0],mut c,file,"/out.d.ts",program.EmitOptions {})
-        let printer = emit.printer.Printer.new(emit.printer.Options { only_print_jsdoc_style: true, omit_brace_source_map_positions: true, no_emit_helpers: true, target: .ESNext })
-        let gen = emit.sourcemap.Generator.new("out.d.ts","","/",.CaseSensitive)
-        let got = printer.emit_file_with_source_map(emit.printer.Source.new(p.syntax,c),root,mut gen)
-        let actual = gen.to_json_bytes()
-        elapsed += std.perf.now_ns()-start
+        if repeat != 1 {
+            for _ in 0..repeat { elapsed += emit_once(p,cfg,mut checkers[0],file).ns }
+            cache.recycle(move p)
+            continue
+        }
+        let once = emit_once(p,cfg,mut checkers[0],file)
+        elapsed += once.ns
+        let got = once.text.view_of()
+        let actual = once.map.view_of()
         let errors = std.bytes.Bytes.new()
-        for d in diags { diagnostic(mut errors,d) }
+        for d in once.diagnostics { diagnostic(mut errors,d) }
         let same_text = text.bytes(wanted).eq(got)
         let same_map = map.bytes(wanted).eq(actual)
         let same_errors = expected_errors.bytes(wanted).eq(errors.view_of())

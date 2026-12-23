@@ -376,6 +376,14 @@ func (h checkedHost) GetSourceFile(o ast.SourceFileParseOptions) *ast.SourceFile
 	return f
 }
 
+// REPEAT emits each file so often with the same checker, 0 only loads and binds. For the instruction counts of the emit.
+var repeat = func() int {
+	if s := os.Getenv("REPEAT"); s != "" {
+		return number(s)
+	}
+	return 1
+}()
+
 // The file is a program of its own with lib.es2022.d.ts. Its checker has not checked anything.
 func (j *job) check() {
 	defer func() {
@@ -410,23 +418,28 @@ func (j *job) check() {
 	}
 	checker, done := program.GetTypeChecker(ctx)
 	defer done()
-	ec := printer.NewEmitContext()
-	start := time.Now()
-	tx := declarations.NewDeclarationTransformer(emitHost{program}, checker.NewEmitResolver(ec), opts, "/out.d.ts")
-	root := tx.TransformSourceFile(file)
-	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF, NoEmitHelpers: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true, Target: core.ScriptTargetESNext}, printer.PrintHandlers{}, ec)
-	w := printer.NewTextWriter("\n", 0)
-	g := sourcemap.NewGenerator("out.d.ts", "", "/", tspath.CaseSensitive)
-	p.Write(root.AsNode(), root, w, g)
-	m := g.String()
-	j.elapsed = time.Since(start)
-	put(&j.out, "text", w.String())
-	put(&j.out, "map", m)
-	var buf bytes.Buffer
-	for _, d := range tx.GetDiagnostics() {
-		diagnostic(&buf, d)
+	for i := range repeat {
+		ec := printer.NewEmitContext()
+		start := time.Now()
+		tx := declarations.NewDeclarationTransformer(emitHost{program}, checker.NewEmitResolver(ec), opts, "/out.d.ts")
+		root := tx.TransformSourceFile(file)
+		p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF, NoEmitHelpers: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true, Target: core.ScriptTargetESNext}, printer.PrintHandlers{}, ec)
+		w := printer.NewTextWriter("\n", 0)
+		g := sourcemap.NewGenerator("out.d.ts", "", "/", tspath.CaseSensitive)
+		p.Write(root.AsNode(), root, w, g)
+		m := g.String()
+		j.elapsed += time.Since(start)
+		if i > 0 {
+			continue
+		}
+		put(&j.out, "text", w.String())
+		put(&j.out, "map", m)
+		var buf bytes.Buffer
+		for _, d := range tx.GetDiagnostics() {
+			diagnostic(&buf, d)
+		}
+		put(&j.out, "diagnostics", buf.String())
 	}
-	put(&j.out, "diagnostics", buf.String())
 }
 func diagnostic(buf *bytes.Buffer, d *ast.Diagnostic) {
 	fmt.Fprintf(buf, "%d %d %d %d ", d.Code(), d.Pos(), d.End(), len(d.MessageArgs()))
