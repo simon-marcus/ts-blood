@@ -3,7 +3,57 @@ namespace check
 
 // flow.go:1325
 pub fn Checker.get_type_at_flow_loop_label(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowLoopLabel")
+    let i = f.id.to_u64()
+    if c.flow_states[i].ref_key.is_zero() {
+        let ref_key = c.get_flow_reference_key(p, f)
+        c.flow_states[i].ref_key = ref_key
+    }
+    let declared = c.flow_states[i].declared_type
+    let initial = c.flow_states[i].initial_type
+    if c.flow_states[i].ref_key == non_dotted_name_cache_key() { return FlowType { t: declared } }
+    let b = KeyBuilder {}
+    b.write_uint32(flow.id)
+    b.write_key(c.flow_states[i].ref_key)
+    let key = b.hash()
+    let cached = c.flow_loop_cache.get(key)
+    if cached.id != 0 { return FlowType { t: cached } }
+    for j in 0..c.flow_loop_stack.len() {
+        let info = c.flow_loop_stack[j]
+        if info.key == key && info.types_end != info.types_start {
+            let partial = c.union_of_antecedents(p, f, info.types_start.to_u64(), info.types_end.to_u64(), .Literal)
+            return c.new_flow_type(partial, true)
+        }
+    }
+    let start = c.antecedent_types.len()
+    defer c.antecedent_types.truncate(start)
+    let reduction = UnionReduction.Literal
+    let first = FlowType {}
+    let paths = c.flow(p, flow).extra
+    for j in 0..p.flows.list_len(paths) {
+        let path = p.flows.list_at(paths, j)
+        let prior = FlowType {}
+        if first.t.id == 0 {
+            first = c.get_type_at_flow_node(p, f, path)
+            prior = first
+        } else {
+            // Back edges must not reuse types cached outside the loop.
+            let depth = c.flow_loop_stack.len()
+            c.flow_loop_stack.push(FlowLoopInfo { key, types_start: start.to_u32(), types_end: c.antecedent_types.len().to_u32() })
+            let saved = std.mem.replace(mut c.flow_type_cache, KeyMap.new(ast.Ty {}))
+            prior = c.get_type_at_flow_node(p, f, path)
+            c.flow_type_cache = move saved
+            c.flow_loop_stack.truncate(depth)
+            let restarted = c.flow_loop_cache.get(key)
+            if restarted.id != 0 { return FlowType { t: restarted } }
+        }
+        if !c.has_antecedent_type(start, prior.t) { c.antecedent_types.push(prior.t) }
+        if !c.is_type_subset_of(p, prior.t, initial) { reduction = .Subtype }
+        if prior.t == declared { break }
+    }
+    let result = c.union_of_antecedents(p, f, start, c.antecedent_types.len(), reduction)
+    if first.incomplete { return c.new_flow_type(result, true) }
+    c.flow_loop_cache.set(key, result)
+    FlowType { t: result }
 }
 
 // flow.go:1404
@@ -34,17 +84,60 @@ pub fn Checker.get_type_at_flow_array_mutation(mut c: Checker, p: ast.Program, f
 
 // flow.go:1436
 pub fn Checker.get_discriminant_property_access(mut c: Checker, p: ast.Program, f: FlowState, expr: ast.Node, computed_type: ast.Ty) -> ast.Node {
-    base.todo("check: getDiscriminantPropertyAccess")
+    let declared = c.flow_states[f.id.to_u64()].declared_type
+    if ((c.flags(declared) | c.flags(computed_type)) & ast.TF_UNION) != 0 {
+        let access = c.get_candidate_discriminant_property_access(p, f, expr)
+        if access.id != 0 {
+            let (name, ok) = c.get_accessed_property_name(p, access)
+            if ok {
+                let t = if (c.flags(declared) & ast.TF_UNION) != 0 && c.is_type_subset_of(p, computed_type, declared) {
+                    declared
+                } else { computed_type }
+                if c.is_discriminant_property(p, t, name) { return access }
+            }
+        }
+    }
+    ast.Node {}
 }
 
 // flow.go:1457
 pub fn Checker.get_candidate_discriminant_property_access(mut c: Checker, p: ast.Program, f: FlowState, expr: ast.Node) -> ast.Node {
-    base.todo("check: getCandidateDiscriminantPropertyAccess")
+    let reference = c.flow_states[f.id.to_u64()].reference
+    if c.read(p).is_binding_pattern(reference) || c.read(p).is_function_expression_or_arrow_function(reference) ||
+        c.read(p).is_object_literal_method(reference) {
+        if p.kind(expr) == .Identifier {
+            let symbol = c.get_resolved_symbol(p, expr)
+            let d = c.sym_value_declaration(p, c.get_export_symbol_of_value_symbol_if_exported(p, symbol))
+            if (p.kind(d) is .BindingElement | .Parameter) && reference == p.parent(d) &&
+                p.tree.initializer(d).id == 0 && !has_dot_dot_dot_token(p, d) { return d }
+        }
+    } else if p.tree.is_access_expression(expr) {
+        if c.is_matching_reference(p, reference, p.tree.expression(expr)) { return expr }
+    } else if p.kind(expr) == .Identifier {
+        let symbol = c.get_resolved_symbol(p, expr)
+        if c.is_constant_variable(p, symbol) {
+            let d = c.sym_value_declaration(p, symbol)
+            let init = get_candidate_variable_declaration_initializer(p, d)
+            if init.id != 0 && p.tree.is_access_expression(init) && c.is_matching_reference(p, reference, p.tree.expression(init)) {
+                return init
+            }
+            if p.kind(d) == .BindingElement && p.tree.initializer(d).id == 0 {
+                init = get_candidate_variable_declaration_initializer(p, p.parent(p.parent(d)))
+                if init.id != 0 && (p.kind(init) == .Identifier || p.tree.is_access_expression(init)) &&
+                    c.is_matching_reference(p, reference, init) { return d }
+            }
+        }
+    }
+    ast.Node {}
 }
 
 // flow.go:1496
 pub fn get_candidate_variable_declaration_initializer(p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getCandidateVariableDeclarationInitializer")
+    if p.kind(node) == .VariableDeclaration && p.tree.type_node(node).id == 0 {
+        let init = p.tree.initializer(node)
+        if init.id != 0 { return p.tree.skip_parentheses(init) }
+    }
+    ast.Node {}
 }
 
 // flow.go:1509
@@ -671,7 +764,17 @@ pub fn Checker.type_maybe_assignable_to(mut c: Checker, p: ast.Program, source: 
 
 // flow.go:2463
 pub fn Checker.get_type_predicate_argument(c: Checker, p: ast.Program, predicate: TypePredicate, call_expression: ast.Node) -> ast.Node {
-    base.todo("check: getTypePredicateArgument")
+    let pred = c.type_predicate(predicate)
+    if pred.kind is .Identifier | .AssertsIdentifier {
+        let args = c.read(p).arguments(call_expression)
+        if pred.parameter_index >= 0 && pred.parameter_index.to_u32() < c.read(p).list_len(args) {
+            return c.read(p).list_at(args, pred.parameter_index.to_u32())
+        }
+    } else {
+        let invoked = c.read(p).skip_parentheses(c.read(p).expression(call_expression))
+        if c.read(p).is_access_expression(invoked) { return c.read(p).skip_parentheses(c.read(p).expression(invoked)) }
+    }
+    ast.Node {}
 }
 
 // flow.go:2478

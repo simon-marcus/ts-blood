@@ -201,37 +201,141 @@ pub fn Checker.get_type_at_flow_call(mut c: Checker, p: ast.Program, f: FlowStat
 
 // flow.go:316
 pub fn Checker.narrow_type_by_type_predicate(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, predicate: TypePredicate, call_expression: ast.Node, assume_true: bool) -> ast.Ty {
-    base.todo("check: narrowTypeByTypePredicate")
+    let target = c.type_predicate(predicate).t
+    if target.id == 0 || (c.is_type_any(p, t) && (target == c.global_object_type || target == c.global_function_type)) { return t }
+    let arg = c.get_type_predicate_argument(p, predicate, call_expression)
+    if arg.id == 0 { return t }
+    let reference = c.flow_states[f.id.to_u64()].reference
+    if c.is_matching_reference(p, reference, arg) { return c.get_narrowed_type(p, t, target, assume_true, false) }
+    let result = t
+    if c.strict_null_checks && c.optional_chain_contains_reference(p, arg, reference) &&
+        ((assume_true && !c.has_type_facts(p, target, ast.FACT_EQ_UNDEFINED)) ||
+        (!assume_true && c.every_type(p, target, { c, p, u => c.is_nullable_type(p, u) }))) {
+        result = c.get_adjusted_type_with_facts(p, result, ast.FACT_NE_UNDEFINED_OR_NULL)
+    }
+    let access = c.get_discriminant_property_access(p, f, arg, result)
+    if access.id != 0 {
+        return c.narrow_type_by_discriminant(p, result, access, { c, p, u => c.get_narrowed_type(p, u, target, assume_true, false) })
+    }
+    result
 }
 
 // flow.go:338
 pub fn Checker.narrow_type_by_assertion(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, expr: ast.Node) -> ast.Ty {
-    base.todo("check: narrowTypeByAssertion")
+    let node = p.tree.skip_parentheses(expr)
+    if p.kind(node) == .FalseKeyword { return c.unreachable_never_type }
+    if p.kind(node) == .BinaryExpression {
+        let left = p.binary_expression_left(node)
+        let right = p.binary_expression_right(node)
+        match p.tree.get_operator(node) {
+            .AmpersandAmpersandToken => { return c.narrow_type_by_assertion(p, f, c.narrow_type_by_assertion(p, f, t, left), right) },
+            .BarBarToken => {
+                let a = c.narrow_type_by_assertion(p, f, t, left)
+                let b = c.narrow_type_by_assertion(p, f, t, right)
+                return c.get_union_type(p, [a, b])
+            },
+            _ => {}
+        }
+    }
+    c.narrow_type(p, f, t, node, true)
 }
 
 // flow.go:354
 pub fn Checker.get_type_at_flow_condition(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow) -> FlowType {
-    base.todo("check: getTypeAtFlowCondition")
+    let r = c.flow(p, flow)
+    let prior = c.get_type_at_flow_node(p, f, r.antecedent)
+    if (c.flags(prior.t) & ast.TF_NEVER) != 0 { return prior }
+    let assume_true = (r.flags & ast.FF_TRUE_CONDITION) != 0
+    let t = c.finalize_evolving_array_type(p, prior.t)
+    let narrowed = c.narrow_type(p, f, t, r.node, assume_true)
+    if narrowed == t { return prior }
+    c.new_flow_type(narrowed, prior.incomplete)
 }
 
 // flow.go:377
 pub fn Checker.narrow_type(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, expr: ast.Node, assume_true: bool) -> ast.Ty {
-    base.todo("check: narrowType")
+    let parent = p.parent(expr)
+    if p.tree.is_expression_of_optional_chain_root(expr) || (p.kind(parent) == .BinaryExpression &&
+        (p.tree.get_operator(parent) is .QuestionQuestionToken | .QuestionQuestionEqualsToken) && p.binary_expression_left(parent) == expr) {
+        return c.narrow_type_by_optionality(p, f, t, expr, assume_true)
+    }
+    match p.kind(expr) {
+        .Identifier | .ThisKeyword | .SuperKeyword | .PropertyAccessExpression | .ElementAccessExpression => {
+            let reference = c.flow_states[f.id.to_u64()].reference
+            if p.kind(expr) == .Identifier && !c.is_matching_reference(p, reference, expr) && c.inline_level < 5 {
+                let symbol = c.get_resolved_symbol(p, expr)
+                if c.is_constant_variable(p, symbol) {
+                    let d = c.sym_value_declaration(p, symbol)
+                    if p.kind(d) == .VariableDeclaration && p.tree.type_node(d).id == 0 && p.tree.initializer(d).id != 0 &&
+                        c.is_constant_reference(p, reference) {
+                        c.inline_level += 1
+                        let result = c.narrow_type(p, f, t, p.tree.initializer(d), assume_true)
+                        c.inline_level -= 1
+                        return result
+                    }
+                }
+            }
+            c.narrow_type_by_truthiness(p, f, t, expr, assume_true)
+        },
+        .CallExpression => c.narrow_type_by_call_expression(p, f, t, expr, assume_true),
+        .ParenthesizedExpression | .NonNullExpression | .SatisfiesExpression => c.narrow_type(p, f, t, p.tree.expression(expr), assume_true),
+        .BinaryExpression => c.narrow_type_by_binary_expression(p, f, t, expr, assume_true),
+        .PrefixUnaryExpression if p.prefix_unary_expression_operator(expr) == .ExclamationToken =>
+            c.narrow_type(p, f, t, p.prefix_unary_expression_operand(expr), !assume_true),
+        _ => t
+    }
 }
 
 // flow.go:415
 pub fn Checker.narrow_type_by_optionality(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, expr: ast.Node, assume_present: bool) -> ast.Ty {
-    base.todo("check: narrowTypeByOptionality")
+    let facts = if assume_present { ast.FACT_NE_UNDEFINED_OR_NULL } else { ast.FACT_EQ_UNDEFINED_OR_NULL }
+    if c.is_matching_reference(p, c.flow_states[f.id.to_u64()].reference, expr) { return c.get_adjusted_type_with_facts(p, t, facts) }
+    let access = c.get_discriminant_property_access(p, f, expr, t)
+    if access.id != 0 { return c.narrow_type_by_discriminant(p, t, access, { c, p, u => c.get_type_with_facts(p, u, facts) }) }
+    t
 }
 
 // flow.go:428
 pub fn Checker.narrow_type_by_truthiness(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, expr: ast.Node, assume_true: bool) -> ast.Ty {
-    base.todo("check: narrowTypeByTruthiness")
+    let facts = if assume_true { ast.FACT_TRUTHY } else { ast.FACT_FALSY }
+    let reference = c.flow_states[f.id.to_u64()].reference
+    if c.is_matching_reference(p, reference, expr) { return c.get_adjusted_type_with_facts(p, t, facts) }
+    let result = t
+    if c.strict_null_checks && assume_true && c.optional_chain_contains_reference(p, expr, reference) {
+        result = c.get_adjusted_type_with_facts(p, t, ast.FACT_NE_UNDEFINED_OR_NULL)
+    }
+    let access = c.get_discriminant_property_access(p, f, expr, result)
+    if access.id != 0 { return c.narrow_type_by_discriminant(p, result, access, { c, p, u => c.get_type_with_facts(p, u, facts) }) }
+    result
 }
 
 // flow.go:444
 pub fn Checker.narrow_type_by_call_expression(mut c: Checker, p: ast.Program, f: FlowState, t: ast.Ty, call_expression: ast.Node, assume_true: bool) -> ast.Ty {
-    base.todo("check: narrowTypeByCallExpression")
+    let reference = c.flow_states[f.id.to_u64()].reference
+    if c.has_matching_argument(p, call_expression, reference) {
+        let predicate = TypePredicate {}
+        if assume_true || !is_call_chain(p, call_expression) {
+            let sig = c.get_effects_signature(p, call_expression)
+            if sig.id != 0 { predicate = c.get_type_predicate_of_signature(p, sig) }
+        }
+        if predicate.id != 0 && (c.type_predicate(predicate).kind is .This | .Identifier) {
+            return c.narrow_type_by_type_predicate(p, f, t, predicate, call_expression, assume_true)
+        }
+    }
+    let access = p.tree.expression(call_expression)
+    if c.contains_missing_type(p, t) && c.read(p).is_access_expression(reference) && p.kind(access) == .PropertyAccessExpression {
+        let args = p.tree.arguments(call_expression)
+        if c.is_matching_reference(p, c.read(p).expression(reference), c.get_reference_candidate(p, p.tree.expression(access))) &&
+            p.kind(p.tree.name(access)) == .Identifier && p.atoms.text(p.tree.text(p.tree.name(access))).eq("hasOwnProperty") &&
+            p.tree.list_len(args) == 1 {
+            let arg = p.tree.list_at(args, 0)
+            let (name, ok) = c.get_accessed_property_name(p, reference)
+            if ok && p.tree.is_string_literal_like(arg) && name == p.tree.text(arg) {
+                return c.get_type_with_facts(p, t, if assume_true { ast.FACT_NE_UNDEFINED } else { ast.FACT_EQ_UNDEFINED })
+            }
+        }
+    }
+    t
 }
 
 // flow.go:469
@@ -366,16 +470,97 @@ pub fn Checker.narrow_type_by_switch_on_discriminant_property(mut c: Checker, p:
 
 // flow.go:1253
 pub fn Checker.get_type_at_flow_branch_label(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow, antecedents: ast.FlowList) -> FlowType {
-    base.todo("check: getTypeAtFlowBranchLabel")
+    let start = c.antecedent_types.len()
+    let declared = c.flow_states[f.id.to_u64()].declared_type
+    let initial = c.flow_states[f.id.to_u64()].initial_type
+    let reduction = UnionReduction.Literal
+    let incomplete = false
+    let bypass = ast.Flow {}
+    for i in 0..p.flows.list_len(antecedents) {
+        let path = p.flows.list_at(antecedents, i)
+        let r = c.flow(p, path)
+        if bypass.id == 0 && (r.flags & ast.FF_SWITCH_CLAUSE) != 0 && p.tree.is_empty_flow_switch_clause(r.node) {
+            bypass = path
+            continue
+        }
+        let prior = c.get_type_at_flow_node(p, f, path)
+        if prior.t == declared && declared == initial {
+            c.antecedent_types.truncate(start)
+            return FlowType { t: prior.t }
+        }
+        if !c.has_antecedent_type(start, prior.t) { c.antecedent_types.push(prior.t) }
+        if !c.is_type_subset_of(p, prior.t, initial) { reduction = .Subtype }
+        if prior.incomplete { incomplete = true }
+    }
+    // Delay checking exhaustiveness until the bypass could change the union.
+    if bypass.id != 0 {
+        let prior = c.get_type_at_flow_node(p, f, bypass)
+        if (c.flags(prior.t) & ast.TF_NEVER) == 0 && !c.has_antecedent_type(start, prior.t) &&
+            !c.is_exhaustive_switch_statement(p, p.flow_switch_clause_data_switch_statement(c.flow(p, bypass).node)) {
+            if prior.t == declared && declared == initial {
+                c.antecedent_types.truncate(start)
+                return FlowType { t: prior.t }
+            }
+            c.antecedent_types.push(prior.t)
+            if !c.is_type_subset_of(p, prior.t, initial) { reduction = .Subtype }
+            if prior.incomplete { incomplete = true }
+        }
+    }
+    let result = c.union_of_antecedents(p, f, start, c.antecedent_types.len(), reduction)
+    let joined = c.new_flow_type(result, incomplete)
+    c.antecedent_types.truncate(start)
+    joined
 }
 
 // flow.go:1314
 pub fn Checker.get_union_or_evolving_array_type(mut c: Checker, p: ast.Program, f: FlowState, types: [ast.Ty], subtype_reduction: UnionReduction) -> ast.Ty {
-    base.todo("check: getUnionOrEvolvingArrayType")
+    if c.is_evolving_array_type_list(p, types) {
+        let elements: Vec<ast.Ty> = []
+        for t in types { elements.push(c.get_element_type_of_evolving_array_type(p, t)) }
+        return c.get_evolving_array_type(p, c.get_union_type(p, elements))
+    }
+    let changed: Vec<ast.Ty> = []
+    for i in 0..types.len() {
+        let final_type = c.finalize_evolving_array_type(p, types[i])
+        if final_type != types[i] && changed.len() == 0 {
+            for j in 0..i { changed.push(types[j]) }
+        }
+        if final_type != types[i] || changed.len() != 0 { changed.push(final_type) }
+    }
+    let union = if changed.len() == 0 {
+        c.get_union_type_ex(p, types, subtype_reduction, TypeAlias {}, ast.Ty {})
+    } else { c.get_union_type_ex(p, changed, subtype_reduction, TypeAlias {}, ast.Ty {}) }
+    let result = c.recombine_unknown_type(p, union)
+    let declared = c.flow_states[f.id.to_u64()].declared_type
+    if result != declared && (c.flags(result) & c.flags(declared) & ast.TF_UNION) != 0 {
+        let a = c.types_of(result)
+        let b = c.types_of(declared)
+        if a.len() == b.len() {
+            for i in 0..a.len() { if a.at(c, i) != b.at(c, i) { return result } }
+            return declared
+        }
+    }
+    result
 }
 
 // flow.go:28
 fn Checker.new_flow_type(c: Checker, t: ast.Ty, incomplete: bool) -> FlowType {
     if incomplete && (c.flags(t) & ast.TF_NEVER) != 0 { return FlowType { t: c.silent_never_type, incomplete } }
     FlowType { t, incomplete }
+}
+
+fn Checker.has_antecedent_type(c: Checker, start: u64, t: ast.Ty) -> bool {
+    for i in start..c.antecedent_types.len() { if c.antecedent_types[i] == t { return true } }
+    false
+}
+
+// The union can reenter flow analysis and grow the antecedent stack. Copy short runs to the stack.
+fn Checker.union_of_antecedents(mut c: Checker, p: ast.Program, f: FlowState, start: u64, end: u64, reduction: UnionReduction) -> ast.Ty {
+    if end - start <= 4 {
+        let types = [ast.Ty {}, ast.Ty {}, ast.Ty {}, ast.Ty {}]
+        for i in start..end { types[i - start] = c.antecedent_types[i] }
+        return c.get_union_or_evolving_array_type(p, f, types[0..end - start], reduction)
+    }
+    let types = c.antecedent_types.slice(start, end)
+    c.get_union_or_evolving_array_type(p, f, types, reduction)
 }
