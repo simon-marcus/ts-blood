@@ -1,6 +1,522 @@
-//! Go: transformers/estransforms/object_rest_spread.go.
+//! Go: transformers/estransforms/objectrestspread.go.
 namespace transform.es
 
-pub fn object_rest_spread(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: object rest and spread")
+const NONE: ast.Node = transform.NONE
+const NO_LIST: ast.List = transform.NO_LIST
+
+struct ObjectRestSpread {
+    in_exported_variable_statement: bool = false
+    expression_result_is_unused: bool = false
+    has_parameter_scope: bool = false
+    parameters_with_preceding: Vec<ast.Node> = []
+}
+
+struct ParamScope { has: bool, parameters: Vec<ast.Node> }
+
+pub fn object_rest_spread(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = ObjectRestSpread {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn ObjectRestSpread.visit(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if n.id == 0 { return NONE }
+    let facts = c.reader(p).subtree_facts(n)
+    if (facts & ast.SUB_CONTAINS_ES_OBJECT_REST_OR_SPREAD) == 0 && !tx.has_parameter_scope { return n }
+    // Save the expressionResultIsUnused flag set by the parent for this node, then reset to false for children (the
+    // default). Specific cases below override as needed.
+    let expression_result_is_unused = tx.expression_result_is_unused
+    tx.expression_result_is_unused = false
+    let result = tx.visit_node(mut c, p, n, expression_result_is_unused)
+    tx.expression_result_is_unused = expression_result_is_unused
+    result
+}
+
+priv fn ObjectRestSpread.visit_node(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, expression_result_is_unused: bool) -> ast.Node {
+    let kind = c.reader(p).kind(n)
+    match kind {
+        .SourceFile => tx.visit_source_file(mut c, p, n),
+        .ObjectLiteralExpression => tx.visit_object_literal_expression(mut c, p, n),
+        .BinaryExpression => tx.visit_binary_expression(mut c, p, n, expression_result_is_unused),
+        .ExpressionStatement => {
+            tx.expression_result_is_unused = true
+            c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+        },
+        .ParenthesizedExpression => {
+            tx.expression_result_is_unused = expression_result_is_unused
+            c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+        },
+        .ForOfStatement => tx.visit_for_of_statement(mut c, p, n),
+        .VariableStatement => tx.visit_variable_statement(mut c, p, n),
+        .VariableDeclaration => tx.visit_variable_declaration(mut c, p, n),
+        .CatchClause => tx.visit_catch_clause(mut c, p, n),
+        .Parameter => tx.visit_parameter(mut c, p, n),
+        .Constructor => tx.visit_constructor_declaration(mut c, p, n),
+        .GetAccessor => tx.visit_get_accessor_declaration(mut c, p, n),
+        .SetAccessor => tx.visit_set_accessor_declaration(mut c, p, n),
+        .MethodDeclaration => tx.visit_method_declaration(mut c, p, n),
+        .FunctionDeclaration => tx.visit_function_declaration(mut c, p, n),
+        .ArrowFunction => tx.visit_arrow_function(mut c, p, n),
+        .FunctionExpression => tx.visit_function_expression(mut c, p, n),
+        _ => c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn ObjectRestSpread.visit_source_file(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let visited = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(visited, helpers)
+    visited
+}
+
+priv fn ObjectRestSpread.visit_parameter(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.has_parameter_scope {
+        let preceding = false
+        for parameter in tx.parameters_with_preceding { if parameter == n { preceding = true } }
+        if preceding {
+            let name = c.reader(p).name(n)
+            let mut_name = name
+            if c.reader(p).is_binding_pattern(name) { mut_name = c.new_generated_name_for_node(p, n) }
+            let dot = c.reader(p).dot_dot_dot_token(n)
+            let updated = c.overlay.new_parameter(NO_LIST, dot, mut_name, NONE, NONE, NONE)
+            return c.update(p, updated, n)
+        }
+    }
+    if (c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 {
+        // Binding patterns are converted into a generated name and are evaluated inside the function body.
+        let dot = c.reader(p).dot_dot_dot_token(n)
+        let name = c.new_generated_name_for_node(p, n)
+        let initializer = tx.visit(mut c, p, c.reader(p).initializer(n))
+        let updated = c.overlay.new_parameter(NO_LIST, dot, name, NONE, NONE, initializer)
+        return c.update(p, updated, n)
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+fn collect_parameters_with_preceding(r: ast.Reader, node: ast.Node) -> ParamScope {
+    let started = false
+    let list: Vec<ast.Node> = []
+    let parameters = r.parameters(node)
+    for i in 0..r.list_len(parameters) {
+        let parameter = r.list_at(parameters, i)
+        if started {
+            list.push(parameter)
+        } else if (r.subtree_facts(parameter) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 {
+            started = true
+        }
+    }
+    ParamScope { has: started, parameters: list }
+}
+
+priv fn ObjectRestSpread.enter_parameter_list_context(mut tx: ObjectRestSpread, r: ast.Reader, node: ast.Node) -> ParamScope {
+    let old = ParamScope { has: tx.has_parameter_scope, parameters: std.mem.take(mut tx.parameters_with_preceding) }
+    let scope = collect_parameters_with_preceding(r, node)
+    tx.has_parameter_scope = scope.has
+    tx.parameters_with_preceding = scope.parameters
+    old
+}
+
+priv fn ObjectRestSpread.exit_parameter_list_context(mut tx: ObjectRestSpread, move old: ParamScope) {
+    tx.has_parameter_scope = old.has
+    tx.parameters_with_preceding = old.parameters
+}
+
+priv fn ObjectRestSpread.visit_constructor_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_constructor(modifiers, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_get_accessor_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_get_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_set_accessor_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_set_accessor(modifiers, name, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_method_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let asterisk = c.reader(p).asterisk_token(n)
+    let postfix = c.reader(p).postfix_token(n)
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_method_declaration(modifiers, asterisk, name, postfix, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_function_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let asterisk = c.reader(p).asterisk_token(n)
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_function_declaration(modifiers, asterisk, name, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_arrow_function(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let arrow = c.reader(p).arrow_function_equals_greater_than_token(n)
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_arrow_function(modifiers, NO_LIST, parameters, NONE, NONE, arrow, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.visit_function_expression(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old = tx.enter_parameter_list_context(c.reader(p), n)
+    let modifiers = c.reader(p).modifiers(n)
+    let asterisk = c.reader(p).asterisk_token(n)
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    let parameters = c.visit_nodes(p, c.reader(p).parameters(n)) { mut c, child => tx.visit(mut c, p, child) }
+    let body = tx.transform_function_body(mut c, p, n)
+    tx.exit_parameter_list_context(move old)
+    let updated = c.overlay.new_function_expression(modifiers, asterisk, name, NO_LIST, parameters, NONE, NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ObjectRestSpread.transform_function_body(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    // VisitFunctionBody is not used here because this transformer needs to inject object rest assignments between
+    // visiting the body and merging the variable environment.
+    c.start_variable_environment()
+    let body = tx.visit(mut c, p, c.reader(p).body(n))
+    let extras_before = c.end_variable_environment()
+    c.start_variable_environment()
+    let new_statements = tx.collect_object_rest_assignments(mut c, p, n)
+    let merged = c.end_and_merge_variable_environment(p, extras_before.view_of())
+    let extras = match merged {
+        .Some(m) => m,
+        .None => extras_before
+    }
+    if new_statements.len() == 0 && extras.len() == 0 { return body }
+    let mut_block = body
+    let span_of_body = c.reader(p).span(body)
+    if mut_block.id == 0 { mut_block = c.overlay.new_block(c.overlay.new_node_list([]), true) }
+    let prefix: Vec<ast.Node> = []
+    let suffix: Vec<ast.Node> = []
+    let mut_block_list_span = c.reader(p).span(mut_block)
+    if c.reader(p).is_block(mut_block) {
+        let old_list = c.reader(p).block_statements(mut_block)
+        mut_block_list_span = c.reader(p).list_span(old_list)
+        let items = c.reader(p).list_items(old_list)
+        let custom = false
+        let split_at = items.len()
+        for i in 0..items.len() {
+            let statement = items[i]
+            if !custom && c.reader(p).is_prologue_directive(statement) {
+                prefix.push(statement)
+            } else if (c.emit_flags(statement) & emit.EF_CUSTOM_PROLOGUE) != 0 {
+                custom = true
+                prefix.push(statement)
+            } else {
+                split_at = i
+                break
+            }
+        }
+        for i in split_at..items.len() { suffix.push(items[i]) }
+    } else {
+        let ret = c.overlay.new_return_statement(mut_block)
+        c.overlay.set_span(ret, span_of_body)
+        let empty_list = c.overlay.new_list([], span_of_body, false)
+        mut_block = c.overlay.new_block(empty_list, true)
+        mut_block_list_span = span_of_body
+        suffix.push(ret)
+    }
+    let statements: Vec<ast.Node> = []
+    for statement in prefix { statements.push(statement) }
+    for statement in extras { statements.push(statement) }
+    for statement in new_statements { statements.push(statement) }
+    for statement in suffix { statements.push(statement) }
+    let new_list = c.overlay.new_list(statements, mut_block_list_span, false)
+    let multi_line = c.reader(p).block_multi_line(mut_block)
+    let updated = c.overlay.new_block(new_list, multi_line)
+    c.update(p, updated, mut_block)
+}
+
+priv fn ObjectRestSpread.collect_object_rest_assignments(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> Vec<ast.Node> {
+    let contains_preceding = false
+    let results: Vec<ast.Node> = []
+    let parameters = c.reader(p).list_items(c.reader(p).parameters(node))
+    for parameter in parameters {
+        if contains_preceding {
+            let name = c.reader(p).name(parameter)
+            if c.reader(p).is_binding_pattern(name) {
+                // In cases where a binding pattern is simply '[]' or '{}', we usually don't want to emit a var
+                // declaration; however, in the presence of an initializer, we must emit that expression to preserve
+                // side effects.
+                let element_count = c.reader(p).list_len(c.reader(p).elements(name))
+                let initializer = c.reader(p).initializer(parameter)
+                if element_count > 0 {
+                    let generated = c.new_generated_name_for_node(p, parameter)
+                    let callback = transform.NoAssignmentCallback {}
+                    let declarations = transform.flatten_destructuring_binding(mut c, p, parameter, generated, transform.FlattenLevel.All, false, false, mut callback, { mut c, child => tx.visit(mut c, p, child) })
+                    if declarations.id != 0 {
+                        let decls: Vec<ast.Node> = []
+                        if c.reader(p).is_syntax_list(declarations) {
+                            let children = c.reader(p).syntax_list_children(declarations)
+                            for i in 0..c.reader(p).list_len(children) { decls.push(c.reader(p).list_at(children, i)) }
+                        } else { decls.push(declarations) }
+                        let decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list(decls), ast.NF_NONE)
+                        let statement = c.overlay.new_variable_statement(NO_LIST, decl_list)
+                        c.add_emit_flags(statement, emit.EF_CUSTOM_PROLOGUE)
+                        results.push(statement)
+                    }
+                } else if initializer.id != 0 {
+                    let generated = c.new_generated_name_for_node(p, parameter)
+                    let visited_initializer = tx.visit(mut c, p, initializer)
+                    let assignment = c.new_assignment_expression(generated, visited_initializer)
+                    let statement = c.overlay.new_expression_statement(assignment)
+                    c.add_emit_flags(statement, emit.EF_CUSTOM_PROLOGUE)
+                    results.push(statement)
+                }
+            } else if c.reader(p).initializer(parameter).id != 0 {
+                // Converts a parameter initializer into a function body statement.
+                let parameter_name = c.reader(p).name(parameter)
+                let name = c.clone_node(p, parameter_name)
+                c.overlay.set_span(name, c.reader(p).span(parameter_name))
+                c.add_emit_flags(name, emit.EF_NO_SOURCE_MAP)
+                let initializer = tx.visit(mut c, p, c.reader(p).initializer(parameter))
+                c.add_emit_flags(initializer, emit.EF_NO_SOURCE_MAP | emit.EF_NO_COMMENTS)
+                let assignment = c.new_assignment_expression(name, initializer)
+                let parameter_span = c.reader(p).span(parameter)
+                c.overlay.set_span(assignment, parameter_span)
+                c.add_emit_flags(assignment, emit.EF_NO_COMMENTS)
+                let statement_list = c.overlay.new_node_list([c.overlay.new_expression_statement(assignment)])
+                let block = c.overlay.new_block(statement_list, false)
+                c.overlay.set_span(block, parameter_span)
+                c.add_emit_flags(block, emit.EF_SINGLE_LINE | emit.EF_NO_TRAILING_SOURCE_MAP | emit.EF_NO_TOKEN_SOURCE_MAPS | emit.EF_NO_COMMENTS)
+                let type_check = c.new_type_check(p, c.clone_node(p, name), "undefined")
+                let statement = c.overlay.new_if_statement(type_check, block, NONE)
+                c.overlay.set_span(statement, parameter_span)
+                c.add_emit_flags(statement, emit.EF_NO_TOKEN_SOURCE_MAPS | emit.EF_NO_TRAILING_SOURCE_MAP | emit.EF_CUSTOM_PROLOGUE | emit.EF_NO_COMMENTS | emit.EF_START_ON_NEW_LINE)
+                results.push(statement)
+            }
+        } else if (c.reader(p).subtree_facts(parameter) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 {
+            contains_preceding = true
+            let generated = c.new_generated_name_for_node(p, parameter)
+            let callback = transform.NoAssignmentCallback {}
+            let declarations = transform.flatten_destructuring_binding(mut c, p, parameter, generated, transform.FlattenLevel.ObjectRest, false, true, mut callback, { mut c, child => tx.visit(mut c, p, child) })
+            if declarations.id != 0 {
+                let decls: Vec<ast.Node> = []
+                if c.reader(p).is_syntax_list(declarations) {
+                    let children = c.reader(p).syntax_list_children(declarations)
+                    for i in 0..c.reader(p).list_len(children) { decls.push(c.reader(p).list_at(children, i)) }
+                } else { decls.push(declarations) }
+                let decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list(decls), ast.NF_NONE)
+                let statement = c.overlay.new_variable_statement(NO_LIST, decl_list)
+                c.add_emit_flags(statement, emit.EF_CUSTOM_PROLOGUE)
+                results.push(statement)
+            }
+        }
+    }
+    results
+}
+
+priv fn ObjectRestSpread.visit_catch_clause(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let declaration = c.reader(p).catch_clause_variable_declaration(n)
+    if declaration.id != 0 {
+        let old_name = c.reader(p).name(declaration)
+        if c.reader(p).is_binding_pattern(old_name) && (c.reader(p).subtree_facts(old_name) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 {
+            let name = c.new_generated_name_for_node(p, old_name)
+            let updated_decl = c.update(p, c.overlay.new_variable_declaration(old_name, NONE, NONE, name), declaration)
+            let callback = transform.NoAssignmentCallback {}
+            let visited_bindings = transform.flatten_destructuring_binding(mut c, p, updated_decl, NONE, transform.FlattenLevel.ObjectRest, false, false, mut callback, { mut c, child => tx.visit(mut c, p, child) })
+            let visited_block = tx.visit(mut c, p, c.reader(p).catch_clause_block(n))
+            let mut_block = visited_block
+            if visited_bindings.id != 0 {
+                let decls: Vec<ast.Node> = []
+                if c.reader(p).is_syntax_list(visited_bindings) {
+                    let children = c.reader(p).syntax_list_children(visited_bindings)
+                    for i in 0..c.reader(p).list_len(children) { decls.push(c.reader(p).list_at(children, i)) }
+                } else { decls.push(visited_bindings) }
+                let decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list(decls), ast.NF_NONE)
+                let new_statement = c.overlay.new_variable_statement(NO_LIST, decl_list)
+                let old_list = c.reader(p).block_statements(mut_block)
+                let old_items = c.reader(p).list_items(old_list)
+                let statements: Vec<ast.Node> = [new_statement]
+                for statement in old_items { statements.push(statement) }
+                let list_span = c.reader(p).list_span(old_list)
+                let new_list = c.overlay.new_list(statements, list_span, false)
+                let multi_line = c.reader(p).block_multi_line(mut_block)
+                mut_block = c.update(p, c.overlay.new_block(new_list, multi_line), mut_block)
+            }
+            let new_decl = c.update(p, c.overlay.new_variable_declaration(name, NONE, NONE, NONE), declaration)
+            return c.update(p, c.overlay.new_catch_clause(new_decl, mut_block), n)
+        }
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ObjectRestSpread.visit_variable_statement(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if c.reader(p).has_syntactic_modifier(n, ast.MF_EXPORT) {
+        let old = tx.in_exported_variable_statement
+        tx.in_exported_variable_statement = true
+        let result = c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+        tx.in_exported_variable_statement = old
+        return result
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ObjectRestSpread.visit_variable_declaration(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.in_exported_variable_statement {
+        tx.in_exported_variable_statement = false
+        let result = tx.visit_variable_declaration_worker(mut c, p, n, true)
+        tx.in_exported_variable_statement = true
+        return result
+    }
+    tx.visit_variable_declaration_worker(mut c, p, n, false)
+}
+
+priv fn ObjectRestSpread.visit_variable_declaration_worker(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, exported: bool) -> ast.Node {
+    // If we are here it is because the name contains a binding pattern with a rest somewhere in it.
+    if c.reader(p).is_binding_pattern(c.reader(p).name(n)) && (c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 {
+        let callback = transform.NoAssignmentCallback {}
+        return transform.flatten_destructuring_binding(mut c, p, n, NONE, transform.FlattenLevel.ObjectRest, exported, false, mut callback, { mut c, child => tx.visit(mut c, p, child) })
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ObjectRestSpread.visit_for_of_statement(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).initializer(n)
+    if (c.reader(p).subtree_facts(initializer) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 ||
+        (c.reader(p).is_assignment_pattern(initializer) && c.reader(p).contains_object_rest_or_spread(initializer)) {
+        let initializer_without_parens = c.reader(p).skip_parentheses(initializer)
+        if c.reader(p).is_variable_declaration_list(initializer_without_parens) || c.reader(p).is_assignment_pattern(initializer_without_parens) {
+            let mut_body_location = ast.Span {}
+            let mut_statements_location = ast.Span {}
+            let temp = c.new_temp_variable(p)
+            let binding_statement = c.create_for_of_binding_statement(p, initializer_without_parens, temp)
+            let res = tx.visit(mut c, p, binding_statement)
+            let statements: Vec<ast.Node> = []
+            if res.id != 0 { statements.push(res) }
+            let statement = c.reader(p).statement(n)
+            if c.reader(p).is_block(statement) {
+                let old_list = c.reader(p).block_statements(statement)
+                for i in 0..c.reader(p).list_len(old_list) {
+                    let old_statement = c.reader(p).list_at(old_list, i)
+                    let visited = c.visit_each_child(p, old_statement) { mut c, child => tx.visit(mut c, p, child) }
+                    if visited.id != 0 { statements.push(visited) }
+                }
+                mut_body_location = c.reader(p).span(statement)
+                mut_statements_location = c.reader(p).list_span(old_list)
+            } else if statement.id != 0 {
+                let visited = c.visit_each_child(p, statement) { mut c, child => tx.visit(mut c, p, child) }
+                if visited.id != 0 { statements.push(visited) }
+                mut_body_location = c.reader(p).span(statement)
+                mut_statements_location = c.reader(p).span(statement)
+            }
+            let declaration = c.overlay.new_variable_declaration(temp, NONE, NONE, NONE)
+            let declaration_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([declaration]), ast.NF_LET)
+            c.overlay.set_span(declaration_list, c.reader(p).span(initializer))
+            let old_expression = c.reader(p).expression(n)
+            let expression = c.visit_each_child(p, old_expression) { mut c, child => tx.visit(mut c, p, child) }
+            let statements_list = c.overlay.new_list(statements, mut_statements_location, false)
+            let block = c.overlay.new_block(statements_list, true)
+            c.overlay.set_span(block, mut_body_location)
+            let await_modifier = c.reader(p).for_of_statement_await_modifier(n)
+            let updated = c.overlay.new_for_of_statement(await_modifier, declaration_list, expression, block)
+            return c.update(p, updated, n)
+        }
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ObjectRestSpread.visit_binary_expression(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, expression_result_is_unused: bool) -> ast.Node {
+    if c.reader(p).is_destructuring_assignment(n) && c.reader(p).contains_object_rest_or_spread(c.reader(p).binary_expression_left(n)) {
+        let callback = transform.NoAssignmentCallback {}
+        return transform.flatten_destructuring_assignment(mut c, p, n, !expression_result_is_unused, transform.FlattenLevel.ObjectRest, mut callback, { mut c, child => tx.visit(mut c, p, child) })
+    }
+    if c.reader(p).kind(c.reader(p).binary_expression_operator_token(n)) is .CommaToken {
+        tx.expression_result_is_unused = true
+        let left = tx.visit(mut c, p, c.reader(p).binary_expression_left(n))
+        tx.expression_result_is_unused = expression_result_is_unused
+        let right = tx.visit(mut c, p, c.reader(p).binary_expression_right(n))
+        let operator = c.reader(p).binary_expression_operator_token(n)
+        let updated = c.overlay.new_binary_expression(NO_LIST, left, NONE, operator, right)
+        return c.update(p, updated, n)
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ObjectRestSpread.visit_object_literal_expression(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if (c.reader(p).subtree_facts(n) & ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD) == 0 {
+        return c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+    }
+    // Spread elements emit like so: non-spread elements are chunked together into object literals, and then all are
+    // passed to __assign: { a, ...o, b } => __assign(__assign({a}, o), {b});
+    let objects = tx.chunk_object_literal_elements(mut c, p, c.reader(p).properties(n))
+    let parts = objects
+    if parts.len() > 0 && c.reader(p).kind(parts[0]) != .ObjectLiteralExpression {
+        let empty = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), false)
+        let prefixed: Vec<ast.Node> = [empty]
+        for obj in parts { prefixed.push(obj) }
+        parts = prefixed
+    }
+    let expression = parts[0]
+    if parts.len() > 1 {
+        let result = expression
+        for i in 1..parts.len() {
+            result = c.new_assign_helper(p, [result, parts[i]])
+        }
+        return result
+    }
+    c.new_assign_helper(p, parts)
+}
+
+priv fn ObjectRestSpread.chunk_object_literal_elements(mut tx: ObjectRestSpread, mut c: emit.EmitContext, p: ast.Program, list: ast.List) -> Vec<ast.Node> {
+    if list.id == 0 || c.reader(p).list_len(list) == 0 { return [] }
+    let elements = c.reader(p).list_items(list)
+    let chunk_object: Vec<ast.Node> = []
+    let objects: Vec<ast.Node> = []
+    for e in elements {
+        if c.reader(p).kind(e) is .SpreadAssignment {
+            if chunk_object.len() > 0 {
+                let chunk_list = c.overlay.new_node_list(chunk_object)
+                objects.push(c.overlay.new_object_literal_expression(chunk_list, false))
+                chunk_object.clear()
+            }
+            let target = c.reader(p).expression(e)
+            objects.push(tx.visit(mut c, p, target))
+        } else {
+            let elem = if c.reader(p).kind(e) is .PropertyAssignment {
+                let name = c.reader(p).name(e)
+                let initializer = tx.visit(mut c, p, c.reader(p).initializer(e))
+                c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, initializer)
+            } else {
+                tx.visit(mut c, p, e)
+            }
+            chunk_object.push(elem)
+        }
+    }
+    if chunk_object.len() > 0 {
+        let chunk_list = c.overlay.new_node_list(chunk_object)
+        objects.push(c.overlay.new_object_literal_expression(chunk_list, false))
+    }
+    objects
 }
