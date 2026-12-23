@@ -1,0 +1,135 @@
+namespace syntax.parse
+
+fn skip_blanks(text: [u8], start: u64) -> u64 {
+    let i = start
+    while i < text.len() && (text[i] == 32 || text[i] == 9) { i += 1 }
+    i
+}
+
+fn skip_non_blanks(text: [u8], start: u64) -> u64 {
+    let i = start
+    while i < text.len() && !(text[i] is 32 | 9 | 13 | 10) { i += 1 }
+    i
+}
+
+fn extract_name(text: [u8], mut i: u64) -> str {
+    let start = i
+    while i < text.len() {
+        let ch = text[i]
+        if !(ch == 45 || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) { break }
+        i += 1
+    }
+    std.text.ascii_lower_str(string_of(text[start..i]))
+}
+
+fn parse_single_line(text: [u8], comment: ast.CommentRange, mut pragmas: Vec<ast.Pragma>) {
+    let triple = text.len() > 2 && text[2] == 47
+    let i = skip_blanks(text, if triple { 3 } else { 2 })
+    if i == text.len() { return }
+    if text[i] == 64 {
+        i += 1
+        let name = extract_name(text, mut i)
+        if name == "ts-check" || name == "ts-nocheck" {
+            pragmas.push(ast.Pragma { comment, name: move name, args: [] })
+        }
+        return
+    }
+    if !triple || text[i] != 60 { return }
+    i += 1
+    if extract_name(text, mut i) != "reference" { return }
+    let args: Vec<ast.PragmaArgument> = []
+    loop {
+        i = skip_blanks(text, i)
+        let name = extract_name(text, mut i)
+        if name == "" { break }
+        i = skip_blanks(text, i)
+        if i >= text.len() || text[i] != 61 { break }
+        i = skip_blanks(text, i + 1)
+        if i >= text.len() || !(text[i] is 34 | 39) { break }
+        let quote = text[i]
+        let start = i + 1
+        i = start
+        while i < text.len() && text[i] != quote { i += 1 }
+        if i == text.len() { break }
+        let span = ast.Span { pos: comment.span.pos + start.to_u32(), end: comment.span.pos + i.to_u32() }
+        let slot = args.len()
+        for j in 0..args.len() { if args[j].name == name { slot = j
+            break } }
+        let arg = ast.PragmaArgument { span, name: move name, value: string_of(text[start..i]) }
+        if slot == args.len() { args.push(move arg) } else { args[slot] = move arg }
+        i += 1
+    }
+    pragmas.push(ast.Pragma { comment, name: "reference", args: move args })
+}
+
+fn parse_multiline(raw: [u8], comment: ast.CommentRange, mut pragmas: Vec<ast.Pragma>) {
+    let end = if raw.ends_with("*/") { raw.len() - 2 } else { raw.len() }
+    let text = raw[0..end]
+    let i: u64 = 2
+    while i < end {
+        if text[i] != 64 { i += 1
+            continue }
+        i += 1
+        let limit = skip_non_blanks(text, i)
+        if i == limit { continue }
+        let name = std.text.ascii_lower_str(string_of(text[i..limit]))
+        if name == "jsx" || name == "jsxfrag" || name == "jsximportsource" || name == "jsxruntime" {
+            let start = skip_blanks(text, limit)
+            let stop = skip_non_blanks(text, start)
+            if start != stop {
+                let span = ast.Span { pos: comment.span.pos + start.to_u32(), end: comment.span.pos + stop.to_u32() }
+                let arg = ast.PragmaArgument { span, name: "factory", value: string_of(text[start..stop]) }
+                pragmas.push(ast.Pragma { comment, name: move name, args: [move arg] })
+            }
+        }
+        // Only the first @-word on a line can supply a pragma.
+        while i < end && !(text[i] is 10 | 13) {
+            if text[i] == 0xe2 && i + 2 < end && text[i + 1] == 0x80 && (text[i + 2] is 0xa8 | 0xa9) { break }
+            i += 1
+        }
+    }
+}
+
+fn Parser.process_pragmas_into_fields(mut p: Parser, mut info: ast.FileRec) {
+    info.pragmas.clear()
+    info.referenced_files.clear()
+    info.lib_reference_directives.clear()
+    info.type_reference_directives.clear()
+    info.check_js_directive = .None
+    for c in syntax.scan.get_leading_comment_ranges(info.text, 0) {
+        let comment = ast.CommentRange { span: ast.Span { pos: c.pos, end: c.end }, kind: c.kind, has_trailing_new_line: c.has_trailing_new_line }
+        let raw = info.text.view_of()[c.pos.to_u64()..c.end.to_u64()]
+        if c.kind == ast.Kind.SingleLineCommentTrivia { parse_single_line(raw, comment, mut info.pragmas) }
+        if c.kind == ast.Kind.MultiLineCommentTrivia { parse_multiline(raw, comment, mut info.pragmas) }
+    }
+    for pragma in info.pragmas {
+        if pragma.name == "ts-check" || pragma.name == "ts-nocheck" {
+            info.check_js_directive = .Some(ast.CheckJsDirective { enabled: pragma.name == "ts-check", comment: pragma.comment })
+            continue
+        }
+        if pragma.name != "reference" || pragma.get_pragma_argument("no-default-lib") == "true" { continue }
+        let preserve = pragma.get_pragma_argument("preserve") == "true"
+        let found = false
+        for key in ["types", "lib", "path"] {
+            for arg in pragma.args {
+                if arg.name != key { continue }
+                found = true
+                let item = ast.FileReference { span: arg.span, file_name: arg.value.clone(), preserve }
+                if key == "types" {
+                    for mode in pragma.args {
+                        if mode.name == "resolution-mode" {
+                            if mode.value == "import" { item.resolution_mode = ast.MODULE_ES_NEXT }
+                            else if mode.value == "require" { item.resolution_mode = ast.MODULE_COMMON_JS }
+                            else { let _ = p.parse_error_at_range(mode.span, diag.X_RESOLUTION_MODE_SHOULD_BE_EITHER_REQUIRE_OR_IMPORT, []) }
+                        }
+                    }
+                    info.type_reference_directives.push(move item)
+                } else if key == "lib" { info.lib_reference_directives.push(move item) }
+                else { info.referenced_files.push(move item) }
+                break
+            }
+            if found { break }
+        }
+        if !found { let _ = p.parse_error_at_range(pragma.comment.span, diag.INVALID_REFERENCE_DIRECTIVE_SYNTAX, []) }
+    }
+}

@@ -1,0 +1,86 @@
+namespace syntax.parse
+
+fn Parser.parse_json_text(mut p: Parser, text: [u8]) -> ast.Node {
+    let pos = p.node_pos()
+    let start = p.scratch.len()
+    let value = ast.Node {}
+    while p.token != ast.Kind.EndOfFile {
+        let expr = match p.token {
+            .OpenBracketToken => p.parse_array_literal_expression(text),
+            .TrueKeyword | .FalseKeyword | .NullKeyword => p.parse_token_node(text),
+            .MinusToken => {
+                if p.look_ahead({ q => q.next_token(text) == ast.Kind.NumericLiteral && q.next_token(text) != ast.Kind.ColonToken }) { p.parse_prefix_unary_expression(text) } else { p.parse_object_literal_expression(text) }
+            },
+            .NumericLiteral | .StringLiteral => {
+                if p.look_ahead({ q => q.next_token(text) != ast.Kind.ColonToken }) { p.parse_literal_expression(text) } else { p.parse_object_literal_expression(text) }
+            },
+            _ => p.parse_object_literal_expression(text),
+        }
+        p.scratch.push(expr)
+        if p.scratch.len() == start + 1 && p.token != ast.Kind.EndOfFile {
+            let _ = p.parse_error_at_current_token(diag.UNEXPECTED_TOKEN, [])
+        }
+    }
+    if p.scratch.len() > start {
+        if p.scratch.len() == start + 1 {
+            value = p.scratch[start]
+            p.scratch.truncate(start)
+        } else {
+            let items = p.finish_list(start, pos, p.node_pos())
+            value = p.finish_node(p.tree.new_array_literal_expression(items, false), pos)
+        }
+        let stmt = p.finish_node(p.tree.new_expression_statement(value), pos)
+        p.scratch.push(stmt)
+    }
+    let statements = p.finish_list(start, pos, p.node_pos())
+    let eof = p.parse_expected_token(text, .EndOfFile)
+    let root = p.finish_node(p.tree.new_source_file(statements, eof), pos)
+    p.validate_json_value(text, value)
+    root
+}
+
+fn Parser.json_error(mut p: Parser, text: [u8], n: ast.Node, message: diag.Message) {
+    let span = p.tree.span(n)
+    if !p.tree.node_is_missing(n) { span.pos = syntax.scan.skip_trivia(text, span.pos) }
+    p.diagnostics.push(ast.FileDiagnostic { span, message })
+}
+
+fn Parser.validate_json_string(mut p: Parser, text: [u8], n: ast.Node) {
+    if p.tree.kind(n) != ast.Kind.StringLiteral || (p.tree.string_literal_token_flags(n) & ast.TOK_SINGLE_QUOTE) != 0 {
+        p.json_error(text, n, diag.STRING_LITERAL_WITH_DOUBLE_QUOTES_EXPECTED)
+    }
+}
+
+fn Parser.validate_json_value(mut p: Parser, text: [u8], n: ast.Node) {
+    if n.id == 0 { return }
+    match p.tree.kind(n) {
+        .TrueKeyword | .FalseKeyword | .NullKeyword | .NumericLiteral => return,
+        .StringLiteral => { p.validate_json_string(text, n)
+            return },
+        .PrefixUnaryExpression => {
+            if p.tree.prefix_unary_expression_operator(n) == ast.Kind.MinusToken &&
+                p.tree.kind(p.tree.prefix_unary_expression_operand(n)) == ast.Kind.NumericLiteral { return }
+        },
+        .ArrayLiteralExpression => {
+            let list = p.tree.array_literal_expression_elements(n)
+            for i in 0..p.tree.list_len(list) { p.validate_json_value(text, p.tree.list_at(list, i)) }
+            return
+        },
+        .ObjectLiteralExpression => {
+            let list = p.tree.object_literal_expression_properties(n)
+            for i in 0..p.tree.list_len(list) {
+                let prop = p.tree.list_at(list, i)
+                if p.tree.kind(prop) != ast.Kind.PropertyAssignment {
+                    p.json_error(text, prop, diag.PROPERTY_ASSIGNMENT_EXPECTED)
+                    continue
+                }
+                let name = p.tree.name(prop)
+                if name.id != 0 { p.validate_json_string(text, name) }
+                p.validate_json_value(text, p.tree.property_assignment_initializer(prop))
+            }
+            return
+        },
+        _ => {},
+    }
+    p.json_error(text, n, diag.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL)
+}

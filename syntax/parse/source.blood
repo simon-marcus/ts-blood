@@ -1,0 +1,174 @@
+namespace syntax.parse
+
+/// The file owns its bytes. Use parse_owned when the loader can transfer its buffer.
+pub fn parse_source_file(text: [u8], options: ast.ParseOptions, file_name: str, path_key: str) -> ast.File {
+    let buffer = std.bytes.Bytes.with_capacity(text.len())
+    buffer.push_bytes(text)
+    parse_owned(std.bytes.Bytes.into_vec(move buffer), options, file_name.clone(), path_key.clone())
+}
+
+pub fn parse_json(text: [u8], file_name: str) -> ast.File {
+    parse_source_file(text, ast.ParseOptions { script_kind: JSON }, file_name, file_name)
+}
+
+pub fn parse_owned(move text: Vec<u8>, options: ast.ParseOptions, move file_name: str, move path_key: str) -> ast.File {
+    assert options.script_kind != 0
+    let p = Parser.new(options)
+    let info = ast.FileRec.new(move file_name, move path_key, move text)
+    info.options = options
+    info.options.language_variant = if p.language_variant is .JSX { 1 } else { 0 }
+    info.is_declaration_file = options.script_kind != JSON && base.path.is_declaration_file_name(info.file_name)
+    let _ = p.next_token(info.text)
+    if options.script_kind == JSON {
+        info.root = p.parse_json_text(info.text)
+    } else {
+        if info.is_declaration_file { p.context_flags |= ast.NF_AMBIENT }
+        info.root = p.parse_source_file_worker(info.text)
+    }
+    p.finish_source_file(mut info)
+    if !info.is_declaration_file && !info.external_module_indicator.is_none() && p.possible_await_spans.len() != 0 {
+        info.root = p.reparse_top_level_await(info.text, info.root)
+        if (p.context_flags & ast.NF_JAVA_SCRIPT_FILE) != 0 {
+            p.common_js_module_indicator = find_common_js(p.tree, info.root)
+        }
+        p.finish_source_file(mut info)
+    }
+    info.diagnostics = move p.diagnostics
+    info.js_diagnostics = move p.js_diagnostics
+    info.jsdoc_diagnostics = move p.jsdoc_diagnostics
+    info.reparsed_clones = move p.reparsed_clones
+    info.jsdoc = move p.jsdoc_infos
+    if options.script_kind != JSON { collect_external_module_references(p.tree, p.atoms, mut info) }
+    ast.File { info: move info, tree: move p.tree, atoms: move p.atoms, symbols: ast.Symbols.new(), flows: ast.Flows.new() }
+}
+
+fn Parser.parse_source_file_worker(mut p: Parser, text: [u8]) -> ast.Node {
+    let frame = p.begin_list(PC_SOURCE_ELEMENTS)
+    while p.token != ast.Kind.EndOfFile {
+        if p.is_list_element(text, PC_SOURCE_ELEMENTS, false) {
+            p.statement_has_await_identifier = false
+            let statement = p.parse_statement(text)
+            p.append_element(frame, statement)
+            if p.statement_has_await_identifier && (p.tree.flags(statement) & ast.NF_AWAIT_CONTEXT) == 0 {
+                let end = (p.scratch.len() - frame.start).to_u32()
+                let count = p.possible_await_spans.len()
+                if count > 0 && p.possible_await_spans[count - 1] == end - 1 {
+                    p.possible_await_spans[count - 1] = end
+                } else {
+                    p.possible_await_spans.push(end - 1)
+                    p.possible_await_spans.push(end)
+                }
+            }
+        } else if p.abort_parsing_list_or_move_to_next_token(text, PC_SOURCE_ELEMENTS) { break }
+    }
+    p.parsing_contexts = frame.saved
+    let end = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let eof = p.parse_token_node(text)
+    let _ = p.with_jsdoc(text, eof, jsdoc)
+    for n in p.reparse_list { p.scratch.push(n) }
+    p.reparse_list.clear()
+    let statements = p.finish_list(frame.start, frame.pos, end)
+    p.finish_node(p.tree.new_source_file(statements, eof), frame.pos)
+}
+
+fn find_common_js(t: ast.Tree, root: ast.Node) -> ast.Node {
+    t.find_child_node(root) { n => is_common_js_module_indicator(t, n) }
+}
+
+fn Parser.finish_source_file(mut p: Parser, mut info: ast.FileRec) {
+    info.comment_directives.clear()
+    for d in p.scanner.comment_directives {
+        let kind = match d.kind {
+            .ExpectError => ast.CommentDirectiveKind.ExpectError,
+            .Ignore => ast.CommentDirectiveKind.Ignore,
+            .Unknown => ast.CommentDirectiveKind.Unknown,
+        }
+        info.comment_directives.push(ast.CommentDirective { kind, span: ast.Span { pos: d.loc.pos, end: d.loc.end } })
+    }
+    p.process_pragmas_into_fields(mut info)
+    p.tree.nodes[info.root.id.to_u64()].flags |= p.source_flags
+    info.identifier_count = p.identifier_count
+    info.node_count = p.tree.nodes.len().to_u32() - 1
+    info.text_count = 0
+    for n in p.tree.nodes {
+        if n.kind is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral |
+            .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle |
+            .TemplateTail | .JsxText | .JSDocText | .JSDocLink | .JSDocLinkCode | .JSDocLinkPlain {
+            info.text_count += 1
+        }
+    }
+    info.has_lazy_jsdoc = !p.is_java_script()
+    let _ = p.tree.aggregate_subtree_facts(info.root)
+    info.external_module_indicator = p.tree.get_external_module_indicator(info)
+    info.common_js_module_indicator = ast.Node {}
+    if info.external_module_indicator.id == 0 || info.external_module_indicator == info.root {
+        if p.common_js_module_indicator.is_none() && p.jsdoc_has_common_js_construct {
+            p.common_js_module_indicator = find_common_js(p.tree, info.root)
+        }
+        info.common_js_module_indicator = p.common_js_module_indicator
+    }
+}
+
+// A top-level await may absorb following statements. Advance until the original and
+// new statement boundaries coincide, retaining diagnostics only for copied ranges.
+fn Parser.reparse_top_level_await(mut p: Parser, text: [u8], root: ast.Node) -> ast.Node {
+    let statements = p.tree.source_file_statements(root)
+    let span = p.tree.list_span(statements)
+    let count = p.tree.list_len(statements)
+    let saved = std.mem.take(mut p.diagnostics)
+    let start = p.scratch.len()
+    let i: u64 = 0
+    let after: u32 = 0
+    loop {
+        let next = if i < p.possible_await_spans.len() { p.possible_await_spans[i] } else { count }
+        if after < count {
+            let first_pos = p.tree.span(p.tree.list_at(statements, after)).pos
+            let limit = if next == count { 0xffffffffu32 } else { p.tree.span(p.tree.list_at(statements, next)).pos }
+            for j in after..next { p.scratch.push(p.tree.list_at(statements, j)) }
+            for d in saved {
+                if d.span.pos >= first_pos && d.span.pos < limit { p.diagnostics.push(d.clone()) }
+            }
+        }
+        if next == count { break }
+        let state = p.mark()
+        p.context_flags |= ast.NF_AWAIT_CONTEXT
+        p.scanner.reset_pos(p.tree.span(p.tree.list_at(statements, next)).pos)
+        let _ = p.next_token(text)
+        after = p.possible_await_spans[i + 1]
+        while p.token != ast.Kind.EndOfFile {
+            let before = p.node_pos()
+            let statement = p.parse_statement(text)
+            p.scratch.push(statement)
+            if before == p.node_pos() { let _ = p.next_token(text) }
+            if after < count {
+                let last = p.tree.span(p.tree.list_at(statements, after - 1)).end
+                let end = p.tree.span(statement).end
+                if end == last { break }
+                if end > last {
+                    i += 2
+                    after = if i < p.possible_await_spans.len() { p.possible_await_spans[i + 1] } else { count }
+                }
+            }
+        }
+        state.diagnostics_len = p.diagnostics.len()
+        p.rewind(state)
+        i += 2
+    }
+    let list = p.finish_list(start, span.pos, span.end)
+    let eof = p.tree.source_file_end_of_file_token(root)
+    p.finish_node(p.tree.new_source_file(list, eof), span.pos)
+}
+
+/// A zero root indicates an invalid or partially consumed entity name.
+pub fn parse_isolated_entity_name(text: [u8]) -> ast.File {
+    let p = Parser.new(ast.ParseOptions { script_kind: JS })
+    let _ = p.next_token(text)
+    let entity = p.parse_entity_name(text, true, false, diag.Message.none())
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_bytes(text)
+    let info = ast.FileRec.new("", "", std.bytes.Bytes.into_vec(move buf))
+    info.options = p.opts
+    if p.token == ast.Kind.EndOfFile && p.diagnostics.len() == 0 { info.root = entity }
+    ast.File { info: move info, tree: move p.tree, atoms: move p.atoms, symbols: ast.Symbols.new(), flows: ast.Flows.new() }
+}
