@@ -28,22 +28,62 @@ pub fn Checker.is_mixin_constructor_type(mut c: Checker, p: ast.Program, t: ast.
 
 // checker.go:17551
 pub fn Checker.signature_has_rest_parameter(c: Checker, p: ast.Program, sig: ast.Sig) -> bool {
-    base.todo("check: signatureHasRestParameter")
+    (c.signature(sig).flags & ast.SIG_HAS_REST_PARAMETER) != 0
 }
 
 // checker.go:17555
 pub fn Checker.get_type_of_parameter(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfParameter")
+    let d = c.sym_value_declaration(p, symbol)
+    c.add_optionality_ex(p, c.get_type_of_symbol(p, symbol), false, d.id != 0 && (p.tree.initializer(d).id != 0 || is_optional_declaration(p, d)))
 }
 
 // checker.go:17845
 pub fn Checker.get_declared_type_of_class_or_interface(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfClassOrInterface")
+    let at = c.declared_type_links.place(symbol.id)
+    if c.declared_type_links.rows[at].declared_type.id == 0 {
+        let kind = if (c.sym_flags(p, symbol) & ast.SF_CLASS) != 0 { ast.OF_CLASS } else { ast.OF_INTERFACE }
+        let t = c.new_object_type(kind, symbol)
+        c.declared_type_links.rows[at].declared_type = t
+        let outer = c.get_outer_type_parameters_of_class_or_interface(p, symbol)
+        let parameters = c.append_local_type_parameters_of_class_or_interface_or_type_alias(p, outer, symbol)
+        // Classes always get a this type. Interfaces can omit it only if their bases do too.
+        if !parameters.is_nil() || kind == ast.OF_CLASS || !c.is_thisless_interface(p, symbol) {
+            c.set_object_flags(t, c.object_flags(t) | ast.OF_REFERENCE)
+            let i = c.as_interface(t)
+            let this_type = c.new_type_parameter(symbol)
+            c.interfaces[i].this_type = this_type
+            c.type_parameters[c.as_type_parameter(this_type)].is_this_type = true
+            c.type_parameters[c.as_type_parameter(this_type)].constraint = t
+            c.interfaces[i].all_type_parameters = c.append_tys(parameters, this_type)
+            c.interfaces[i].outer_type_parameter_count = outer.len()
+            let args = c.interface_type_parameters(t)
+            c.objects[c.as_object(t)].resolved_type_arguments = args
+            c.set_instantiation_of(.Type(t), get_type_list_key(c, args), t)
+            c.objects[c.as_object(t)].target = t
+        }
+    }
+    c.declared_type_links.rows[at].declared_type
 }
 
 // checker.go:17882
 pub fn Checker.is_thisless_interface(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isThislessInterface")
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let d = declarations.at(c, p, i)
+        if p.kind(d) != .InterfaceDeclaration { continue }
+        if (p.flags(d) & ast.NF_CONTAINS_THIS) != 0 { return false }
+        let bases = p.tree.get_extends_heritage_clause_elements(d)
+        for j in 0..p.list_len(bases) {
+            let name = p.tree.get_heritage_clause_element_name(p.list_at(bases, j))
+            if p.tree.is_entity_name(name) || p.tree.is_entity_name_expression(name) {
+                let s = c.resolve_entity_name(p, name, ast.SF_TYPE, true, false, ast.Node {})
+                if s.id == 0 || (c.sym_flags(p, s) & ast.SF_INTERFACE) == 0 || c.interface(c.get_declared_type_of_class_or_interface(p, s)).this_type.id != 0 {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 // checker.go:19926
@@ -103,52 +143,144 @@ pub fn Checker.has_base_type(mut c: Checker, p: ast.Program, t: ast.Ty, check_ba
 
 // checker.go:24729
 pub fn Checker.get_outer_type_parameters_of_class_or_interface(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> Tys {
-    base.todo("check: getOuterTypeParametersOfClassOrInterface")
+    let d = c.get_class_or_interface_like_declaration(p, symbol)
+    assert(d.id != 0)
+    c.get_outer_type_parameters(p, d, false)
 }
 
 // checker.go:24736
 pub fn Checker.get_class_or_interface_like_declaration(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Node {
-    base.todo("check: getClassOrInterfaceLikeDeclaration")
+    if (c.sym_flags(p, symbol) & (ast.SF_CLASS | ast.SF_FUNCTION)) != 0 { return c.sym_value_declaration(p, symbol) }
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let d = declarations.at(c, p, i)
+        if p.kind(d) == .InterfaceDeclaration { return d }
+        if p.kind(d) == .VariableDeclaration {
+            let init = p.tree.initializer(d)
+            if init.id != 0 && (p.kind(init) is .FunctionExpression | .ArrowFunction) { return d }
+        }
+    }
+    ast.Node {}
 }
 
 // checker.go:24752
 pub fn Checker.can_get_type_parameters_of_class_or_interface(c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: canGetTypeParametersOfClassOrInterface")
+    c.get_class_or_interface_like_declaration(p, symbol).id != 0
 }
 
 // checker.go:24757
 pub fn Checker.get_outer_type_parameters(mut c: Checker, p: ast.Program, node: ast.Node, include_this_types: bool) -> Tys {
-    base.todo("check: getOuterTypeParameters")
+    let n = p.parent(node)
+    while n.id != 0 {
+        let kind = p.kind(n)
+        if kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .CallSignature | .ConstructSignature |
+            .MethodSignature | .FunctionType | .ConstructorType | .FunctionDeclaration | .MethodDeclaration |
+            .FunctionExpression | .ArrowFunction | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .ConditionalType {
+            let outer = c.get_outer_type_parameters(p, n, include_this_types)
+            if ((kind is .FunctionExpression | .ArrowFunction) || p.tree.is_object_literal_method(n)) && c.is_context_sensitive(p, n) {
+                let sigs = c.get_signatures_of_type(p, c.get_type_of_symbol(p, c.get_symbol_of_declaration(p, n)), .Call)
+                if sigs.len() != 0 {
+                    let parameters = c.sig_type_parameters(sigs.at(c, 0))
+                    if parameters.len() != 0 { return c.concat_outer_parameters(outer, parameters) }
+                }
+            }
+            if kind == .MappedType {
+                return c.append_tys(outer, c.get_declared_type_of_type_parameter(p, c.get_symbol_of_declaration(p, p.mapped_type_type_parameter(n))))
+            }
+            if kind == .ConditionalType { return c.concat_outer_parameters(outer, c.get_infer_type_parameters(p, n)) }
+            let all = c.append_type_parameters(p, outer, nodes_of(p, p.tree.type_parameters(n)))
+            if include_this_types && (kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration) {
+                let t = c.get_declared_type_of_class_or_interface(p, c.get_symbol_of_declaration(p, n))
+                let this_type = c.interface(t).this_type
+                if this_type.id != 0 { return c.append_tys(all, this_type) }
+            }
+            return all
+        }
+        n = p.parent(n)
+    }
+    Tys {}
 }
 
 // checker.go:24795
 pub fn Checker.get_infer_type_parameters(mut c: Checker, p: ast.Program, node: ast.Node) -> Tys {
-    base.todo("check: getInferTypeParameters")
+    let result: Vec<ast.Ty> = []
+    let locals = p.locals(node)
+    for i in 0..c.table_len(p, locals) {
+        let symbol = c.table_entry(p, locals, i).symbol
+        if (c.sym_flags(p, symbol) & ast.SF_TYPE_PARAMETER) != 0 { result.push(c.get_declared_type_of_symbol(p, symbol)) }
+    }
+    if result.is_empty() { return Tys {} }
+    base.sort_func(mut result, { a, b => c.compare_types(p, a, b) })
+    c.tys(result)
 }
 
 // checker.go:24808
 pub fn Checker.get_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> Tys {
-    base.todo("check: getLocalTypeParametersOfClassOrInterfaceOrTypeAlias")
+    c.append_local_type_parameters_of_class_or_interface_or_type_alias(p, Tys {}, symbol)
 }
 
 // checker.go:24812
 pub fn Checker.append_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, p: ast.Program, types: Tys, symbol: ast.Sym) -> Tys {
-    base.todo("check: appendLocalTypeParametersOfClassOrInterfaceOrTypeAlias")
+    let result = types
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let n = declarations.at(c, p, i)
+        if (p.kind(n) is .InterfaceDeclaration | .ClassDeclaration | .ClassExpression) || is_type_alias(p, n) {
+            result = c.append_type_parameters(p, result, nodes_of(p, p.tree.type_parameters(n)))
+        }
+    }
+    result
 }
 
 // checker.go:24824
 pub fn Checker.append_type_parameters(mut c: Checker, p: ast.Program, type_parameters: Tys, declarations: Nodes) -> Tys {
-    base.todo("check: appendTypeParameters")
+    let result = type_parameters
+    for i in 0..declarations.len() {
+        let t = c.get_declared_type_of_type_parameter(p, c.get_symbol_of_declaration(p, declarations.at(c, p, i)))
+        if !result.contains(c, t) { result = c.append_tys(result, t) }
+    }
+    result
 }
 
 // checker.go:24831
 pub fn Checker.get_declared_type_of_type_parameter(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfTypeParameter")
+    let at = c.declared_type_links.place(symbol.id)
+    if c.declared_type_links.rows[at].declared_type.id == 0 {
+        c.declared_type_links.rows[at].declared_type = c.new_type_parameter(symbol)
+    }
+    c.declared_type_links.rows[at].declared_type
 }
 
 // checker.go:24839
 pub fn Checker.get_declared_type_of_type_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfTypeAlias")
+    let at = c.type_alias_links.place(symbol.id)
+    if c.type_alias_links.rows[at].declared_type.id == 0 {
+        if !c.push_type_resolution(.Symbol(symbol), .DeclaredType) { return c.error_type }
+        let declarations = c.sym_declarations(p, symbol)
+        let d = ast.Node {}
+        for i in 0..declarations.len() {
+            let n = declarations.at(c, p, i)
+            if p.kind(n) is .TypeAliasDeclaration | .JSTypeAliasDeclaration { d = n; break }
+        }
+        let t = c.get_type_from_type_node(p, p.tree.type_node(d))
+        if c.pop_type_resolution() {
+            let parameters = c.get_local_type_parameters_of_class_or_interface_or_type_alias(p, symbol)
+            if parameters.len() != 0 {
+                c.type_alias_links.rows[at].type_parameters = parameters
+                c.type_alias_links.rows[at].has_instantiations = true
+                c.set_instantiation_of(.Alias(symbol), get_type_list_key(c, parameters), t)
+            }
+            if t == c.intrinsic_marker_type && c.atom_text(p, c.sym_name(p, symbol)).eq("BuiltinIteratorReturn") {
+                t = c.get_builtin_iterator_return_type(p)
+            }
+        } else {
+            let name = p.tree.name(d)
+            let _ = c.error(p, if name.id == 0 { d } else { name }, diag.TYPE_ALIAS_0_CIRCULARLY_REFERENCES_ITSELF, [.Text(c.symbol_to_string(p, symbol))])
+            t = c.error_type
+        }
+        if c.type_alias_links.rows[at].declared_type.id == 0 { c.type_alias_links.rows[at].declared_type = t }
+    }
+    c.type_alias_links.rows[at].declared_type
 }
 
 // checker.go:24877
@@ -198,7 +330,11 @@ pub fn Checker.evaluate_enum_member(mut c: Checker, p: ast.Program, expr: ast.No
 
 // checker.go:25096
 pub fn Checker.get_declared_type_of_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfAlias")
+    let at = c.declared_type_links.place(symbol.id)
+    if c.declared_type_links.rows[at].declared_type.id == 0 {
+        c.declared_type_links.rows[at].declared_type = c.get_declared_type_of_symbol(p, c.resolve_alias(p, symbol))
+    }
+    c.declared_type_links.rows[at].declared_type
 }
 
 // evaluator/evaluator.go:18
@@ -240,4 +376,12 @@ pub fn Checker.any_to_string(c: Checker, p: ast.Program, v: Value) -> Vec<u8> {
 // evaluator/evaluator.go:156
 pub fn Checker.is_truthy(c: Checker, p: ast.Program, v: Value) -> bool {
     base.todo("check: evaluator.IsTruthy")
+}
+
+priv fn Checker.concat_outer_parameters(mut c: Checker, outer: Tys, inner: Tys) -> Tys {
+    if inner.len() == 0 { return outer }
+    if outer.len() == 0 { return inner }
+    let all = outer.to_vec(c)
+    for i in 0..inner.len() { all.push(inner.at(c, i)) }
+    c.tys(all)
 }
