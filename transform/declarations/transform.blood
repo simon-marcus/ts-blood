@@ -1,0 +1,209 @@
+namespace transform.declarations
+
+/// The subset of EmitResolver needed by declaration emit. The mutable checker
+/// stays separate from the overlay, which is also used by the script passes.
+pub trait Resolver {
+    fn precalculate(mut rs: Self, p: ast.Program, file: ast.Node)
+    fn visible(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn effective_flags(mut rs: Self, p: ast.Program, n: ast.Node, mask: u32) -> u32
+    fn implementation(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn optional_parameter(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn implicit_undefined(mut rs: Self, p: ast.Program, n: ast.Node, enclosing: ast.Node) -> bool
+    fn literal_const(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn expando_function(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn required_by_augmentation(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn late_bound(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn global_symbol_object(mut rs: Self, p: ast.Program, n: ast.Node) -> bool
+    fn entity_visibility(mut rs: Self, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: Tracker)
+    fn serialize(mut rs: Self, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, kind: Serialization, mut tracker: Tracker) -> ast.Node
+    fn late_indexes(mut rs: Self, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, enclosing: ast.Node, mut tracker: Tracker) -> Vec<ast.Node>
+}
+@derive(Copy)
+pub enum Serialization { Declaration, Return, Literal, JsType, Expression, TypeParameters, EnumMember }
+
+pub struct Options {
+    pub strip_internal: bool = false
+    pub isolated_declarations: bool = false
+    pub rewrite_relative_import_extensions: bool = false
+    pub case_sensitivity: base.path.CaseSensitivity = .CaseSensitive
+    pub rewrites: Vec<base.path.ExtensionRewrite> = []
+    pub extensions: Map<str,str> = Map.new<str,str>()
+}
+
+pub struct Tracker {
+    pub late: Vec<ast.Node> = []
+    pub diagnostics: Vec<ast.FileDiagnostic> = []
+    pub fallback: Vec<ast.Node> = []
+    pub context: ast.Node = ast.Node {}
+    pub error_name: ast.Node = ast.Node {}
+    pub isolated: bool = false
+    pub file: u32
+}
+
+struct Transformer {
+    options: Options
+    tracker: Tracker
+    needs_declare: bool = true
+    needs_scope_fix_marker: bool = false
+    result_has_scope_marker: bool = false
+    external: bool = false
+    suppress: bool = false
+    enclosing: ast.Node
+    replacements: Map<u32, ast.Node> = Map.new<u32,ast.Node>()
+}
+
+pub fn transform_source_file<R: Resolver>(mut rs: R, mut c: emit.EmitContext, p: ast.Program, file: u32, move options: Options, move references: emit.DeclarationFile) -> (ast.Node, Vec<ast.FileDiagnostic>) {
+    let source = p.files[file.to_u64()]
+    let n = source.root
+    if source.is_declaration_file { return (n, []) }
+    let tx = Transformer { enclosing: n, tracker: Tracker { file, isolated: options.isolated_declarations }, options: move options }
+    rs.precalculate(p,n)
+    if source.common_js_module_indicator.id != 0 { return base.todo("transform: collect CommonJS declaration exports") }
+    let statements = tx.nodes(mut rs,mut c,p,p.source_file_statements(n))
+    let combined = tx.replace_late(mut rs,mut c,p,statements)
+    if source.is_external_or_common_js_module() && (!tx.external || (tx.needs_scope_fix_marker && !tx.result_has_scope_marker)) {
+        combined = append_marker(mut c,p,combined)
+    }
+    c.overlay.set_list_span(combined,c.reader(p).list_span(statements))
+    let root = c.update(p,c.overlay.new_source_file(combined,p.source_file_end_of_file_token(n)),n)
+    c.set_declaration_file(root,move references)
+    (root, move tx.tracker.diagnostics)
+}
+
+fn append_marker(mut c: emit.EmitContext, p: ast.Program, list: ast.List) -> ast.List {
+    let items = c.reader(p).list_items(list)
+    let exports = c.overlay.new_named_exports(c.overlay.new_node_list([]))
+    items.push(c.overlay.new_export_declaration(NO_LIST,false,exports,NONE,NONE))
+    c.overlay.new_node_list(items)
+}
+
+fn Transformer.nodes<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, l: ast.List) -> ast.List {
+    c.visit_nodes(p,l) { mut c, n => tx.visit(mut rs,mut c,p,n) }
+}
+fn Transformer.children<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    c.visit_each_child(p,n) { mut c, child => tx.visit(mut rs,mut c,p,child) }
+}
+fn Transformer.strip(tx: Transformer,p: ast.Program,n: ast.Node) -> bool { tx.options.strip_internal && is_internal_declaration(p,n) }
+fn Transformer.visit<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if n.id == 0 || tx.strip(p,n) { return NONE }
+    let t = p.tree
+    if t.is_late_visibility_painted_statement(n) {
+        if (tx.replacements.get(n.id) ?? NONE).id == 0 {
+            let result = tx.transform_top_level_declaration(mut rs,mut c,p,n)
+            tx.replacements.insert(n.id,result)
+        }
+        return n
+    }
+    match t.kind(n) {
+        .ExportDeclaration => {
+            if t.is_source_file(t.parent(n)) { tx.external = true }
+            tx.result_has_scope_marker = true
+            let specifier = tx.rewrite_module_specifier(mut c,p,n,t.module_specifier(n))
+            if specifier == t.module_specifier(n) { return n }
+            c.update(p,c.overlay.new_export_declaration(t.modifiers(n),t.is_type_only(n),t.export_declaration_export_clause(n),specifier,t.attributes(n)),n)
+        },
+        .ExportAssignment => {
+            if t.is_source_file(t.parent(n)) { tx.external = true }
+            tx.result_has_scope_marker = true
+            let expr = t.expression(n)
+            if !t.is_identifier(expr) { return base.todo("transform: declaration of exported expression") }
+            let result = c.overlay.new_export_assignment(NO_LIST,t.export_assignment_is_export_equals(n),NONE,expr)
+            c.assign_source_map_range(p,result,n)
+            c.assign_comment_range(p,result,n)
+            result
+        },
+        .BreakStatement | .ContinueStatement | .DebuggerStatement | .DoStatement | .EmptyStatement | .ForInStatement |
+        .ForOfStatement | .ForStatement | .IfStatement | .LabeledStatement | .ReturnStatement | .SwitchStatement |
+        .ThrowStatement | .TryStatement | .WhileStatement | .WithStatement | .NotEmittedStatement | .Block |
+        .MissingDeclaration | .ExpressionStatement => NONE,
+        _ => tx.visit_declaration_subtree(mut rs,mut c,p,n)
+    }
+}
+
+/// A visible declaration can mark another alias visible while being serialized.
+fn Transformer.replace_late<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, list: ast.List) -> ast.List {
+    while !tx.tracker.late.is_empty() {
+        let n = tx.tracker.late[0]
+        let saved = tx.needs_declare
+        tx.needs_declare = p.tree.is_source_file(p.tree.parent(n))
+        let result = tx.transform_top_level_declaration(mut rs,mut c,p,n)
+        tx.needs_declare = saved
+        tx.replacements.insert(c.most_original(n).id,result)
+    }
+    let results: Vec<ast.Node> = []
+    let r = c.reader(p)
+    for i in 0..r.list_len(list) {
+        let n = r.list_at(list,i)
+        if !r.is_late_visibility_painted_statement(n) { results.push(n); continue }
+        let .Some(replacement) = tx.replacements.lookup(c.most_original(n).id) else { results.push(n); continue }
+        if replacement.id == 0 { continue }
+        let many = r.is_syntax_list(replacement)
+        let children = if many { r.syntax_list_children(replacement) } else { NO_LIST }
+        let count = if many { r.list_len(children) } else { 1u32 }
+        for j in 0..count {
+            let child = if many { r.list_at(children,j) } else { replacement }
+            if needs_scope_marker(r,child) { tx.needs_scope_fix_marker = true }
+            if r.is_source_file(r.parent(n)) && r.is_external_module_indicator(child) { tx.external = true }
+            results.push(child)
+        }
+    }
+    c.overlay.new_node_list(results)
+}
+
+fn get_binding_name_visible<R: Resolver>(mut rs: R, p: ast.Program, n: ast.Node) -> bool {
+    let t = p.tree
+    if t.is_omitted_expression(n) || t.name(n).id == 0 { return false }
+    if !t.is_binding_pattern(t.name(n)) { return rs.visible(p,n) }
+    let elements = t.elements(t.name(n))
+    for i in 0..t.list_len(elements) {
+        if get_binding_name_visible(mut rs,p,t.list_at(elements,i)) { return true }
+    }
+    false
+}
+
+fn Transformer.transform_top_level_declaration<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !tx.tracker.late.is_empty() { tx.tracker.late = [item for item in tx.tracker.late if item != n] }
+    if tx.strip(p,n) { return NONE }
+    let t = p.tree
+    if t.kind(n) is .ImportEqualsDeclaration | .ImportDeclaration | .JSImportDeclaration { return tx.transform_import(mut rs,mut c,p,n) }
+    if !t.is_variable_statement(n) && !rs.visible(p,n) { return NONE }
+    if t.is_function_like(n) && rs.implementation(p,n) { return NONE }
+    let (previous, context, error_name, declare) = (tx.enclosing,tx.tracker.context,tx.tracker.error_name,tx.needs_declare)
+    if is_enclosing_declaration(t,n) { tx.enclosing = n }
+    if can_produce_diagnostics(t,n) { tx.tracker.context = n }
+    let result = match t.kind(n) {
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => {
+            tx.needs_declare = false
+            let ty = tx.visit(mut rs,mut c,p,t.type_node(n))
+            if ty.id == 0 { ty = c.overlay.new_token(.AnyKeyword) }
+            let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+            let params = tx.nodes(mut rs,mut c,p,t.type_parameters(n))
+            c.update(p,c.overlay.new_type_alias_declaration(mods,t.name(n),params,ty),n)
+        },
+        .InterfaceDeclaration => {
+            let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+            let params = tx.nodes(mut rs,mut c,p,t.type_parameters(n))
+            let heritage = tx.nodes(mut rs,mut c,p,t.heritage_clauses(n))
+            let members = tx.nodes(mut rs,mut c,p,t.members(n))
+            c.update(p,c.overlay.new_interface_declaration(mods,t.name(n),params,heritage,members),n)
+        },
+        .FunctionDeclaration => {
+            if rs.expando_function(p,n) { return base.todo("transform: declaration expando function") }
+            let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+            let params = tx.ensure_type_params(mut rs,mut c,p,n)
+            let args = tx.update_param_list(mut rs,mut c,p,n)
+            let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+            c.update(p,c.overlay.new_function_declaration(mods,NONE,t.name(n),params,args,ty,NONE,NONE),n)
+        },
+        .ClassDeclaration => tx.transform_class(mut rs,mut c,p,n),
+        .ModuleDeclaration => tx.transform_module(mut rs,mut c,p,n),
+        .VariableStatement => tx.transform_variable_statement(mut rs,mut c,p,n),
+        .EnumDeclaration => tx.transform_enum(mut rs,mut c,p,n),
+        _ => base.todo("transform: unexpected top-level declaration")
+    }
+    tx.enclosing = previous
+    tx.tracker.context = context
+    tx.tracker.error_name = error_name
+    tx.needs_declare = declare
+    result
+}

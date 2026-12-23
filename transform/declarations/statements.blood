@@ -1,0 +1,143 @@
+namespace transform.declarations
+
+fn Transformer.transform_variable_statement<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let old = t.variable_statement_declaration_list(n)
+    let list = t.variable_declaration_list_declarations(old)
+    let visible = for i in 0..t.list_len(list) {
+        if get_binding_name_visible(mut rs,p,t.list_at(list,i)) { break true }
+    } else { false }
+    if !visible { return NONE }
+    let nodes = tx.nodes(mut rs,mut c,p,list)
+    if c.reader(p).list_len(nodes) == 0 { return NONE }
+    let decls = c.overlay.new_node_list(c.reader(p).list_items(nodes))
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let using = t.is_var_using(old) || t.is_var_await_using(old)
+    let flags = if using { ast.NF_CONST } else { t.flags(old) }
+    let updated = c.update(p,c.overlay.new_variable_declaration_list(decls,flags),old)
+    if using { c.set_comment_range(updated,t.span(old)) }
+    c.update(p,c.overlay.new_variable_statement(mods,updated),n)
+}
+
+fn Transformer.transform_enum<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let members = t.members(n)
+    let out: Vec<ast.Node> = []
+    for i in 0..t.list_len(members) {
+        let member = t.list_at(members,i)
+        if tx.strip(p,member) { continue }
+        let value = rs.serialize(mut c,p,member,tx.enclosing,.EnumMember,mut tx.tracker)
+        let m = c.update(p,c.overlay.new_enum_member(t.name(member),value),member)
+        c.assign_comment_range(p,m,member)
+        out.push(m)
+    }
+    c.update(p,c.overlay.new_enum_declaration(mods,t.name(n),c.overlay.new_node_list(out)),n)
+}
+
+fn Transformer.transform_module<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let saved = tx.needs_declare
+    tx.needs_declare = false
+    let inner = t.body(n)
+    let keyword = t.module_declaration_keyword(n)
+    if !(keyword is .GlobalKeyword) && !t.is_string_literal(t.name(n)) { keyword = .NamespaceKeyword }
+    let attrs = tx.visit(mut rs,mut c,p,t.attributes(n))
+    let body = NONE
+    if t.is_module_block(inner) {
+        let (fix,marker) = (tx.needs_scope_fix_marker,tx.result_has_scope_marker)
+        tx.needs_scope_fix_marker = false
+        tx.result_has_scope_marker = false
+        let visited = tx.nodes(mut rs,mut c,p,t.statements(inner))
+        let statements = tx.replace_late(mut rs,mut c,p,visited)
+        if t.flags(n) & ast.NF_AMBIENT != 0 { tx.needs_scope_fix_marker = false }
+        if !t.is_global_scope_augmentation(n) && !tx.result_has_scope_marker && !has_scope_marker(c.reader(p),statements) {
+            if tx.needs_scope_fix_marker { statements = append_marker(mut c,p,statements) }
+            else {
+                statements = c.visit_nodes(p,statements) { mut c, item =>
+                    let r = c.reader(p)
+                    let original = c.parse_node(p,item)
+                    if r.is_import_equals_declaration(item) || (original.id != 0 && rs.effective_flags(p,original,ast.MF_DEFAULT) != 0) || !r.can_have_modifiers(item) { return item }
+                    let flags = r.get_combined_modifier_flags(item)
+                    if flags & ast.MF_EXPORT == 0 { return item }
+                    let kept = c.overlay.create_modifiers_from_modifier_flags(flags & (ast.MF_ALL ^ ast.MF_EXPORT))
+                    let replacement = c.overlay.replace_modifiers(p,item,kept)
+                    c.update(p,replacement,item)
+                }
+            }
+        }
+        body = c.update(p,c.overlay.new_module_block(statements),inner)
+        tx.needs_declare = saved
+        tx.needs_scope_fix_marker = fix
+        tx.result_has_scope_marker = marker
+    } else if inner.id != 0 {
+        let _ = tx.visit(mut rs,mut c,p,inner)
+        body = tx.replacements.remove(inner.id) ?? NONE
+    }
+    c.update(p,c.overlay.new_module_declaration(mods,keyword,t.name(n),attrs,body),n)
+}
+
+fn Transformer.walk_binding_pattern<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,pattern: ast.Node,param: ast.Node,mut out: Vec<ast.Node>) {
+    let t = p.tree
+    let list = t.elements(pattern)
+    for i in 0..t.list_len(list) {
+        let elem = t.list_at(list,i)
+        if t.is_omitted_expression(elem) { continue }
+        let name = t.name(elem)
+        if t.is_binding_pattern(name) { tx.walk_binding_pattern(mut rs,mut c,p,name,param,mut out); continue }
+        let mods = ensure_modifiers(mut c,p,param,tx.needs_declare)
+        let ty = tx.ensure_type(mut rs,mut c,p,elem,false)
+        out.push(c.overlay.new_property_declaration(mods,name,NONE,ty,NONE))
+    }
+}
+
+fn Transformer.transform_class<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    tx.tracker.error_name = t.name(n)
+    tx.tracker.fallback.push(n)
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let params = tx.ensure_type_params(mut rs,mut c,p,n)
+    if t.is_in_js_file(n) { return base.todo("transform: JS this property declarations") }
+    let ctor = t.get_first_constructor_with_body(n)
+    let properties: Vec<ast.Node> = []
+    if ctor.id != 0 {
+        let context = tx.tracker.context
+        let args = t.parameters(ctor)
+        for i in 0..t.list_len(args) {
+            let arg = t.list_at(args,i)
+            if !t.has_syntactic_modifier(arg,ast.MF_PARAMETER_PROPERTY_MODIFIER) || tx.strip(p,arg) { continue }
+            tx.tracker.context = arg
+            if t.is_identifier(t.name(arg)) {
+                let flags = ensure_modifiers(mut c,p,arg,tx.needs_declare)
+                let ty = tx.ensure_type(mut rs,mut c,p,arg,false)
+                let init = tx.ensure_no_initializer(mut rs,mut c,p,arg)
+                let prop = c.overlay.new_property_declaration(flags,t.name(arg),t.question_token(arg),ty,init)
+                c.assign_comment_range(p,prop,arg)
+                properties.push(prop)
+            } else { tx.walk_binding_pattern(mut rs,mut c,p,t.name(arg),arg,mut properties) }
+        }
+        tx.tracker.context = context
+    }
+    let members = t.members(n)
+    let out: Vec<ast.Node> = []
+    for i in 0..t.list_len(members) {
+        if t.is_private_identifier(t.name(t.list_at(members,i))) {
+            let name = c.overlay.new_private_identifier(c.overlay.intern(p,"#private"))
+            out.push(c.overlay.new_property_declaration(NO_LIST,name,NONE,NONE,NONE))
+            break
+        }
+    }
+    out.append_move(rs.late_indexes(mut c,p,n,tx.enclosing,mut tx.tracker))
+    out.append_move(move properties)
+    let visited = tx.nodes(mut rs,mut c,p,members)
+    out.append_move(c.reader(p).list_items(visited))
+    let list = c.overlay.new_node_list(out)
+    let extends = t.get_class_extends_heritage_element(n)
+    if extends.id != 0 && !t.is_entity_name_expression(t.expression(extends)) && !(t.kind(t.expression(extends)) is .NullKeyword) {
+        return base.todo("transform: declaration class expression base")
+    }
+    let heritage = tx.nodes(mut rs,mut c,p,t.heritage_clauses(n))
+    let _ = tx.tracker.fallback.pop() ?? NONE
+    c.update(p,c.overlay.new_class_declaration(mods,t.name(n),params,heritage,list),n)
+}

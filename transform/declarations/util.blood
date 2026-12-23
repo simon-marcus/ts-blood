@@ -1,0 +1,113 @@
+namespace transform.declarations
+
+const NONE: ast.Node = ast.Node {}
+const NO_LIST: ast.List = ast.List {}
+
+fn needs_scope_marker(r: ast.Reader, n: ast.Node) -> bool {
+    !r.is_any_import_or_re_export(n) && !r.is_export_assignment(n) && !r.has_syntactic_modifier(n, ast.MF_EXPORT) && !r.is_ambient_module(n)
+}
+fn can_produce_diagnostics(t: ast.Tree, n: ast.Node) -> bool {
+    match t.kind(n) {
+        .VariableDeclaration | .PropertyDeclaration | .PropertySignature | .BindingElement | .SetAccessor | .GetAccessor |
+        .ConstructSignature | .CallSignature | .MethodDeclaration | .MethodSignature | .FunctionDeclaration | .Parameter |
+        .TypeParameter | .ExpressionWithTypeArguments | .ImportEqualsDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration |
+        .Constructor | .IndexSignature | .PropertyAccessExpression | .ElementAccessExpression | .BinaryExpression | .CallExpression => true,
+        .TypeReference => t.is_heritage_clause(t.parent(n)) && !t.is_class_expression(t.parent(t.parent(n))),
+        _ => false
+    }
+}
+fn can_reuse_modifier_nodes(t: ast.Tree, mods: ast.List) -> bool {
+    for i in 0..t.list_len(mods) {
+        let n = t.list_at(mods,i)
+        if t.is_modifier(n) && t.flags(n) & ast.NF_REPARSED != 0 { return false }
+    }
+    true
+}
+fn is_enclosing_declaration(t: ast.Tree, n: ast.Node) -> bool {
+    t.kind(n) is .SourceFile | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .ModuleDeclaration | .ClassDeclaration |
+        .InterfaceDeclaration | .IndexSignature | .MappedType | .VariableDeclaration || t.is_function_like(n)
+}
+fn mask_modifier_flags(flags: u32, mask: u32, additions: u32) -> u32 {
+    let result = (flags & mask) | additions
+    if result & ast.MF_DEFAULT != 0 { result = (result | ast.MF_EXPORT) & ~ast.MF_AMBIENT }
+    result
+}
+fn ensure_modifiers(mut c: emit.EmitContext, p: ast.Program, n: ast.Node, needs_declare: bool) -> ast.List {
+    let t = p.tree
+    let flags = t.get_combined_modifier_flags(n)
+    let mask = ast.MF_ALL ^ (ast.MF_PUBLIC | ast.MF_ASYNC | ast.MF_OVERRIDE)
+    let additions = if needs_declare && !t.is_interface_declaration(n) { ast.MF_AMBIENT } else { 0u32 }
+    if !t.is_source_file(t.parent(n)) {
+        mask ^= ast.MF_AMBIENT
+        additions = 0
+    }
+    if p.is_implicitly_exported_jsdoc_declaration(n) { additions |= ast.MF_EXPORT }
+    let next = mask_modifier_flags(flags,mask,additions)
+    if flags & ast.MF_ALL == next {
+        let mods = t.modifiers(n)
+        if mods.id == 0 { return mods }
+        if can_reuse_modifier_nodes(t,mods) {
+            let kept: Vec<ast.Node> = []
+            for i in 0..t.list_len(mods) {
+                let m = t.list_at(mods,i)
+                if t.is_modifier(m) { kept.push(m) }
+            }
+            return c.overlay.new_node_list(kept)
+        }
+    }
+    c.overlay.create_modifiers_from_modifier_flags(next)
+}
+fn unwrap_parenthesized_expression(t: ast.Tree, n: ast.Node) -> ast.Node {
+    let at = n
+    while t.is_parenthesized_expression(at) { at = t.expression(at) }
+    at
+}
+fn should_emit_function_properties(p: ast.Program, n: ast.Node) -> bool {
+    if p.tree.body(n).id != 0 { return true }
+    for d in p.symbols.declarations(p.tree.symbol(n)) {
+        if p.tree.is_function_declaration(d) && p.tree.body(d).id != 0 { return true }
+    }
+    false
+}
+fn has_scope_marker(r: ast.Reader, list: ast.List) -> bool {
+    for i in 0..r.list_len(list) {
+        if r.kind(r.list_at(list,i)) is .ExportAssignment | .ExportDeclaration { return true }
+    }
+    false
+}
+priv fn has_internal_annotation(text: [u8], comment: syntax.scan.CommentRange) -> bool {
+    let bytes = text[comment.pos.to_u64()..comment.end.to_u64()]
+    for i in 0..bytes.len() {
+        if bytes[i] == '@' && bytes[i..].starts_with("@internal") { return true }
+    }
+    false
+}
+fn is_internal_declaration(p: ast.Program, n: ast.Node) -> bool {
+    if n.id == 0 || p.tree.flags(n) & ast.NF_SYNTHESIZED != 0 { return false }
+    let t = p.tree
+    let text = p.file_of(n).text.view_of()
+    let pos = t.span(n).pos
+    if t.is_parameter_declaration(n) {
+        let params = t.parameters(t.parent(n))
+        let previous = NONE
+        for i in 0..t.list_len(params) {
+            if t.list_at(params,i) == n {
+                if i > 0 { previous = t.list_at(params,i-1) }
+                break
+            }
+        }
+        let start = if previous.id == 0 { pos } else { t.span(previous).end+1 }
+        let options = syntax.scan.SkipTriviaOptions.default()
+        options.stop_at_comments = true
+        let trailing = syntax.scan.skip_trivia_ex(text,start,options)
+        let comments = syntax.scan.get_trailing_comment_ranges(text,trailing)
+        if previous.id != 0 { comments.append_move(syntax.scan.get_leading_comment_ranges(text,pos)) }
+        return !comments.is_empty() && has_internal_annotation(text,comments[comments.len()-1])
+    }
+    if !t.is_jsx_text(n) {
+        for comment in syntax.scan.get_leading_comment_ranges(text,pos) {
+            if has_internal_annotation(text,comment) { return true }
+        }
+    }
+    false
+}

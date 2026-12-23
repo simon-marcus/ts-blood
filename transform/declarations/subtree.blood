@@ -1,0 +1,216 @@
+namespace transform.declarations
+
+fn Transformer.visit_declaration_subtree<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let kind = t.kind(n)
+    let parent = t.parent(n)
+    if kind is .ClassStaticBlockDeclaration | .SemicolonClassElement { return NONE }
+    if kind is .VariableDeclaration && !get_binding_name_visible(mut rs,p,n) { return NONE }
+    let dynamic = t.is_declaration(n) && t.has_dynamic_name(n)
+    if dynamic {
+        let expr = t.expression(t.name(n))
+        if tx.tracker.isolated {
+            if !rs.global_symbol_object(p,expr) {
+                if t.kind(parent) is .ClassDeclaration | .ObjectLiteralExpression {
+                    tx.tracker.report(p,n,diag.COMPUTED_PROPERTY_NAMES_ON_CLASS_OR_OBJECT_LITERALS_CANNOT_BE_INFERRED_WITH_ISOLATEDDECLARATIONS,[])
+                    return NONE
+                }
+                if t.kind(parent) is .InterfaceDeclaration | .TypeLiteral && !t.is_entity_name_expression(expr) {
+                    tx.tracker.report(p,n,diag.COMPUTED_PROPERTIES_MUST_BE_NUMBER_OR_STRING_LITERALS_VARIABLES_OR_DOTTED_EXPRESSIONS_WITH_ISOLATEDDECLARATIONS,[])
+                    return NONE
+                }
+            }
+        } else if !rs.late_bound(p,n) || !t.is_entity_name_expression(expr) { return NONE }
+    }
+    if t.is_function_like(n) && rs.implementation(p,n) { return NONE }
+    if kind is .HeritageClause {
+        let types = t.heritage_clause_types(n)
+        if t.list_len(types) == 0 || (t.list_len(types) == 1 && t.node_is_missing(t.list_at(types,0))) { return NONE }
+    }
+    let (enclosing,context,error_name,suppress) = (tx.enclosing,tx.tracker.context,tx.tracker.error_name,tx.suppress)
+    if is_enclosing_declaration(t,n) { tx.enclosing = n }
+    let produces = can_produce_diagnostics(t,n)
+    if produces && !tx.suppress { tx.tracker.context = n }
+    if kind is .TypeLiteral | .MappedType && !(t.kind(parent) is .TypeAliasDeclaration | .JSTypeAliasDeclaration) { tx.suppress = true }
+    let result = tx.subtree_worker(mut rs,mut c,p,n)
+    if result.id != 0 && produces && dynamic {
+        if !tx.suppress { tx.tracker.context = n }
+        tx.tracker.error_name = t.name(n)
+        rs.entity_visibility(p,t.expression(t.name(n)),tx.enclosing,mut tx.tracker)
+    }
+    tx.enclosing = enclosing
+    tx.tracker.context = context
+    tx.tracker.error_name = error_name
+    tx.suppress = suppress
+    result
+}
+
+priv fn Transformer.subtree_worker<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    match t.kind(n) {
+        .MethodSignature | .MethodDeclaration => tx.transform_method(mut rs,mut c,p,n),
+        .PropertySignature | .PropertyDeclaration => tx.transform_property(mut rs,mut c,p,n),
+        .GetAccessor | .SetAccessor => tx.transform_accessor(mut rs,mut c,p,n),
+        .Constructor => {
+            let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+            let args = tx.update_param_list(mut rs,mut c,p,n)
+            c.update(p,c.overlay.new_constructor(mods,NO_LIST,args,NONE,NONE,NONE),n)
+        },
+        .CallSignature | .ConstructSignature => {
+            let params = tx.ensure_type_params(mut rs,mut c,p,n)
+            let args = tx.update_param_list(mut rs,mut c,p,n)
+            let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+            let result = if t.kind(n) is .CallSignature { c.overlay.new_call_signature(params,args,ty) }
+                else { c.overlay.new_construct_signature(params,args,ty) }
+            c.update(p,result,n)
+        },
+        .IndexSignature => {
+            let ty = tx.visit(mut rs,mut c,p,t.type_node(n))
+            if ty.id == 0 { ty = c.overlay.new_token(.AnyKeyword) }
+            let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+            let args = tx.update_param_list(mut rs,mut c,p,n)
+            c.update(p,c.overlay.new_index_signature(mods,args,ty),n)
+        },
+        .FunctionType | .ConstructorType => {
+            let ctor = t.kind(n) is .ConstructorType
+            let mods = if ctor { ensure_modifiers(mut c,p,n,tx.needs_declare) } else { NO_LIST }
+            let params = tx.nodes(mut rs,mut c,p,t.type_parameters(n))
+            let args = tx.update_param_list(mut rs,mut c,p,n)
+            let ty = tx.visit(mut rs,mut c,p,t.type_node(n))
+            let result = if ctor { c.overlay.new_constructor_type(mods,params,args,ty) } else { c.overlay.new_function_type(params,args,ty) }
+            c.update(p,result,n)
+        },
+        .VariableDeclaration => {
+            if t.is_binding_pattern(t.name(n)) && has_any_binding_initializers(t,t.name(n)) {
+                let out: Vec<ast.Node> = []
+                tx.recreate_binding_pattern(mut rs,mut c,p,t.name(n),mut out)
+                if out.len() == 0 { return NONE }
+                if out.len() == 1 { return out[0] }
+                return c.overlay.new_syntax_list(c.overlay.new_node_list(out))
+            }
+            tx.suppress = true
+            let name = tx.binding_name(mut rs,mut c,p,t.name(n))
+            let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+            let init = tx.ensure_no_initializer(mut rs,mut c,p,n)
+            c.update(p,c.overlay.new_variable_declaration(name,NONE,ty,init),n)
+        },
+        .TypeParameter => {
+            let parent = t.parent(n)
+            if t.is_method_declaration(parent) && rs.effective_flags(p,parent,ast.MF_PRIVATE) != 0 && (t.type_parameter_default_type(n).id != 0 || t.type_parameter_constraint(n).id != 0) {
+                return c.update(p,c.overlay.new_type_parameter(t.modifiers(n),t.name(n),NONE,t.type_parameter_expression(n),NONE),n)
+            }
+            tx.children(mut rs,mut c,p,n)
+        },
+        .TypeReference | .TypeQuery | .ExpressionWithTypeArguments => {
+            let name = match t.kind(n) { .TypeReference => t.type_reference_type_name(n), .TypeQuery => t.type_query_expr_name(n), _ => t.expression(n) }
+            if !(t.kind(n) is .ExpressionWithTypeArguments) || t.is_entity_name(name) || t.is_entity_name_expression(name) {
+                rs.entity_visibility(p,name,tx.enclosing,mut tx.tracker)
+            }
+            tx.children(mut rs,mut c,p,n)
+        },
+        .QualifiedName => {
+            let right = t.qualified_name_right(n)
+            if t.is_private_identifier(right) {
+                tx.tracker.report(p,n,diag.DECLARATION_EMIT_ELIDES_PRIVATE_MEMBERS_BUT_0_REFERS_TO_A_PRIVATE_MEMBER_WRITE_AN_EXPLICIT_TYPE_HERE,[std.text.from_utf8_lossy(p.atoms.text(t.text(right)))])
+            }
+            tx.children(mut rs,mut c,p,n)
+        },
+        .TupleType => {
+            let result = tx.children(mut rs,mut c,p,n)
+            let lines = p.file_of(n).line_starts
+            if syntax.scan.compute_line_of_position(lines,t.span(n).pos) == syntax.scan.compute_line_of_position(lines,t.span(n).end) { c.add_emit_flags(result,emit.EF_SINGLE_LINE) }
+            result
+        },
+        .ConditionalType => {
+            let check_type = tx.visit(mut rs,mut c,p,t.conditional_type_check_type(n))
+            let extends = tx.visit(mut rs,mut c,p,t.conditional_type_extends_type(n))
+            let old = tx.enclosing
+            tx.enclosing = t.conditional_type_true_type(n)
+            let yes = tx.visit(mut rs,mut c,p,t.conditional_type_true_type(n))
+            tx.enclosing = old
+            let no = tx.visit(mut rs,mut c,p,t.conditional_type_false_type(n))
+            c.update(p,c.overlay.new_conditional_type(check_type,extends,yes,no),n)
+        },
+        .MappedType => {
+            let ty = if t.type_node(n).id == 0 { c.overlay.new_token(.AnyKeyword) } else { tx.visit(mut rs,mut c,p,t.type_node(n)) }
+            let param = tx.visit(mut rs,mut c,p,t.mapped_type_type_parameter(n))
+            let name = tx.visit(mut rs,mut c,p,t.mapped_type_name_type(n))
+            c.update(p,c.overlay.new_mapped_type(t.mapped_type_readonly_token(n),param,name,t.mapped_type_question_token(n),ty,NO_LIST),n)
+        },
+        .HeritageClause => {
+            let list = t.heritage_clause_types(n)
+            let token = t.heritage_clause_token(n)
+            let keep: Vec<ast.Node> = []
+            for i in 0..t.list_len(list) {
+                let ty = t.list_at(list,i)
+                let name = t.get_heritage_clause_element_name(ty)
+                if t.is_entity_name(name) || t.is_entity_name_expression(name) || (token is .ExtendsKeyword && t.kind(ty) is .ExpressionWithTypeArguments && t.kind(t.expression(ty)) is .NullKeyword) { keep.push(ty) }
+            }
+            if keep.is_empty() { return NONE }
+            if keep.len() == t.list_len(list).to_u64() { return tx.children(mut rs,mut c,p,n) }
+            let filtered = c.overlay.new_node_list(keep)
+            let types = tx.nodes(mut rs,mut c,p,filtered)
+            c.update(p,c.overlay.new_heritage_clause(token,types),n)
+        },
+        .ImportType => {
+            if !t.is_literal_import_type_node(n) { return n }
+            let arg = t.import_type_argument(n)
+            let value = tx.rewrite_module_specifier(mut c,p,n,t.literal_type_literal(arg))
+            let literal = if value == t.literal_type_literal(arg) { arg } else { c.update(p,c.overlay.new_literal_type(value),arg) }
+            let args = tx.nodes(mut rs,mut c,p,t.type_arguments(n))
+            c.update(p,c.overlay.new_import_type(t.import_type_is_type_of(n),literal,t.attributes(n),t.import_type_qualifier(n),args),n)
+        },
+        .JSDocTypeExpression | .JSDocNonNullableType => tx.visit(mut rs,mut c,p,t.type_node(n)),
+        .JSDocTypeLiteral | .JSDocPropertyTag | .JSDocAllType | .JSDocNullableType | .JSDocOptionalType | .JSDocVariadicType => {
+            let replacement = match t.kind(n) {
+                .JSDocTypeLiteral => {
+                    let members = tx.nodes(mut rs,mut c,p,t.jsdoc_type_literal_jsdoc_property_tags(n))
+                    c.overlay.new_type_literal(c.overlay.new_node_list(c.reader(p).list_items(members)))
+                },
+                .JSDocPropertyTag => {
+                    let name = tx.visit(mut rs,mut c,p,t.jsdoc_property_tag_tag_name(n))
+                    let ty = tx.visit(mut rs,mut c,p,t.jsdoc_property_tag_type_expression(n))
+                    c.overlay.new_property_signature(NO_LIST,name,NONE,ty,NONE)
+                },
+                .JSDocAllType => c.overlay.new_token(.AnyKeyword),
+                .JSDocVariadicType => {
+                    let ty = tx.visit(mut rs,mut c,p,t.type_node(n))
+                    c.overlay.new_array_type(ty)
+                },
+                _ => {
+                    let ty = tx.visit(mut rs,mut c,p,t.type_node(n))
+                    let extra = if t.kind(n) is .JSDocNullableType { c.overlay.new_literal_type(c.overlay.new_token(.NullKeyword)) }
+                        else { c.overlay.new_token(.UndefinedKeyword) }
+                    c.overlay.new_union_type(c.overlay.new_node_list([ty,extra]))
+                }
+            }
+            c.set_original(replacement,n)
+            replacement
+        },
+        _ => tx.children(mut rs,mut c,p,n)
+    }
+}
+
+priv fn has_any_binding_initializers(t: ast.Tree, pattern: ast.Node) -> bool {
+    let list = t.elements(pattern)
+    for i in 0..t.list_len(list) {
+        let item = t.list_at(list,i)
+        if !t.is_binding_element(item) { continue }
+        if t.initializer(item).id != 0 || (t.is_binding_pattern(t.name(item)) && has_any_binding_initializers(t,t.name(item))) { return true }
+    }
+    false
+}
+priv fn Transformer.recreate_binding_pattern<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,pattern: ast.Node,mut out: Vec<ast.Node>) {
+    let t = p.tree
+    let list = t.elements(pattern)
+    for i in 0..t.list_len(list) {
+        let item = t.list_at(list,i)
+        if t.name(item).id == 0 || !get_binding_name_visible(mut rs,p,item) { continue }
+        if t.is_binding_pattern(t.name(item)) {
+            tx.recreate_binding_pattern(mut rs,mut c,p,t.name(item),mut out)
+        } else {
+            let ty = tx.ensure_type(mut rs,mut c,p,item,false)
+            out.push(c.overlay.new_variable_declaration(t.name(item),NONE,ty,NONE))
+        }
+    }
+}

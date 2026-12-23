@@ -1,0 +1,162 @@
+namespace transform.declarations
+
+fn Transformer.should_print_with_initializer<R: Resolver>(mut tx: Transformer, mut rs: R, p: ast.Program, n: ast.Node) -> bool {
+    match p.tree.kind(n) {
+        .PropertyDeclaration | .PropertySignature => if rs.effective_flags(p,n,ast.MF_PRIVATE) != 0 { return false },
+        .VariableDeclaration | .Parameter => {},
+        _ => return false
+    }
+    p.tree.initializer(n).id != 0 && rs.literal_const(p,n)
+}
+
+fn Transformer.ensure_type<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, n: ast.Node, ignore_private: bool) -> ast.Node {
+    if !ignore_private && rs.effective_flags(p,n,ast.MF_PRIVATE) != 0 { return NONE }
+    if tx.should_print_with_initializer(mut rs,p,n) { return NONE }
+    let t = p.tree
+    let ty = t.type_node(n)
+    if !(t.kind(n) is .ExportAssignment | .BindingElement) && ty.id != 0 && (!t.is_parameter_declaration(n) || !rs.implicit_undefined(p,n,tx.enclosing)) {
+        if !p.files[tx.tracker.file.to_u64()].is_source_file_js() { return tx.visit(mut rs,mut c,p,ty) }
+        let js = rs.serialize(mut c,p,ty,tx.enclosing,.JsType,mut tx.tracker)
+        if js.id != 0 { return js }
+    }
+    let (name,context) = (tx.tracker.error_name,tx.tracker.context)
+    tx.tracker.error_name = t.name(n)
+    if !tx.suppress && can_produce_diagnostics(t,n) { tx.tracker.context = n }
+    let kind = if t.has_inferred_type(n) { Serialization.Declaration } else { Serialization.Return }
+    let result = rs.serialize(mut c,p,n,tx.enclosing,kind,mut tx.tracker)
+    tx.tracker.error_name = name
+    tx.tracker.context = context
+    if result.id == 0 { c.overlay.new_token(.AnyKeyword) } else { result }
+}
+
+fn Transformer.ensure_no_initializer<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if !tx.should_print_with_initializer(mut rs,p,n) { return NONE }
+    let value = unwrap_parenthesized_expression(p.tree,p.tree.initializer(n))
+    if tx.tracker.isolated && !p.tree.is_primitive_literal_value(value,true) { return base.todo("transform: isolated literal inference fallback") }
+    rs.serialize(mut c,p,n,tx.enclosing,.Literal,mut tx.tracker)
+}
+
+fn Transformer.ensure_type_params<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.List {
+    if rs.effective_flags(p,n,ast.MF_PRIVATE) != 0 { return NO_LIST }
+    let params = tx.nodes(mut rs,mut c,p,p.tree.type_parameters(n))
+    if params.id != 0 || p.tree.full_signature(n).id == 0 { return params }
+    let (name,context) = (tx.tracker.error_name,tx.tracker.context)
+    tx.tracker.error_name = p.tree.name(n)
+    if !tx.suppress && can_produce_diagnostics(p.tree,n) { tx.tracker.context = n }
+    let list = rs.serialize(mut c,p,n,tx.enclosing,.TypeParameters,mut tx.tracker)
+    tx.tracker.error_name = name
+    tx.tracker.context = context
+    if list.id == 0 { return NO_LIST }
+    let result = c.reader(p).syntax_list_children(list)
+    c.overlay.set_list_span(result,p.tree.span(n))
+    result
+}
+
+fn Transformer.binding_name<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    match t.kind(n) {
+        .ArrayBindingPattern | .ObjectBindingPattern => c.visit_each_child(p,n) { mut c, child => tx.binding_name(mut rs,mut c,p,child) },
+        .BindingElement => {
+            let key = t.property_name(n)
+            if t.is_computed_property_name(key) && t.is_entity_name_expression(t.expression(key)) {
+                rs.entity_visibility(p,t.expression(key),tx.enclosing,mut tx.tracker)
+            }
+            let name = tx.binding_name(mut rs,mut c,p,t.name(n))
+            c.update(p,c.overlay.new_binding_element(t.dot_dot_dot_token(n),key,name,NONE),n)
+        },
+        _ => n
+    }
+}
+
+fn Transformer.ensure_parameter<R: Resolver>(mut tx: Transformer, mut rs: R, mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let old = tx.tracker.context
+    if !tx.suppress { tx.tracker.context = n }
+    let q = NONE
+    if rs.optional_parameter(p,n) {
+        q = p.tree.question_token(n)
+        if q.id == 0 { q = c.overlay.new_token(.QuestionToken) }
+    }
+    let name = tx.binding_name(mut rs,mut c,p,p.tree.name(n))
+    let ty = tx.ensure_type(mut rs,mut c,p,n,true)
+    let init = tx.ensure_no_initializer(mut rs,mut c,p,n)
+    let result = c.update(p,c.overlay.new_parameter(NO_LIST,p.tree.dot_dot_dot_token(n),name,q,ty,init),n)
+    tx.tracker.context = old
+    result
+}
+
+fn Transformer.update_param_list<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.List {
+    let params = p.tree.parameters(n)
+    if rs.effective_flags(p,n,ast.MF_PRIVATE) != 0 || p.list_len(params) == 0 { return c.overlay.new_node_list([]) }
+    let out: Vec<ast.Node> = []
+    for i in 0..p.list_len(params) { out.push(tx.ensure_parameter(mut rs,mut c,p,p.list_at(params,i))) }
+    c.overlay.new_node_list(out)
+}
+
+fn Transformer.transform_accessor<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let name = t.name(n)
+    if t.is_private_identifier(name) { return NONE }
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let private_member = rs.effective_flags(p,n,ast.MF_PRIVATE) != 0
+    let args: Vec<ast.Node> = []
+    if !private_member {
+        let this_param = t.get_this_parameter(n)
+        if this_param.id != 0 { args.push(tx.ensure_parameter(mut rs,mut c,p,this_param)) }
+    }
+    if t.kind(n) is .SetAccessor {
+        let old = t.parameters(n)
+        let value = if !private_member && t.list_len(old).to_u64() > args.len() {
+            tx.ensure_parameter(mut rs,mut c,p,t.list_at(old,args.len().to_u32()))
+        } else {
+            let ty = if private_member { NONE } else { c.overlay.new_token(.AnyKeyword) }
+            let id = c.new_identifier(p,"value")
+            c.overlay.new_parameter(NO_LIST,NONE,id,NONE,ty,NONE)
+        }
+        args.push(value)
+        return c.update(p,c.overlay.new_set_accessor(mods,name,NO_LIST,c.overlay.new_node_list(args),NONE,NONE,NONE),n)
+    }
+    let params = c.overlay.new_node_list(args)
+    let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+    c.update(p,c.overlay.new_get_accessor(mods,name,NO_LIST,params,ty,NONE,NONE),n)
+}
+
+fn Transformer.transform_method<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let signature = t.kind(n) is .MethodSignature
+    let name = t.name(n)
+    if rs.effective_flags(p,n,ast.MF_PRIVATE) != 0 {
+        let sym = t.symbol(n)
+        if sym.id != 0 {
+            let decls = p.symbols.declarations(sym)
+            if !decls.is_empty() && decls[0] != n { return NONE }
+        }
+        let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+        let result = if signature { c.overlay.new_property_signature(mods,name,NONE,NONE,NONE) }
+            else { c.overlay.new_property_declaration(mods,name,NONE,NONE,NONE) }
+        c.assign_comment_range(p,result,n)
+        return result
+    }
+    if t.is_private_identifier(name) { return NONE }
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let params = tx.ensure_type_params(mut rs,mut c,p,n)
+    let args = tx.update_param_list(mut rs,mut c,p,n)
+    let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+    let result = if signature { c.overlay.new_method_signature(mods,name,t.postfix_token(n),params,args,ty) }
+        else { c.overlay.new_method_declaration(mods,NONE,name,t.postfix_token(n),params,args,ty,NONE,NONE) }
+    c.update(p,result,n)
+}
+
+fn Transformer.transform_property<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    let name = t.name(n)
+    if t.is_private_identifier(name) { return NONE }
+    let signature = t.kind(n) is .PropertySignature
+    let postfix = t.postfix_token(n)
+    if !signature && t.kind(postfix) is .ExclamationToken { postfix = NONE }
+    let mods = ensure_modifiers(mut c,p,n,tx.needs_declare)
+    let ty = tx.ensure_type(mut rs,mut c,p,n,false)
+    let init = tx.ensure_no_initializer(mut rs,mut c,p,n)
+    let result = if signature { c.overlay.new_property_signature(mods,name,postfix,ty,init) }
+        else { c.overlay.new_property_declaration(mods,name,postfix,ty,init) }
+    c.update(p,result,n)
+}

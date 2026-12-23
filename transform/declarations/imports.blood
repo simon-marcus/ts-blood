@@ -1,0 +1,78 @@
+namespace transform.declarations
+
+fn Transformer.rewrite_module_specifier(mut tx: Transformer, mut c: emit.EmitContext,p: ast.Program,parent: ast.Node,n: ast.Node) -> ast.Node {
+    if n.id == 0 { return NONE }
+    let t = p.tree
+    if !(t.kind(parent) is .ModuleDeclaration | .ImportType) { tx.external = true }
+    if !tx.options.rewrite_relative_import_extensions || !t.is_string_literal(n) { return n }
+    let spec = base.path.to_module_specifier(std.text.from_utf8_lossy(p.atoms.text(t.text(n))))
+    let cs = tx.options.case_sensitivity
+    let selected: Vec<base.path.ExtensionRewrite> = []
+    if base.path.module_specifier_is_relative(spec) && !tx.options.rewrites.is_empty() {
+        let path = base.path.rooted_directory_path_resolve_file(base.path.get_directory_path(p.file_of(n).file_name),spec)
+        let key = cs.canonicalize(path)
+        if tx.options.extensions.lookup_str(key) is .Some(extension) {
+            selected = emit.sourcemap.filter_extension_rewrites(tx.options.rewrites,extension,cs)
+        }
+    }
+    if !base.path.module_specifier_should_rewrite_extension(spec,selected,cs) { return n }
+    let .Some(rewritten) = base.path.module_specifier_rewrite_extension(spec,selected,cs) else { return n }
+    let result = c.overlay.new_string_literal(c.overlay.intern(p,rewritten),t.string_literal_token_flags(n))
+    c.set_original(result,n)
+    c.assign_comment_range(p,result,n)
+    c.assign_source_map_range(p,result,n)
+    result
+}
+
+fn Transformer.transform_import<R: Resolver>(mut tx: Transformer,mut rs: R,mut c: emit.EmitContext,p: ast.Program,n: ast.Node) -> ast.Node {
+    let t = p.tree
+    if t.is_import_equals_declaration(n) {
+        if !rs.visible(p,n) { return NONE }
+        let reference = t.import_equals_declaration_module_reference(n)
+        if !t.is_external_module_reference(reference) {
+            let old = tx.tracker.context
+            tx.tracker.context = n
+            rs.entity_visibility(p,reference,tx.enclosing,mut tx.tracker)
+            tx.tracker.context = old
+            return n
+        }
+        let spec = tx.rewrite_module_specifier(mut c,p,n,t.expression(reference))
+        if spec == t.expression(reference) { return n }
+        let updated = c.update(p,c.overlay.new_external_module_reference(spec),reference)
+        return c.update(p,c.overlay.new_import_equals_declaration(t.modifiers(n),t.is_type_only(n),t.name(n),updated),n)
+    }
+    let input = t.import_clause(n)
+    let clause = NONE
+    if input.id != 0 {
+        let phase = t.import_clause_phase_modifier(input)
+        if phase is .DeferKeyword { phase = .Unknown }
+        let name = if t.name(input).id != 0 && rs.visible(p,input) { t.name(input) } else { NONE }
+        let old = t.import_clause_named_bindings(input)
+        let bindings = NONE
+        if old.id != 0 {
+            if t.is_namespace_import(old) {
+                if rs.visible(p,old) { bindings = old }
+            } else {
+                let keep: Vec<ast.Node> = []
+                let elements = t.elements(old)
+                for i in 0..t.list_len(elements) {
+                    let element = t.list_at(elements,i)
+                    if rs.visible(p,element) { keep.push(element) }
+                }
+                if !keep.is_empty() { bindings = c.update(p,c.overlay.new_named_imports(c.overlay.new_node_list(keep)),old) }
+            }
+        }
+        if name.id != 0 || bindings.id != 0 {
+            clause = if name == t.name(input) && bindings == old && phase == t.import_clause_phase_modifier(input) { input }
+                else { c.update(p,c.overlay.new_import_clause(phase,name,bindings),input) }
+        } else {
+            if old.id == 0 || t.is_namespace_import(old) || !rs.required_by_augmentation(p,n) { return NONE }
+            if tx.tracker.isolated {
+                tx.tracker.report(p,n,diag.DECLARATION_EMIT_FOR_THIS_FILE_REQUIRES_PRESERVING_THIS_IMPORT_FOR_AUGMENTATIONS_THIS_IS_NOT_SUPPORTED_WITH_ISOLATEDDECLARATIONS,[])
+            }
+        }
+    }
+    let spec = tx.rewrite_module_specifier(mut c,p,n,t.module_specifier(n))
+    if t.is_import_declaration(n) && spec == t.module_specifier(n) && clause == input { return n }
+    c.update(p,c.overlay.new_import_declaration(t.modifiers(n),clause,spec,t.attributes(n)),n)
+}
