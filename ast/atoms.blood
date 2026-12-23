@@ -68,27 +68,28 @@ pub fn Atoms.text(a: Atoms, atom: Atom) -> [u8] from { a } {
     a.bytes.view_of()[start..a.ends[i].to_u64()]
 }
 
-/// Reads whole words. Names of up to 16 bytes, nearly all, are their first and their last word, which may overlap.
+/// The first and the last eight bytes of the text of length `n` at `at`: all of a name of up to 16 bytes, nearly
+/// every one. They may overlap. A shorter text gives one word twice, filled up with zeros. What stands behind the
+/// text in `bytes` is read as well and masked, so that the length needs no branches.
+@inline
+priv fn end_words(bytes: [u8], at: u64, n: u64) -> (u64, u64) {
+    if at + 8 <= bytes.len() {
+        let mask = if n < 8 { (1u64 << (n * 8).to_u32()) - 1 } else { 0xffffffffffffffff }
+        return (std.bytes.load_u64_le(bytes, at) & mask, std.bytes.load_u64_le(bytes, at + std.num.max(n, 8) - 8) & mask)
+    }
+    let word: u64 = 0
+    for i in 0..n { word |= bytes[at + i].to_u64() << (i * 8).to_u32() }
+    (word, word)
+}
+
 @inline
 @overflow(wrap)
-priv fn atom_hash(bytes: [u8]) -> u64 {
-    let n = bytes.len()
-    let first: u64 = 0
-    let last: u64 = 0
-    if n >= 8 {
-        first = std.bytes.load_u64_le(bytes, 0)
-        last = std.bytes.load_u64_le(bytes, n - 8)
-    } else if n >= 4 {
-        first = std.bytes.load_u32_le(bytes, 0).to_u64()
-        last = std.bytes.load_u32_le(bytes, n - 4).to_u64()
-    } else if n > 0 {
-        first = bytes[0].to_u64() | (bytes[n / 2].to_u64() << 8) | (bytes[n - 1].to_u64() << 16)
-    }
+priv fn hash_words(bytes: [u8], at: u64, n: u64, first: u64, last: u64) -> u64 {
     let h = (first ^ (n << 56)) * 0x9E3779B97F4A7C15
     if n > 16 {
         let i: u64 = 8
         while i < n - 8 {
-            h = (h ^ (h >> 32) ^ std.bytes.load_u64_le(bytes, i)) * 0x9E3779B97F4A7C15
+            h = (h ^ (h >> 32) ^ std.bytes.load_u64_le(bytes, at + i)) * 0x9E3779B97F4A7C15
             i += 8
         }
     }
@@ -96,50 +97,54 @@ priv fn atom_hash(bytes: [u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-/// Equality of two texts, in the same words as the hash.
-@inline
-priv fn same_text(a: [u8], b: [u8]) -> bool {
-    let n = a.len()
-    if b.len() != n { return false }
-    if n > 16 { return a == b }
-    if n >= 8 {
-        return std.bytes.load_u64_le(a, 0) == std.bytes.load_u64_le(b, 0) &&
-            std.bytes.load_u64_le(a, n - 8) == std.bytes.load_u64_le(b, n - 8)
-    }
-    if n >= 4 {
-        return std.bytes.load_u32_le(a, 0) == std.bytes.load_u32_le(b, 0) &&
-            std.bytes.load_u32_le(a, n - 4) == std.bytes.load_u32_le(b, n - 4)
-    }
-    n == 0 || (a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1])
+priv fn atom_hash(bytes: [u8]) -> u64 {
+    let (first, last) = end_words(bytes, 0, bytes.len())
+    hash_words(bytes, 0, bytes.len(), first, last)
 }
 
-priv fn find_bucket(a: Atoms, bytes: [u8]) -> u64 {
+/// The bucket of the text of length `n` at `at`, or the free one it belongs in.
+@inline
+priv fn find_bucket(a: Atoms, bytes: [u8], at: u64, n: u64) -> u64 {
+    let (first, last) = end_words(bytes, at, n)
     let mask = a.buckets.len() - 1
-    let i = atom_hash(bytes) & mask
+    let i = hash_words(bytes, at, n, first, last) & mask
     loop {
-        let id = a.buckets[i]
-        if id == 0 || same_text(a.text(Atom { id }), bytes) { return i }
+        let id = a.buckets[i].to_u64()
+        if id == 0 { return i }
+        let start = a.ends[id - 1].to_u64()
+        if a.ends[id].to_u64() - start == n {
+            let (f, l) = end_words(a.bytes.view_of(), start, n)
+            if f == first && l == last && (n <= 16 || a.bytes.view_of()[start..start + n] == bytes[at..at + n]) { return i }
+        }
         i = (i + 1) & mask
     }
 }
 
 pub fn Atoms.lookup(a: Atoms, bytes: [u8]) -> Atom {
-    Atom { id: a.buckets[find_bucket(a, bytes)] }
+    Atom { id: a.buckets[find_bucket(a, bytes, 0, bytes.len())] }
 }
 
-pub fn Atoms.intern(mut a: Atoms, bytes: [u8]) -> Atom {
-    let index = find_bucket(a, bytes)
+pub fn Atoms.intern(mut a: Atoms, bytes: [u8]) -> Atom { a.intern_part(bytes, 0, bytes.len()) }
+
+/// `text[at..at + n]`. A name inside a file is found faster this way than as a slice of its own.
+pub fn Atoms.intern_part(mut a: Atoms, text: [u8], at: u64, n: u64) -> Atom {
+    let index = find_bucket(a, text, at, n)
     let old = a.buckets[index]
     if old != 0 { return Atom { id: old } }
-    if a.ends.len() * 4 >= a.buckets.len() * 3 {
+    a.add(text[at..at + n], index)
+}
+
+priv fn Atoms.add(mut a: Atoms, bytes: [u8], free: u64) -> Atom {
+    let index = free
+    if a.ends.len() * 2 >= a.buckets.len() {
         let size = a.buckets.len() * 2
         a.buckets = [0u32 for _ in 0..size]
         for j in 1..a.ends.len() {
-            let id = j.to_u32()
-            let at = find_bucket(a, a.text(Atom { id }))
-            a.buckets[at] = id
+            let start = a.ends[j - 1].to_u64()
+            let at = find_bucket(a, a.bytes.view_of(), start, a.ends[j].to_u64() - start)
+            a.buckets[at] = j.to_u32()
         }
-        index = find_bucket(a, bytes)
+        index = find_bucket(a, bytes, 0, bytes.len())
     }
     let id = a.ends.len().to_u32()
     a.bytes.push_bytes(bytes)
