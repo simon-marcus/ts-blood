@@ -1,0 +1,133 @@
+namespace program
+
+pub fn Program.check_host(p: Program, cfg: Config) -> check.Host {
+    let g = p.graph
+    let host = check.Host {
+        common_source_directory: g.common.clone(), is_case_sensitive: g.cs is .CaseSensitive,
+        content_mapper_extension_rewrites: g.rewrites.clone(), modules: [check.ResolvedModule {}]
+    }
+    let kind = module_value(cfg.resolution.get_emit_module_kind())
+    for i in 0..g.files.len() {
+        let m = g.files[i]
+        let file = check.HostFile {
+            emit_module_format: check_module(m.emit_format),
+            implied_node_format_for_emit: check_module(ast.get_implied_node_format_for_emit_worker(m.name, kind, m.implied, m.package_type)),
+            default_resolution_mode: check_module(m.default_mode), implied_node_format: check_module(m.implied),
+            package_json_type: m.package_type.clone(), is_default_library: m.library, may_be_emitted: m.emit
+        }
+        if cfg.references.outputs.lookup_str(m.key) is .Some(ref) {
+            let project = cfg.references.projects[ref.project]
+            file.is_output_of_reference = true
+            file.reference_preserves_const_enums = project.preserve_const_enums || project.compiler_options.get_isolated_modules()
+        }
+        if m.helper.id != 0 { file.import_helpers_import_specifier.id = p.syntax.files[i].node_base + m.helper.id }
+        if m.jsx_runtime != "" { file.jsx_import_specifier = p.syntax.atoms.lookup(m.jsx_runtime) }
+        host.files.push(move file)
+        for entry in m.modules {
+            let r = entry.result
+            let specifier = p.syntax.atoms.lookup(entry.name)
+            let key = check.pair_key(i.to_u32(), specifier.id, check_module(entry.mode).value() + 1)
+            if host.resolved.get(key) != 0 { continue }
+            let index = -1i32
+            if r.is_resolved() {
+                let path = g.cs.canonicalize(r.resolved_file_name)
+                if g.by_path.lookup_str(path) is .Some(j) { index = j.to_i32() }
+                else if !cfg.references.projects.is_empty() {
+                    let redirect = cfg.references.parse_name(r.resolved_file_name, g.cs)
+                    if g.by_path.lookup_str(g.cs.canonicalize(redirect)) is .Some(j) { index = j.to_i32() }
+                }
+            }
+            host.resolved.set(key, host.modules.len().to_u32())
+            host.modules.push(check.ResolvedModule {
+                file: index, resolved_file_name: r.resolved_file_name.clone(), original_path: r.original_path.clone(),
+                extension: r.extension.clone(), package_name: r.package_id.name.clone(), package_version: r.package_id.version.clone(),
+                resolved_using_ts_extension: r.resolved_using_ts_extension, is_external_library_import: r.is_external_library_import,
+                alternate_result: r.alternate_result.clone()
+            })
+        }
+    }
+    host
+}
+
+pub fn Program.create_checkers(p: Program, cfg: Config) -> Vec<check.Checker> needs { std.tasks.Tasks } {
+    let indices = [i for i in 0..p.assignment.count]
+    std.tasks.par_map(indices) { _ => check.Checker.new(p.syntax, cfg.check_options(), p.check_host(cfg)) }
+}
+
+priv fn export_diagnostic(c: check.Checker, p: ast.Program, id: check.Diagnostic) -> ast.FileDiagnostic {
+    let d = c.diagnostic(id)
+    let file = if d.file.id == 0 { 0u32 } else { p.file_index(d.file) + 1 }
+    let out = ast.FileDiagnostic { file: .Some(file), span: d.span, message: d.message,
+        category: .Some(d.category), skipped_on_no_emit: d.skipped_on_no_emit }
+    for i in 0..d.args.len() {
+        let text: Vec<u8> = []
+        c.push_arg(p, d.args.at(c, i), mut text)
+        out.args.push(std.bytes.to_str(text) ?? base.todo("program: non-UTF8 checker argument"))
+    }
+    for i in 0..d.message_chain.len() { out.chain.push(export_diagnostic(c, p, d.message_chain.at(c, i))) }
+    for i in 0..d.related_information.len() { out.related.push(export_diagnostic(c, p, d.related_information.at(c, i))) }
+    out
+}
+
+pub fn Program.globals(p: Program, mut workers: Vec<check.Checker>) -> Vec<ast.FileDiagnostic> needs { std.tasks.Tasks } {
+    let out: Vec<ast.FileDiagnostic> = []
+    if p.syntax.files.is_empty() { return out }
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut chunk => chunk[0].produce_deferred_diagnostics(p.syntax) }
+    for c in workers {
+        for id in c.sorted_diagnostics(p.syntax, ast.Node {}, false) { out.push(export_diagnostic(c, p.syntax, id)) }
+    }
+    out
+}
+
+priv struct CheckBatch {
+    worker: check.Checker
+    indices: Vec<u64> = []
+    results: Vec<Vec<check.Diagnostic>> = []
+}
+
+/// Keep the workers for later location queries and emit. Only one thread
+/// touches a checker, and each worker visits files in the assigned order.
+pub fn Program.check_files(p: Program, mut workers: Vec<check.Checker>, reverse: bool, suggestions: bool) -> Vec<Vec<ast.FileDiagnostic>> needs { std.tasks.Tasks } {
+    let count = p.syntax.files.len()
+    assert workers.len() == p.assignment.count
+    let groups: Vec<CheckBatch> = []
+    let pool = std.mem.take(mut workers)
+    for c in move pool { groups.push(CheckBatch { worker: move c }) }
+    for i in 0..count {
+        let j = if reverse { count - 1 - i } else { i }
+        if !p.graph.files[j].skip { groups[p.assignment.checker[j].to_u64()].indices.push(j) }
+    }
+    std.tasks.par_for_chunks_mut(mut groups, 1) { _, mut chunk =>
+        for i in chunk[0].indices {
+            let file = p.syntax.files[i].root
+            let result = if suggestions { chunk[0].worker.get_suggestion_diagnostics(p.syntax, file) }
+                else { chunk[0].worker.get_diagnostics(p.syntax, file) }
+            chunk[0].results.push(move result)
+        }
+    }
+    let out: Vec<Vec<ast.FileDiagnostic>> = [[] for _ in 0..count]
+    for group in move groups {
+        for j in 0..group.indices.len() {
+            for d in group.results[j] { out[group.indices[j]].push(export_diagnostic(group.worker, p.syntax, d)) }
+        }
+        workers.push(move group.worker)
+    }
+    out
+}
+
+/// Command-line gates. The test runner asks for the three stages independently.
+pub fn Program.check_program(p: Program, cfg: Config, ds: Diagnostics) -> CheckerDiagnostics needs { std.tasks.Tasks } {
+    let out = CheckerDiagnostics { files: [[] for _ in 0..p.syntax.files.len()] }
+    if !ds.syntactic.is_empty() || cfg.list_files_only.is_true() { return out }
+    let workers = p.create_checkers(cfg)
+    out.globals = p.globals(mut workers)
+    if !cfg.no_check && ds.program_errors.is_empty() && out.globals.is_empty() {
+        out.files = p.check_files(mut workers, false, false)
+        out.deferred_globals = p.globals(mut workers)
+    }
+    out
+}
+
+pub fn Diagnostics.append_check(mut ds: Diagnostics, mut ids: Vec<diag.Diag>, items: [ast.FileDiagnostic]) {
+    for d in items { ids.push(add_file_diagnostic(mut ds.sink, 0, d)) }
+}
