@@ -102,7 +102,7 @@ evaluated then. If you change a variable that it uses, keep the old value in a `
 | `map[string]*Symbol` | `ast.Table`: `c.table_get(p, table, name)`, `c.new_table()`, `c.table_set(table, name, s)` |
 | `"length"`, `name == "x"` | `c.atom(p, "length")`; fixed names are `ast.ATOM_*`; compare atoms with `==`, sort with `c.compare_atoms` |
 | `""` against nil | `ast.Atom {}` is no name. The empty text is a name: ask `c.atom_text(p, a).len() == 0` |
-| `c.error(n, diagnostics.X, name, c.typeToString(t))` | `let s = c.type_to_string(p, t, ast.Node {})`, then `let _ = c.error(p, n, diag.X, [.Atom(name), .Text(s)])` |
+| `c.error(n, diagnostics.X, name, c.typeToString(t))` | `let _ = c.error(p, n, diag.X, [.Atom(name), .Text(c.type_to_string(p, t, ast.Node {}))])` |
 | `c.resolveName(n, name, meaning, nil, ...)` | `c.resolve_name(p, n, name, meaning, diag.Message.none(), ...)` |
 | `keyBuilder` | `let b = KeyBuilder {}`, the same writes in the same order, `b.hash()` |
 | `r.isRelatedTo(s, t)`, `r.maybeCount` | `c.relater_is_related_to(p, r, s, t, ...)`, `c.relaters[r.id.to_u64()].maybe_count` |
