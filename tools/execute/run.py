@@ -7,6 +7,8 @@ import struct
 import subprocess
 import tempfile
 
+from cold import append_comparisons
+
 root = Path(__file__).resolve().parents[2]
 out = root / 'out/execute'
 
@@ -23,6 +25,19 @@ def records(path):
 
         while size := f.read(4):
             yield field(size).decode(), field(f.read(4)), field(f.read(4))
+
+
+def exchange(proc, scenario):
+    proc.stdin.write(struct.pack('<I', len(scenario)) + scenario)
+    proc.stdin.flush()
+    size = proc.stdout.read(4)
+    if len(size) != 4:
+        raise BrokenPipeError
+    n, = struct.unpack('<I', size)
+    result = proc.stdout.read(n)
+    if len(result) != n:
+        raise BrokenPipeError
+    return result
 
 
 def run():
@@ -43,25 +58,25 @@ def run():
                 proc = subprocess.Popen([args.worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
             errors.seek(0)
             errors.truncate()
-            proc.stdin.write(struct.pack('<I', len(scenario)) + scenario)
-            proc.stdin.flush()
-            size = proc.stdout.read(4)
-            actual = proc.stdout.read(struct.unpack('<I', size)[0]) if len(size) == 4 else b''
             diff = out / 'diff' / (name + '.diff')
             log = diff.with_suffix('.stderr')
             log.unlink(missing_ok=True)
-            if len(size) != 4 or len(actual) != struct.unpack('<I', size)[0]:
+            actual = b''
+            try:
+                actual = exchange(proc, scenario)
+                actual = append_comparisons(scenario, actual, lambda clean: exchange(proc, clean))
+            except BrokenPipeError:
                 proc.stdin.close()
                 status = f'worker {proc.wait()}'
                 proc = None
                 errors.seek(0)
                 log.parent.mkdir(parents=True, exist_ok=True)
                 log.write_bytes(errors.read())
-            elif expected == actual:
-                stats[group]['equal'] += 1
-                diff.unlink(missing_ok=True)
-                continue
             else:
+                if expected == actual:
+                    stats[group]['equal'] += 1
+                    diff.unlink(missing_ok=True)
+                    continue
                 status = 'different'
             failures += 1
             stats[group][status] += 1
