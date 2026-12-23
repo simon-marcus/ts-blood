@@ -24,7 +24,7 @@ parser.add_argument("--every", type=int, default=10)
 parser.add_argument("--from", type=int, default=0, dest="start")
 parser.add_argument("--show", type=int, default=5)
 parser.add_argument("--jobs", type=int, default=4)
-parser.add_argument("--timeout", type=int, default=30, help="seconds without output after which a case counts as hanging")
+parser.add_argument("--timeout", type=int, default=300, help="seconds without output after which a case counts as hanging (specedNoStackBlown needs 100 in a --dev build, 25 in Go)")
 parser.add_argument("--no-build", action="store_true")
 parser.add_argument("names", nargs="*")
 args = parser.parse_args()
@@ -54,6 +54,8 @@ if args.names:
     paths = [p for p in paths if p.stem in args.names]
 else:
     paths = paths[args.start::args.every]
+    # Go needs more than 20 minutes for the messages of this one. Its relations alone take seconds: name it, without --errors.
+    if args.errors: paths = [p for p in paths if p.stem != "instantiationCountSharedCheckOrder"]
 errors = "errors" if args.errors else "pairs"
 
 
@@ -98,6 +100,20 @@ def run(shard):
     return mine, want, got, stopped
 
 
+STATE = re.compile(r"^((?:collected|related|reported) \d+) (\d+)(.*)$", re.M)
+
+
+def forgive_suggestions(a, b):
+    """Go shares the symbols of the primitive types that it suggests for names between checkers and doesn't count them; Blood
+    makes six per checker. So the count of symbols may be six more, and nothing else."""
+    wanted = [m.group(2) for m in STATE.finditer(a)]
+    def fix(m):
+        go_count = wanted.pop(0) if wanted else ""
+        return f"{m.group(1)} {go_count}{m.group(3)}" if go_count and int(m.group(2)) - int(go_count) == 6 else m.group()
+    return STATE.sub(fix, b)
+
+
+forgiven = 0
 same = compared_pairs = messages = skipped = 0
 todos = collections.Counter()
 traps, different = [], []
@@ -105,7 +121,7 @@ with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
     for mine, want, got, stopped in pool.map(run, range(args.jobs)):
         for i, path in enumerate(mine):
             a, b = want.get(i, ""), got.get(i, "")
-            if not a or "\npanic " in "\n" + a:
+            if not a or re.search(r"^(\d+:[ \d]*)?panic ", a, re.M):
                 skipped += 1
                 continue
             if i in stopped:
@@ -113,6 +129,10 @@ with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
                 a = a[:len(b)]
                 if stopped[i].startswith("check: "): todos[stopped[i]] += 1
                 else: traps.append((path, stopped[i]))
+            if a != b:
+                fixed = forgive_suggestions(a, b)
+                if fixed == a: forgiven += 1
+                b = fixed
             if a != b: different.append((path, a, b))
             elif i not in stopped:
                 same += 1
@@ -131,6 +151,7 @@ with open(out / "different", "w") as f:
         if n < args.show: print(text)
 print(f"{len(paths)} cases, {skipped} of them left out (syntax errors, or Go panics)")
 print(f"{same} complete and the same ({compared_pairs} answers, {messages} failures reported)")
+print(f"in {forgiven} cases Blood counts six symbols more, for the primitive types it suggests: forgiven")
 print(f"{len(different)} different (some of them up to where Blood stopped)")
 print(f"{sum(todos.values())} stopped at a todo:", ", ".join(f"{t.removeprefix('check: ')} {n}" for t, n in todos.most_common(12)))
 print(f"{len(traps)} trapped otherwise")
