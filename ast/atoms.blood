@@ -8,10 +8,50 @@ pub struct Atoms {
     priv buckets: Vec<u32>
 }
 
+// The table of the well-known names, made by the compiler: a new one is a copy.
+priv const SEED_LEN: u64 = seed_len()
+priv const SEED_BYTES: [u8; 2048] = seed_bytes()
+priv const SEED_ENDS: [u32; 186] = seed_ends()
+priv const SEED_BUCKETS: [u32; 512] = seed_buckets()
+
+priv fn seed_len() -> u64 {
+    let n: u64 = 0
+    for i in 0..WELL_KNOWN.len() { n += WELL_KNOWN[i].len() }
+    n
+}
+priv fn seed_bytes() -> [u8; 2048] {
+    let bytes: [u8; 2048] = [0u8; 2048]
+    let at: u64 = 0
+    for i in 0..WELL_KNOWN.len() {
+        for j in 0..WELL_KNOWN[i].len() {
+            let b = WELL_KNOWN[i].byte(j)
+            bytes[at] = if b == '~' { 254 } else { b }
+            at += 1
+        }
+    }
+    bytes
+}
+priv fn seed_ends() -> [u32; 186] {
+    let ends: [u32; 186] = [0u32; 186]
+    for i in 0..WELL_KNOWN.len() { ends[i + 1] = ends[i] + WELL_KNOWN[i].len().to_u32() }
+    ends
+}
+priv fn seed_buckets() -> [u32; 512] {
+    let buckets: [u32; 512] = [0u32; 512]
+    for i in 0..WELL_KNOWN.len() {
+        let at = atom_hash(SEED_BYTES[SEED_ENDS[i].to_u64()..SEED_ENDS[i + 1].to_u64()]) & 511
+        while buckets[at] != 0 { at = (at + 1) & 511 }
+        buckets[at] = i.to_u32() + 1
+    }
+    buckets
+}
+
 pub fn Atoms.new() -> Atoms {
-    let a = Atoms { bytes: Vec.with_capacity(2048), ends: [0], buckets: [0u32 for _ in 0..512] }
-    seed_atoms(mut a)
-    a
+    let bytes = Vec.with_capacity<u8>(4096)
+    bytes.push_bytes(SEED_BYTES[..SEED_LEN])
+    let ends = Vec.with_capacity<u32>(512)
+    for end in SEED_ENDS { ends.push(end) }
+    Atoms { bytes: move bytes, ends: move ends, buckets: SEED_BUCKETS.to_vec() }
 }
 
 /// Without the well-known names: for new names beside the table of a program.
@@ -27,11 +67,49 @@ pub fn Atoms.text(a: Atoms, atom: Atom) -> [u8] from { a } {
     a.bytes.view_of()[start..a.ends[i].to_u64()]
 }
 
+/// Reads whole words. Names of up to 16 bytes, nearly all, are their first and their last word, which may overlap.
+@inline
 @overflow(wrap)
 priv fn atom_hash(bytes: [u8]) -> u64 {
-    let h: u32 = 2166136261
-    for b in bytes { h = (h ^ b.to_u32()) * 16777619 }
-    (h ^ (h >> 16)).to_u64()
+    let n = bytes.len()
+    let first: u64 = 0
+    let last: u64 = 0
+    if n >= 8 {
+        first = std.bytes.load_u64_le(bytes, 0)
+        last = std.bytes.load_u64_le(bytes, n - 8)
+    } else if n >= 4 {
+        first = std.bytes.load_u32_le(bytes, 0).to_u64()
+        last = std.bytes.load_u32_le(bytes, n - 4).to_u64()
+    } else if n > 0 {
+        first = bytes[0].to_u64() | (bytes[n / 2].to_u64() << 8) | (bytes[n - 1].to_u64() << 16)
+    }
+    let h = (first ^ (n << 56)) * 0x9E3779B97F4A7C15
+    if n > 16 {
+        let i: u64 = 8
+        while i < n - 8 {
+            h = (h ^ (h >> 32) ^ std.bytes.load_u64_le(bytes, i)) * 0x9E3779B97F4A7C15
+            i += 8
+        }
+    }
+    h = (h ^ (h >> 32) ^ last) * 0xD6E8FEB86659FD93
+    h ^ (h >> 32)
+}
+
+/// Equality of two texts, in the same words as the hash.
+@inline
+priv fn same_text(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if b.len() != n { return false }
+    if n > 16 { return a == b }
+    if n >= 8 {
+        return std.bytes.load_u64_le(a, 0) == std.bytes.load_u64_le(b, 0) &&
+            std.bytes.load_u64_le(a, n - 8) == std.bytes.load_u64_le(b, n - 8)
+    }
+    if n >= 4 {
+        return std.bytes.load_u32_le(a, 0) == std.bytes.load_u32_le(b, 0) &&
+            std.bytes.load_u32_le(a, n - 4) == std.bytes.load_u32_le(b, n - 4)
+    }
+    n == 0 || (a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1])
 }
 
 priv fn find_bucket(a: Atoms, bytes: [u8]) -> u64 {
@@ -39,7 +117,7 @@ priv fn find_bucket(a: Atoms, bytes: [u8]) -> u64 {
     let i = atom_hash(bytes) & mask
     loop {
         let id = a.buckets[i]
-        if id == 0 || a.text(Atom { id }) == bytes { return i }
+        if id == 0 || same_text(a.text(Atom { id }), bytes) { return i }
         i = (i + 1) & mask
     }
 }
@@ -63,7 +141,7 @@ pub fn Atoms.intern(mut a: Atoms, bytes: [u8]) -> Atom {
         index = find_bucket(a, bytes)
     }
     let id = a.ends.len().to_u32()
-    for b in bytes { a.bytes.push(b) }
+    a.bytes.push_bytes(bytes)
     let end = a.bytes.len().to_u32()
     a.ends.push(end)
     a.buckets[index] = id

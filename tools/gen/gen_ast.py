@@ -206,6 +206,12 @@ def unpack(t, exp):
         t, f"{t} {{ id: {exp} }}")
 
 
+# The nodes that count as text in Go's node factory.
+TEXT_KINDS = ("Identifier PrivateIdentifier StringLiteral NumericLiteral BigIntLiteral RegularExpressionLiteral "
+              "NoSubstitutionTemplateLiteral TemplateHead TemplateMiddle TemplateTail JsxText JSDocText JSDocLink "
+              "JSDocLinkCode JSDocLinkPlain").split()
+
+
 def syntax(layouts):
     desc, slots, ids, builders, setters, overlay, overlay_setters = [], [], [], [], [], [], []
     hooks = []
@@ -219,8 +225,11 @@ def syntax(layouts):
     readers = {"Tree": "t", "Program": "p.tree", "Reader": "r"}
     for k in KINDS:
         name, args, members, children, masks = layouts.get(k, ("", {}, {}, [], {}))
-        desc.append(f"    Layout {{ start: {len(slots)}, count: {len(members)}, syntax: "
-                    f"{len(set(args) & set(members))} }}, // {k}")
+        syntactic = len(set(args) & set(members))
+        # Bit sets of the slots with children, in the order of the slots, and which of them are lists.
+        bits = {t: sum(1 << i for i, f in enumerate(members) if f in children and members[f] == t) for t in ("Node", "List")}
+        desc.append(f"    Layout {{ start: {len(slots)}, count: {len(members)}, syntax: {syntactic}, "
+                    f"children: {bits['Node'] | bits['List']:#x}, lists: {bits['List']:#x} }}, // {k}")
         for i, (f, t) in enumerate(members.items()):
             tag = "Number" if t in ("Kind", "bool", "u32") else t
             slots.append(f"    Slot {{ tag: .{tag}, child: {str(f in children).lower()} }}, // {k}.{f}")
@@ -267,6 +276,8 @@ def syntax(layouts):
             if f in masks:
                 val += " & TOK_" + snake(masks[f][4:]).upper()
             builders.append(f"    t.slots.push({val})")
+        if k in TEXT_KINDS:
+            builders.append("    t.texts += 1")
         builders += [f"    t.add_node(.{k}, {flags}, data)", "}", ""]
     write("visit_info", [f"priv const VISIT_INFO: [VisitInfo; {len(hooks)}] = [", *hooks, "]",
                          "pub fn Layout.visit_info(l: Layout, i: u32) -> VisitInfo { VISIT_INFO[l.start.to_u64() + i.to_u64()] }"])
@@ -430,14 +441,12 @@ def atoms():
         add("GLOBAL_" + snake(word).upper(), word)
     add("RESOLUTION_MODE", "resolution-mode")
     out = [f"pub const ATOM_{k}: Atom = Atom {{ id: {v} }}" for k, v in names.items()]
-    out += [f"pub const WELL_KNOWN_COUNT: u32 = {len(values)}", "",
-            "priv fn seed_atoms(mut a: Atoms) {"]
+    out += [f"pub const WELL_KNOWN_COUNT: u32 = {len(values)}", "", "/// The atom is the index plus 1. `~` stands for the byte 254 before internal names, which isn't UTF-8.",
+            f"priv const WELL_KNOWN: [str; {len(values)}] = ["]
     for data in values:
-        if data.isascii():
-            out.append(f'    let _ = a.intern("{data.decode()}")')
-        else:
-            out.append(f'    let _ = a.intern([{", ".join(map(str, data))}])')
-    write("well_known", out + ["}"])
+        assert b"~" not in data
+        out.append(f'    "{data.replace(bytes([254]), b"~").decode()}",')
+    write("well_known", out + ["]"])
 
 
 

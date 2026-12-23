@@ -31,7 +31,8 @@ Kind-specific getters assume the right kind. Use `kind(n)` to discriminate first
 `let names = ast.Atoms.new()`, `let name = names.intern("value")`.
 `names.lookup(bytes)` returns a zero Atom on a miss. `names.text(name)` borrows
 the bytes. `ATOM_THIS`, `ATOM_GLOBAL_ARRAY`, `ATOM_INTERNAL_CALL` etc. are fixed.
-After syntax edits call `t.aggregate_subtree_facts(root)` to refresh cached facts.
+The parser doesn't compute subtree facts (Go does it when a transformer asks). For a file that will be emitted, call
+`f.tree.aggregate_subtree_facts(f.info.root)` before the freeze, and again after syntax edits. The program traps on a question without them.
 
 Build a file with `File.new(FileRec.new(file_name, path_key, move bytes))`.
 Use its `tree`, `atoms`, `symbols`, `flows` and set `info.root`. A file owns its

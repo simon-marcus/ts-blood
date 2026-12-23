@@ -10,6 +10,9 @@ out/parser/harness ast out/ast.pack
 out/parser/harness ast out/ast.pack bundled:///libs/
 ```
 
+`harness digest PACK` prints a hash of every parsed tree with all its records. Compare its output before and after a change that must not
+change the result: it also sees parents, ids and offsets, which the oracle doesn't have.
+
 The optional substring selects paths or index keys. The runner decodes the file's
 parse options and script kind, parses the original bytes, materializes lazy JSDoc,
 and compares the rest of the oracle record byte for byte. A failure prints the
