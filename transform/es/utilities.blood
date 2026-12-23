@@ -1,0 +1,272 @@
+//! Go: transformers/estransforms/utilities.go.
+namespace transform.es
+
+/// Go: convertClassDeclarationToClassExpression.
+pub fn convert_class_declaration_to_class_expression(mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let old_modifiers = r.modifiers(node)
+    let old_span = r.span(node)
+    let modifiers = transform.extract_modifiers(mut c, p, old_modifiers, ~ast.MF_EXPORT_DEFAULT)
+    let r = c.reader(p)
+    let name = r.name(node)
+    let type_parameters = r.type_parameters(node)
+    let heritage_clauses = r.heritage_clauses(node)
+    let members = r.members(node)
+    let updated = c.overlay.new_class_expression(modifiers, name, type_parameters, heritage_clauses, members)
+    c.set_original(updated, node)
+    c.overlay.set_span(updated, old_span)
+    updated
+}
+
+pub fn create_not_null_condition(mut c: emit.EmitContext, p: ast.Program, left: ast.Node, right: ast.Node, invert: bool) -> ast.Node {
+    let token = if invert { ast.Kind.EqualsEqualsEqualsToken } else { ast.Kind.ExclamationEqualsEqualsToken }
+    let op = if invert { ast.Kind.BarBarToken } else { ast.Kind.AmpersandAmpersandToken }
+    let null_keyword = c.overlay.new_null_keyword()
+    let left_null = c.new_binary(left, token, null_keyword)
+    let void_zero = c.new_void_zero_expression(p)
+    let right_void = c.new_binary(right, token, void_zero)
+    c.new_binary(left_null, op, right_void)
+}
+
+/// Go: superAccessState. Tracks super property/element accesses and super property assignments within an async
+/// function or async generator body, and substitutes them with `_super` / `_superIndex`.
+pub struct SuperAccessState {
+    /// Keep track of property names accessed on super (`super.x`) within async functions, in the order they appear.
+    /// Go: capturedSuperProperties, an OrderedSet[string]; nil there is `capturing == false` here.
+    pub captured_super_properties: Vec<ast.Atom> = []
+    pub capturing: bool = false
+    /// Whether the async function contains an element access on super (`super[x]`).
+    pub has_super_element_access: bool = false
+    pub has_super_property_assignment: bool = false
+    pub super_binding: ast.Node = ast.Node {}
+    pub super_index_binding: ast.Node = ast.Node {}
+}
+
+/// Go: visitSuperAccessNode. Replaces super property/element accesses with _super/_superIndex references, since the
+/// async body ends up inside a generator function where `super` is not valid.
+fn SuperAccessState.visit_node(mut s: SuperAccessState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return ast.Node {} }
+    let kind = c.reader(p).kind(node)
+    match kind {
+        .CallExpression => {
+            let r = c.reader(p)
+            let expression = r.expression(node)
+            if r.is_super_property(expression) { return s.substitute_call_expression_with_super_access(mut c, p, node) }
+            c.visit_each_child(p, node) { mut c, child => s.visit_node(mut c, p, child) }
+        },
+        .PropertyAccessExpression => {
+            let r = c.reader(p)
+            if r.kind(r.expression(node)) is .SuperKeyword {
+                // super.x -> _super.x
+                let name = r.name(node)
+                return c.overlay.new_property_access_expression(s.super_binding, ast.Node {}, name, ast.NF_NONE)
+            }
+            c.visit_each_child(p, node) { mut c, child => s.visit_node(mut c, p, child) }
+        },
+        .ElementAccessExpression => {
+            let r = c.reader(p)
+            if r.kind(r.expression(node)) is .SuperKeyword {
+                // super[x] -> _superIndex(x) or _superIndex(x).value
+                let argument = r.element_access_expression_argument_expression(node)
+                return s.create_super_element_access_in_async_method(mut c, p, argument)
+            }
+            c.visit_each_child(p, node) { mut c, child => s.visit_node(mut c, p, child) }
+        },
+        // Don't recurse into non-arrow function scopes or classes.
+        .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor |
+        .Constructor | .ClassDeclaration | .ClassExpression => node,
+        _ => c.visit_each_child(p, node) { mut c, child => s.visit_node(mut c, p, child) }
+    }
+}
+
+/// Go: substituteSuperAccessesInBody.
+pub fn substitute_super_accesses_in_body(mut s: SuperAccessState, mut c: emit.EmitContext, p: ast.Program, body: ast.Node) -> ast.Node {
+    s.visit_node(mut c, p, body)
+}
+
+/// Go: substituteCallExpressionWithSuperAccess. Handles super.x(args) and super[x](args).
+fn SuperAccessState.substitute_call_expression_with_super_access(mut s: SuperAccessState, mut c: emit.EmitContext, p: ast.Program, call: ast.Node) -> ast.Node {
+    let expression = c.reader(p).expression(call)
+    let expression_kind = c.reader(p).kind(expression)
+    if expression_kind != .PropertyAccessExpression && expression_kind != .ElementAccessExpression {
+        return c.visit_each_child(p, call) { mut c, child => s.visit_node(mut c, p, child) }
+    }
+    let target = if expression_kind == .PropertyAccessExpression {
+        let name = c.reader(p).name(expression)
+        c.overlay.new_property_access_expression(s.super_binding, ast.Node {}, name, ast.NF_NONE)
+    } else {
+        let argument = c.reader(p).element_access_expression_argument_expression(expression)
+        s.create_super_element_access_in_async_method(mut c, p, argument)
+    }
+    let call_name = c.new_identifier(p, "call")
+    let call_target = c.overlay.new_property_access_expression(target, ast.Node {}, call_name, ast.NF_NONE)
+    let old_arguments = c.reader(p).arguments(call)
+    let arguments = c.visit_nodes(p, old_arguments, { mut c, n => s.visit_node(mut c, p, n) })
+    let this_expression = c.new_this_expression()
+    let items: Vec<ast.Node> = [this_expression]
+    for i in 0..c.reader(p).list_len(arguments) { items.push(c.reader(p).list_at(arguments, i)) }
+    let span = c.reader(p).span(call)
+    let argument_list = c.overlay.new_node_list(items)
+    let result = c.overlay.new_call_expression(call_target, ast.Node {}, ast.List {}, argument_list, ast.NF_NONE)
+    c.overlay.set_span(result, span)
+    result
+}
+
+/// Go: createSuperElementAccessInAsyncMethod. Creates _superIndex(x) or _superIndex(x).value.
+fn SuperAccessState.create_super_element_access_in_async_method(mut s: SuperAccessState, mut c: emit.EmitContext, p: ast.Program, argument_expression: ast.Node) -> ast.Node {
+    let args = c.overlay.new_node_list([argument_expression])
+    let super_index_call = c.overlay.new_call_expression(s.super_index_binding, ast.Node {}, ast.List {}, args, ast.NF_NONE)
+    if s.has_super_property_assignment {
+        let value = c.new_identifier(p, "value")
+        return c.overlay.new_property_access_expression(super_index_call, ast.Node {}, value, ast.NF_NONE)
+    }
+    super_index_call
+}
+
+/// Go: createSuperAccessVariableStatement. Creates a variable named `_super` with accessor properties for the given
+/// property names:
+///
+///     const _super = Object.create(null, {
+///         x: { get: () => super.x },                           // read-only
+///         x: { get: () => super.x, set: (v) => super.x = v }, // read-write
+///     });
+pub fn create_super_access_variable_statement(mut s: SuperAccessState, mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let accessors: Vec<ast.Node> = []
+    for name_atom in s.captured_super_properties {
+        let name_text = c.reader(p).atom_text(name_atom).to_vec()
+        let name = c.intern(p, name_text)
+        let descriptor_properties: Vec<ast.Node> = []
+        // getter: get: () => super.name
+        let super_keyword = c.overlay.new_super_keyword()
+        let super_name = c.overlay.new_identifier(name)
+        let super_access = c.overlay.new_property_access_expression(super_keyword, ast.Node {}, super_name, ast.NF_NONE)
+        let arrow_token = c.overlay.new_token(.EqualsGreaterThanToken)
+        let no_parameters = c.overlay.new_node_list([])
+        let getter_arrow = c.overlay.new_arrow_function(ast.List {}, ast.List {}, no_parameters, ast.Node {}, ast.Node {}, arrow_token, super_access)
+        let get_name = c.new_identifier(p, "get")
+        let getter = c.overlay.new_property_assignment(ast.List {}, get_name, ast.Node {}, ast.Node {}, getter_arrow)
+        descriptor_properties.push(getter)
+        if s.has_super_property_assignment {
+            // setter: set: v => super.name = v
+            let value_id = c.new_identifier(p, "v")
+            let value_param = c.overlay.new_parameter(ast.List {}, ast.Node {}, value_id, ast.Node {}, ast.Node {}, ast.Node {})
+            let super_keyword2 = c.overlay.new_super_keyword()
+            let super_name2 = c.overlay.new_identifier(name)
+            let super_prop = c.overlay.new_property_access_expression(super_keyword2, ast.Node {}, super_name2, ast.NF_NONE)
+            let value_ref = c.new_identifier(p, "v")
+            let assign_expr = c.new_assignment_expression(super_prop, value_ref)
+            let setter_arrow_token = c.overlay.new_token(.EqualsGreaterThanToken)
+            let setter_params = c.overlay.new_node_list([value_param])
+            let setter_arrow = c.overlay.new_arrow_function(ast.List {}, ast.List {}, setter_params, ast.Node {}, ast.Node {}, setter_arrow_token, assign_expr)
+            let set_name = c.new_identifier(p, "set")
+            let setter = c.overlay.new_property_assignment(ast.List {}, set_name, ast.Node {}, ast.Node {}, setter_arrow)
+            descriptor_properties.push(setter)
+        }
+        let descriptor_props = c.overlay.new_node_list(descriptor_properties)
+        let descriptor = c.overlay.new_object_literal_expression(descriptor_props, false)
+        let accessor_name = c.new_identifier(p, name_text)
+        let accessor = c.overlay.new_property_assignment(ast.List {}, accessor_name, ast.Node {}, ast.Node {}, descriptor)
+        accessors.push(accessor)
+    }
+    let accessor_list = c.overlay.new_node_list(accessors)
+    let descriptors_object = c.overlay.new_object_literal_expression(accessor_list, true)
+    let object_id = c.new_identifier(p, "Object")
+    let create_id = c.new_identifier(p, "create")
+    let object_create = c.overlay.new_property_access_expression(object_id, ast.Node {}, create_id, ast.NF_NONE)
+    let null_keyword = c.overlay.new_null_keyword()
+    let create_args = c.overlay.new_node_list([null_keyword, descriptors_object])
+    let object_create_call = c.overlay.new_call_expression(object_create, ast.Node {}, ast.List {}, create_args, ast.NF_NONE)
+    let decl = c.overlay.new_variable_declaration(s.super_binding, ast.Node {}, ast.Node {}, object_create_call)
+    let decl_items = c.overlay.new_node_list([decl])
+    let decl_list = c.overlay.new_variable_declaration_list(decl_items, ast.NF_CONST)
+    c.overlay.new_variable_statement(ast.List {}, decl_list)
+}
+
+/// Go: trackSuperAccess. Records super property/element accesses and super property assignments for the enclosing async
+/// method body.
+pub fn track_super_access(mut s: SuperAccessState, c: emit.EmitContext, p: ast.Program, node: ast.Node) {
+    if !s.capturing { return }
+    let r = c.reader(p)
+    match r.kind(node) {
+        .PropertyAccessExpression => {
+            if r.kind(r.expression(node)) is .SuperKeyword {
+                let atom = r.text(r.name(node))
+                let present = false
+                for x in s.captured_super_properties { if x == atom { present = true } }
+                if !present { s.captured_super_properties.push(atom) }
+            }
+        },
+        .ElementAccessExpression => {
+            if r.kind(r.expression(node)) is .SuperKeyword { s.has_super_element_access = true }
+        },
+        .BinaryExpression => {
+            let op = r.kind(r.binary_expression_operator_token(node))
+            if ast.is_assignment_operator(op) && assignment_target_contains_super_property(r, r.binary_expression_left(node)) {
+                s.has_super_property_assignment = true
+            }
+        },
+        .PrefixUnaryExpression => {
+            if is_update_expression(r, node) && assignment_target_contains_super_property(r, r.prefix_unary_expression_operand(node)) {
+                s.has_super_property_assignment = true
+            }
+        },
+        .PostfixUnaryExpression => {
+            if is_update_expression(r, node) && assignment_target_contains_super_property(r, r.postfix_unary_expression_operand(node)) {
+                s.has_super_property_assignment = true
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Go: assignmentTargetContainsSuperProperty. Checks top-down whether an assignment target expression contains a
+/// super property or element access (super.x or super[x]).
+pub fn assignment_target_contains_super_property(r: ast.Reader, node: ast.Node) -> bool {
+    match r.kind(node) {
+        .PropertyAccessExpression | .ElementAccessExpression => r.kind(r.expression(node)) is .SuperKeyword,
+        .ParenthesizedExpression => assignment_target_contains_super_property(r, r.expression(node)),
+        .ArrayLiteralExpression => {
+            let elements = r.elements(node)
+            for i in 0..r.list_len(elements) { if assignment_target_contains_super_property(r, r.list_at(elements, i)) { return true } }
+            false
+        },
+        .ObjectLiteralExpression => {
+            let properties = r.properties(node)
+            for i in 0..r.list_len(properties) {
+                let prop = r.list_at(properties, i)
+                match r.kind(prop) {
+                    .PropertyAssignment => if assignment_target_contains_super_property(r, r.initializer(prop)) { return true },
+                    .ShorthandPropertyAssignment => if assignment_target_contains_super_property(r, r.name(prop)) { return true },
+                    .SpreadAssignment => if assignment_target_contains_super_property(r, r.expression(prop)) { return true },
+                    _ => {}
+                }
+            }
+            false
+        },
+        .SpreadElement => assignment_target_contains_super_property(r, r.expression(node)),
+        _ => false
+    }
+}
+
+/// Go: isUpdateExpression. Checks if a prefix/postfix unary expression is ++ or --.
+pub fn is_update_expression(r: ast.Reader, node: ast.Node) -> bool {
+    if r.is_prefix_unary_expression(node) {
+        let op = r.prefix_unary_expression_operator(node)
+        return op is .PlusPlusToken | .MinusMinusToken
+    }
+    if r.is_postfix_unary_expression(node) {
+        let op = r.postfix_unary_expression_operator(node)
+        return op is .PlusPlusToken | .MinusMinusToken
+    }
+    false
+}
+
+/// Go: createAccessorPropertyBackingField. Creates a private backing field for an `accessor` PropertyDeclaration.
+pub fn create_accessor_property_backing_field(mut c: emit.EmitContext, p: ast.Program, node: ast.Node, modifiers: ast.List, initializer: ast.Node) -> ast.Node {
+    let suffix = c.intern(p, "_accessor_storage")
+    let options = emit.AutoGenerateOptions { suffix }
+    let name_node = c.reader(p).name(node)
+    let name = c.new_generated_private_name_for_node_ex(p, name_node, options)
+    let updated = c.overlay.new_property_declaration(modifiers, name, ast.Node {}, ast.Node {}, initializer)
+    c.update(p, updated, node)
+}

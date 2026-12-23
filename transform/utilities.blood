@@ -1,12 +1,181 @@
-//! Go: transformers/utilities.go, as far as a transformer here asks for it.
+//! Go: transformers/utilities.go.
 namespace transform
+
+pub fn is_generated_identifier(c: emit.EmitContext, name: ast.Node) -> bool { c.has_auto_generate_info(name) }
+pub fn is_helper_name(c: emit.EmitContext, name: ast.Node) -> bool { (c.emit_flags(name) & emit.EF_HELPER_NAME) != 0 }
+pub fn is_local_name(c: emit.EmitContext, name: ast.Node) -> bool { (c.emit_flags(name) & emit.EF_LOCAL_NAME) != 0 }
+pub fn is_export_name(c: emit.EmitContext, name: ast.Node) -> bool { (c.emit_flags(name) & emit.EF_EXPORT_NAME) != 0 }
+
+/// Go: IsIdentifierReference.
+pub fn is_identifier_reference(r: ast.Reader, name: ast.Node, parent: ast.Node) -> bool {
+    match r.kind(parent) {
+        .BinaryExpression | .PrefixUnaryExpression | .PostfixUnaryExpression | .YieldExpression | .AsExpression |
+        .SatisfiesExpression | .ElementAccessExpression | .NonNullExpression | .SpreadElement | .SpreadAssignment |
+        .ParenthesizedExpression | .ArrayLiteralExpression | .DeleteExpression | .TypeOfExpression |
+        .VoidExpression | .AwaitExpression | .TypeAssertionExpression | .ExpressionWithTypeArguments |
+        .JsxSelfClosingElement | .JsxSpreadAttribute | .JsxExpression | .PartiallyEmittedExpression => true,
+        .ComputedPropertyName | .Decorator | .IfStatement | .DoStatement | .WhileStatement | .WithStatement |
+        .ReturnStatement | .SwitchStatement | .CaseClause | .ThrowStatement | .ExpressionStatement |
+        .ExportAssignment | .PropertyAccessExpression | .TemplateSpan => r.expression(parent) == name,
+        .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration | .PropertySignature |
+        .PropertyAssignment | .EnumMember | .JsxAttribute => r.initializer(parent) == name,
+        .ShorthandPropertyAssignment => r.shorthand_property_assignment_object_assignment_initializer(parent) == name,
+        .ForStatement => r.for_statement_initializer(parent) == name || r.for_statement_condition(parent) == name ||
+            r.for_statement_incrementor(parent) == name,
+        .ForInStatement | .ForOfStatement => r.for_in_statement_initializer(parent) == name || r.expression(parent) == name,
+        .ImportEqualsDeclaration => r.import_equals_declaration_module_reference(parent) == name,
+        .ArrowFunction => r.body(parent) == name,
+        .ConditionalExpression => r.conditional_expression_condition(parent) == name ||
+            r.conditional_expression_when_true(parent) == name || r.conditional_expression_when_false(parent) == name,
+        .CallExpression | .NewExpression => {
+            if r.expression(parent) == name { return true }
+            let arguments = r.arguments(parent)
+            for i in 0..r.list_len(arguments) { if r.list_at(arguments, i) == name { return true } }
+            false
+        },
+        .TaggedTemplateExpression => r.tagged_template_expression_tag(parent) == name,
+        .ImportAttribute => r.import_attribute_value(parent) == name,
+        .JsxOpeningElement | .JsxClosingElement => r.tag_name(parent) == name,
+        _ => false
+    }
+}
+
+pub fn convert_binding_element_to_array_assignment_element(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.name(element).id == 0 {
+        let elision = c.overlay.new_omitted_expression()
+        c.set_original(elision, element)
+        c.assign_comment_and_source_map_ranges(p, elision, element)
+        return elision
+    }
+    let expression = convert_binding_name_to_assignment_element_target(mut c, p, r.name(element))
+    let r = c.reader(p)
+    if r.dot_dot_dot_token(element).id != 0 {
+        let spread = c.overlay.new_spread_element(expression)
+        c.set_original(spread, element)
+        c.assign_comment_and_source_map_ranges(p, spread, element)
+        return spread
+    }
+    let initializer = r.initializer(element)
+    if initializer.id != 0 {
+        let assignment = c.new_assignment_expression(expression, initializer)
+        c.set_original(assignment, element)
+        c.assign_comment_and_source_map_ranges(p, assignment, element)
+        return assignment
+    }
+    expression
+}
+
+pub fn convert_binding_element_to_object_assignment_element(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    let (name, dot, property_name, initializer) = {
+        let r = c.reader(p)
+        (r.name(element), r.dot_dot_dot_token(element), r.binding_element_property_name(element), r.initializer(element))
+    }
+    if dot.id != 0 {
+        let target = convert_binding_name_to_assignment_element_target(mut c, p, name)
+        let spread = c.overlay.new_spread_assignment(target)
+        c.set_original(spread, element)
+        c.assign_comment_and_source_map_ranges(p, spread, element)
+        return spread
+    }
+    if property_name.id != 0 {
+        let expression = convert_binding_name_to_assignment_element_target(mut c, p, name)
+        if initializer.id != 0 { expression = c.new_assignment_expression(expression, initializer) }
+        let assignment = c.overlay.new_property_assignment(NO_LIST, property_name, NONE, NONE, expression)
+        c.set_original(assignment, element)
+        c.assign_comment_and_source_map_ranges(p, assignment, element)
+        return assignment
+    }
+    let equals_token = if initializer.id != 0 { c.overlay.new_token(.EqualsToken) } else { NONE }
+    let assignment = c.overlay.new_shorthand_property_assignment(NO_LIST, name, NONE, NONE, equals_token, initializer)
+    c.set_original(assignment, element)
+    c.assign_comment_and_source_map_ranges(p, assignment, element)
+    assignment
+}
+
+pub fn convert_binding_pattern_to_assignment_pattern(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    match c.reader(p).kind(element) {
+        .ArrayBindingPattern => convert_binding_element_to_array_assignment_pattern(mut c, p, element),
+        .ObjectBindingPattern => convert_binding_element_to_object_assignment_pattern(mut c, p, element),
+        _ => {
+            assert false
+            NONE
+        }
+    }
+}
+
+pub fn convert_binding_element_to_object_assignment_pattern(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    let old = c.reader(p).elements(element)
+    let properties: Vec<ast.Node> = []
+    for i in 0..c.reader(p).list_len(old) {
+        properties.push(convert_binding_element_to_object_assignment_element(mut c, p, c.reader(p).list_at(old, i)))
+    }
+    let span = c.reader(p).list_span(old)
+    let property_list = c.overlay.new_list(properties, span, false)
+    let object = c.overlay.new_object_literal_expression(property_list, false)
+    c.set_original(object, element)
+    c.assign_comment_and_source_map_ranges(p, object, element)
+    object
+}
+
+pub fn convert_binding_element_to_array_assignment_pattern(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    let old = c.reader(p).elements(element)
+    let elements: Vec<ast.Node> = []
+    for i in 0..c.reader(p).list_len(old) {
+        elements.push(convert_binding_element_to_array_assignment_element(mut c, p, c.reader(p).list_at(old, i)))
+    }
+    let span = c.reader(p).list_span(old)
+    let element_list = c.overlay.new_list(elements, span, false)
+    let array = c.overlay.new_array_literal_expression(element_list, false)
+    c.set_original(array, element)
+    c.assign_comment_and_source_map_ranges(p, array, element)
+    array
+}
+
+pub fn convert_binding_name_to_assignment_element_target(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    if c.reader(p).is_binding_pattern(element) { return convert_binding_pattern_to_assignment_pattern(mut c, p, element) }
+    element
+}
+
+pub fn convert_variable_declaration_to_assignment_expression(mut c: emit.EmitContext, p: ast.Program, element: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let initializer = r.initializer(element)
+    if initializer.id == 0 { return NONE }
+    let expression = convert_binding_name_to_assignment_element_target(mut c, p, r.name(element))
+    let assignment = c.new_assignment_expression(expression, initializer)
+    c.set_original(assignment, element)
+    c.assign_comment_and_source_map_ranges(p, assignment, element)
+    assignment
+}
+
+/// Go: SingleOrMany. A nil slice is NONE here; one node is itself; more are a SyntaxList.
+pub fn single_or_many(mut c: emit.EmitContext, nodes: [ast.Node]) -> ast.Node {
+    if nodes.len() == 0 { return NONE }
+    if nodes.len() == 1 { return nodes[0] }
+    let list = c.overlay.new_node_list(nodes)
+    c.overlay.new_syntax_list(list)
+}
 
 /// Can the expression stand in more than one place without another evaluation?
 pub fn is_simple_copiable_expression(r: ast.Reader, n: ast.Node) -> bool {
     r.is_string_literal_like(n) || r.is_numeric_literal(n) || r.kind(n).is_keyword() || r.is_identifier(n)
 }
+
+pub fn is_original_node_single_line(c: emit.EmitContext, p: ast.Program, node: ast.Node) -> bool {
+    if node.id == 0 { return false }
+    let original = c.most_original(node)
+    if original.id == 0 { return false }
+    let span = c.reader(p).span(original)
+    let file = p.file_of(original)
+    let start_line = syntax.scan.compute_line_of_position(file.line_starts, span.pos)
+    let end_line = syntax.scan.compute_line_of_position(file.line_starts, span.end)
+    start_line == end_line
+}
+
 /// Like is_simple_copiable_expression, and no assignment between the places can change its value.
-pub fn is_simple_inlineable_expression(r: ast.Reader, n: ast.Node) -> bool { !r.is_identifier(n) && is_simple_copiable_expression(r, n) }
+pub fn is_simple_inlineable_expression(r: ast.Reader, n: ast.Node) -> bool {
+    !r.is_identifier(n) && is_simple_copiable_expression(r, n)
+}
 
 /// The index of the first statement with a super() call. Inside of `try` blocks an index for each level, outermost first.
 pub fn find_super_statement_index_path(r: ast.Reader, statements: ast.List, start: u32) -> Vec<u32> {
@@ -24,6 +193,7 @@ pub fn find_super_statement_index_path(r: ast.Reader, statements: ast.List, star
     }
     []
 }
+
 pub fn get_super_call_from_statement(r: ast.Reader, statement: ast.Node) -> ast.Node {
     if !r.is_expression_statement(statement) { return NONE }
     let expression = r.skip_parentheses(r.expression(statement))
@@ -43,6 +213,7 @@ pub fn move_range_past_modifiers(r: ast.Reader, n: ast.Node) -> ast.Span {
     }
     move_range_past_decorators(r, n)
 }
+
 /// The range of the node behind its last decorator.
 pub fn move_range_past_decorators(r: ast.Reader, n: ast.Node) -> ast.Span {
     if r.can_have_modifiers(n) {
@@ -77,11 +248,4 @@ pub fn get_non_assignment_operator_for_compound_assignment(k: ast.Kind) -> ast.K
         .QuestionQuestionEqualsToken => .QuestionQuestionToken,
         _ => k
     }
-}
-
-/// The node, or several of them as one that a visitor puts in the place of one.
-pub fn single_or_many(mut c: emit.EmitContext, nodes: [ast.Node]) -> ast.Node {
-    if nodes.len() == 1 { return nodes[0] }
-    let list = c.overlay.new_node_list(nodes)
-    c.overlay.new_syntax_list(list)
 }
