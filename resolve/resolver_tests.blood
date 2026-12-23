@@ -92,3 +92,121 @@ test "extra extension resolution" {
         }
     }
 }
+
+priv fn find_package_entry(r: Resolver) -> Option<InfoCacheEntry> {
+    let entries = r.package_json_cache_entries()
+    for i in 0..entries.len() {
+        if entries[i].1.exists() { return .Some(entries[i].1.clone()) }
+    }
+    .None
+}
+
+test "entrypoint compound content mapper extension" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let pkg_dir = "/project/node_modules/pkg"
+    base.vfs.memory_add_file(st, "${pkg_dir}/package.json", b"{\"exports\":\"./blob.part.toml\"}")
+    base.vfs.memory_add_file(st, "${pkg_dir}/blob.part.toml", b"")
+    base.vfs.memory_add_file(st, "${pkg_dir}/blob.part.d.toml.ts", b"")
+    base.vfs.memory_add_file(st, "${pkg_dir}/blob.d.part.toml.ts", b"")
+    base.vfs.memory_add_file(st, "/project/main.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let exts: Vec<str> = Vec.new<str>()
+        exts.push(".toml")
+        exts.push(".part.toml")
+        let mappers: Vec<Mapper> = Vec.new<Mapper>()
+        let inc: Vec<str> = Vec.new<str>()
+        mappers.push(Mapper { extensions: exts.clone(), include: .Some(inc) })
+        let matcher = new_file_matcher(mappers, "/project", .CaseSensitive)
+        let cm = ContentMapperResolution { extensions: exts.clone(), file_matcher: .Some(matcher) }
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/project",
+            compiler_options: ResolveOptions { module_resolution: .Bundler },
+            content_mappers: .Some(cm),
+        })
+        let (resolved, _) = r.resolve_module_name("pkg", "/project/main.ts", .ESNext, .None)
+        assert resolved.resolved_file_name == "${pkg_dir}/blob.d.part.toml.ts"
+        let pj = find_package_entry(r)
+        assert pj.is_some()
+        let .Some(pkg_entry) = pj else { assert false; r.close(); return }
+        let eps = r.get_entrypoints_from_package_json_info(pkg_entry, "pkg", false)
+        assert eps.len() == 1
+        assert eps[0].resolved_file_name == "${pkg_dir}/blob.d.part.toml.ts"
+        r.close()
+    }
+}
+
+test "resolved entrypoint carries path" {
+    let st = base.vfs.memory_new(.CaseInsensitive)
+    base.vfs.memory_add_file(st, "/Repo/node_modules/Pkg/package.json", b"{\"name\":\"pkg\",\"types\":\"Index.d.ts\"}")
+    base.vfs.memory_add_file(st, "/Repo/node_modules/Pkg/Index.d.ts", b"export const x: number;")
+    base.vfs.memory_add_file(st, "/Repo/src/file.ts", b"")
+    provide { base.vfs.Files.Memory(move st) } {
+        let r = new_resolver(ResolverOptions {
+            base_directory: "/Repo",
+            compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+        })
+        let (resolved, _) = r.resolve_module_name("Pkg", "/Repo/src/file.ts", .ESNext, .None)
+        assert resolved.is_resolved()
+        let pj = find_package_entry(r)
+        assert pj.is_some()
+        let .Some(entry) = pj else { assert false; r.close(); return }
+        let eps = r.get_entrypoints_from_package_json_info(entry, "Pkg", false)
+        assert eps.len() == 1
+        let cs: base.path.CaseSensitivity = .CaseInsensitive
+        let expected: base.path.PathKey = cs.path_key(eps[0].resolved_file_name)
+        assert eps[0].resolved_path == expected
+        r.close()
+    }
+}
+
+test "dynamic export pattern entrypoint uses logical name" {
+    let cases = [
+        ("{\"name\":\"Pkg\",\"exports\":{\"./*\":\"./*.d.ts\"}}", "Pkg/~ts-uri-escape~value", "Pkg/~ts-uri-spec~7e74732d7572692d6573636170657e76616c7565~"),
+        ("{\"name\":\"Pkg\",\"exports\":{\"./*\":\"./~ts-uri-escape~*.d.ts\"}}", "Pkg/value", "Pkg/value"),
+        ("{\"name\":\"Pkg\",\"exports\":{\"./*\":\"./*-impl.d.ts\"}}", "Pkg/~ts-uri-escape~value", "Pkg/~ts-uri-spec~7e74732d7572692d6573636170657e76616c7565~"),
+    ]
+    for ci in 0..3 {
+        let st = base.vfs.memory_new(.CaseSensitive)
+        let source = "^/~ts-uri~/custom/ts-nul-authority/src/main.ts"
+        let target = "^/~ts-uri~/custom/ts-nul-authority/node_modules/Pkg/~ts-uri-escape~7e74732d7572692d6573636170657e76616c7565~.d.ts"
+        let target2 = if ci == 2 { "^/~ts-uri~/custom/ts-nul-authority/node_modules/Pkg/~ts-uri-escape~7e74732d7572692d6573636170657e76616c75652d696d706c~.d.ts" } else { target }
+        base.vfs.memory_add_file(st, source, b"")
+        base.vfs.memory_add_file(st, "^/~ts-uri~/custom/ts-nul-authority/node_modules/Pkg/package.json", std.bytes.of_str(cases[ci].0))
+        base.vfs.memory_add_file(st, target2, b"export const value: number;")
+        provide { base.vfs.Files.Memory(move st) } {
+            let r = new_resolver(ResolverOptions {
+                base_directory: "^/~ts-uri~/custom/ts-nul-authority/",
+                compiler_options: ResolveOptions { module_resolution: .Bundler, module: .ESNext, target: .ESNext },
+            })
+            let (resolved, _) = r.resolve_module_name(cases[ci].1, source, .ESNext, .None)
+            assert resolved.is_resolved()
+            let pj = find_package_entry(r)
+            assert pj.is_some()
+            let .Some(entry) = pj else { assert false; r.close(); return }
+            let eps = r.get_entrypoints_from_package_json_info(entry, "Pkg", false)
+            assert eps.len() == 1
+            assert eps[0].module_specifier == cases[ci].2
+            r.close()
+        }
+    }
+}
+
+test "node module package root" {
+    let cases = [
+        ("/a/node_modules/b/lib/index.d.ts", false, "/a/node_modules/b"),
+        ("/a/node_modules/@scope/b/lib/index.d.ts", false, "/a/node_modules/@scope/b"),
+        ("/a/node_modules/b/lib/File", true, "/a/node_modules/b"),
+        ("/a/node_modules/@scope/b/lib/File", true, "/a/node_modules/@scope/b"),
+        ("/a/node_modules/b", true, "/a/node_modules/b"),
+        ("/a/node_modules/@scope/b", true, "/a/node_modules/@scope/b"),
+        ("/a/node_modules/b", false, "/a/node_modules"),
+        ("/a/node_modules/@scope/b", false, "/a/node_modules/@scope"),
+        ("/a/node_modules/@scope", true, "/a/node_modules/@scope"),
+        ("/a/node_modules/@types", true, "/a/node_modules/@types"),
+        ("/a/src/index.ts", false, ""),
+    ]
+    for i in 0..cases.len() {
+        let got: str = if cases[i].1 { node_module_package_root_for_directory(cases[i].0) } else { node_module_package_root_for_file(cases[i].0) }
+        assert got == cases[i].2
+    }
+}
