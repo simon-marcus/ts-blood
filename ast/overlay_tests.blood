@@ -23,3 +23,85 @@ test "read both ways across frozen and synthesized slots" {
     assert r.next_child(mut c) == id
     assert r.next_child(mut c).is_none()
 }
+
+test "visitor keeps identity, flattens lists, lifts blocks and clears binder slots" {
+    let f = File.new(FileRec.new("x", "x", []))
+    let id = f.tree.new_identifier(ATOM_NAME)
+    let a = f.tree.new_empty_statement()
+    let b = f.tree.new_empty_statement()
+    let branch = f.tree.new_if_statement(id, a, b)
+    let stmts = f.tree.new_list([branch, b], Span { pos: 3, end: 17 }, false)
+    let eof = f.tree.new_token(.EndOfFile)
+    let root = f.tree.new_source_file(stmts, eof)
+    f.info.root = root
+    f.tree.set_span(root, Span { pos: 0, end: 19 })
+    let _ = f.get_locals(root)
+    let files: Vec<File> = [move f]
+    let p = provide { std.tasks.PoolTasks } { Program.freeze(move files) }
+    let o = Overlay.new(p)
+    let same = o.visit_each_child(p, root) { mut _, _, n => n }
+    assert same == root
+    let both = o.new_node_list([a, b])
+    let expanded = o.new_syntax_list(both)
+    let next = o.visit_each_child(p, branch) { mut _, role, n =>
+        if role is .EmbeddedStatement {
+            if n == a { expanded } else { Node {} }
+        } else { n }
+    }
+    let result = o.visit_each_child(p, root) { mut _, role, n =>
+        if role is .TopLevelStatements {
+            if n == branch { expanded } else { Node {} }
+        } else { n }
+    }
+    let r = Reader.new(p, o)
+    assert r.kind(r.if_statement_then_statement(next)) is .Block
+    assert r.if_statement_else_statement(next).id == 0
+    assert r.list_len(r.statements(result)) == 2
+    assert r.list_at(r.statements(result), 0) == a
+    assert r.span(result) == p.span(root)
+    assert r.list_span(r.statements(result)) == p.list_span(stmts)
+    assert r.locals(result).id == 0 && p.locals(root).id != 0
+}
+
+test "replace modifiers preserves declaration identity on a no-op" {
+    let t = Tree.new()
+    let id = t.new_identifier(ATOM_NAME)
+    let decl = t.new_enum_declaration(List {}, id, List {})
+    let flags = MF_EXPORT | MF_CONST | MF_AMBIENT
+    let mods = t.create_modifiers_from_modifier_flags(flags)
+    assert t.kind(t.list_at(mods, 0)) is .ExportKeyword
+    assert t.kind(t.list_at(mods, 1)) is .DeclareKeyword
+    assert t.kind(t.list_at(mods, 2)) is .ConstKeyword
+    let updated = t.replace_modifiers(decl, mods)
+    assert t.modifier_flags(decl) == 0 && t.modifier_flags(updated) == flags
+    assert updated == t.replace_modifiers(updated, mods)
+}
+
+test "Go visitor required children, elision and JSDoc tag order" {
+    let files: Vec<File> = []
+    let p = provide { std.tasks.PoolTasks } { Program.freeze(move files) }
+    let o = Overlay.new(p)
+    let id = o.new_identifier(ATOM_THIS)
+    let ret = o.new_return_statement(id)
+    let stmts = o.new_node_list([ret])
+    let block = o.new_block(stmts, false)
+    let updated = o.visit_each_child(p, ret) { mut _, _, _ => Node {} }
+    let empty = o.visit_each_child(p, block) { mut _, _, _ => Node {} }
+    assert Reader.new(p, o).expression(updated).id == 0
+    assert Reader.new(p, o).list_len(Reader.new(p, o).statements(empty)) == 0
+    assert Kind.ExpressionStatement.layout().visit_info(0).required
+    assert Kind.IfStatement.layout().visit_info(1).required
+    assert Kind.Block.layout().visit_info(0).required
+    assert Kind.SyntaxList.layout().visit_info(0).role is .FixedNodes
+    let tag_name = o.new_identifier(ATOM_NAME)
+    let kw = o.new_token(.StringKeyword)
+    let ty = o.new_jsdoc_type_expression(kw)
+    for first in [false, true] {
+        let tag = o.new_jsdoc_parameter_tag(tag_name, id, ty, TagForm { is_name_first: first }, List {})
+        let seen: Vec<Node> = []
+        let unchanged = o.visit_each_child(p, tag) { mut _, _, n => seen.push(n); n }
+        assert unchanged == tag && seen.len() == 3 && seen[0] == tag_name
+        assert seen[1] == (if first { id } else { ty })
+        assert seen[2] == (if first { ty } else { id })
+    }
+}

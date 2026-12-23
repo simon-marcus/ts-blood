@@ -47,3 +47,7 @@ Utilities live on `Tree` (also `p.tree`), `FileRec`, and `Symbols`. Use
 `text_bytes(n, atoms)` for compound JSX names and JSDoc fragments.
 Resolve lazy comments with `file.resolve_jsdoc(n, parse)` before freeze.
 Frozen queries read the completed cache and never invoke the parser.
+
+`o.visit_each_child(p, n) { mut out, role, child => child }` preserves unchanged
+nodes. Return a zero Node for elision or a SyntaxList for expansion. Use
+`visit_each_child_with_lists` to intercept entire lists, including modifiers.

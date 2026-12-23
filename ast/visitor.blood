@@ -1,0 +1,119 @@
+namespace ast
+
+@derive(Copy, Eq)
+pub enum VisitRole {
+    None, Node, Token, Nodes, Modifiers, Parameters, TopLevelStatements,
+    EmbeddedStatement, IterationBody, FunctionBody, FixedNodes
+}
+@derive(Copy)
+pub struct VisitInfo { pub role: VisitRole, pub required: bool }
+
+/// Copy syntax and source location, never sharing the original's binder slots.
+pub fn Overlay.clone_node(mut o: Overlay, p: Program, n: Node) -> Node {
+    if n.id == 0 { return n }
+    let rec = Reader.new(p, o).record(n)
+    let span = Reader.new(p, o).span(n)
+    let layout = rec.kind.layout()
+    let data = if layout.count > 0 { o.tree.slots.len().to_u32() } else { rec.data }
+    for i in 0..layout.count {
+        let value = if i < layout.syntax { Reader.new(p, o).slot(n, i) } else { 0 }
+        o.tree.slots.push(value)
+    }
+    let local = o.tree.add_node(rec.kind, rec.flags, data)
+    o.tree.set_span(local, span)
+    Node { id: local.id + o.node_base }
+}
+pub fn Tree.clone_node(mut t: Tree, n: Node) -> Node {
+    if n.id == 0 { return n }
+    let rec = t.record(n)
+    let layout = rec.kind.layout()
+    let data = if layout.count > 0 { t.slots.len().to_u32() } else { rec.data }
+    for i in 0..layout.count {
+        let value = if i < layout.syntax { t.slot(n, i) } else { 0 }
+        t.slots.push(value)
+    }
+    let result = t.add_node(rec.kind, rec.flags, data)
+    let span = t.span(n)
+    t.set_span(result, span)
+    result
+}
+priv fn Overlay.lift_node(mut o: Overlay, p: Program, n: Node, role: VisitRole) -> Node {
+    if n.id == 0 || Reader.new(p, o).kind(n) != Kind.SyntaxList { return n }
+    let items = Reader.new(p, o).syntax_list_children(n)
+    let count = Reader.new(p, o).list_len(items)
+    if count == 1 {
+        let only = Reader.new(p, o).list_at(items, 0)
+        assert Reader.new(p, o).kind(only) != Kind.SyntaxList
+        return only
+    }
+    assert role is .EmbeddedStatement | .IterationBody
+    let block_items: Vec<Node> = []
+    for i in 0..count { block_items.push(Reader.new(p, o).list_at(items, i)) }
+    let list = o.new_node_list(block_items)
+    o.new_block(list, true)
+}
+pub fn Overlay.visit_node(mut o: Overlay, p: Program, n: Node, role: VisitRole, visit: (mut Overlay, VisitRole, Node) -> Node) -> Node {
+    if n.id == 0 { return n }
+    let next = visit(mut o, role, n)
+    o.lift_node(p, next, role)
+}
+pub fn Overlay.visit_nodes(mut o: Overlay, p: Program, list: List, role: VisitRole, visit: (mut Overlay, VisitRole, Node) -> Node) -> List {
+    let count = Reader.new(p, o).list_len(list)
+    let changed = false
+    let updated: Vec<Node> = []
+    for i in 0..count {
+        let old = Reader.new(p, o).list_at(list, i)
+        let result = visit(mut o, role, old)
+        if !changed && result == old && result.id != 0 { continue }
+        if !changed {
+            changed = true
+            for j in 0..i { updated.push(Reader.new(p, o).list_at(list, j)) }
+        }
+        if role is .FixedNodes {
+            let single = o.lift_node(p, result, .Node)
+            assert old.id == 0 || single.id != 0
+            updated.push(single)
+        } else if Reader.new(p, o).kind(result) is .SyntaxList {
+            let items = Reader.new(p, o).syntax_list_children(result)
+            let len = Reader.new(p, o).list_len(items)
+            for j in 0..len { updated.push(Reader.new(p, o).list_at(items, j)) }
+        } else if result.id != 0 { updated.push(result) }
+    }
+    if !changed { return list }
+    let span = Reader.new(p, o).list_span(list)
+    o.new_list(updated, span, false)
+}
+
+/// A list hook may supply a replacement, or return None to visit each element.
+/// The visitor controls recursion. An unchanged node retains its identity.
+pub fn Overlay.visit_each_child_with_lists(mut o: Overlay, p: Program, n: Node, visit: (mut Overlay, VisitRole, Node) -> Node, lists: (mut Overlay, VisitRole, List) -> Option<List>) -> Node {
+    let c = Reader.new(p, o).children(n)
+    let result = n
+    for index in 0..c.layout.syntax {
+        let i = if c.swap && (index == 1 || index == 3) { 4 - index } else { index }
+        let info = c.layout.visit_info(i)
+        if info.role is .None { continue }
+        let old = Reader.new(p, o).slot(n, i)
+        let value = old
+        if c.layout.slot(i).tag is .List {
+            let list = List { id: old }
+            let replacement: Option<List> = if info.role is .FixedNodes { .None } else { lists(mut o, info.role, list) }
+            value = match replacement {
+                .Some(l) => l.id,
+                .None => o.visit_nodes(p, list, info.role, visit).id
+            }
+        } else {
+            value = o.visit_node(p, Node { id: old }, info.role, visit).id
+        }
+        if value != old {
+            assert !info.required || value != 0
+            if result == n { result = o.clone_node(p, n) }
+            let local = local_node(o, result)
+            o.tree.set_slot(local, i, value)
+        }
+    }
+    result
+}
+pub fn Overlay.visit_each_child(mut o: Overlay, p: Program, n: Node, visit: (mut Overlay, VisitRole, Node) -> Node) -> Node {
+    o.visit_each_child_with_lists(p, n, visit) { mut _, _, _ => .None }
+}

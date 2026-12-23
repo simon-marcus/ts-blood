@@ -207,6 +207,10 @@ def unpack(t, exp):
 
 def syntax(layouts):
     desc, slots, ids, builders, setters, overlay = [], [], [], [], [], []
+    hooks = []
+    updates = dict(re.findall(r"(?ms)^func \(node \*(\w+)\) VisitEachChild\([^\n]+\n(.*?)^}", SOURCE))
+    handwritten = (GO / "ast/ast.go").read_text().split("func visitEachChild_JSDocParameterOrPropertyTag(")[1].split("\n}")[0]
+    updates["JSDocParameterOrPropertyTag"] = handwritten
     for t in ("Node", "List", "Atom", "AtomList", "Sym", "Table", "Flow", "FlowList", "Ty", "Sig", "Mapper"):
         ids += ["@derive(Copy, Eq, Ord, Hash)", f"pub struct {t} {{ pub id: u32 = 0 }}",
                 f"pub fn {t}.is_none(x: {t}) -> bool {{ x.id == 0 }}", ""]
@@ -219,6 +223,15 @@ def syntax(layouts):
         for i, (f, t) in enumerate(members.items()):
             tag = "Number" if t in ("Kind", "bool", "u32") else t
             slots.append(f"    Slot {{ tag: .{tag}, child: {str(f in children).lower()} }}, // {k}.{f}")
+            body = updates.get(name, "")
+            role = "None"
+            if f in children:
+                if f"core.SameMap(node.{f}," in body:
+                    role = "FixedNodes"
+                else:
+                    role = re.search(rf"v\.visit(\w+)\(node\.{f}\)", body)[1]
+            required = f"requiredChild(node.{f}," in body
+            hooks.append(f"    VisitInfo {{ role: .{role}, required: {str(required).lower()} }}, // {k}.{f}")
             field = ("constructor_declaration" if k == "Constructor" else snake(k)) + "_" + snake(f)
             setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{ t.set_slot(n, {i}, {pack(t, 'v')}) }}"]
         if not name:
@@ -252,6 +265,8 @@ def syntax(layouts):
                 val += " & TOK_" + snake(masks[f][4:]).upper()
             builders.append(f"    t.slots.push({val})")
         builders += [f"    t.add_node(.{k}, {flags}, data)", "}", ""]
+    write("visit_info", [f"priv const VISIT_INFO: [VisitInfo; {len(hooks)}] = [", *hooks, "]",
+                         "pub fn Layout.visit_info(l: Layout, i: u32) -> VisitInfo { VISIT_INFO[l.start.to_u64() + i.to_u64()] }"])
     write("builders", builders)
     write("overlay_builders", overlay)
     write("layout", [f"priv const LAYOUTS: [Layout; {len(desc)}] = [", *desc, "]",
