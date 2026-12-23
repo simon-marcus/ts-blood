@@ -13,8 +13,16 @@ fn build(mut sys: System, cmd: options.ParsedBuildCommandLine) -> ExitStatus nee
         return .Success
     }
     if o.watch.is_true() { start_watch(mut sys,fmt,o) }
+    sys.building = true
     let result = build_projects(mut sys,fmt,cmd)
-    if o.watch.is_true() { end_watch(mut sys,fmt,o); return .Success }
+    if sys.building {
+        let summary = sys.build_summary
+        if sys.watch.active { sys.watch.count = summary.len() }
+        else if sys.pretty(o) { diag.write_error_summary_text(summary.sink,summary.items,summary,mut sys.output,fmt) }
+    }
+    sys.build_summary = options.Diagnostics.new()
+    sys.building = false
+    if o.watch.is_true() { end_watch(mut sys,fmt,o) }
     result
 }
 
@@ -113,7 +121,6 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
     }
     if !g.errors.is_empty() {
         report_diagnostics(mut sys,fmt,o,g.errors,g.errors.sink,g.errors.items)
-        if sys.pretty(o) { diag.write_error_summary_text(g.errors.sink,g.errors.items,g.errors,mut sys.output,fmt) }
         return .ProjectReferenceCycle_OutputsSkipped
     }
     let status = ExitStatus.Success
@@ -121,6 +128,7 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
     let deletes = ""
     for task in g.order {
         let name = cs.relative_path_from_directory(sys.cwd,task.path) ?? task.path.clone()
+        if sys.watch.active { watch_file(mut sys.watch,task.path) }
         let .Some(config) = task.config else {
             if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.PROJECT_0_IS_OUT_OF_DATE_BECAUSE_CONFIG_FILE_DOES_NOT_EXIST,[name.clone()]) }
             let _ = invalid_command(mut sys,fmt,o,diag.FILE_0_NOT_FOUND,[task.path.clone()])
@@ -133,7 +141,14 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
             if r.code() > status.code() { status = r }
             continue
         }
-        if config.file_names().is_empty() && config.parsed_config.project_references.is_some() { continue }
+        if config.file_names().is_empty() {
+            if !config.errors.is_empty() {
+                report_diagnostics(mut sys,fmt,o,config.errors,config.errors.sink,config.errors.items)
+                if status is .Success { status = .DiagnosticsPresent_OutputsSkipped }
+                let _ = failures.insert(cs.canonicalize(task.path))
+            }
+            continue
+        }
         if b.stop_build_on_errors.is_true() && task.dependencies.any({ d => failures.contains(d) }) {
             let _ = failures.insert(cs.canonicalize(task.path))
             continue
@@ -148,6 +163,11 @@ priv fn build_projects(mut sys: System, fmt: diag.FormattingOptions, cmd: option
         }
         if b.dry.is_true() {
             status_message(mut sys,fmt,o,diag.A_NON_DRY_BUILD_WOULD_BUILD_PROJECT_0,[task.path.clone()])
+            if !config.errors.is_empty() {
+                report_diagnostics(mut sys,fmt,o,config.errors,config.errors.sink,config.errors.items)
+                if status is .Success { status = .DiagnosticsPresent_OutputsSkipped }
+                let _ = failures.insert(cs.canonicalize(task.path))
+            }
             continue
         }
         if b.verbose.is_true() { status_message(mut sys,fmt,o,diag.BUILDING_PROJECT_0,[name.clone()]) }

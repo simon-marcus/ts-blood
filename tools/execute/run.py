@@ -5,6 +5,7 @@ import difflib
 from pathlib import Path
 import struct
 import subprocess
+import tempfile
 
 root = Path(__file__).resolve().parents[2]
 out = root / 'out/execute'
@@ -32,22 +33,30 @@ def run():
     stats = collections.defaultdict(collections.Counter)
     failures = 0
     proc = None
+    errors = tempfile.TemporaryFile()
     try:
         for name, scenario, expected in records(out / 'scenarios.pack'):
             if args.filter not in name:
                 continue
             group = name.split('/')[0]
             if proc is None:
-                proc = subprocess.Popen([args.worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                proc = subprocess.Popen([args.worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+            errors.seek(0)
+            errors.truncate()
             proc.stdin.write(struct.pack('<I', len(scenario)) + scenario)
             proc.stdin.flush()
             size = proc.stdout.read(4)
             actual = proc.stdout.read(struct.unpack('<I', size)[0]) if len(size) == 4 else b''
             diff = out / 'diff' / (name + '.diff')
+            log = diff.with_suffix('.stderr')
+            log.unlink(missing_ok=True)
             if len(size) != 4 or len(actual) != struct.unpack('<I', size)[0]:
                 proc.stdin.close()
                 status = f'worker {proc.wait()}'
                 proc = None
+                errors.seek(0)
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_bytes(errors.read())
             elif expected == actual:
                 stats[group]['equal'] += 1
                 diff.unlink(missing_ok=True)
@@ -61,6 +70,7 @@ def run():
             diff.write_bytes(b''.join(difflib.diff_bytes(
                 difflib.unified_diff, expected.splitlines(True), actual.splitlines(True), b'Go', b'Blood')))
     finally:
+        errors.close()
         if proc:
             proc.stdin.close()
             if proc.wait():
