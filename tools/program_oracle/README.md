@@ -39,3 +39,21 @@ first differing field for each record. The graph comparison caches immutable
 library weights and reference edges after parsing and binding the bundled
 inputs once. It checks that those inputs have no diagnostics or other
 dependencies. Production program.load always freezes complete library trees.
+
+## Installed projects
+
+```sh
+python3 tools/program_oracle/bench.py --find ~/Code
+python3 tools/program_oracle/bench.py ~/Code/{gilbertmarcus,rail-scroll-motion,basilias-in07-eval}/tsconfig.json
+```
+
+The overlay reads each config with Go and saves normalized roots and options
+in out/program/project-N.input and a snapshot in the adjacent .expected file.
+The disk stage reads directly from the OS and includes every library tree.
+Each timed run checks the entire dump, outside the timed region. The Blood
+timer starts with normalized options and stops after binding, freezing and
+assigning checkers. Go runs with --noCheck --noEmit --incremental false
+--extendedDiagnostics to avoid writing build info. Use Program time where
+available, otherwise sum Parse and Bind from the pinned compiler. The script
+reports medians of five runs for one and all hardware threads. Project paths,
+options and resolution records stay in the ignored output directory.
