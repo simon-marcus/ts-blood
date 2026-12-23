@@ -1,6 +1,744 @@
 //! Go: transformers/estransforms/async.go.
 namespace transform.es
 
-pub fn async_transform(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: async")
+const ASYNC_CONTEXT_NON_TOP_LEVEL: u32 = 1
+const ASYNC_CONTEXT_HAS_LEXICAL_THIS: u32 = 2
+
+@derive(Copy)
+struct LexicalArguments {
+    binding: ast.Node = ast.Node {}
+    used: bool = false
+}
+
+struct Async {
+    super_access: SuperAccessState = SuperAccessState {}
+    context_flags: u32 = 0
+    has_enclosing_parameter_names: bool = false
+    enclosing_parameter_names: Map<ast.Atom, bool> = Map.new()
+    lexical_arguments: LexicalArguments = LexicalArguments {}
+}
+
+pub fn async_transform(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = Async {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn Async.set_context_flag(mut tx: Async, flag: u32, val: bool) {
+    if val { tx.context_flags |= flag } else { tx.context_flags &= ~flag }
+}
+priv fn Async.in_context(tx: Async, flags: u32) -> bool { (tx.context_flags & flags) != 0 }
+priv fn Async.in_top_level_context(tx: Async) -> bool { !tx.in_context(ASYNC_CONTEXT_NON_TOP_LEVEL) }
+priv fn Async.in_has_lexical_this_context(tx: Async) -> bool { tx.in_context(ASYNC_CONTEXT_HAS_LEXICAL_THIS) }
+
+priv fn Async.fallback_visit(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return transform.NONE }
+    if !tx.super_access.capturing && tx.lexical_arguments.binding.id == 0 { return node }
+    track_super_access(mut tx.super_access, c, p, node)
+    match c.reader(p).kind(node) {
+        .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor => return node,
+        .Identifier => {
+            if tx.lexical_arguments.binding.id != 0 && c.reader(p).text(node) == ast.ATOM_ARGUMENTS &&
+                !c.reader(p).is_identifier_name(node) && !c.reader(p).is_label_name(node) {
+                tx.lexical_arguments.used = true
+                return tx.lexical_arguments.binding
+            }
+        },
+        _ => {}
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.fallback_visit(mut c, p, child) }
+}
+
+priv fn Async.visit(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return transform.NONE }
+    if (c.emit_flags(node) & emit.EF_NO_LEXICAL_THIS) != 0 && tx.in_has_lexical_this_context() {
+        tx.set_context_flag(ASYNC_CONTEXT_HAS_LEXICAL_THIS, false)
+        let result = tx.visit_core(mut c, p, node)
+        tx.set_context_flag(ASYNC_CONTEXT_HAS_LEXICAL_THIS, true)
+        return result
+    }
+    tx.visit_core(mut c, p, node)
+}
+
+priv fn Async.visit_core(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if (c.reader(p).subtree_facts(node) & (ast.SUB_CONTAINS_ANY_AWAIT | ast.SUB_CONTAINS_AWAIT)) == 0 {
+        return tx.fallback_visit(mut c, p, node)
+    }
+    track_super_access(mut tx.super_access, c, p, node)
+    match c.reader(p).kind(node) {
+        // ES2017 async modifier should be elided for targets < ES2017
+        .AsyncKeyword => transform.NONE,
+        .SourceFile => tx.visit_source_file(mut c, p, node),
+        .AwaitExpression => tx.visit_await_expression(mut c, p, node),
+        .MethodDeclaration => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 0),
+        .FunctionDeclaration => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 1),
+        .FunctionExpression => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 2),
+        .ArrowFunction => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL, 3),
+        .GetAccessor => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 4),
+        .SetAccessor => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 5),
+        .Constructor => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 6),
+        .ClassDeclaration | .ClassExpression => tx.do_with_context(mut c, p, node, ASYNC_CONTEXT_NON_TOP_LEVEL | ASYNC_CONTEXT_HAS_LEXICAL_THIS, 7),
+        _ => c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+/// Go: doWithContext; which selects the visitor instead of a function pointer.
+priv fn Async.do_with_context(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, flags: u32, kind: u32) -> ast.Node {
+    let flags_to_set = flags & ~tx.context_flags
+    if flags_to_set != 0 {
+        tx.set_context_flag(flags_to_set, true)
+        let result = tx.visit_with_kind(mut c, p, node, kind)
+        tx.set_context_flag(flags_to_set, false)
+        return result
+    }
+    tx.visit_with_kind(mut c, p, node, kind)
+}
+
+priv fn Async.visit_with_kind(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, kind: u32) -> ast.Node {
+    match kind {
+        0 => tx.visit_method_declaration(mut c, p, node),
+        1 => tx.visit_function_declaration(mut c, p, node),
+        2 => tx.visit_function_expression(mut c, p, node),
+        3 => tx.visit_arrow_function(mut c, p, node),
+        4 => tx.visit_get_accessor_declaration(mut c, p, node),
+        5 => tx.visit_set_accessor_declaration(mut c, p, node),
+        6 => tx.visit_constructor_declaration(mut c, p, node),
+        _ => c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn Async.visit_source_file(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if p.file_of(node).is_declaration_file { return node }
+    tx.set_context_flag(ASYNC_CONTEXT_NON_TOP_LEVEL, false)
+    tx.set_context_flag(ASYNC_CONTEXT_HAS_LEXICAL_THIS, false)
+    let visited = c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(visited, helpers)
+    visited
+}
+
+fn is_node_with_possible_hoisted_declaration(r: ast.Reader, node: ast.Node) -> bool {
+    r.kind(node) is .Block | .VariableStatement | .WithStatement | .IfStatement | .SwitchStatement | .CaseBlock |
+        .CaseClause | .DefaultClause | .LabeledStatement | .ForStatement | .ForInStatement | .ForOfStatement |
+        .DoStatement | .WhileStatement | .TryStatement | .CatchClause
+}
+
+priv fn Async.visit_async_body_node(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return transform.NONE }
+    if is_node_with_possible_hoisted_declaration(c.reader(p), node) {
+        match c.reader(p).kind(node) {
+            .VariableStatement => return tx.visit_variable_statement_in_async_body(mut c, p, node),
+            .ForStatement => return tx.visit_for_statement_in_async_body(mut c, p, node),
+            .ForInStatement => return tx.visit_for_in_statement_in_async_body(mut c, p, node),
+            .ForOfStatement => return tx.visit_for_of_statement_in_async_body(mut c, p, node),
+            .CatchClause => return tx.visit_catch_clause_in_async_body(mut c, p, node),
+            .Block | .SwitchStatement | .CaseBlock | .CaseClause | .DefaultClause | .TryStatement | .DoStatement |
+            .WhileStatement | .IfStatement | .WithStatement | .LabeledStatement => {
+                return c.visit_each_child(p, node) { mut c, child => tx.visit_async_body_node(mut c, p, child) }
+            },
+            _ => {}
+        }
+    }
+    tx.visit(mut c, p, node)
+}
+
+priv fn Async.visit_catch_clause_in_async_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let catch_names: Map<ast.Atom, bool> = Map.new()
+    let declaration = c.reader(p).catch_clause_variable_declaration(node)
+    if declaration.id != 0 { record_declaration_name(c.reader(p), declaration, mut catch_names) }
+    // names declared in a catch variable are block scoped
+    let has_unshadowed = false
+    let unshadowed: Map<ast.Atom, bool> = Map.new()
+    if tx.has_enclosing_parameter_names {
+        for escaped in catch_names.keys_view() {
+            if tx.enclosing_parameter_names.contains(escaped) {
+                if !has_unshadowed {
+                    for key in tx.enclosing_parameter_names.keys_view() { unshadowed.insert(key, true) }
+                    has_unshadowed = true
+                }
+                let _ = unshadowed.remove(escaped)
+            }
+        }
+    }
+    if has_unshadowed {
+        let old_has = tx.has_enclosing_parameter_names
+        let old_names = std.mem.take(mut tx.enclosing_parameter_names)
+        tx.has_enclosing_parameter_names = true
+        tx.enclosing_parameter_names = unshadowed
+        let result = c.visit_each_child(p, node) { mut c, child => tx.visit_async_body_node(mut c, p, child) }
+        tx.has_enclosing_parameter_names = old_has
+        tx.enclosing_parameter_names = old_names
+        return result
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit_async_body_node(mut c, p, child) }
+}
+
+priv fn Async.visit_variable_statement_in_async_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let decl_list = c.reader(p).variable_statement_declaration_list(node)
+    if tx.is_variable_declaration_list_with_colliding_name(c.reader(p), decl_list) {
+        let expression = tx.visit_variable_declaration_list_with_colliding_names(mut c, p, decl_list, false)
+        if expression.id != 0 { return c.overlay.new_expression_statement(expression) }
+        return transform.NONE
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn Async.visit_for_in_statement_in_async_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).for_in_statement_initializer(node)
+    let visited_initializer = if tx.is_variable_declaration_list_with_colliding_name(c.reader(p), initializer) {
+        tx.visit_variable_declaration_list_with_colliding_names(mut c, p, initializer, true)
+    } else {
+        tx.visit(mut c, p, initializer)
+    }
+    let expression = tx.visit(mut c, p, c.reader(p).for_in_statement_expression(node))
+    let old_statement = c.reader(p).for_in_statement_statement(node)
+    let statement = c.visit_embedded_statement(p, old_statement, { mut c, child => tx.visit_async_body_node(mut c, p, child) })
+    let updated = c.overlay.new_for_in_statement(transform.NONE, visited_initializer, expression, statement)
+    c.update(p, updated, node)
+}
+
+priv fn Async.visit_for_of_statement_in_async_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).for_of_statement_initializer(node)
+    let visited_initializer = if tx.is_variable_declaration_list_with_colliding_name(c.reader(p), initializer) {
+        tx.visit_variable_declaration_list_with_colliding_names(mut c, p, initializer, true)
+    } else {
+        tx.visit(mut c, p, initializer)
+    }
+    let await_modifier = tx.visit(mut c, p, c.reader(p).for_of_statement_await_modifier(node))
+    let expression = tx.visit(mut c, p, c.reader(p).for_of_statement_expression(node))
+    let old_statement = c.reader(p).for_of_statement_statement(node)
+    let statement = c.visit_embedded_statement(p, old_statement, { mut c, child => tx.visit_async_body_node(mut c, p, child) })
+    let updated = c.overlay.new_for_of_statement(await_modifier, visited_initializer, expression, statement)
+    c.update(p, updated, node)
+}
+
+priv fn Async.visit_for_statement_in_async_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).for_statement_initializer(node)
+    let visited_initializer = if initializer.id != 0 && tx.is_variable_declaration_list_with_colliding_name(c.reader(p), initializer) {
+        tx.visit_variable_declaration_list_with_colliding_names(mut c, p, initializer, false)
+    } else {
+        tx.visit(mut c, p, initializer)
+    }
+    let condition = tx.visit(mut c, p, c.reader(p).for_statement_condition(node))
+    let incrementor = tx.visit(mut c, p, c.reader(p).for_statement_incrementor(node))
+    let old_statement = c.reader(p).for_statement_statement(node)
+    let statement = c.visit_embedded_statement(p, old_statement, { mut c, child => tx.visit_async_body_node(mut c, p, child) })
+    let updated = c.overlay.new_for_statement(visited_initializer, condition, incrementor, statement)
+    c.update(p, updated, node)
+}
+
+/// Go: visitAwaitExpression.
+priv fn Async.visit_await_expression(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    // do not downlevel a top-level await as it is module syntax...
+    if tx.in_top_level_context() {
+        return c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+    let expression = tx.visit(mut c, p, c.reader(p).expression(node))
+    let yield_expr = c.overlay.new_yield_expression(transform.NONE, expression)
+    c.overlay.set_span(yield_expr, c.reader(p).span(node))
+    c.set_original(yield_expr, node)
+    yield_expr
+}
+
+priv fn Async.visit_constructor_declaration(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let modifiers = c.reader(p).modifiers(node)
+    let visited_modifiers = c.visit_nodes(p, modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    let body = tx.transform_method_body(mut c, p, node)
+    let updated = c.overlay.new_constructor(visited_modifiers, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_method_declaration(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let flags = c.reader(p).get_function_flags(node)
+    let old_modifiers = c.reader(p).modifiers(node)
+    let old_asterisk = c.reader(p).asterisk_token(node)
+    let old_name = c.reader(p).name(node)
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let parameters = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_parameter_list(mut c, p, node)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_body(mut c, p, node, parameters)
+    } else {
+        tx.transform_method_body(mut c, p, node)
+    }
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let updated = c.overlay.new_method_declaration(modifiers, old_asterisk, old_name, transform.NONE, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_get_accessor_declaration(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let old_modifiers = c.reader(p).modifiers(node)
+    let old_name = c.reader(p).name(node)
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    let body = tx.transform_method_body(mut c, p, node)
+    let updated = c.overlay.new_get_accessor(modifiers, old_name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_set_accessor_declaration(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let old_modifiers = c.reader(p).modifiers(node)
+    let old_name = c.reader(p).name(node)
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    let body = tx.transform_method_body(mut c, p, node)
+    let updated = c.overlay.new_set_accessor(modifiers, old_name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_function_declaration(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let flags = c.reader(p).get_function_flags(node)
+    let old_modifiers = c.reader(p).modifiers(node)
+    let old_asterisk = c.reader(p).asterisk_token(node)
+    let old_name = c.reader(p).name(node)
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let parameters = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_parameter_list(mut c, p, node)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_body(mut c, p, node, parameters)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let name = tx.visit(mut c, p, old_name)
+    let updated = c.overlay.new_function_declaration(modifiers, old_asterisk, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_function_expression(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let flags = c.reader(p).get_function_flags(node)
+    let old_modifiers = c.reader(p).modifiers(node)
+    let old_asterisk = c.reader(p).asterisk_token(node)
+    let old_name = c.reader(p).name(node)
+    let saved = tx.lexical_arguments
+    tx.lexical_arguments = LexicalArguments {}
+    let parameters = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_parameter_list(mut c, p, node)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_body(mut c, p, node, parameters)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let name = tx.visit(mut c, p, old_name)
+    let updated = c.overlay.new_function_expression(modifiers, old_asterisk, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    let result = c.update(p, updated, node)
+    tx.lexical_arguments = saved
+    result
+}
+
+priv fn Async.visit_arrow_function(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    // `arguments` in class static blocks is always an error, but we preserve Strada's emit behavior for baseline
+    // compatibility: in Strada the binding does not exist due to the error, so the async transform leaves them alone.
+    let saved_for_no_lexical_arguments = tx.lexical_arguments
+    let has_no_lexical_arguments = (c.emit_flags(node) & emit.EF_NO_LEXICAL_ARGUMENTS) != 0
+    if has_no_lexical_arguments { tx.lexical_arguments = LexicalArguments {} }
+    let flags = c.reader(p).get_function_flags(node)
+    let old_modifiers = c.reader(p).modifiers(node)
+    let arrow = c.reader(p).arrow_function_equals_greater_than_token(node)
+    let parameters = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_parameter_list(mut c, p, node)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC) != 0 {
+        tx.transform_async_function_body(mut c, p, node, parameters)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(node), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let modifiers = c.visit_nodes(p, old_modifiers, { mut c, child => tx.visit(mut c, p, child) })
+    let updated = c.overlay.new_arrow_function(modifiers, transform.NO_LIST, parameters, transform.NONE, transform.NONE, arrow, body)
+    let result = c.update(p, updated, node)
+    if has_no_lexical_arguments { tx.lexical_arguments = saved_for_no_lexical_arguments }
+    result
+}
+
+fn record_declaration_name(r: ast.Reader, node: ast.Node, mut names: Map<ast.Atom, bool>) {
+    let name = r.name(node)
+    if name.id == 0 { return }
+    if r.is_identifier(name) {
+        names.insert(r.text(name), true)
+    } else if r.is_binding_pattern(name) {
+        let elements = r.elements(name)
+        for i in 0..r.list_len(elements) {
+            let element = r.list_at(elements, i)
+            if !r.is_omitted_expression(element) { record_declaration_name(r, element, mut names) }
+        }
+    }
+}
+
+priv fn Async.is_variable_declaration_list_with_colliding_name(tx: Async, r: ast.Reader, node: ast.Node) -> bool {
+    if node.id == 0 || !r.is_variable_declaration_list(node) || (r.flags(node) & ast.NF_BLOCK_SCOPED) != 0 { return false }
+    let declarations = r.variable_declaration_list_declarations(node)
+    for i in 0..r.list_len(declarations) {
+        if tx.collides_with_parameter_name(r, r.list_at(declarations, i)) { return true }
+    }
+    false
+}
+
+priv fn Async.visit_variable_declaration_list_with_colliding_names(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, has_receiver: bool) -> ast.Node {
+    let declarations = c.reader(p).variable_declaration_list_declarations(node)
+    tx.hoist_variable_declaration_list(mut c, p, declarations)
+    let variables: Vec<ast.Node> = []
+    for i in 0..c.reader(p).list_len(declarations) {
+        let decl = c.reader(p).list_at(declarations, i)
+        if c.reader(p).initializer(decl).id != 0 { variables.push(decl) }
+    }
+    if variables.len() == 0 {
+        if has_receiver {
+            let first = c.reader(p).list_at(declarations, 0)
+            let name = c.reader(p).name(first)
+            let target = if c.reader(p).is_binding_pattern(name) { transform.convert_binding_pattern_to_assignment_pattern(mut c, p, name) } else { name }
+            return tx.visit(mut c, p, target)
+        }
+        return transform.NONE
+    }
+    let expressions: Vec<ast.Node> = []
+    for variable in variables { expressions.push(tx.transform_initialized_variable(mut c, p, variable)) }
+    c.inline_expressions(p, expressions)
+}
+
+priv fn Async.hoist_variable_declaration_list(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, declarations: ast.List) {
+    let count = c.reader(p).list_len(declarations)
+    for i in 0..count {
+        let declaration = c.reader(p).list_at(declarations, i)
+        tx.hoist_variable(mut c, p, declaration)
+    }
+}
+
+priv fn Async.hoist_variable(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) {
+    let name = c.reader(p).name(node)
+    if name.id == 0 { return }
+    if c.reader(p).is_identifier(name) {
+        c.add_variable_declaration(name)
+    } else if c.reader(p).is_binding_pattern(name) {
+        let elements = c.reader(p).elements(name)
+        let count = c.reader(p).list_len(elements)
+        for i in 0..count {
+            let element = c.reader(p).list_at(elements, i)
+            if !c.reader(p).is_omitted_expression(element) { tx.hoist_variable(mut c, p, element) }
+        }
+    }
+}
+
+priv fn Async.transform_initialized_variable(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let name = c.reader(p).name(node)
+    let target = if c.reader(p).is_binding_pattern(name) { transform.convert_binding_pattern_to_assignment_pattern(mut c, p, name) } else { name }
+    let initializer = c.reader(p).initializer(node)
+    let converted = c.new_assignment_expression(target, initializer)
+    c.set_source_map_range(converted, c.reader(p).span(node))
+    tx.visit(mut c, p, converted)
+}
+
+priv fn Async.collides_with_parameter_name(tx: Async, r: ast.Reader, node: ast.Node) -> bool {
+    let name = r.name(node)
+    if name.id == 0 { return false }
+    if r.is_identifier(name) {
+        return tx.has_enclosing_parameter_names && tx.enclosing_parameter_names.contains(r.text(name))
+    }
+    if r.is_binding_pattern(name) {
+        let elements = r.elements(name)
+        for i in 0..r.list_len(elements) {
+            let element = r.list_at(elements, i)
+            if !r.is_omitted_expression(element) && tx.collides_with_parameter_name(r, element) { return true }
+        }
+    }
+    false
+}
+
+priv fn Async.transform_method_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let saved_capturing = tx.super_access.capturing
+    let saved_properties = std.mem.take(mut tx.super_access.captured_super_properties)
+    let saved_has_element = tx.super_access.has_super_element_access
+    let saved_has_assignment = tx.super_access.has_super_property_assignment
+    let saved_super_binding = tx.super_access.super_binding
+    let saved_super_index_binding = tx.super_access.super_index_binding
+    tx.super_access.capturing = true
+    tx.super_access.captured_super_properties = []
+    tx.super_access.has_super_element_access = false
+    tx.super_access.has_super_property_assignment = false
+    let super_options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL }
+    tx.super_access.super_binding = c.new_unique_name_ex(p, "_super", super_options)
+    tx.super_access.super_index_binding = c.new_unique_name_ex(p, "_superIndex", super_options)
+    c.start_variable_environment()
+    let old_body = c.reader(p).body(node)
+    let updated = c.visit_function_body(p, old_body, { mut c, child => tx.visit(mut c, p, child) })
+    // Minor optimization, emit `_super` helper to capture `super` access in an arrow.
+    let original = c.most_original(node)
+    let function_node = if original.id != 0 && c.reader(p).is_function_like_declaration(original) { original } else { node }
+    let original_flags = c.reader(p).get_function_flags(function_node)
+    let emit_super_helpers = (tx.super_access.captured_super_properties.len() > 0 || tx.super_access.has_super_element_access) &&
+        (original_flags & ast.FUNC_ASYNC_GENERATOR) != ast.FUNC_ASYNC_GENERATOR
+    if emit_super_helpers {
+        if tx.super_access.captured_super_properties.len() > 0 {
+            let statement = create_super_access_variable_statement(mut tx.super_access, mut c, p)
+            c.add_initialization_statement(statement)
+        }
+    }
+    let old_statements = c.reader(p).block_statements(updated)
+    let merged_statements = c.end_and_merge_variable_environment_list(p, old_statements)
+    let multi_line = c.reader(p).block_multi_line(updated)
+    let mut_updated = updated
+    if emit_super_helpers && tx.super_access.has_super_element_access && !multi_line {
+        let block = c.overlay.new_block(merged_statements, true)
+        c.overlay.set_span(block, c.reader(p).span(updated))
+        mut_updated = block
+    } else {
+        let block = c.overlay.new_block(merged_statements, multi_line)
+        mut_updated = c.update(p, block, updated)
+    }
+    if emit_super_helpers && tx.super_access.has_super_element_access {
+        if tx.super_access.has_super_property_assignment {
+            c.add_emit_helper(mut_updated, [emit.EmitHelper.AdvancedAsyncSuper])
+        } else {
+            c.add_emit_helper(mut_updated, [emit.EmitHelper.AsyncSuper])
+        }
+    }
+    tx.super_access.capturing = saved_capturing
+    tx.super_access.captured_super_properties = saved_properties
+    tx.super_access.has_super_element_access = saved_has_element
+    tx.super_access.has_super_property_assignment = saved_has_assignment
+    tx.super_access.super_binding = saved_super_binding
+    tx.super_access.super_index_binding = saved_super_index_binding
+    mut_updated
+}
+
+priv fn Async.create_capture_arguments_statement(mut tx: Async, mut c: emit.EmitContext, p: ast.Program) -> ast.Node {
+    let arguments_id = c.new_identifier(p, "arguments")
+    let variable = c.overlay.new_variable_declaration(tx.lexical_arguments.binding, transform.NONE, transform.NONE, arguments_id)
+    let decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([variable]), ast.NF_NONE)
+    let statement = c.overlay.new_variable_statement(transform.NO_LIST, decl_list)
+    c.add_emit_flags(statement, emit.EF_START_ON_NEW_LINE | emit.EF_CUSTOM_PROLOGUE)
+    statement
+}
+
+priv fn Async.transform_async_function_parameter_list(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.List {
+    let parameters = c.reader(p).parameters(node)
+    if is_simple_parameter_list(c.reader(p), parameters) {
+        return c.visit_parameters(p, parameters, { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let new_parameters: Vec<ast.Node> = []
+    let count = c.reader(p).list_len(parameters)
+    for i in 0..count {
+        let parameter = c.reader(p).list_at(parameters, i)
+        if c.reader(p).initializer(parameter).id != 0 || c.reader(p).dot_dot_dot_token(parameter).id != 0 {
+            // for an arrow function, capture the remaining arguments in a rest parameter.
+            // for any other function/method this isn't necessary as we can just use `arguments`.
+            if c.reader(p).kind(node) is .ArrowFunction {
+                let dots = c.overlay.new_token(.DotDotDotToken)
+                let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES }
+                let name = c.new_unique_name_ex(p, "args", options)
+                let rest_parameter = c.overlay.new_parameter(transform.NO_LIST, dots, name, transform.NONE, transform.NONE, transform.NONE)
+                new_parameters.push(rest_parameter)
+            }
+            break
+        }
+        // for arrow functions we capture fixed parameters to forward to `__awaiter`. For all other functions
+        // we add fixed parameters to preserve the function's `length` property.
+        let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES }
+        let new_name = c.new_generated_name_for_node_ex(p, c.reader(p).name(parameter), options)
+        let new_parameter = c.overlay.new_parameter(transform.NO_LIST, transform.NONE, new_name, transform.NONE, transform.NONE, transform.NONE)
+        new_parameters.push(new_parameter)
+    }
+    let span = c.reader(p).list_span(parameters)
+    c.overlay.new_list(new_parameters, span, false)
+}
+
+priv fn Async.transform_async_function_body(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, outer_parameters: ast.List) -> ast.Node {
+    let is_arrow = c.reader(p).kind(node) is .ArrowFunction
+    let saved_capturing = false
+    let saved_properties: Vec<ast.Atom> = []
+    let saved_has_element = false
+    let saved_has_assignment = false
+    let saved_super_binding = transform.NONE
+    let saved_super_index_binding = transform.NONE
+    if !is_arrow {
+        saved_capturing = tx.super_access.capturing
+        saved_properties = std.mem.take(mut tx.super_access.captured_super_properties)
+        saved_has_element = tx.super_access.has_super_element_access
+        saved_has_assignment = tx.super_access.has_super_property_assignment
+        saved_super_binding = tx.super_access.super_binding
+        saved_super_index_binding = tx.super_access.super_index_binding
+        tx.super_access.capturing = true
+        tx.super_access.captured_super_properties = []
+        tx.super_access.has_super_element_access = false
+        tx.super_access.has_super_property_assignment = false
+        let super_options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL }
+        tx.super_access.super_binding = c.new_unique_name_ex(p, "_super", super_options)
+        tx.super_access.super_index_binding = c.new_unique_name_ex(p, "_superIndex", super_options)
+    }
+    let parameters = c.reader(p).parameters(node)
+    let inner_parameters = if !is_simple_parameter_list(c.reader(p), parameters) {
+        c.visit_parameters(p, parameters, { mut c, child => tx.visit(mut c, p, child) })
+    } else { transform.NO_LIST }
+    let saved_lexical_arguments = tx.lexical_arguments
+    let capture_lexical_arguments = tx.lexical_arguments.binding.id == 0
+    if capture_lexical_arguments {
+        let binding = c.new_unique_name(p, "arguments")
+        tx.lexical_arguments = LexicalArguments { binding }
+    }
+    let arguments_expression = transform.NONE
+    if inner_parameters.id != 0 {
+        if is_arrow {
+            // `node` does not have a simple parameter list, so `outerParameters` refers to placeholders that are
+            // forwarded to `innerParameters`, matching how they are introduced in transformAsyncFunctionParameterList.
+            let parameter_bindings: Vec<ast.Node> = []
+            let outer_len = c.reader(p).list_len(outer_parameters)
+            let count = c.reader(p).list_len(parameters)
+            for i in 0..count {
+                if i >= outer_len { break }
+                let param = c.reader(p).list_at(parameters, i)
+                let outer_parameter = c.reader(p).list_at(outer_parameters, i)
+                let outer_name = c.reader(p).name(outer_parameter)
+                if c.reader(p).initializer(param).id != 0 || c.reader(p).dot_dot_dot_token(param).id != 0 {
+                    parameter_bindings.push(c.overlay.new_spread_element(outer_name))
+                    break
+                }
+                parameter_bindings.push(outer_name)
+            }
+            let items = c.overlay.new_node_list(parameter_bindings)
+            arguments_expression = c.overlay.new_array_literal_expression(items, false)
+        } else {
+            arguments_expression = c.new_identifier(p, "arguments")
+        }
+    }
+    // An async function is emitted as an outer function that calls an inner generator function. To preserve lexical
+    // bindings, we pass the current `this` and `arguments` objects to `__awaiter`.
+    let saved_has_enclosing = tx.has_enclosing_parameter_names
+    let saved_enclosing = std.mem.take(mut tx.enclosing_parameter_names)
+    tx.has_enclosing_parameter_names = true
+    tx.enclosing_parameter_names = Map.new()
+    let param_count = c.reader(p).list_len(parameters)
+    for i in 0..param_count {
+        let parameter = c.reader(p).list_at(parameters, i)
+        record_declaration_name(c.reader(p), parameter, mut tx.enclosing_parameter_names)
+    }
+    let has_lexical_this = tx.in_has_lexical_this_context()
+    let old_body = c.reader(p).body(node)
+    let async_body_raw = tx.transform_async_function_body_worker(mut c, p, old_body)
+    let merged_async_statements = c.end_and_merge_variable_environment_list(p, c.reader(p).block_statements(async_body_raw))
+    let async_multi_line = c.reader(p).block_multi_line(async_body_raw)
+    let async_body_updated = c.overlay.new_block(merged_async_statements, async_multi_line)
+    let mut_async_body = c.update(p, async_body_updated, async_body_raw)
+    let mut_inner_parameters = inner_parameters
+    let emit_super_helpers = tx.super_access.capturing && (tx.super_access.captured_super_properties.len() > 0 || tx.super_access.has_super_element_access)
+    if emit_super_helpers {
+        if mut_inner_parameters.id != 0 {
+            mut_inner_parameters = substitute_super_accesses_in_nodes(mut tx.super_access, mut c, p, mut_inner_parameters)
+        }
+        mut_async_body = substitute_super_accesses_in_body(mut tx.super_access, mut c, p, mut_async_body)
+    }
+    let mut_result = transform.NONE
+    if !is_arrow {
+        c.start_variable_environment()
+        // Minor optimization, emit `_super` helper to capture `super` access in an arrow.
+        if emit_super_helpers {
+            if tx.super_access.captured_super_properties.len() > 0 {
+                let statement = create_super_access_variable_statement(mut tx.super_access, mut c, p)
+                c.add_initialization_statement(statement)
+            }
+        }
+        if capture_lexical_arguments && tx.lexical_arguments.used {
+            let statement = tx.create_capture_arguments_statement(mut c, p)
+            c.add_initialization_statement(statement)
+        }
+        let awaiter = c.new_awaiter_helper(p, has_lexical_this, arguments_expression, mut_inner_parameters, mut_async_body)
+        let return_statement = c.overlay.new_return_statement(awaiter)
+        let statements_list = c.overlay.new_node_list([return_statement])
+        let merged = c.end_and_merge_variable_environment_list(p, statements_list)
+        let block = c.overlay.new_block(merged, true)
+        c.overlay.set_span(block, c.reader(p).span(old_body))
+        let mut_block = block
+        if emit_super_helpers && tx.super_access.has_super_element_access {
+            if tx.super_access.has_super_property_assignment {
+                c.add_emit_helper(mut_block, [emit.EmitHelper.AdvancedAsyncSuper])
+            } else {
+                c.add_emit_helper(mut_block, [emit.EmitHelper.AsyncSuper])
+            }
+        }
+        mut_result = mut_block
+    } else {
+        let awaiter = c.new_awaiter_helper(p, has_lexical_this, arguments_expression, mut_inner_parameters, mut_async_body)
+        mut_result = awaiter
+        if capture_lexical_arguments && tx.lexical_arguments.used {
+            let block = c.convert_to_function_block(p, mut_result, true)
+            if !c.reader(p).is_block(mut_result) {
+                let statements = c.reader(p).block_statements(block)
+                if c.reader(p).list_len(statements) > 0 {
+                    let first = c.reader(p).list_at(statements, 0)
+                    c.set_original(first, mut_result)
+                }
+            }
+            let capture_statement = tx.create_capture_arguments_statement(mut c, p)
+            let merged_list = c.merge_environment_list(p, c.reader(p).block_statements(block), [capture_statement])
+            let multi_line = c.reader(p).block_multi_line(block)
+            let updated_block = c.overlay.new_block(merged_list, multi_line)
+            mut_result = c.update(p, updated_block, block)
+        }
+    }
+    tx.has_enclosing_parameter_names = saved_has_enclosing
+    tx.enclosing_parameter_names = saved_enclosing
+    if !is_arrow {
+        tx.super_access.capturing = saved_capturing
+        tx.super_access.captured_super_properties = saved_properties
+        tx.super_access.has_super_element_access = saved_has_element
+        tx.super_access.has_super_property_assignment = saved_has_assignment
+        tx.super_access.super_binding = saved_super_binding
+        tx.super_access.super_index_binding = saved_super_index_binding
+        tx.lexical_arguments = saved_lexical_arguments
+    } else if capture_lexical_arguments && !tx.lexical_arguments.used {
+        // If we created a new binding but it wasn't used, restore the previous state. If it was used, keep the binding
+        // alive so sibling arrows can reuse it (the `var` declaration hoists to the enclosing function scope).
+        tx.lexical_arguments = saved_lexical_arguments
+    } else if capture_lexical_arguments {
+        // Keep the binding but clear the used flag so siblings don't re-emit the capture statement.
+        tx.lexical_arguments.used = false
+    }
+    mut_result
+}
+
+priv fn Async.transform_async_function_body_worker(mut tx: Async, mut c: emit.EmitContext, p: ast.Program, body: ast.Node) -> ast.Node {
+    if c.reader(p).is_block(body) {
+        let old_statements = c.reader(p).block_statements(body)
+        let visited = c.visit_nodes(p, old_statements, { mut c, child => tx.visit_async_body_node(mut c, p, child) })
+        let multi_line = c.reader(p).block_multi_line(body)
+        let updated = c.overlay.new_block(visited, multi_line)
+        return c.update(p, updated, body)
+    }
+    // Convert expression body to block body with return statement.
+    let visited = tx.visit_async_body_node(mut c, p, body)
+    let ret = c.overlay.new_return_statement(visited)
+    let body_span = c.reader(p).span(body)
+    c.overlay.set_span(ret, body_span)
+    let list = c.overlay.new_list([ret], body_span, false)
+    let block = c.overlay.new_block(list, false)
+    c.overlay.set_span(block, body_span)
+    block
 }

@@ -1,0 +1,1195 @@
+//! Go: transformers/jsxtransforms/jsx.go.
+namespace transform.jsx
+
+const NONE: ast.Node = transform.NONE
+const NO_LIST: ast.List = transform.NO_LIST
+
+/// The parts of Go's printer.EmitResolver that the JSX transform asks. check.Checker and the benchmark's frozen
+/// resolver implement it.
+pub trait JsxResolver {
+    fn set_referenced_import_declaration(mut r: Self, p: ast.Program, node: ast.Node, ref_: ast.Node)
+    fn get_referenced_export_container(r: Self, p: ast.Program, node: ast.Node, name: ast.Atom, parent: ast.Node, prefix_locals: bool) -> ast.Node
+    fn get_jsx_factory_entity(r: Self, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node
+    fn get_jsx_fragment_factory_entity(r: Self, mut c: emit.EmitContext, p: ast.Program, location: ast.Node) -> ast.Node
+}
+
+struct JsxState {
+    options: transform.Options
+    jsx_options: transform.JsxOptions
+    import_specifier: str = ""
+    has_filename_declaration: bool = false
+    filename_declaration: ast.Node = NONE
+    utilized_sources: Vec<str> = []
+    utilized_specifiers: Vec<Vec<ast.Node>> = []
+    in_jsx_child: bool = false
+    current_source_file: ast.Node = NONE
+}
+
+pub fn transform_jsx<R: JsxResolver>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options, jsx_options: transform.JsxOptions, mut resolver: R) -> ast.Node {
+    let tx = JsxState { options, jsx_options: jsx_options.clone() }
+    tx.visit(mut c, p, file, mut resolver)
+}
+
+priv fn JsxState.set_in_child(mut tx: JsxState, v: bool) { tx.in_jsx_child = v }
+
+priv fn JsxState.visit<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+    if node.id == 0 { return NONE }
+    if (c.reader(p).subtree_facts(node) & ast.SUB_CONTAINS_JSX) == 0 { return node }
+    let kind = c.reader(p).kind(node)
+    match kind {
+        .SourceFile => {
+            tx.set_in_child(false)
+            return tx.visit_source_file(mut c, p, node, mut resolver)
+        },
+        .JsxElement => return tx.visit_jsx_element(mut c, p, node, mut resolver),
+        .JsxSelfClosingElement => return tx.visit_jsx_self_closing_element(mut c, p, node, mut resolver),
+        .JsxFragment => return tx.visit_jsx_fragment(mut c, p, node, mut resolver),
+        .JsxOpeningElement | .JsxOpeningFragment => assert false,
+        .JsxText => {
+            tx.set_in_child(false)
+            return tx.visit_jsx_text(mut c, p, node)
+        },
+        .JsxExpression => {
+            tx.set_in_child(false)
+            return tx.visit_jsx_expression(mut c, p, node, mut resolver)
+        },
+        _ => {}
+    }
+    tx.set_in_child(false)
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+}
+
+/// Go: hasKeyAfterPropsSpread. The react jsx/jsxs transform falls back to `createElement` when an explicit `key`
+/// argument comes after a spread.
+fn has_key_after_props_spread(r: ast.Reader, node: ast.Node) -> bool {
+    let mut_spread = false
+    let opener = if r.kind(node) is .JsxElement { r.jsx_element_opening_element(node) } else { node }
+    let attrs_node = r.attributes(opener)
+    if attrs_node.id == 0 { return false }
+    let properties = r.jsx_attributes_properties(attrs_node)
+    for i in 0..r.list_len(properties) {
+        let elem = r.list_at(properties, i)
+        if r.is_jsx_spread_attribute(elem) {
+            let expression = r.jsx_spread_attribute_expression(elem)
+            let has_spread = !r.is_object_literal_expression(expression) || {
+                let props = r.properties(expression)
+                let found = false
+                for j in 0..r.list_len(props) {
+                    if r.is_spread_assignment(r.list_at(props, j)) { found = true }
+                }
+                found
+            }
+            if has_spread { mut_spread = true }
+        } else if mut_spread && r.is_jsx_attribute(elem) {
+            let name = r.jsx_attribute_name(elem)
+            if r.is_identifier(name) && r.atom_text(r.text(name)).eq("key") { return true }
+        }
+    }
+    false
+}
+
+priv fn JsxState.should_use_create_element(tx: JsxState, r: ast.Reader, node: ast.Node) -> bool {
+    tx.import_specifier.len() == 0 || has_key_after_props_spread(r, node)
+}
+
+fn insert_statement_after_prologue(mut c: emit.EmitContext, p: ast.Program, move items: Vec<ast.Node>, statement: ast.Node) -> Vec<ast.Node> {
+    if statement.id == 0 { return items }
+    let idx = insert_index_after_prologue(mut c, p, items)
+    let out: Vec<ast.Node> = []
+    for i in 0..items.len() {
+        if i == idx { out.push(statement) }
+        out.push(items[i])
+    }
+    if idx >= items.len() { out.push(statement) }
+    out
+}
+fn insert_index_after_prologue(mut c: emit.EmitContext, p: ast.Program, items: Vec<ast.Node>) -> u64 {
+    let statement_idx: u64 = 0
+    let r = c.reader(p)
+    while statement_idx < items.len() {
+        let item = items[statement_idx]
+        let is_prologue = r.is_prologue_directive(item) || (c.emit_flags(item) & emit.EF_CUSTOM_PROLOGUE) != 0
+        if !is_prologue { break }
+        statement_idx += 1
+    }
+    statement_idx
+}
+
+fn compare_bytes_case_sensitive(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn sort_import_specifiers(r: ast.Reader, items: Vec<ast.Node>) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    for item in items {
+        let pn = r.atom_text(r.text(r.import_specifier_property_name(item))).to_vec()
+        let nm = r.atom_text(r.text(r.import_specifier_name(item))).to_vec()
+        let at = result.len()
+        for i in 0..result.len() {
+            let other = result[i]
+            let opn = r.atom_text(r.text(r.import_specifier_property_name(other)))
+            let onm = r.atom_text(r.text(r.import_specifier_name(other)))
+            let cmp = compare_bytes_case_sensitive(pn, opn)
+            let less = if cmp != 0 { cmp < 0 } else { compare_bytes_case_sensitive(nm, onm) < 0 }
+            if less { at = i; break }
+        }
+        let out: Vec<ast.Node> = []
+        for i in 0..result.len() {
+            if i == at { out.push(item) }
+            out.push(result[i])
+        }
+        if at >= result.len() { out.push(item) }
+        result = out
+    }
+    result
+}
+
+priv fn JsxState.visit_source_file<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut resolver: R) -> ast.Node {
+    if p.file_of(file).is_declaration_file { return file }
+    tx.current_source_file = file
+    let import_base = p.file_of(file).get_jsx_implicit_import_base(tx.options.jsx, tx.jsx_options.import_source)
+    tx.import_specifier = import_base
+    tx.has_filename_declaration = false
+    tx.filename_declaration = NONE
+    tx.utilized_sources = []
+    tx.utilized_specifiers = []
+
+    let mut_visited = c.visit_each_child(p, file) { mut c, child => tx.visit(mut c, p, child, mut resolver) }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(mut_visited, helpers)
+    let mut_statements = c.reader(p).list_items(c.reader(p).source_file_statements(mut_visited))
+    let statements_updated = false
+    if tx.has_filename_declaration {
+        let decl_items = c.overlay.new_node_list([tx.filename_declaration])
+        let decl_list = c.overlay.new_variable_declaration_list(decl_items, ast.NF_CONST)
+        let variable_statement = c.overlay.new_variable_statement(NO_LIST, decl_list)
+        mut_statements = insert_statement_after_prologue(mut c, p, move mut_statements, variable_statement)
+        statements_updated = true
+    }
+
+    if tx.utilized_sources.len() > 0 {
+        if p.file_of(file).is_external_module() {
+            statements_updated = true
+            let new_statements: Vec<ast.Node> = []
+            for i in 0..tx.utilized_sources.len() {
+                let import_source = tx.utilized_sources[i].clone()
+                let sorted = sort_import_specifiers(c.reader(p), tx.utilized_specifiers[i].clone())
+                let specifiers_list = c.overlay.new_node_list(sorted)
+                let named_imports = c.overlay.new_named_imports(specifiers_list)
+                let import_clause = c.overlay.new_import_clause(ast.Kind.Unknown, NONE, named_imports)
+                let module_specifier = c.new_string_literal(p, import_source)
+                let s = c.overlay.new_import_declaration(NO_LIST, import_clause, module_specifier, NONE)
+                set_parent_in_children(mut c, p, s)
+                new_statements.push(s)
+            }
+            for e in new_statements {
+                mut_statements = insert_statement_after_prologue(mut c, p, move mut_statements, e)
+            }
+        } else if p.file_of(file).is_external_or_common_js_module() {
+            statements_updated = true
+            let new_statements: Vec<ast.Node> = []
+            for i in 0..tx.utilized_sources.len() {
+                let import_source = tx.utilized_sources[i].clone()
+                let sorted = sort_import_specifiers(c.reader(p), tx.utilized_specifiers[i].clone())
+                let as_binding_elems: Vec<ast.Node> = []
+                for elem in sorted {
+                    let property_name = c.reader(p).import_specifier_property_name(elem)
+                    let name = c.reader(p).import_specifier_name(elem)
+                    as_binding_elems.push(c.overlay.new_binding_element(NONE, property_name, name, NONE))
+                }
+                let elems_list = c.overlay.new_node_list(as_binding_elems)
+                let pattern = c.overlay.new_object_binding_pattern(elems_list)
+                let require_name = c.new_identifier(p, "require")
+                let source_arg = c.new_string_literal(p, import_source)
+                let args = c.overlay.new_node_list([source_arg])
+                let require_call = c.overlay.new_call_expression(require_name, NONE, NO_LIST, args, ast.NF_NONE)
+                let variable = c.overlay.new_variable_declaration(pattern, NONE, NONE, require_call)
+                let decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([variable]), ast.NF_CONST)
+                let s = c.overlay.new_variable_statement(NO_LIST, decl_list)
+                set_parent_in_children(mut c, p, s)
+                new_statements.push(s)
+            }
+            for e in new_statements {
+                mut_statements = insert_statement_after_prologue(mut c, p, move mut_statements, e)
+            }
+        }
+    }
+
+    if statements_updated {
+        let list = c.overlay.new_node_list(mut_statements)
+        let eof = c.reader(p).source_file_end_of_file_token(file)
+        mut_visited = c.update(p, c.overlay.new_source_file(list, eof), file)
+    }
+    tx.current_source_file = NONE
+    tx.import_specifier = ""
+    tx.has_filename_declaration = false
+    tx.filename_declaration = NONE
+    tx.utilized_sources = []
+    tx.utilized_specifiers = []
+    mut_visited
+}
+
+/// Go: ast.SetParentInChildren for a node of the overlay.
+fn set_parent_in_children(mut c: emit.EmitContext, p: ast.Program, parent: ast.Node) {
+    let children: Vec<ast.Node> = {
+        let r = c.reader(p)
+        let cursor = r.children(parent)
+        let out: Vec<ast.Node> = []
+        loop {
+            let child = r.next_child(mut cursor)
+            if child.id == 0 { break }
+            out.push(child)
+        }
+        out
+    }
+    for child in children {
+        c.overlay.set_parent(child, parent)
+        set_parent_in_children(mut c, p, child)
+    }
+}
+
+priv fn JsxState.visit_jsx_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut resolver: R) -> ast.Node {
+    let opening = c.reader(p).jsx_element_opening_element(element)
+    let children = c.reader(p).jsx_element_children(element)
+    let span = c.reader(p).span(element)
+    let text = p.file_of(element).text
+    let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
+    if tx.should_use_create_element(c.reader(p), element) {
+        return tx.visit_jsx_opening_like_element_create_element(mut c, p, opening, children, location, mut resolver)
+    }
+    tx.visit_jsx_opening_like_element_jsx(mut c, p, opening, children, location, mut resolver)
+}
+
+priv fn JsxState.visit_jsx_self_closing_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, mut resolver: R) -> ast.Node {
+    let span = c.reader(p).span(element)
+    let text = p.file_of(element).text
+    let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
+    if tx.should_use_create_element(c.reader(p), element) {
+        return tx.visit_jsx_opening_like_element_create_element(mut c, p, element, NO_LIST, location, mut resolver)
+    }
+    tx.visit_jsx_opening_like_element_jsx(mut c, p, element, NO_LIST, location, mut resolver)
+}
+
+priv fn JsxState.visit_jsx_fragment<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, mut resolver: R) -> ast.Node {
+    let opening = c.reader(p).jsx_fragment_opening_fragment(fragment)
+    let children = c.reader(p).jsx_fragment_children(fragment)
+    let span = c.reader(p).span(fragment)
+    let text = p.file_of(fragment).text
+    let location = ast.Span { pos: syntax.scan.skip_trivia(text, span.pos), end: span.end }
+    if tx.import_specifier.len() == 0 {
+        return tx.visit_jsx_opening_fragment_create_element(mut c, p, opening, children, location, mut resolver)
+    }
+    tx.visit_jsx_opening_fragment_jsx(mut c, p, opening, children, location, mut resolver)
+}
+
+priv fn JsxState.convert_jsx_children_to_children_prop_object<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut resolver: R) -> ast.Node {
+    let prop = tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut resolver)
+    if prop.id == 0 { return NONE }
+    let list = c.overlay.new_node_list([prop])
+    c.overlay.new_object_literal_expression(list, false)
+}
+
+priv fn JsxState.transform_jsx_child_to_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+    let prev = tx.in_jsx_child
+    tx.set_in_child(true)
+    let result = tx.visit(mut c, p, node, mut resolver)
+    tx.set_in_child(prev)
+    result
+}
+
+priv fn JsxState.convert_jsx_children_to_children_prop_assignment<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, children: ast.List, mut resolver: R) -> ast.Node {
+    let non_whitespace = c.reader(p).get_semantic_jsx_children(children)
+    if non_whitespace.len() == 1 {
+        let only = non_whitespace[0]
+        if c.reader(p).kind(only) != .JsxExpression || c.reader(p).jsx_expression_dot_dot_dot_token(only).id == 0 {
+            let result = tx.transform_jsx_child_to_expression(mut c, p, only, mut resolver)
+            if result.id == 0 { return NONE }
+            let name = c.new_identifier(p, "children")
+            return c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, result)
+        }
+    }
+    // For multiple children in the children property array, don't set StartOnNewLine on child elements — the
+    // array literal is single-line.
+    let results: Vec<ast.Node> = []
+    for child in non_whitespace {
+        let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+        if res.id == 0 { continue }
+        c.set_emit_flags(res, c.emit_flags(res) & ~emit.EF_START_ON_NEW_LINE)
+        results.push(res)
+    }
+    if results.len() == 0 { return NONE }
+    let name = c.new_identifier(p, "children")
+    let items = c.overlay.new_node_list(results)
+    let array = c.overlay.new_array_literal_expression(items, false)
+    c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, array)
+}
+
+priv fn JsxState.get_tag_name(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.kind(node) is .JsxElement { return tx.get_tag_name(mut c, p, r.jsx_element_opening_element(node)) }
+    if r.is_jsx_opening_like_element(node) {
+        let tag_name = r.tag_name(node)
+        if r.is_identifier(tag_name) && syntax.scan.is_intrinsic_jsx_name(r.atom_text(r.text(tag_name))) {
+            return c.overlay.new_string_literal(r.text(tag_name), 0)
+        }
+        if r.is_jsx_namespaced_name(tag_name) {
+            let ns = r.atom_text(r.text(r.jsx_namespaced_name_namespace(tag_name)))
+            let nm = r.atom_text(r.text(r.jsx_namespaced_name_name(tag_name)))
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(ns)
+            b.push_byte(':')
+            b.push_bytes(nm)
+            return c.new_string_literal(p, b.view_of())
+        }
+        return c.create_expression_from_entity_name(p, tag_name)
+    }
+    assert false
+    NONE
+}
+
+priv fn JsxState.visit_jsx_opening_like_element_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+    let tag_name = tx.get_tag_name(mut c, p, element)
+    let children_prop = if children.id != 0 && c.reader(p).list_len(children) > 0 {
+        tx.convert_jsx_children_to_children_prop_assignment(mut c, p, children, mut resolver)
+    } else { NONE }
+    let key_attr = NONE
+    let mut_key = key_attr
+    let attrs_node = c.reader(p).attributes(element)
+    let old_attrs = if attrs_node.id != 0 { c.reader(p).list_items(c.reader(p).jsx_attributes_properties(attrs_node)) } else { Vec.new<ast.Node>() }
+    let attrs: Vec<ast.Node> = []
+    let found_key = false
+    for i in 0..old_attrs.len() {
+        let prop = old_attrs[i]
+        if !found_key && c.reader(p).is_jsx_attribute(prop) {
+            let name = c.reader(p).jsx_attribute_name(prop)
+            if name.id != 0 && c.reader(p).is_identifier(name) && c.reader(p).atom_text(c.reader(p).text(name)).eq("key") {
+                mut_key = prop
+                found_key = true
+                for j in i + 1..old_attrs.len() { attrs.push(old_attrs[j]) }
+                break
+            }
+        }
+        attrs.push(prop)
+    }
+    let object = if attrs.len() > 0 {
+        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, children_prop, mut resolver)
+    } else {
+        let object_children: Vec<ast.Node> = []
+        if children_prop.id != 0 { object_children.push(children_prop) }
+        c.overlay.new_object_literal_expression(c.overlay.new_node_list(object_children), false)
+    }
+    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, tag_name, object, mut_key, children, location, mut resolver)
+}
+
+priv fn JsxState.transform_jsx_attributes_to_object_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> ast.Node {
+    if tx.options.target.rank() >= syntax.scan.ScriptTarget.ES2018.rank() {
+        // target has object spreads, can keep as-is
+        let props = tx.transform_jsx_attributes_to_props(mut c, p, attrs, children_prop, mut resolver)
+        return c.overlay.new_object_literal_expression(c.overlay.new_node_list(props), false)
+    }
+    tx.transform_jsx_attributes_to_expression(mut c, p, attrs, children_prop, mut resolver)
+}
+
+/// Go: combinePropertiesIntoNewExpression. Appends an object literal of the pending properties to expressions.
+fn flush_jsx_properties(mut c: emit.EmitContext, p: ast.Program, mut expressions: Vec<ast.Node>, properties: Vec<ast.Node>) {
+    if properties.len() == 0 { return }
+    let new_obj = c.overlay.new_object_literal_expression(c.overlay.new_node_list(properties), false)
+    expressions.push(new_obj)
+}
+
+priv fn JsxState.transform_jsx_attributes_to_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> ast.Node {
+    let expressions: Vec<ast.Node> = []
+    let properties: Vec<ast.Node> = []
+    for attr in attrs {
+        if c.reader(p).is_jsx_spread_attribute(attr) {
+            let expression = c.reader(p).jsx_spread_attribute_expression(attr)
+            if c.reader(p).is_object_literal_expression(expression) && !has_proto(c.reader(p), expression) {
+                let props_list = c.reader(p).properties(expression)
+                let props_items = c.reader(p).list_items(props_list)
+                for prop in props_items {
+                    if c.reader(p).is_spread_assignment(prop) {
+                        flush_jsx_properties(mut c, p, mut expressions, properties)
+                        properties.clear()
+                        let spread_expr = c.reader(p).expression(prop)
+                        expressions.push(tx.visit(mut c, p, spread_expr, mut resolver))
+                        continue
+                    }
+                    properties.push(tx.visit(mut c, p, prop, mut resolver))
+                }
+                continue
+            }
+            flush_jsx_properties(mut c, p, mut expressions, properties)
+            properties.clear()
+            expressions.push(tx.visit(mut c, p, expression, mut resolver))
+            continue
+        }
+        properties.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut resolver))
+    }
+    if children_prop.id != 0 { properties.push(children_prop) }
+    flush_jsx_properties(mut c, p, mut expressions, properties)
+    if expressions.len() > 0 && !c.reader(p).is_object_literal_expression(expressions[0]) {
+        // We must always emit at least one object literal before a spread attribute as the JSX factory always
+        // expects a fresh object, so we need to make a copy here; we also avoid mutating an external reference by
+        // doing this (first expression is used as assign's target).
+        let empty = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), false)
+        let prefixed: Vec<ast.Node> = [empty]
+        for e in expressions { prefixed.push(e) }
+        expressions = prefixed
+    }
+    if expressions.len() == 1 { return expressions[0] }
+    c.new_assign_helper(p, expressions)
+}
+
+priv fn JsxState.transform_jsx_attributes_to_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, attrs: Vec<ast.Node>, children_prop: ast.Node, mut resolver: R) -> Vec<ast.Node> {
+    let props: Vec<ast.Node> = []
+    for attr in attrs {
+        if c.reader(p).kind(attr) is .JsxSpreadAttribute {
+            let res = tx.transform_jsx_spread_attributes_to_props(mut c, p, attr, mut resolver)
+            for r in res { props.push(r) }
+        } else {
+            props.push(tx.transform_jsx_attribute_to_object_literal_element(mut c, p, attr, mut resolver))
+        }
+    }
+    if children_prop.id != 0 { props.push(children_prop) }
+    props
+}
+
+fn has_proto(r: ast.Reader, obj: ast.Node) -> bool {
+    let properties = r.properties(obj)
+    for i in 0..r.list_len(properties) {
+        let p = r.list_at(properties, i)
+        if r.is_property_assignment(p) {
+            let name = r.name(p)
+            if (r.is_string_literal(name) || r.is_identifier(name)) && r.atom_text(r.text(name)).eq("__proto__") { return true }
+        }
+    }
+    false
+}
+
+priv fn JsxState.transform_jsx_spread_attributes_to_props<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> Vec<ast.Node> {
+    let expression = c.reader(p).jsx_spread_attribute_expression(node)
+    if c.reader(p).is_object_literal_expression(expression) && !has_proto(c.reader(p), expression) {
+        let props = c.reader(p).list_items(c.reader(p).properties(expression))
+        match c.visit_slice(p, props, { mut c, child => tx.visit(mut c, p, child, mut resolver) }) {
+            .Some(visited) => return visited,
+            .None => {
+                let copy: Vec<ast.Node> = []
+                for n in props { copy.push(n) }
+                return copy
+            }
+        }
+    }
+    let visited = tx.visit(mut c, p, expression, mut resolver)
+    [c.overlay.new_spread_assignment(visited)]
+}
+
+priv fn JsxState.transform_jsx_attribute_to_object_literal_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+    let name = tx.get_attribute_name(mut c, p, node)
+    let old_initializer = c.reader(p).jsx_attribute_initializer(node)
+    let expression = tx.transform_jsx_attribute_initializer(mut c, p, old_initializer, mut resolver)
+    c.overlay.new_property_assignment(NO_LIST, name, NONE, NONE, expression)
+}
+
+/// Emit an attribute name, which is quoted if it needs to be quoted. Because these emit into an object literal
+/// property name, we don't need to be worried about keywords, just non-identifier characters.
+priv fn JsxState.get_attribute_name(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let name = c.reader(p).jsx_attribute_name(node)
+    if c.reader(p).is_identifier(name) {
+        let text_atom = c.reader(p).text(name)
+        let valid = syntax.scan.is_identifier_text(c.reader(p).atom_text(text_atom), .Standard)
+        if valid { return name }
+        return c.overlay.new_string_literal(text_atom, 0)
+    }
+    let ns_atom = c.reader(p).text(c.reader(p).jsx_namespaced_name_namespace(name))
+    let nm_atom = c.reader(p).text(c.reader(p).jsx_namespaced_name_name(name))
+    let b = std.bytes.Bytes.new()
+    {
+        let r = c.reader(p)
+        b.push_bytes(r.atom_text(ns_atom))
+        b.push_byte(':')
+        b.push_bytes(r.atom_text(nm_atom))
+    }
+    c.new_string_literal(p, b.view_of())
+}
+
+priv fn JsxState.transform_jsx_attribute_initializer<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+    if node.id == 0 { return c.new_true_expression() }
+    let kind = c.reader(p).kind(node)
+    if kind is .StringLiteral {
+        // Always recreate the literal to escape any escape sequences or newlines which may be in the original jsx
+        // string and which need to be escaped to be handled correctly in a normal string.
+        let text = c.reader(p).atom_text(c.reader(p).text(node)).to_vec()
+        let decoded = decode_entities(text)
+        let atom = c.intern(p, decoded)
+        let flags = c.reader(p).token_flags(node)
+        let res = c.overlay.new_string_literal(atom, flags)
+        c.overlay.set_span(res, c.reader(p).span(node))
+        return res
+    }
+    if kind is .JsxExpression {
+        let expression = c.reader(p).jsx_expression_expression(node)
+        if expression.id == 0 { return c.new_true_expression() }
+        return tx.visit(mut c, p, expression, mut resolver)
+    }
+    if c.reader(p).is_jsx_element(node) || c.reader(p).is_jsx_self_closing_element(node) || c.reader(p).is_jsx_fragment(node) {
+        tx.set_in_child(false)
+        return tx.visit(mut c, p, node, mut resolver)
+    }
+    assert false
+    NONE
+}
+
+priv fn JsxState.visit_jsx_opening_like_element_or_fragment_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, tag_name: ast.Node, object: ast.Node, key_attr: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+    let non_whitespace_children = if children.id != 0 { c.reader(p).get_semantic_jsx_children(children) } else { Vec.new<ast.Node>() }
+    let is_static_children = non_whitespace_children.len() > 1 ||
+        (non_whitespace_children.len() == 1 && c.reader(p).is_jsx_expression(non_whitespace_children[0]) &&
+            c.reader(p).jsx_expression_dot_dot_dot_token(non_whitespace_children[0]).id != 0)
+    let args: Vec<ast.Node> = [tag_name, object]
+    // function jsx(type, config, maybeKey) {}
+    // "maybeKey" is optional. It is acceptable to use "_jsx" without a third argument.
+    if key_attr.id != 0 {
+        let initializer = c.reader(p).jsx_attribute_initializer(key_attr)
+        args.push(tx.transform_jsx_attribute_initializer(mut c, p, initializer, mut resolver))
+    }
+    if tx.options.jsx == transform.JSX_REACT_JSX_DEV {
+        let original_file = c.most_original(tx.current_source_file)
+        if original_file.id != 0 && c.reader(p).is_source_file(original_file) {
+            // "maybeKey" has to be replaced with "void 0" to not break the jsxDEV signature
+            if key_attr.id == 0 { args.push(c.new_void_zero_expression(p)) }
+            // isStaticChildren development flag
+            if is_static_children { args.push(c.new_true_expression()) } else { args.push(c.new_false_expression()) }
+            // __source development flag
+            let file_info = p.file_of(original_file)
+            let line_col = syntax.scan.get_ecma_line_and_utf16_character_of_position(file_info.text, file_info.line_starts, location.pos)
+            let file_name_id = c.new_identifier(p, "fileName")
+            let file_name = tx.get_current_file_name_expression(mut c, p, mut resolver)
+            let file_prop = c.overlay.new_property_assignment(NO_LIST, file_name_id, NONE, NONE, file_name)
+            let line_bytes = std.bytes.Bytes.new()
+            line_bytes.push_u64((line_col.0 + 1).to_u64())
+            let line_literal = c.new_numeric_literal(p, line_bytes.view_of())
+            let line_name = c.new_identifier(p, "lineNumber")
+            let line_prop = c.overlay.new_property_assignment(NO_LIST, line_name, NONE, NONE, line_literal)
+            let col_bytes = std.bytes.Bytes.new()
+            col_bytes.push_u64((line_col.1 + 1).to_u64())
+            let col_literal = c.new_numeric_literal(p, col_bytes.view_of())
+            let col_name = c.new_identifier(p, "columnNumber")
+            let col_prop = c.overlay.new_property_assignment(NO_LIST, col_name, NONE, NONE, col_literal)
+            let source_props = c.overlay.new_node_list([file_prop, line_prop, col_prop])
+            let source_object = c.overlay.new_object_literal_expression(source_props, false)
+            args.push(source_object)
+            // __self development flag
+            args.push(c.new_this_expression())
+        }
+    }
+    let callee = tx.get_jsx_factory_callee(mut c, p, is_static_children, mut resolver)
+    let items = c.overlay.new_node_list(args)
+    let element = c.overlay.new_call_expression(callee, NONE, NO_LIST, items, ast.NF_NONE)
+    c.overlay.set_span(element, location)
+    if tx.in_jsx_child { c.add_emit_flags(element, emit.EF_START_ON_NEW_LINE) }
+    element
+}
+
+priv fn JsxState.visit_jsx_opening_fragment_jsx<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+    let children_props = if children.id != 0 && c.reader(p).list_len(children) > 0 {
+        tx.convert_jsx_children_to_children_prop_object(mut c, p, children, mut resolver)
+    } else { NONE }
+    let mut_children = children_props
+    if mut_children.id == 0 {
+        mut_children = c.overlay.new_object_literal_expression(c.overlay.new_node_list([]), false)
+    }
+    let fragment_name = tx.get_implicit_import_for_name(mut c, p, "Fragment", mut resolver)
+    tx.visit_jsx_opening_like_element_or_fragment_jsx(mut c, p, fragment_name, mut_children, NONE, children, location, mut resolver)
+}
+
+priv fn JsxState.get_current_file_name_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, mut resolver: R) -> ast.Node {
+    if tx.has_filename_declaration {
+        return c.reader(p).name(tx.filename_declaration)
+    }
+    let options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL }
+    let name = c.new_unique_name_ex(p, "_jsxFileName", options)
+    let file_name = p.file_of(tx.current_source_file).file_name
+    let literal = c.new_string_literal(p, file_name)
+    let d = c.overlay.new_variable_declaration(name, NONE, NONE, literal)
+    tx.has_filename_declaration = true
+    tx.filename_declaration = d
+    name
+}
+
+priv fn JsxState.create_react_namespace<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, react_namespace: [u8], parent: ast.Node, mut resolver: R) -> ast.Node {
+    // To ensure the emit resolver can properly resolve the namespace, we need to treat this identifier as if it
+    // were a source tree node by clearing the `Synthesized` flag and setting a parent node.
+    let ns: [u8] = if react_namespace.len() == 0 { "React" } else { react_namespace }
+    let react = c.new_identifier(p, ns)
+    c.overlay.set_flags(react, c.reader(p).flags(react) & ~ast.NF_SYNTHESIZED)
+    let parsed_parent = c.parse_node(p, parent)
+    c.overlay.set_parent(react, parsed_parent)
+    // If the identifier refers to an exported member of a namespace, substitute with a qualified namespace
+    // property access (e.g., `React` -> `M.React`).
+    let name_atom = c.reader(p).text(react)
+    let container = resolver.get_referenced_export_container(p, react, name_atom, parsed_parent, false)
+    if container.id != 0 && c.reader(p).is_module_declaration(container) {
+        let container_name = c.new_generated_name_for_node(p, container)
+        return c.overlay.new_property_access_expression(container_name, NONE, react, ast.NF_NONE)
+    }
+    react
+}
+
+priv fn JsxState.create_jsx_factory_expression_from_entity_name<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, e: ast.Node, parent: ast.Node, mut resolver: R) -> ast.Node {
+    if c.reader(p).is_qualified_name(e) {
+        let left_name = c.reader(p).qualified_name_left(e)
+        let left = tx.create_jsx_factory_expression_from_entity_name(mut c, p, left_name, parent, mut resolver)
+        let right_text = c.reader(p).atom_text(c.reader(p).text(c.reader(p).qualified_name_right(e))).to_vec()
+        let right = c.new_identifier(p, right_text)
+        return c.overlay.new_property_access_expression(left, NONE, right, ast.NF_NONE)
+    }
+    let text = c.reader(p).atom_text(c.reader(p).text(e)).to_vec()
+    tx.create_react_namespace(mut c, p, text, parent, mut resolver)
+}
+
+priv fn JsxState.create_jsx_pseudo_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, e: ast.Node, target: [u8], mut resolver: R) -> ast.Node {
+    if e.id != 0 {
+        return tx.create_jsx_factory_expression_from_entity_name(mut c, p, e, parent, mut resolver)
+    }
+    let ns_text = tx.jsx_options.react_namespace.clone()
+    let react = tx.create_react_namespace(mut c, p, ns_text, parent, mut resolver)
+    let target_id = c.new_identifier(p, target)
+    c.overlay.new_property_access_expression(react, NONE, target_id, ast.NF_NONE)
+}
+
+priv fn JsxState.create_jsx_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut resolver: R) -> ast.Node {
+    let e = resolver.get_jsx_factory_entity(mut c, p, tx.current_source_file)
+    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, e, "createElement", mut resolver)
+}
+
+priv fn JsxState.create_jsx_fragment_factory_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, mut resolver: R) -> ast.Node {
+    let e = resolver.get_jsx_fragment_factory_entity(mut c, p, tx.current_source_file)
+    tx.create_jsx_pseudo_factory_expression(mut c, p, parent, e, "Fragment", mut resolver)
+}
+
+priv fn JsxState.get_jsx_factory_callee_primitive(tx: JsxState, is_static_children: bool) -> str {
+    if tx.options.jsx == transform.JSX_REACT_JSX_DEV { return "jsxDEV" }
+    if is_static_children { return "jsxs" }
+    "jsx"
+}
+
+priv fn JsxState.get_jsx_factory_callee<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, is_static_children: bool, mut resolver: R) -> ast.Node {
+    let name = tx.get_jsx_factory_callee_primitive(is_static_children)
+    tx.get_implicit_import_for_name(mut c, p, name, mut resolver)
+}
+
+priv fn JsxState.get_implicit_jsx_fragment_reference<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, mut resolver: R) -> ast.Node {
+    tx.get_implicit_import_for_name(mut c, p, "Fragment", mut resolver)
+}
+
+priv fn JsxState.get_implicit_import_for_name<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, name: str, mut resolver: R) -> ast.Node {
+    let import_source = if name != "createElement" {
+        ast.get_jsx_runtime_import(tx.import_specifier, tx.options.jsx)
+    } else {
+        tx.import_specifier.clone()
+    }
+    let name_atom = c.intern(p, name)
+    let index: i64 = -1
+    for i in 0..tx.utilized_sources.len() {
+        if tx.utilized_sources[i] == import_source { index = i.to_i64()
+            break }
+    }
+    if index >= 0 {
+        let specs = tx.utilized_specifiers[index.to_u64()]
+        for i in 0..specs.len() {
+            let elem = specs[i]
+            if c.reader(p).text(c.reader(p).import_specifier_property_name(elem)) == name_atom {
+                return c.reader(p).import_specifier_name(elem)
+            }
+        }
+    } else {
+        tx.utilized_sources.push(import_source.clone())
+        let empty: Vec<ast.Node> = []
+        tx.utilized_specifiers.push(empty)
+        index = tx.utilized_sources.len().to_i64() - 1
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_byte('_')
+    text.push_str(name)
+    let options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL | emit.GEN_ALLOW_NAME_SUBSTITUTION }
+    let generated_name = c.new_unique_name_ex(p, text.view_of(), options)
+    let prop_name = c.new_identifier(p, name)
+    let specifier = c.overlay.new_import_specifier(false, prop_name, generated_name)
+    resolver.set_referenced_import_declaration(p, generated_name, specifier)
+    tx.utilized_specifiers[index.to_u64()].push(specifier)
+    c.reader(p).import_specifier_name(specifier)
+}
+
+priv fn JsxState.visit_jsx_opening_like_element_create_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+    let tag_name = tx.get_tag_name(mut c, p, element)
+    let attrs_node = c.reader(p).attributes(element)
+    let attrs = if attrs_node.id != 0 { c.reader(p).list_items(c.reader(p).jsx_attributes_properties(attrs_node)) } else { Vec.new<ast.Node>() }
+    let object_properties = if attrs.len() > 0 {
+        tx.transform_jsx_attributes_to_object_props(mut c, p, attrs, NONE, mut resolver)
+    } else {
+        c.overlay.new_null_keyword()
+    }
+    let callee = if tx.import_specifier.len() == 0 {
+        tx.create_jsx_factory_expression(mut c, p, element, mut resolver)
+    } else {
+        tx.get_implicit_import_for_name(mut c, p, "createElement", mut resolver)
+    }
+    let new_children: Vec<ast.Node> = []
+    if children.id != 0 && c.reader(p).list_len(children) > 0 {
+        let count = c.reader(p).list_len(children)
+        for i in 0..count {
+            let child = c.reader(p).list_at(children, i)
+            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+            if res.id != 0 { new_children.push(res) }
+        }
+    }
+    // Add StartOnNewLine flag only if there are multiple actual children (after filtering).
+    if new_children.len() > 1 {
+        for child in new_children { c.add_emit_flags(child, emit.EF_START_ON_NEW_LINE) }
+    }
+    let args: Vec<ast.Node> = [tag_name, object_properties]
+    for child in new_children { args.push(child) }
+    let arg_list = c.overlay.new_node_list(args)
+    let result = c.overlay.new_call_expression(callee, NONE, NO_LIST, arg_list, ast.NF_NONE)
+    c.overlay.set_span(result, location)
+    if tx.in_jsx_child { c.add_emit_flags(result, emit.EF_START_ON_NEW_LINE) }
+    result
+}
+
+priv fn JsxState.visit_jsx_opening_fragment_create_element<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, fragment: ast.Node, children: ast.List, location: ast.Span, mut resolver: R) -> ast.Node {
+    let tag_name = tx.create_jsx_fragment_factory_expression(mut c, p, fragment, mut resolver)
+    let callee = tx.create_jsx_factory_expression(mut c, p, fragment, mut resolver)
+    let new_children: Vec<ast.Node> = []
+    if children.id != 0 && c.reader(p).list_len(children) > 0 {
+        let count = c.reader(p).list_len(children)
+        for i in 0..count {
+            let child = c.reader(p).list_at(children, i)
+            let res = tx.transform_jsx_child_to_expression(mut c, p, child, mut resolver)
+            if res.id != 0 { new_children.push(res) }
+        }
+    }
+    // Add StartOnNewLine flag only if there are multiple actual children (after filtering).
+    if new_children.len() > 1 {
+        for child in new_children { c.add_emit_flags(child, emit.EF_START_ON_NEW_LINE) }
+    }
+    let args: Vec<ast.Node> = []
+    args.push(tag_name)
+    args.push(c.overlay.new_null_keyword())
+    for child in new_children { args.push(child) }
+    let arg_list = c.overlay.new_node_list(args)
+    let result = c.overlay.new_call_expression(callee, NONE, NO_LIST, arg_list, ast.NF_NONE)
+    c.overlay.set_span(result, location)
+    if tx.in_jsx_child { c.add_emit_flags(result, emit.EF_START_ON_NEW_LINE) }
+    result
+}
+
+priv fn JsxState.visit_jsx_text(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let text_atom = c.reader(p).jsx_text_text(node)
+    let text = c.reader(p).atom_text(text_atom).to_vec()
+    let fixed = fixup_whitespace_and_decode_entities(text)
+    if fixed.len() == 0 { return NONE }
+    c.new_string_literal(p, fixed)
+}
+
+priv fn JsxState.visit_jsx_expression<R: JsxResolver>(mut tx: JsxState, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut resolver: R) -> ast.Node {
+    let old_expression = c.reader(p).jsx_expression_expression(node)
+    let e = tx.visit(mut c, p, old_expression, mut resolver)
+    if c.reader(p).jsx_expression_dot_dot_dot_token(node).id != 0 {
+        return c.overlay.new_spread_element(e)
+    }
+    e
+}
+
+fn add_line_of_jsx_text(mut b: std.bytes.Bytes, trimmed_line: [u8], is_initial: bool) {
+    // We do not escape the string here as that is handled by the printer when it emits the literal. We do,
+    // however, need to decode JSX entities.
+    let decoded = decode_entities(trimmed_line)
+    if !is_initial { b.push_byte(' ') }
+    b.push_bytes(decoded)
+}
+
+fn fixup_whitespace_and_decode_entities(text: [u8]) -> Vec<u8> {
+    let acc = std.bytes.Bytes.new()
+    let initial = true
+    // First non-whitespace character on this line.
+    let first_non_whitespace: i64 = 0
+    // End byte position of the last non-whitespace character on this line.
+    let last_non_whitespace_end: i64 = -1
+    // These initial values are special because the first line is: firstNonWhitespace = 0 to indicate that we want
+    // leading whitespace, but lastNonWhitespaceEnd = -1 as a special flag to indicate that we *don't* include the
+    // line if it's all whitespace.
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let d = base.text.decode_rune(text, i)
+        let c = d.ch
+        if base.text.is_line_break(c) {
+            // If we've seen any non-whitespace characters on this line, add the 'trim' of the line.
+            if first_non_whitespace != -1 && last_non_whitespace_end != -1 {
+                let slice = text[first_non_whitespace.to_u64()..(last_non_whitespace_end + 1).to_u64()]
+                add_line_of_jsx_text(mut acc, slice, initial)
+                initial = false
+            }
+            // Reset firstNonWhitespace for the next line. Don't bother to reset lastNonWhitespaceEnd because we
+            // ignore it if firstNonWhitespace = -1.
+            first_non_whitespace = -1
+        } else if !base.text.is_white_space_single_line(c) {
+            last_non_whitespace_end = i.to_i64() + d.size.to_i64() - 1
+            if first_non_whitespace == -1 { first_non_whitespace = i.to_i64() }
+        }
+        if d.size > 1 { i += d.size - 1 }
+        i += 1
+    }
+    if first_non_whitespace != -1 {
+        // Last line had a non-whitespace character. Emit the 'trimLeft', meaning keep trailing whitespace.
+        let slice = text[first_non_whitespace.to_u64()..]
+        add_line_of_jsx_text(mut acc, slice, initial)
+    }
+    std.bytes.Bytes.into_vec(move acc)
+}
+
+fn find_byte(text: [u8], byte: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == byte { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Replace entities like "&nbsp;", "&#123;", and "&#xDEADBEEF;" with the characters they encode.
+fn decode_entities(text: [u8]) -> Vec<u8> {
+    let first = find_byte(text, '&')
+    if first is .None { return text.to_vec() }
+    let result = std.bytes.Bytes.new()
+    let rest = text
+    while true {
+        let amp = find_byte(rest, '&') ?? { break }
+        result.push_bytes(rest[0..amp])
+        rest = rest[amp..]
+        let semi = find_byte(rest, ';') ?? { break }
+        // Skip past any intervening '&' characters between the current '&' and the ';'. Each such '&' is not
+        // part of a valid entity, so emit it (and any text before the next '&') as literals.
+        let mut_semi = semi
+        while true {
+            let segment = rest[1..mut_semi]
+            let next_amp = find_byte(segment, '&') ?? { break }
+            result.push_bytes(rest[0..next_amp + 1])
+            rest = rest[next_amp + 1..]
+            mut_semi -= next_amp + 1
+        }
+        let entity = rest[1..mut_semi]
+        match decode_entity(entity) {
+            .Some(decoded) => {
+                // Use the JS-string encoder so lone surrogates (e.g. "&#xD800;") are preserved rather than being
+                // lost to U+FFFD.
+                let encoded = base.text.encode_js_string_rune(decoded)
+                result.push_bytes(encoded)
+            },
+            .None => result.push_bytes(rest[0..mut_semi + 1])
+        }
+        rest = rest[mut_semi + 1..]
+        if find_byte(rest, '&') is .None { break }
+    }
+    result.push_bytes(rest)
+    std.bytes.Bytes.into_vec(move result)
+}
+
+fn decode_entity(entity: [u8]) -> Option<u32> {
+    if entity.len() == 0 { return .None }
+    if entity[0] == '#' {
+        let numeric = entity[1..]
+        if numeric.len() == 0 { return .None }
+        let mut_base: u32 = 10
+        let digits = numeric
+        if digits[0] == 'x' {
+            mut_base = 16
+            digits = digits[1..]
+        }
+        if digits.len() == 0 { return .None }
+        for i in 0..digits.len() {
+            let c = digits[i]
+            if mut_base == 16 && !base.text.is_hex_digit(c.to_u32()) { return .None }
+            if mut_base == 10 && !base.text.is_digit(c.to_u32()) { return .None }
+        }
+        let mut_value: u64 = 0
+        for i in 0..digits.len() {
+            let c = digits[i]
+            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
+            mut_value = mut_value * mut_base.to_u64() + d
+            if mut_value > 0x7fffffff { return .None }
+        }
+        return .Some(mut_value.to_u32())
+    }
+    let lo: u64 = 0
+    let hi: u64 = ENTITIES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = ENTITIES[mid]
+        let cmp = compare_bytes_case_sensitive(entity, entry.name)
+        if cmp == 0 { return .Some(entry.code) }
+        if cmp < 0 { hi = mid } else { lo = mid + 1 }
+    }
+    .None
+}
+
+struct Entity { name: str, code: u32 }
+const ENTITIES: [Entity; 253] = [
+    Entity { name: "AElig", code: 0x00C6 },
+    Entity { name: "Aacute", code: 0x00C1 },
+    Entity { name: "Acirc", code: 0x00C2 },
+    Entity { name: "Agrave", code: 0x00C0 },
+    Entity { name: "Alpha", code: 0x0391 },
+    Entity { name: "Aring", code: 0x00C5 },
+    Entity { name: "Atilde", code: 0x00C3 },
+    Entity { name: "Auml", code: 0x00C4 },
+    Entity { name: "Beta", code: 0x0392 },
+    Entity { name: "Ccedil", code: 0x00C7 },
+    Entity { name: "Chi", code: 0x03A7 },
+    Entity { name: "Dagger", code: 0x2021 },
+    Entity { name: "Delta", code: 0x0394 },
+    Entity { name: "ETH", code: 0x00D0 },
+    Entity { name: "Eacute", code: 0x00C9 },
+    Entity { name: "Ecirc", code: 0x00CA },
+    Entity { name: "Egrave", code: 0x00C8 },
+    Entity { name: "Epsilon", code: 0x0395 },
+    Entity { name: "Eta", code: 0x0397 },
+    Entity { name: "Euml", code: 0x00CB },
+    Entity { name: "Gamma", code: 0x0393 },
+    Entity { name: "Iacute", code: 0x00CD },
+    Entity { name: "Icirc", code: 0x00CE },
+    Entity { name: "Igrave", code: 0x00CC },
+    Entity { name: "Iota", code: 0x0399 },
+    Entity { name: "Iuml", code: 0x00CF },
+    Entity { name: "Kappa", code: 0x039A },
+    Entity { name: "Lambda", code: 0x039B },
+    Entity { name: "Mu", code: 0x039C },
+    Entity { name: "Ntilde", code: 0x00D1 },
+    Entity { name: "Nu", code: 0x039D },
+    Entity { name: "OElig", code: 0x0152 },
+    Entity { name: "Oacute", code: 0x00D3 },
+    Entity { name: "Ocirc", code: 0x00D4 },
+    Entity { name: "Ograve", code: 0x00D2 },
+    Entity { name: "Omega", code: 0x03A9 },
+    Entity { name: "Omicron", code: 0x039F },
+    Entity { name: "Oslash", code: 0x00D8 },
+    Entity { name: "Otilde", code: 0x00D5 },
+    Entity { name: "Ouml", code: 0x00D6 },
+    Entity { name: "Phi", code: 0x03A6 },
+    Entity { name: "Pi", code: 0x03A0 },
+    Entity { name: "Prime", code: 0x2033 },
+    Entity { name: "Psi", code: 0x03A8 },
+    Entity { name: "Rho", code: 0x03A1 },
+    Entity { name: "Scaron", code: 0x0160 },
+    Entity { name: "Sigma", code: 0x03A3 },
+    Entity { name: "THORN", code: 0x00DE },
+    Entity { name: "Tau", code: 0x03A4 },
+    Entity { name: "Theta", code: 0x0398 },
+    Entity { name: "Uacute", code: 0x00DA },
+    Entity { name: "Ucirc", code: 0x00DB },
+    Entity { name: "Ugrave", code: 0x00D9 },
+    Entity { name: "Upsilon", code: 0x03A5 },
+    Entity { name: "Uuml", code: 0x00DC },
+    Entity { name: "Xi", code: 0x039E },
+    Entity { name: "Yacute", code: 0x00DD },
+    Entity { name: "Yuml", code: 0x0178 },
+    Entity { name: "Zeta", code: 0x0396 },
+    Entity { name: "aacute", code: 0x00E1 },
+    Entity { name: "acirc", code: 0x00E2 },
+    Entity { name: "acute", code: 0x00B4 },
+    Entity { name: "aelig", code: 0x00E6 },
+    Entity { name: "agrave", code: 0x00E0 },
+    Entity { name: "alefsym", code: 0x2135 },
+    Entity { name: "alpha", code: 0x03B1 },
+    Entity { name: "amp", code: 0x0026 },
+    Entity { name: "and", code: 0x2227 },
+    Entity { name: "ang", code: 0x2220 },
+    Entity { name: "apos", code: 0x0027 },
+    Entity { name: "aring", code: 0x00E5 },
+    Entity { name: "asymp", code: 0x2248 },
+    Entity { name: "atilde", code: 0x00E3 },
+    Entity { name: "auml", code: 0x00E4 },
+    Entity { name: "bdquo", code: 0x201E },
+    Entity { name: "beta", code: 0x03B2 },
+    Entity { name: "brvbar", code: 0x00A6 },
+    Entity { name: "bull", code: 0x2022 },
+    Entity { name: "cap", code: 0x2229 },
+    Entity { name: "ccedil", code: 0x00E7 },
+    Entity { name: "cedil", code: 0x00B8 },
+    Entity { name: "cent", code: 0x00A2 },
+    Entity { name: "chi", code: 0x03C7 },
+    Entity { name: "circ", code: 0x02C6 },
+    Entity { name: "clubs", code: 0x2663 },
+    Entity { name: "cong", code: 0x2245 },
+    Entity { name: "copy", code: 0x00A9 },
+    Entity { name: "crarr", code: 0x21B5 },
+    Entity { name: "cup", code: 0x222A },
+    Entity { name: "curren", code: 0x00A4 },
+    Entity { name: "dArr", code: 0x21D3 },
+    Entity { name: "dagger", code: 0x2020 },
+    Entity { name: "darr", code: 0x2193 },
+    Entity { name: "deg", code: 0x00B0 },
+    Entity { name: "delta", code: 0x03B4 },
+    Entity { name: "diams", code: 0x2666 },
+    Entity { name: "divide", code: 0x00F7 },
+    Entity { name: "eacute", code: 0x00E9 },
+    Entity { name: "ecirc", code: 0x00EA },
+    Entity { name: "egrave", code: 0x00E8 },
+    Entity { name: "empty", code: 0x2205 },
+    Entity { name: "emsp", code: 0x2003 },
+    Entity { name: "ensp", code: 0x2002 },
+    Entity { name: "epsilon", code: 0x03B5 },
+    Entity { name: "equiv", code: 0x2261 },
+    Entity { name: "eta", code: 0x03B7 },
+    Entity { name: "eth", code: 0x00F0 },
+    Entity { name: "euml", code: 0x00EB },
+    Entity { name: "euro", code: 0x20AC },
+    Entity { name: "exist", code: 0x2203 },
+    Entity { name: "fnof", code: 0x0192 },
+    Entity { name: "forall", code: 0x2200 },
+    Entity { name: "frac12", code: 0x00BD },
+    Entity { name: "frac14", code: 0x00BC },
+    Entity { name: "frac34", code: 0x00BE },
+    Entity { name: "frasl", code: 0x2044 },
+    Entity { name: "gamma", code: 0x03B3 },
+    Entity { name: "ge", code: 0x2265 },
+    Entity { name: "gt", code: 0x003E },
+    Entity { name: "hArr", code: 0x21D4 },
+    Entity { name: "harr", code: 0x2194 },
+    Entity { name: "hearts", code: 0x2665 },
+    Entity { name: "hellip", code: 0x2026 },
+    Entity { name: "iacute", code: 0x00ED },
+    Entity { name: "icirc", code: 0x00EE },
+    Entity { name: "iexcl", code: 0x00A1 },
+    Entity { name: "igrave", code: 0x00EC },
+    Entity { name: "image", code: 0x2111 },
+    Entity { name: "infin", code: 0x221E },
+    Entity { name: "int", code: 0x222B },
+    Entity { name: "iota", code: 0x03B9 },
+    Entity { name: "iquest", code: 0x00BF },
+    Entity { name: "isin", code: 0x2208 },
+    Entity { name: "iuml", code: 0x00EF },
+    Entity { name: "kappa", code: 0x03BA },
+    Entity { name: "lArr", code: 0x21D0 },
+    Entity { name: "lambda", code: 0x03BB },
+    Entity { name: "lang", code: 0x2329 },
+    Entity { name: "laquo", code: 0x00AB },
+    Entity { name: "larr", code: 0x2190 },
+    Entity { name: "lceil", code: 0x2308 },
+    Entity { name: "ldquo", code: 0x201C },
+    Entity { name: "le", code: 0x2264 },
+    Entity { name: "lfloor", code: 0x230A },
+    Entity { name: "lowast", code: 0x2217 },
+    Entity { name: "loz", code: 0x25CA },
+    Entity { name: "lrm", code: 0x200E },
+    Entity { name: "lsaquo", code: 0x2039 },
+    Entity { name: "lsquo", code: 0x2018 },
+    Entity { name: "lt", code: 0x003C },
+    Entity { name: "macr", code: 0x00AF },
+    Entity { name: "mdash", code: 0x2014 },
+    Entity { name: "micro", code: 0x00B5 },
+    Entity { name: "middot", code: 0x00B7 },
+    Entity { name: "minus", code: 0x2212 },
+    Entity { name: "mu", code: 0x03BC },
+    Entity { name: "nabla", code: 0x2207 },
+    Entity { name: "nbsp", code: 0x00A0 },
+    Entity { name: "ndash", code: 0x2013 },
+    Entity { name: "ne", code: 0x2260 },
+    Entity { name: "ni", code: 0x220B },
+    Entity { name: "not", code: 0x00AC },
+    Entity { name: "notin", code: 0x2209 },
+    Entity { name: "nsub", code: 0x2284 },
+    Entity { name: "ntilde", code: 0x00F1 },
+    Entity { name: "nu", code: 0x03BD },
+    Entity { name: "oacute", code: 0x00F3 },
+    Entity { name: "ocirc", code: 0x00F4 },
+    Entity { name: "oelig", code: 0x0153 },
+    Entity { name: "ograve", code: 0x00F2 },
+    Entity { name: "oline", code: 0x203E },
+    Entity { name: "omega", code: 0x03C9 },
+    Entity { name: "omicron", code: 0x03BF },
+    Entity { name: "oplus", code: 0x2295 },
+    Entity { name: "or", code: 0x2228 },
+    Entity { name: "ordf", code: 0x00AA },
+    Entity { name: "ordm", code: 0x00BA },
+    Entity { name: "oslash", code: 0x00F8 },
+    Entity { name: "otilde", code: 0x00F5 },
+    Entity { name: "otimes", code: 0x2297 },
+    Entity { name: "ouml", code: 0x00F6 },
+    Entity { name: "para", code: 0x00B6 },
+    Entity { name: "part", code: 0x2202 },
+    Entity { name: "permil", code: 0x2030 },
+    Entity { name: "perp", code: 0x22A5 },
+    Entity { name: "phi", code: 0x03C6 },
+    Entity { name: "pi", code: 0x03C0 },
+    Entity { name: "piv", code: 0x03D6 },
+    Entity { name: "plusmn", code: 0x00B1 },
+    Entity { name: "pound", code: 0x00A3 },
+    Entity { name: "prime", code: 0x2032 },
+    Entity { name: "prod", code: 0x220F },
+    Entity { name: "prop", code: 0x221D },
+    Entity { name: "psi", code: 0x03C8 },
+    Entity { name: "quot", code: 0x0022 },
+    Entity { name: "rArr", code: 0x21D2 },
+    Entity { name: "radic", code: 0x221A },
+    Entity { name: "rang", code: 0x232A },
+    Entity { name: "raquo", code: 0x00BB },
+    Entity { name: "rarr", code: 0x2192 },
+    Entity { name: "rceil", code: 0x2309 },
+    Entity { name: "rdquo", code: 0x201D },
+    Entity { name: "real", code: 0x211C },
+    Entity { name: "reg", code: 0x00AE },
+    Entity { name: "rfloor", code: 0x230B },
+    Entity { name: "rho", code: 0x03C1 },
+    Entity { name: "rlm", code: 0x200F },
+    Entity { name: "rsaquo", code: 0x203A },
+    Entity { name: "rsquo", code: 0x2019 },
+    Entity { name: "sbquo", code: 0x201A },
+    Entity { name: "scaron", code: 0x0161 },
+    Entity { name: "sdot", code: 0x22C5 },
+    Entity { name: "sect", code: 0x00A7 },
+    Entity { name: "shy", code: 0x00AD },
+    Entity { name: "sigma", code: 0x03C3 },
+    Entity { name: "sigmaf", code: 0x03C2 },
+    Entity { name: "sim", code: 0x223C },
+    Entity { name: "spades", code: 0x2660 },
+    Entity { name: "sub", code: 0x2282 },
+    Entity { name: "sube", code: 0x2286 },
+    Entity { name: "sum", code: 0x2211 },
+    Entity { name: "sup", code: 0x2283 },
+    Entity { name: "sup1", code: 0x00B9 },
+    Entity { name: "sup2", code: 0x00B2 },
+    Entity { name: "sup3", code: 0x00B3 },
+    Entity { name: "supe", code: 0x2287 },
+    Entity { name: "szlig", code: 0x00DF },
+    Entity { name: "tau", code: 0x03C4 },
+    Entity { name: "there4", code: 0x2234 },
+    Entity { name: "theta", code: 0x03B8 },
+    Entity { name: "thetasym", code: 0x03D1 },
+    Entity { name: "thinsp", code: 0x2009 },
+    Entity { name: "thorn", code: 0x00FE },
+    Entity { name: "tilde", code: 0x02DC },
+    Entity { name: "times", code: 0x00D7 },
+    Entity { name: "trade", code: 0x2122 },
+    Entity { name: "uArr", code: 0x21D1 },
+    Entity { name: "uacute", code: 0x00FA },
+    Entity { name: "uarr", code: 0x2191 },
+    Entity { name: "ucirc", code: 0x00FB },
+    Entity { name: "ugrave", code: 0x00F9 },
+    Entity { name: "uml", code: 0x00A8 },
+    Entity { name: "upsih", code: 0x03D2 },
+    Entity { name: "upsilon", code: 0x03C5 },
+    Entity { name: "uuml", code: 0x00FC },
+    Entity { name: "weierp", code: 0x2118 },
+    Entity { name: "xi", code: 0x03BE },
+    Entity { name: "yacute", code: 0x00FD },
+    Entity { name: "yen", code: 0x00A5 },
+    Entity { name: "yuml", code: 0x00FF },
+    Entity { name: "zeta", code: 0x03B6 },
+    Entity { name: "zwj", code: 0x200D },
+    Entity { name: "zwnj", code: 0x200C },
+]

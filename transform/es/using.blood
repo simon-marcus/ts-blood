@@ -1,6 +1,588 @@
 //! Go: transformers/estransforms/using.go.
 namespace transform.es
 
-pub fn using_declaration(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: using declarations")
+@derive(Copy, Eq, Ord)
+enum UsingKind {
+    None
+    Sync
+    Async
+}
+
+struct UsingDeclaration {
+    export_bindings: Map<ast.Atom, ast.Node> = Map.new()
+    export_binding_names: Vec<ast.Atom> = []
+    export_vars: Vec<ast.Node> = []
+    has_default_export_binding: bool = false
+    default_export_binding: ast.Node = transform.NONE
+    has_export_equals_binding: bool = false
+    export_equals_binding: ast.Node = transform.NONE
+}
+
+pub fn using_declaration(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, _options: transform.Options) -> ast.Node {
+    let tx = UsingDeclaration {}
+    tx.visit(mut c, p, file)
+}
+
+priv fn UsingDeclaration.visit(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return transform.NONE }
+    if (c.reader(p).subtree_facts(node) & ast.SUB_CONTAINS_USING) == 0 { return node }
+    match c.reader(p).kind(node) {
+        .SourceFile => tx.visit_source_file(mut c, p, node),
+        .Block => tx.visit_block(mut c, p, node),
+        .ForStatement => tx.visit_for_statement(mut c, p, node),
+        .ForOfStatement => tx.visit_for_of_statement(mut c, p, node),
+        _ => c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn UsingDeclaration.visit_list(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, nodes: [ast.Node]) -> Vec<ast.Node> {
+    let visited = c.visit_slice(p, nodes, { mut c, child => tx.visit(mut c, p, child) })
+    match visited {
+        .Some(v) => v,
+        .None => {
+            let copy: Vec<ast.Node> = []
+            for n in nodes { copy.push(n) }
+            copy
+        }
+    }
+}
+
+priv fn UsingDeclaration.visit_source_file(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if p.file_of(node).is_declaration_file { return node }
+    let mut_visited = transform.NONE
+    let statements = c.reader(p).source_file_statements(node)
+    let using_kind = get_using_kind_of_statements(c.reader(p), statements)
+    if using_kind != .None {
+        c.start_variable_environment()
+        tx.export_bindings = Map.new()
+        tx.export_vars = []
+        let all = c.reader(p).list_items(statements)
+        let prologue_len = c.standard_prologue_len(p, all)
+        let prologue = all[0..prologue_len]
+        let rest = all[prologue_len..]
+        let top_level: Vec<ast.Node> = []
+        let visited_prologue = tx.visit_list(mut c, p, prologue)
+        for s in visited_prologue { top_level.push(s) }
+        // Collect and transform any leading statements up to the first `using` or `await using`. This preserves
+        // the original statement order much as is possible.
+        let mut_pos: u64 = 0
+        while mut_pos < rest.len() {
+            let statement = rest[mut_pos]
+            if get_using_kind(c.reader(p), statement) != .None {
+                if mut_pos > 0 {
+                    let prefix = rest[0..mut_pos]
+                    let visited_prefix = tx.visit_list(mut c, p, prefix)
+                    for s in visited_prefix { top_level.push(s) }
+                }
+                break
+            }
+            mut_pos += 1
+        }
+        assert mut_pos < rest.len()
+        // transform the rest of the body
+        let env_binding = c.new_unique_name(p, "env")
+        let mut_top_level = top_level
+        let body_statements = tx.transform_using_declarations(mut c, p, rest[mut_pos..], env_binding, true, mut mut_top_level)
+        // add `export {}` declarations for any hoisted bindings.
+        if tx.export_bindings.len() > 0 {
+            let export_specifiers: Vec<ast.Node> = []
+            for name in tx.export_binding_names {
+                let specifier = tx.export_bindings.lookup(name) ?? {
+                    assert false
+                    transform.NONE
+                }
+                export_specifiers.push(specifier)
+            }
+            let specifiers_list = c.overlay.new_node_list(export_specifiers)
+            let named_exports = c.overlay.new_named_exports(specifiers_list)
+            let export_decl = c.overlay.new_export_declaration(transform.NO_LIST, false, named_exports, transform.NONE, transform.NONE)
+            mut_top_level.push(export_decl)
+        }
+        for s in c.end_variable_environment() { mut_top_level.push(s) }
+        if tx.export_vars.len() > 0 {
+            let export_token = c.overlay.new_token(.ExportKeyword)
+            let modifiers = c.overlay.new_node_list([export_token])
+            let export_var_list: Vec<ast.Node> = []
+            for s in tx.export_vars { export_var_list.push(s) }
+            let var_items = c.overlay.new_node_list(export_var_list)
+            let decl_list = c.overlay.new_variable_declaration_list(var_items, ast.NF_LET)
+            let export_vars_statement = c.overlay.new_variable_statement(modifiers, decl_list)
+            mut_top_level.push(export_vars_statement)
+        }
+        let downlevel = tx.create_downlevel_using_statements(mut c, p, body_statements, env_binding, using_kind == .Async)
+        for s in downlevel { mut_top_level.push(s) }
+        if tx.has_export_equals_binding {
+            let export_assignment = c.overlay.new_export_assignment(transform.NO_LIST, true, transform.NONE, tx.export_equals_binding)
+            mut_top_level.push(export_assignment)
+        }
+        let eof = c.reader(p).source_file_end_of_file_token(node)
+        let statement_list = c.overlay.new_node_list(mut_top_level)
+        let updated_source = c.overlay.new_source_file(statement_list, eof)
+        mut_visited = c.update(p, updated_source, node)
+    } else {
+        mut_visited = c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(mut_visited, helpers)
+    tx.export_vars = []
+    tx.export_bindings = Map.new()
+    tx.export_binding_names = []
+    tx.has_default_export_binding = false
+    tx.default_export_binding = transform.NONE
+    tx.has_export_equals_binding = false
+    tx.export_equals_binding = transform.NONE
+    mut_visited
+}
+
+priv fn UsingDeclaration.visit_block(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let statements = c.reader(p).block_statements(node)
+    let using_kind = get_using_kind_of_statements(c.reader(p), statements)
+    if using_kind != .None {
+        let all = c.reader(p).list_items(statements)
+        let prologue_len = c.standard_prologue_len(p, all)
+        let prologue = all[0..prologue_len]
+        let rest = all[prologue_len..]
+        let env_binding = c.new_unique_name(p, "env")
+        let out_statements: Vec<ast.Node> = []
+        let visited_prologue = tx.visit_list(mut c, p, prologue)
+        for s in visited_prologue { out_statements.push(s) }
+        let top_level_dummy: Vec<ast.Node> = []
+        let body = tx.transform_using_declarations(mut c, p, rest, env_binding, false, mut top_level_dummy)
+        let downlevel = tx.create_downlevel_using_statements(mut c, p, body, env_binding, using_kind == .Async)
+        for s in downlevel { out_statements.push(s) }
+        let old_span = c.reader(p).list_span(statements)
+        let statement_list = c.overlay.new_list(out_statements, old_span, false)
+        let multi_line = c.reader(p).block_multi_line(node)
+        let updated = c.overlay.new_block(statement_list, multi_line)
+        return c.update(p, updated, node)
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn UsingDeclaration.visit_for_statement(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).for_statement_initializer(node)
+    if initializer.id != 0 && c.reader(p).is_variable_declaration_list(initializer) &&
+        get_using_kind_of_variable_declaration_list(c.reader(p), initializer) != .None {
+        // given: for (using x = expr; cond; incr) { ... }
+        // produces a shallow transformation to { using x = expr; for (; cond; incr) { ... } } before handing it
+        // back to the visitor for an in-depth transformation.
+        let var_statement = c.overlay.new_variable_statement(transform.NO_LIST, initializer)
+        let condition = c.reader(p).for_statement_condition(node)
+        let incrementor = c.reader(p).for_statement_incrementor(node)
+        let statement = c.reader(p).for_statement_statement(node)
+        let updated_for = c.update(p, c.overlay.new_for_statement(transform.NONE, condition, incrementor, statement), node)
+        let items = c.overlay.new_node_list([var_statement, updated_for])
+        let block = c.overlay.new_block(items, false)
+        return tx.visit(mut c, p, block)
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn UsingDeclaration.visit_for_of_statement(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let initializer = c.reader(p).for_of_statement_initializer(node)
+    if c.reader(p).is_variable_declaration_list(initializer) &&
+        get_using_kind_of_variable_declaration_list(c.reader(p), initializer) != .None {
+        // given: for (using x of y) { ... }
+        // produces a shallow transformation to for (const x_1 of y) { using x = x; ... } before handing the
+        // shallow transformation back to the visitor.
+        let declarations = c.reader(p).variable_declaration_list_declarations(initializer)
+        let mut_for_decl = transform.NONE
+        if c.reader(p).list_len(declarations) == 0 {
+            let temp = c.new_temp_variable(p)
+            mut_for_decl = c.overlay.new_variable_declaration(temp, transform.NONE, transform.NONE, transform.NONE)
+        } else {
+            mut_for_decl = c.reader(p).list_at(declarations, 0)
+        }
+        let is_await_using = get_using_kind_of_variable_declaration_list(c.reader(p), initializer) == .Async
+        let decl_name = c.reader(p).name(mut_for_decl)
+        let temp = c.new_generated_name_for_node(p, decl_name)
+        let using_decl_updated = c.overlay.new_variable_declaration(decl_name, transform.NONE, transform.NONE, temp)
+        let using_var = c.update(p, using_decl_updated, mut_for_decl)
+        let using_decl_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([using_var]), if is_await_using { ast.NF_AWAIT_USING } else { ast.NF_USING })
+        let using_var_statement = c.overlay.new_variable_statement(transform.NO_LIST, using_decl_list)
+        let old_statement = c.reader(p).for_of_statement_statement(node)
+        let mut_statement = old_statement
+        if c.reader(p).is_block(old_statement) {
+            let old_list = c.reader(p).block_statements(old_statement)
+            let old_items = c.reader(p).list_items(old_list)
+            let statements: Vec<ast.Node> = [using_var_statement]
+            for s in old_items { statements.push(s) }
+            let new_list = c.overlay.new_node_list(statements)
+            let multi_line = c.reader(p).block_multi_line(old_statement)
+            mut_statement = c.update(p, c.overlay.new_block(new_list, multi_line), old_statement)
+        } else {
+            let items = c.overlay.new_node_list([using_var_statement, old_statement])
+            mut_statement = c.overlay.new_block(items, true)
+        }
+        let new_temp_decl = c.overlay.new_variable_declaration(temp, transform.NONE, transform.NONE, transform.NONE)
+        let new_init_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([new_temp_decl]), ast.NF_CONST)
+        let await_modifier = c.reader(p).for_of_statement_await_modifier(node)
+        let expression = c.reader(p).for_of_statement_expression(node)
+        let updated_for = c.overlay.new_for_of_statement(await_modifier, new_init_list, expression, mut_statement)
+        let updated_node = c.update(p, updated_for, node)
+        return tx.visit(mut c, p, updated_node)
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn UsingDeclaration.transform_using_declarations(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, statements_in: [ast.Node], env_binding: ast.Node, is_top_level: bool, mut top_level: Vec<ast.Node>) -> Vec<ast.Node> {
+    let statements: Vec<ast.Node> = []
+    for statement in statements_in {
+        let using_kind = get_using_kind(c.reader(p), statement)
+        if using_kind != .None {
+            let decl_list_node = c.reader(p).variable_statement_declaration_list(statement)
+            let old_decls = c.reader(p).variable_declaration_list_declarations(decl_list_node)
+            let declarations: Vec<ast.Node> = []
+            let count = c.reader(p).list_len(old_decls)
+            for i in 0..count {
+                let declaration = c.reader(p).list_at(old_decls, i)
+                let name = c.reader(p).name(declaration)
+                if !c.reader(p).is_identifier(name) {
+                    // Since binding patterns are a grammar error, we reset `declarations` so we don't process
+                    // this as a `using`.
+                    declarations.clear()
+                    break
+                }
+                // perform a shallow transform for any named evaluation
+                let mut_declaration = declaration
+                if is_named_evaluation(c, p, declaration) {
+                    mut_declaration = transform_named_evaluation(mut c, p, declaration, false, [])
+                }
+                let old_initializer = c.reader(p).initializer(mut_declaration)
+                let mut_initializer = if old_initializer.id != 0 { tx.visit(mut c, p, old_initializer) } else { transform.NONE }
+                let initializer = if mut_initializer.id != 0 { mut_initializer } else { c.new_void_zero_expression(p) }
+                let helper = c.new_add_disposable_resource_helper(p, env_binding, initializer, using_kind == .Async)
+                let decl_name = c.reader(p).name(mut_declaration)
+                let updated = c.overlay.new_variable_declaration(decl_name, transform.NONE, transform.NONE, helper)
+                let variable = c.update(p, updated, mut_declaration)
+                declarations.push(variable)
+            }
+            // Only replace the statement if it was valid.
+            if declarations.len() > 0 {
+                let var_items = c.overlay.new_node_list(declarations)
+                let var_list = c.overlay.new_variable_declaration_list(var_items, ast.NF_CONST)
+                c.set_original(var_list, decl_list_node)
+                c.overlay.set_span(var_list, c.reader(p).span(decl_list_node))
+                let replaced = c.update(p, c.overlay.new_variable_statement(transform.NO_LIST, var_list), statement)
+                let hoisted = tx.hoist_or_append(mut c, p, replaced, is_top_level, mut top_level)
+                if hoisted.id != 0 { statements.push(hoisted) }
+                continue
+            }
+        }
+        let result = tx.visit(mut c, p, statement)
+        if result.id != 0 {
+            if c.reader(p).is_syntax_list(result) {
+                let children = c.reader(p).syntax_list_children(result)
+                let items = c.reader(p).list_items(children)
+                for child in items {
+                    let hoisted = tx.hoist_or_append(mut c, p, child, is_top_level, mut top_level)
+                    if hoisted.id != 0 { statements.push(hoisted) }
+                }
+            } else {
+                let hoisted = tx.hoist_or_append(mut c, p, result, is_top_level, mut top_level)
+                if hoisted.id != 0 { statements.push(hoisted) }
+            }
+        }
+    }
+    statements
+}
+
+/// Go: hoist and hoistOrAppendNode in transformUsingDeclarations. Returns NONE when the node moved to the top level.
+priv fn UsingDeclaration.hoist_or_append(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, is_top_level: bool, mut top_level: Vec<ast.Node>) -> ast.Node {
+    let mut_node = node
+    if is_top_level {
+        let handled = true
+        match c.reader(p).kind(node) {
+            .ImportDeclaration | .ImportEqualsDeclaration | .ExportDeclaration | .FunctionDeclaration => {
+                top_level.push(node)
+                mut_node = transform.NONE
+            },
+            .ExportAssignment => {
+                let is_export_equals = c.reader(p).export_assignment_is_export_equals(node)
+                mut_node = if is_export_equals {
+                    tx.hoist_export_equals(mut c, p, node, mut top_level)
+                } else {
+                    tx.hoist_export_default(mut c, p, node, mut top_level)
+                }
+            },
+            .ClassDeclaration => {
+                mut_node = tx.hoist_class_declaration(mut c, p, node, mut top_level)
+            },
+            .VariableStatement => {
+                mut_node = tx.hoist_variable_statement(mut c, p, node, mut top_level)
+            },
+            _ => {}
+        }
+        let _ = handled
+    }
+    mut_node
+}
+
+priv fn UsingDeclaration.hoist_export_assignment(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut top_level: Vec<ast.Node>) -> ast.Node {
+    if c.reader(p).export_assignment_is_export_equals(node) {
+        return tx.hoist_export_equals(mut c, p, node, mut top_level)
+    }
+    tx.hoist_export_default(mut c, p, node, mut top_level)
+}
+
+priv fn UsingDeclaration.hoist_export_default(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut top_level: Vec<ast.Node>) -> ast.Node {
+    // NOTE: `node` has already been visited
+    if tx.has_default_export_binding {
+        // invalid case of multiple `export default` declarations. Don't assert here, just pass it through
+        return node
+    }
+    let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES | emit.GEN_FILE_LEVEL | emit.GEN_OPTIMISTIC }
+    let binding = c.new_unique_name_ex(p, "_default", options)
+    tx.has_default_export_binding = true
+    tx.default_export_binding = binding
+    let alias = c.new_identifier(p, "default")
+    tx.hoist_binding_identifier(mut c, p, binding, true, alias, node, mut top_level)
+    let expression = c.reader(p).expression(node)
+    let inner_expression = c.reader(p).skip_outer_expressions(expression, ast.OEK_ALL)
+    let mut_expression = expression
+    let mut_inner_expression = inner_expression
+    if is_named_evaluation(c, p, inner_expression) {
+        mut_inner_expression = transform_named_evaluation(mut c, p, inner_expression, false, "default")
+        mut_expression = c.restore_outer_expressions(p, expression, mut_inner_expression, ast.OEK_ALL)
+    }
+    let assignment = c.new_assignment_expression(binding, mut_expression)
+    c.overlay.new_expression_statement(assignment)
+}
+
+priv fn UsingDeclaration.hoist_export_equals(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut top_level: Vec<ast.Node>) -> ast.Node {
+    // NOTE: `node` has already been visited
+    if tx.has_export_equals_binding {
+        // invalid case of multiple `export =` declarations. Don't assert here, just pass it through
+        return node
+    }
+    let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES | emit.GEN_FILE_LEVEL | emit.GEN_OPTIMISTIC }
+    let binding = c.new_unique_name_ex(p, "_default", options)
+    tx.has_export_equals_binding = true
+    tx.export_equals_binding = binding
+    c.add_variable_declaration(binding)
+    let assignment = c.new_assignment_expression(binding, c.reader(p).expression(node))
+    c.overlay.new_expression_statement(assignment)
+}
+
+priv fn UsingDeclaration.hoist_class_declaration(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut top_level: Vec<ast.Node>) -> ast.Node {
+    // NOTE: `node` has already been visited
+    if c.reader(p).name(node).id == 0 && tx.has_default_export_binding {
+        // invalid case of multiple `export default` declarations. Don't assert here, just pass it through
+        return node
+    }
+    let is_exported = c.reader(p).has_syntactic_modifier(node, ast.MF_EXPORT)
+    let is_default = c.reader(p).has_syntactic_modifier(node, ast.MF_DEFAULT)
+    // When hoisting a class declaration at the top level of a file containing a top-level `using` statement, we
+    // must first convert it to a class expression so that we can hoist the binding outside of the `try`.
+    let expression = convert_class_declaration_to_class_expression(mut c, p, node)
+    let mut_expression = expression
+    if c.reader(p).name(node).id != 0 {
+        // If the class is exported, we also produce an `export { C };`
+        let local_name = c.get_local_name(p, node)
+        tx.hoist_binding_identifier(mut c, p, local_name, is_exported && !is_default, transform.NONE, node, mut top_level)
+        let declaration_name = c.get_declaration_name(p, node)
+        let assignment = c.new_assignment_expression(declaration_name, mut_expression)
+        c.set_original(assignment, node)
+        c.overlay.set_span(assignment, c.reader(p).span(node))
+        c.set_comment_range(assignment, c.reader(p).span(node))
+        mut_expression = assignment
+        if is_named_evaluation(c, p, mut_expression) {
+            mut_expression = transform_named_evaluation(mut c, p, mut_expression, false, [])
+        }
+    }
+    if is_default && !tx.has_default_export_binding {
+        // In the case of a default export, we create a temporary variable that we export as the default and then
+        // assign to that variable.
+        let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES | emit.GEN_FILE_LEVEL | emit.GEN_OPTIMISTIC }
+        let binding = c.new_unique_name_ex(p, "_default", options)
+        tx.has_default_export_binding = true
+        tx.default_export_binding = binding
+        let alias = c.new_identifier(p, "default")
+        tx.hoist_binding_identifier(mut c, p, binding, true, alias, node, mut top_level)
+        let assignment = c.new_assignment_expression(binding, mut_expression)
+        c.set_original(assignment, node)
+        mut_expression = assignment
+        if is_named_evaluation(c, p, mut_expression) {
+            mut_expression = transform_named_evaluation(mut c, p, mut_expression, false, "default")
+        }
+    }
+    c.overlay.new_expression_statement(mut_expression)
+}
+
+priv fn UsingDeclaration.hoist_variable_statement(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, mut top_level: Vec<ast.Node>) -> ast.Node {
+    // NOTE: `node` has already been visited
+    let expressions: Vec<ast.Node> = []
+    let is_exported = c.reader(p).has_syntactic_modifier(node, ast.MF_EXPORT)
+    let decl_list = c.reader(p).variable_statement_declaration_list(node)
+    let old_decls = c.reader(p).variable_declaration_list_declarations(decl_list)
+    let count = c.reader(p).list_len(old_decls)
+    for i in 0..count {
+        let variable = c.reader(p).list_at(old_decls, i)
+        tx.hoist_binding_element(mut c, p, variable, is_exported, variable, mut top_level)
+        if c.reader(p).initializer(variable).id != 0 {
+            expressions.push(tx.hoist_initialized_variable(mut c, p, variable))
+        }
+    }
+    if expressions.len() > 0 {
+        let expression = c.inline_expressions(p, expressions)
+        let statement = c.overlay.new_expression_statement(expression)
+        c.set_original(statement, node)
+        c.set_comment_range(statement, c.reader(p).span(node))
+        c.set_source_map_range(statement, c.reader(p).span(node))
+        return statement
+    }
+    transform.NONE
+}
+
+priv fn UsingDeclaration.hoist_initialized_variable(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    // NOTE: `node` has already been visited
+    assert c.reader(p).initializer(node).id != 0
+    let target = transform.NONE
+    let name = c.reader(p).name(node)
+    if c.reader(p).is_identifier(name) {
+        target = c.clone_node(p, name)
+        c.set_emit_flags(target, c.emit_flags(target) & ~(emit.EF_LOCAL_NAME | emit.EF_EXPORT_NAME))
+    } else {
+        target = transform.convert_binding_pattern_to_assignment_pattern(mut c, p, name)
+    }
+    let initializer = c.reader(p).initializer(node)
+    let assignment = c.new_assignment_expression(target, initializer)
+    c.set_original(assignment, node)
+    c.set_comment_range(assignment, c.reader(p).span(node))
+    c.set_source_map_range(assignment, c.reader(p).span(node))
+    assignment
+}
+
+priv fn UsingDeclaration.hoist_binding_element(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, is_exported_declaration: bool, original: ast.Node, mut top_level: Vec<ast.Node>) {
+    // NOTE: `node` has already been visited
+    let name = c.reader(p).name(node)
+    if name.id == 0 { return }
+    if c.reader(p).is_binding_pattern(name) {
+        let elements = c.reader(p).elements(name)
+        let count = c.reader(p).list_len(elements)
+        for i in 0..count {
+            let element = c.reader(p).list_at(elements, i)
+            if c.reader(p).name(element).id != 0 {
+                tx.hoist_binding_element(mut c, p, element, is_exported_declaration, original, mut top_level)
+            }
+        }
+    } else {
+        tx.hoist_binding_identifier(mut c, p, name, is_exported_declaration, transform.NONE, original, mut top_level)
+    }
+}
+
+priv fn UsingDeclaration.hoist_binding_identifier(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, is_export: bool, export_alias: ast.Node, original: ast.Node, mut top_level: Vec<ast.Node>) {
+    // NOTE: `node` has already been visited
+    let mut_name = node
+    if !transform.is_generated_identifier(c, node) {
+        mut_name = c.clone_node(p, node)
+    }
+    if is_export {
+        if export_alias.id == 0 && !transform.is_local_name(c, mut_name) {
+            let var_decl = c.overlay.new_variable_declaration(mut_name, transform.NONE, transform.NONE, transform.NONE)
+            if original.id != 0 { c.set_original(var_decl, original) }
+            tx.export_vars.push(var_decl)
+            return
+        }
+        let local_name = transform.NONE
+        let export_name = transform.NONE
+        if export_alias.id != 0 {
+            local_name = mut_name
+            export_name = export_alias
+        } else {
+            export_name = mut_name
+        }
+        let specifier = c.overlay.new_export_specifier(false, local_name, export_name)
+        if original.id != 0 { c.set_original(specifier, original) }
+        let atom = c.reader(p).text(mut_name)
+        if !tx.export_bindings.contains(atom) {
+            tx.export_binding_names.push(atom)
+        }
+        tx.export_bindings.insert(atom, specifier)
+    }
+    c.add_variable_declaration(mut_name)
+}
+
+priv fn UsingDeclaration.create_downlevel_using_statements(mut tx: UsingDeclaration, mut c: emit.EmitContext, p: ast.Program, body_statements: [ast.Node], env_binding: ast.Node, is_async: bool) -> Vec<ast.Node> {
+    let statements: Vec<ast.Node> = []
+    // produces: const env_1 = { stack: [], error: void 0, hasError: false };
+    let stack_name = c.new_identifier(p, "stack")
+    let empty_array = c.overlay.new_array_literal_expression(c.overlay.new_node_list([]), false)
+    let stack_prop = c.overlay.new_property_assignment(transform.NO_LIST, stack_name, transform.NONE, transform.NONE, empty_array)
+    let error_name = c.new_identifier(p, "error")
+    let zero = c.new_void_zero_expression(p)
+    let error_prop = c.overlay.new_property_assignment(transform.NO_LIST, error_name, transform.NONE, transform.NONE, zero)
+    let has_error_name = c.new_identifier(p, "hasError")
+    let false_expr = c.new_false_expression()
+    let has_error_prop = c.overlay.new_property_assignment(transform.NO_LIST, has_error_name, transform.NONE, transform.NONE, false_expr)
+    let env_props = c.overlay.new_node_list([stack_prop, error_prop, has_error_prop])
+    let env_object = c.overlay.new_object_literal_expression(env_props, false)
+    let env_var = c.overlay.new_variable_declaration(env_binding, transform.NONE, transform.NONE, env_object)
+    let env_var_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([env_var]), ast.NF_CONST)
+    let env_var_statement = c.overlay.new_variable_statement(transform.NO_LIST, env_var_list)
+    statements.push(env_var_statement)
+    let try_block = c.overlay.new_block(c.overlay.new_node_list(body_statements), true)
+    let body_catch_binding = c.new_unique_name(p, "e")
+    let c1_name = c.new_identifier(p, "error")
+    let catch_error_access = c.overlay.new_property_access_expression(env_binding, transform.NONE, c1_name, ast.NF_NONE)
+    let catch_assign_error = c.new_assignment_expression(catch_error_access, body_catch_binding)
+    let catch_stmt1 = c.overlay.new_expression_statement(catch_assign_error)
+    let c2_name = c.new_identifier(p, "hasError")
+    let catch_has_error_access = c.overlay.new_property_access_expression(env_binding, transform.NONE, c2_name, ast.NF_NONE)
+    let catch_true = c.new_true_expression()
+    let catch_assign_has_error = c.new_assignment_expression(catch_has_error_access, catch_true)
+    let catch_stmt2 = c.overlay.new_expression_statement(catch_assign_has_error)
+    let catch_decl = c.overlay.new_variable_declaration(body_catch_binding, transform.NONE, transform.NONE, transform.NONE)
+    let catch_block = c.overlay.new_block(c.overlay.new_node_list([catch_stmt1, catch_stmt2]), true)
+    let catch_clause = c.overlay.new_catch_clause(catch_decl, catch_block)
+    let finally_block = transform.NONE
+    let mut_finally_block = finally_block
+    if is_async {
+        let result = c.new_unique_name(p, "result")
+        let dispose = c.new_dispose_resources_helper(p, env_binding)
+        let result_decl = c.overlay.new_variable_declaration(result, transform.NONE, transform.NONE, dispose)
+        let result_list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([result_decl]), ast.NF_CONST)
+        let result_statement = c.overlay.new_variable_statement(transform.NO_LIST, result_list)
+        let await_expr = c.overlay.new_await_expression(result)
+        let await_statement = c.overlay.new_expression_statement(await_expr)
+        let if_statement = c.overlay.new_if_statement(result, await_statement, transform.NONE)
+        mut_finally_block = c.overlay.new_block(c.overlay.new_node_list([result_statement, if_statement]), true)
+    } else {
+        let dispose = c.new_dispose_resources_helper(p, env_binding)
+        let dispose_statement = c.overlay.new_expression_statement(dispose)
+        mut_finally_block = c.overlay.new_block(c.overlay.new_node_list([dispose_statement]), true)
+    }
+    let try_statement = c.overlay.new_try_statement(try_block, catch_clause, mut_finally_block)
+    statements.push(try_statement)
+    statements
+}
+
+fn is_using_variable_declaration_list(r: ast.Reader, node: ast.Node) -> bool {
+    r.is_variable_declaration_list(node) && get_using_kind_of_variable_declaration_list(r, node) != .None
+}
+
+fn get_using_kind_of_variable_declaration_list(r: ast.Reader, node: ast.Node) -> UsingKind {
+    let flags = r.flags(node) & ast.NF_BLOCK_SCOPED
+    if flags == ast.NF_AWAIT_USING { return .Async }
+    if flags == ast.NF_USING { return .Sync }
+    .None
+}
+
+fn get_using_kind_of_variable_statement(r: ast.Reader, node: ast.Node) -> UsingKind {
+    get_using_kind_of_variable_declaration_list(r, r.variable_statement_declaration_list(node))
+}
+
+fn get_using_kind(r: ast.Reader, statement: ast.Node) -> UsingKind {
+    if r.is_variable_statement(statement) { return get_using_kind_of_variable_statement(r, statement) }
+    .None
+}
+
+fn get_using_kind_of_statements(r: ast.Reader, statements: ast.List) -> UsingKind {
+    let result = UsingKind.None
+    for i in 0..r.list_len(statements) {
+        let using_kind = get_using_kind(r, r.list_at(statements, i))
+        if using_kind == .Async { return .Async }
+        if using_kind > result { result = using_kind }
+    }
+    result
 }

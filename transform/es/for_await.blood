@@ -1,6 +1,593 @@
-//! Go: transformers/estransforms/for_await.go.
+//! Go: transformers/estransforms/forawait.go.
 namespace transform.es
 
+
+// Facts we track as we traverse the tree.
+const FORAWAIT_FACTS_NONE: u32 = 0
+const FORAWAIT_FACTS_HAS_LEXICAL_THIS: u32 = 1
+const FORAWAIT_FACTS_ITERATION_CONTAINER: u32 = 2
+const FORAWAIT_FACTS_ANCESTOR_MASK: u32 = 3
+const FORAWAIT_FACTS_SOURCE_FILE_EXCLUDES: u32 = FORAWAIT_FACTS_ITERATION_CONTAINER
+const FORAWAIT_FACTS_STRICT_MODE_SOURCE_FILE_INCLUDES: u32 = FORAWAIT_FACTS_NONE
+const FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES: u32 = FORAWAIT_FACTS_HAS_LEXICAL_THIS
+const FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES: u32 = FORAWAIT_FACTS_ITERATION_CONTAINER
+const FORAWAIT_FACTS_ARROW_FUNCTION_INCLUDES: u32 = FORAWAIT_FACTS_NONE
+const FORAWAIT_FACTS_ARROW_FUNCTION_EXCLUDES: u32 = FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES
+const FORAWAIT_FACTS_ITERATION_STATEMENT_INCLUDES: u32 = FORAWAIT_FACTS_ITERATION_CONTAINER
+const FORAWAIT_FACTS_ITERATION_STATEMENT_EXCLUDES: u32 = FORAWAIT_FACTS_NONE
+
+struct ForAwait {
+    options: transform.Options
+    super_access: SuperAccessState = SuperAccessState {}
+    enclosing_function_flags: u32 = 0
+    hierarchy_facts: u32 = 0
+    exported_variable_statement: bool = false
+}
+
 pub fn for_await(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, options: transform.Options) -> ast.Node {
-    base.todo("transform: for await")
+    let tx = ForAwait { options }
+    tx.visit(mut c, p, file)
+}
+
+priv fn ForAwait.affects_subtree(tx: ForAwait, exclude_facts: u32, include_facts: u32) -> bool {
+    tx.hierarchy_facts != ((tx.hierarchy_facts & ~exclude_facts) | include_facts)
+}
+priv fn ForAwait.enter_subtree(mut tx: ForAwait, exclude_facts: u32, include_facts: u32) -> u32 {
+    let ancestor = tx.hierarchy_facts
+    tx.hierarchy_facts = ((tx.hierarchy_facts & ~exclude_facts) | include_facts) & FORAWAIT_FACTS_ANCESTOR_MASK
+    ancestor
+}
+priv fn ForAwait.exit_subtree(mut tx: ForAwait, ancestor_facts: u32) { tx.hierarchy_facts = ancestor_facts }
+
+priv fn ForAwait.visit_modifiers_no_async(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, modifiers: ast.List) -> ast.List {
+    c.visit_nodes(p, modifiers) { mut c, n =>
+        if c.reader(p).kind(n) is .AsyncKeyword { transform.NONE } else { n }
+    }
+}
+
+priv fn ForAwait.fallback_visitor(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if !tx.super_access.capturing { return node }
+    if c.reader(p).kind(node) is .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor {
+        return node
+    }
+    track_super_access(mut tx.super_access, c, p, node)
+    c.visit_each_child(p, node) { mut c, child => tx.fallback_visitor(mut c, p, child) }
+}
+
+priv fn ForAwait.visit(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    if node.id == 0 { return transform.NONE }
+    if (c.reader(p).subtree_facts(node) & ast.SUB_CONTAINS_FOR_AWAIT_OR_ASYNC_GENERATOR) == 0 {
+        return tx.fallback_visitor(mut c, p, node)
+    }
+    track_super_access(mut tx.super_access, c, p, node)
+    match c.reader(p).kind(node) {
+        .SourceFile => tx.visit_source_file(mut c, p, node),
+        .AwaitExpression => tx.visit_await_expression(mut c, p, node),
+        .YieldExpression => tx.visit_yield_expression(mut c, p, node),
+        .ReturnStatement => tx.visit_return_statement(mut c, p, node),
+        .LabeledStatement => tx.visit_labeled_statement(mut c, p, node),
+        .DoStatement | .WhileStatement | .ForInStatement => tx.do_with_hierarchy_facts_default(mut c, p, node, FORAWAIT_FACTS_ITERATION_STATEMENT_EXCLUDES, FORAWAIT_FACTS_ITERATION_STATEMENT_INCLUDES),
+        .ForOfStatement => tx.visit_for_of_statement(mut c, p, node, transform.NONE),
+        .ForStatement => tx.do_with_hierarchy_facts_default(mut c, p, node, FORAWAIT_FACTS_ITERATION_STATEMENT_EXCLUDES, FORAWAIT_FACTS_ITERATION_STATEMENT_INCLUDES),
+        .Constructor => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_constructor_declaration(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_constructor_declaration(mut c, p, node)
+        },
+        .MethodDeclaration => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_method_declaration(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_method_declaration(mut c, p, node)
+        },
+        .GetAccessor => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_get_accessor_declaration(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_get_accessor_declaration(mut c, p, node)
+        },
+        .SetAccessor => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_set_accessor_declaration(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_set_accessor_declaration(mut c, p, node)
+        },
+        .FunctionDeclaration => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_function_declaration(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_function_declaration(mut c, p, node)
+        },
+        .FunctionExpression => {
+            if tx.affects_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES)
+                let result = tx.visit_function_expression(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_function_expression(mut c, p, node)
+        },
+        .ArrowFunction => {
+            if tx.affects_subtree(FORAWAIT_FACTS_ARROW_FUNCTION_EXCLUDES, FORAWAIT_FACTS_ARROW_FUNCTION_INCLUDES) {
+                let ancestor = tx.enter_subtree(FORAWAIT_FACTS_ARROW_FUNCTION_EXCLUDES, FORAWAIT_FACTS_ARROW_FUNCTION_INCLUDES)
+                let result = tx.visit_arrow_function(mut c, p, node)
+                tx.exit_subtree(ancestor)
+                return result
+            }
+            tx.visit_arrow_function(mut c, p, node)
+        },
+        .ClassDeclaration | .ClassExpression => tx.do_with_hierarchy_facts_default(mut c, p, node, FORAWAIT_FACTS_CLASS_OR_FUNCTION_EXCLUDES, FORAWAIT_FACTS_CLASS_OR_FUNCTION_INCLUDES),
+        _ => c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    }
+}
+
+priv fn ForAwait.do_with_hierarchy_facts_default(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, exclude_facts: u32, include_facts: u32) -> ast.Node {
+    if tx.affects_subtree(exclude_facts, include_facts) {
+        let ancestor = tx.enter_subtree(exclude_facts, include_facts)
+        let result = c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+        tx.exit_subtree(ancestor)
+        return result
+    }
+    c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ForAwait.in_async_generator(tx: ForAwait) -> bool {
+    (tx.enclosing_function_flags & ast.FUNC_ASYNC) != 0 && (tx.enclosing_function_flags & ast.FUNC_GENERATOR) != 0
+}
+
+priv fn ForAwait.visit_await_expression(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.in_async_generator() {
+        let expression = tx.visit(mut c, p, c.reader(p).expression(n))
+        let helper = c.new_await_helper(p, expression)
+        let result = c.overlay.new_yield_expression(transform.NONE, helper)
+        c.overlay.set_span(result, c.reader(p).span(n))
+        c.set_original(result, n)
+        return result
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ForAwait.visit_yield_expression(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.in_async_generator() {
+        let asterisk = c.reader(p).asterisk_token(n)
+        if asterisk.id != 0 {
+            let expression = tx.visit(mut c, p, c.reader(p).expression(n))
+            let expression_span = c.reader(p).span(expression)
+            let async_values = c.new_async_values_helper(p, expression)
+            c.overlay.set_span(async_values, expression_span)
+            let async_delegator = c.new_async_delegator_helper(p, async_values)
+            c.overlay.set_span(async_delegator, expression_span)
+            let inner_yield = c.update(p, c.overlay.new_yield_expression(asterisk, async_delegator), n)
+            let awaited_yield = c.new_await_helper(p, inner_yield)
+            let result = c.overlay.new_yield_expression(transform.NONE, awaited_yield)
+            c.overlay.set_span(result, c.reader(p).span(n))
+            c.set_original(result, n)
+            return result
+        }
+        let old_expression = c.reader(p).expression(n)
+        let inner_expression = if old_expression.id != 0 { tx.visit(mut c, p, old_expression) } else { c.new_void_zero_expression(p) }
+        let downlevel = tx.create_downlevel_await(mut c, p, inner_expression)
+        let result = c.overlay.new_yield_expression(transform.NONE, downlevel)
+        c.overlay.set_span(result, c.reader(p).span(n))
+        c.set_original(result, n)
+        return result
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ForAwait.visit_return_statement(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if tx.in_async_generator() {
+        let old_expression = c.reader(p).expression(n)
+        let expression = if old_expression.id != 0 { tx.visit(mut c, p, old_expression) } else { c.new_void_zero_expression(p) }
+        let awaited = tx.create_downlevel_await(mut c, p, expression)
+        return c.update(p, c.overlay.new_return_statement(awaited), n)
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+priv fn ForAwait.visit_labeled_statement(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    if (tx.enclosing_function_flags & ast.FUNC_ASYNC) != 0 {
+        let statement = unwrap_innermost_statement_of_label(c.reader(p), n)
+        if c.reader(p).kind(statement) is .ForOfStatement && c.reader(p).for_of_statement_await_modifier(statement).id != 0 {
+            return tx.visit_for_of_statement(mut c, p, statement, n)
+        }
+        let visited = tx.visit(mut c, p, statement)
+        return c.restore_enclosing_label(p, visited, n)
+    }
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, child) }
+}
+
+fn unwrap_innermost_statement_of_label(r: ast.Reader, node: ast.Node) -> ast.Node {
+    let statement = node
+    while r.kind(statement) is .LabeledStatement { statement = r.labeled_statement_statement(statement) }
+    statement
+}
+
+priv fn ForAwait.visit_source_file(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node) -> ast.Node {
+    let ancestor = tx.enter_subtree(FORAWAIT_FACTS_SOURCE_FILE_EXCLUDES, FORAWAIT_FACTS_STRICT_MODE_SOURCE_FILE_INCLUDES)
+    tx.exported_variable_statement = false
+    let visited = c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+    let helpers = c.read_emit_helpers()
+    c.add_emit_helper(visited, helpers)
+    tx.exit_subtree(ancestor)
+    visited
+}
+
+/// Go: visitForOfStatement.
+priv fn ForAwait.visit_for_of_statement(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, outermost_labeled_statement: ast.Node) -> ast.Node {
+    let ancestor = tx.enter_subtree(FORAWAIT_FACTS_ITERATION_STATEMENT_EXCLUDES, FORAWAIT_FACTS_ITERATION_STATEMENT_INCLUDES)
+    let result = if c.reader(p).for_of_statement_await_modifier(node).id != 0 {
+        tx.transform_for_await_of_statement(mut c, p, node, outermost_labeled_statement, ancestor)
+    } else {
+        let visited = c.visit_each_child(p, node) { mut c, child => tx.visit(mut c, p, child) }
+        c.restore_enclosing_label(p, visited, outermost_labeled_statement)
+    }
+    tx.exit_subtree(ancestor)
+    result
+}
+
+/// Go: convertForOfStatementHead.
+priv fn ForAwait.convert_for_of_statement_head(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, bound_value: ast.Node, non_user_code: ast.Node) -> ast.Node {
+    let value = c.new_temp_variable(p)
+    c.add_variable_declaration(value)
+    let expression_span = c.reader(p).span(c.reader(p).expression(node))
+    let iterator_value_expression = c.new_assignment_expression(value, bound_value)
+    let iterator_value_statement = c.overlay.new_expression_statement(iterator_value_expression)
+    c.set_source_map_range(iterator_value_statement, expression_span)
+    let exit_non_user_code_expression = c.new_assignment_expression(non_user_code, c.new_false_expression())
+    let exit_non_user_code_statement = c.overlay.new_expression_statement(exit_non_user_code_expression)
+    c.set_source_map_range(exit_non_user_code_statement, expression_span)
+    let statements: Vec<ast.Node> = [iterator_value_statement, exit_non_user_code_statement]
+    let binding = c.create_for_of_binding_statement(p, c.reader(p).initializer(node), value)
+    statements.push(tx.visit(mut c, p, binding))
+    let mut_body_location = ast.Span {}
+    let mut_statements_location = ast.Span {}
+    let old_statement = c.reader(p).statement(node)
+    let statement = c.visit_embedded_statement(p, old_statement, { mut c, child => tx.visit(mut c, p, child) })
+    if c.reader(p).is_block(statement) {
+        let old_list = c.reader(p).block_statements(statement)
+        for i in 0..c.reader(p).list_len(old_list) { statements.push(c.reader(p).list_at(old_list, i)) }
+        mut_body_location = c.reader(p).span(statement)
+        mut_statements_location = c.reader(p).list_span(old_list)
+    } else {
+        statements.push(statement)
+    }
+    let stmt_list = c.overlay.new_list(statements, mut_statements_location, false)
+    let block = c.overlay.new_block(stmt_list, true)
+    c.overlay.set_span(block, mut_body_location)
+    block
+}
+
+priv fn ForAwait.create_downlevel_await(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, expression: ast.Node) -> ast.Node {
+    if (tx.enclosing_function_flags & ast.FUNC_GENERATOR) != 0 {
+        let helper = c.new_await_helper(p, expression)
+        return c.overlay.new_yield_expression(transform.NONE, helper)
+    }
+    c.overlay.new_await_expression(expression)
+}
+
+/// Go: transformForAwaitOfStatement.
+priv fn ForAwait.transform_for_await_of_statement(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, outermost_labeled_statement: ast.Node, ancestor_facts: u32) -> ast.Node {
+    let old_expression = c.reader(p).expression(node)
+    let expression_span = c.reader(p).span(old_expression)
+    let expression = tx.visit(mut c, p, old_expression)
+    let iterator = if c.reader(p).is_identifier(expression) { c.new_generated_name_for_node(p, expression) } else { c.new_temp_variable(p) }
+    let result = if c.reader(p).is_identifier(expression) { c.new_generated_name_for_node(p, iterator) } else { c.new_temp_variable(p) }
+    let non_user_code = c.new_temp_variable(p)
+    let done = c.new_temp_variable(p)
+    c.add_variable_declaration(done)
+    let error_record = c.new_unique_name(p, "e")
+    let catch_variable = c.new_generated_name_for_node(p, error_record)
+    let return_method = c.new_temp_variable(p)
+    let call_values = c.new_async_values_helper(p, expression)
+    c.overlay.set_span(call_values, expression_span)
+    let next_name = c.new_identifier(p, "next")
+    let next_access = c.overlay.new_property_access_expression(iterator, transform.NONE, next_name, ast.NF_NONE)
+    let empty_args = c.overlay.new_node_list([])
+    let call_next = c.overlay.new_call_expression(next_access, transform.NONE, transform.NO_LIST, empty_args, ast.NF_NONE)
+    let done_name = c.new_identifier(p, "done")
+    let get_done = c.overlay.new_property_access_expression(result, transform.NONE, done_name, ast.NF_NONE)
+    let value_name = c.new_identifier(p, "value")
+    let get_value = c.overlay.new_property_access_expression(result, transform.NONE, value_name, ast.NF_NONE)
+    let call_return = c.new_function_call_call(p, return_method, iterator, [])
+    c.add_variable_declaration(error_record)
+    c.add_variable_declaration(return_method)
+    // if we are enclosed in an outer loop ensure we reset 'errorRecord' per each iteration
+    let initializer = if (ancestor_facts & FORAWAIT_FACTS_ITERATION_CONTAINER) != 0 {
+        let zero = c.new_void_zero_expression(p)
+        let reset = c.new_assignment_expression(error_record, zero)
+        c.inline_expressions(p, [reset, call_values])
+    } else { call_values }
+    // Build the for statement
+    let iterator_decl = c.overlay.new_variable_declaration(iterator, transform.NONE, transform.NONE, initializer)
+    c.overlay.set_span(iterator_decl, expression_span)
+    let true_value = c.new_true_expression()
+    let non_user_decl = c.overlay.new_variable_declaration(non_user_code, transform.NONE, transform.NONE, true_value)
+    let result_decl = c.overlay.new_variable_declaration(result, transform.NONE, transform.NONE, transform.NONE)
+    let declarations = c.overlay.new_node_list([non_user_decl, iterator_decl, result_decl])
+    let var_decl_list = c.overlay.new_variable_declaration_list(declarations, ast.NF_NONE)
+    c.overlay.set_span(var_decl_list, expression_span)
+    let awaited_next = tx.create_downlevel_await(mut c, p, call_next)
+    let assign_result = c.new_assignment_expression(result, awaited_next)
+    let assign_done = c.new_assignment_expression(done, get_done)
+    let not_done = c.overlay.new_prefix_unary_expression(.ExclamationToken, done)
+    let condition = c.inline_expressions(p, [assign_result, assign_done, not_done])
+    let true_increment = c.new_true_expression()
+    let incrementor = c.new_assignment_expression(non_user_code, true_increment)
+    let head = tx.convert_for_of_statement_head(mut c, p, node, get_value, non_user_code)
+    let for_statement = c.overlay.new_for_statement(var_decl_list, condition, incrementor, head)
+    c.overlay.set_span(for_statement, c.reader(p).span(node))
+    c.add_emit_flags(for_statement, emit.EF_NO_TOKEN_TRAILING_SOURCE_MAPS)
+    c.set_original(for_statement, node)
+    // Build the try/catch/finally
+    let restored = c.restore_enclosing_label(p, for_statement, outermost_labeled_statement)
+    let try_block = c.overlay.new_block(c.overlay.new_node_list([restored]), true)
+    // catch clause: { e_1 = { error: e_2 }; }
+    let error_key = c.new_identifier(p, "error")
+    let error_property = c.overlay.new_property_assignment(transform.NO_LIST, error_key, transform.NONE, transform.NONE, catch_variable)
+    let error_object = c.overlay.new_object_literal_expression(c.overlay.new_node_list([error_property]), false)
+    let error_assignment = c.new_assignment_expression(error_record, error_object)
+    let catch_statement = c.overlay.new_expression_statement(error_assignment)
+    let catch_body = c.overlay.new_block(c.overlay.new_node_list([catch_statement]), false)
+    c.add_emit_flags(catch_body, emit.EF_SINGLE_LINE)
+    let catch_decl = c.overlay.new_variable_declaration(catch_variable, transform.NONE, transform.NONE, transform.NONE)
+    let catch_clause = c.overlay.new_catch_clause(catch_decl, catch_body)
+    // finally block
+    // inner try: if (!nonUserCode && !done && (returnMethod = iterator.return)) await returnMethod.call(iterator);
+    let not_non_user = c.overlay.new_prefix_unary_expression(.ExclamationToken, non_user_code)
+    let not_done2 = c.overlay.new_prefix_unary_expression(.ExclamationToken, done)
+    let left_condition = c.new_binary(not_non_user, .AmpersandAmpersandToken, not_done2)
+    let return_name = c.new_identifier(p, "return")
+    let return_access = c.overlay.new_property_access_expression(iterator, transform.NONE, return_name, ast.NF_NONE)
+    let return_assignment = c.new_assignment_expression(return_method, return_access)
+    let inner_if_condition = c.new_binary(left_condition, .AmpersandAmpersandToken, return_assignment)
+    let awaited_return = tx.create_downlevel_await(mut c, p, call_return)
+    let inner_if_statement = c.overlay.new_if_statement(inner_if_condition, c.overlay.new_expression_statement(awaited_return), transform.NONE)
+    c.add_emit_flags(inner_if_statement, emit.EF_SINGLE_LINE)
+    let inner_try_block = c.overlay.new_block(c.overlay.new_node_list([inner_if_statement]), false)
+    // inner finally: if (errorRecord) throw errorRecord.error;
+    let error_name = c.new_identifier(p, "error")
+    let error_access = c.overlay.new_property_access_expression(error_record, transform.NONE, error_name, ast.NF_NONE)
+    let inner_finally_if = c.overlay.new_if_statement(error_record, c.overlay.new_throw_statement(error_access), transform.NONE)
+    c.add_emit_flags(inner_finally_if, emit.EF_SINGLE_LINE)
+    let inner_finally_block = c.overlay.new_block(c.overlay.new_node_list([inner_finally_if]), false)
+    c.add_emit_flags(inner_finally_block, emit.EF_SINGLE_LINE)
+    let inner_try_statement = c.overlay.new_try_statement(inner_try_block, transform.NONE, inner_finally_block)
+    let finally_block = c.overlay.new_block(c.overlay.new_node_list([inner_try_statement]), true)
+    c.overlay.new_try_statement(try_block, catch_clause, finally_block)
+}
+
+//
+// Function-like visitors
+//
+
+priv fn ForAwait.visit_constructor_declaration(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    tx.enclosing_function_flags = c.reader(p).get_function_flags(n)
+    let modifiers = c.reader(p).modifiers(n)
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    let body = c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_constructor(modifiers, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_get_accessor_declaration(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    tx.enclosing_function_flags = c.reader(p).get_function_flags(n)
+    let modifiers = c.reader(p).modifiers(n)
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    let body = c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_get_accessor(modifiers, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_set_accessor_declaration(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    tx.enclosing_function_flags = c.reader(p).get_function_flags(n)
+    let modifiers = c.reader(p).modifiers(n)
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    let body = c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_set_accessor(modifiers, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_method_declaration(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    let flags = c.reader(p).get_function_flags(n)
+    tx.enclosing_function_flags = flags
+    let old_modifiers = c.reader(p).modifiers(n)
+    let modifiers = if (flags & ast.FUNC_GENERATOR) != 0 { tx.visit_modifiers_no_async(mut c, p, old_modifiers) } else { old_modifiers }
+    let old_asterisk = c.reader(p).asterisk_token(n)
+    let asterisk = if (flags & ast.FUNC_ASYNC) != 0 { transform.NONE } else { old_asterisk }
+    let parameters = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_parameter_list(mut c, p, n)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_body(mut c, p, n)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let name = tx.visit(mut c, p, c.reader(p).name(n))
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_method_declaration(modifiers, asterisk, name, transform.NONE, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_function_declaration(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    let flags = c.reader(p).get_function_flags(n)
+    tx.enclosing_function_flags = flags
+    let old_modifiers = c.reader(p).modifiers(n)
+    let modifiers = if (flags & ast.FUNC_GENERATOR) != 0 { tx.visit_modifiers_no_async(mut c, p, old_modifiers) } else { old_modifiers }
+    let old_asterisk = c.reader(p).asterisk_token(n)
+    let asterisk = if (flags & ast.FUNC_ASYNC) != 0 { transform.NONE } else { old_asterisk }
+    let parameters = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_parameter_list(mut c, p, n)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_body(mut c, p, n)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let name = c.reader(p).name(n)
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_function_declaration(modifiers, asterisk, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_function_expression(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    let flags = c.reader(p).get_function_flags(n)
+    tx.enclosing_function_flags = flags
+    let old_modifiers = c.reader(p).modifiers(n)
+    let modifiers = if (flags & ast.FUNC_GENERATOR) != 0 { tx.visit_modifiers_no_async(mut c, p, old_modifiers) } else { old_modifiers }
+    let old_asterisk = c.reader(p).asterisk_token(n)
+    let asterisk = if (flags & ast.FUNC_ASYNC) != 0 { transform.NONE } else { old_asterisk }
+    let parameters = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_parameter_list(mut c, p, n)
+    } else {
+        c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let body = if (flags & ast.FUNC_ASYNC_GENERATOR) == ast.FUNC_ASYNC_GENERATOR {
+        tx.transform_async_generator_function_body(mut c, p, n)
+    } else {
+        c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    }
+    let name = c.reader(p).name(n)
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_function_expression(modifiers, asterisk, name, transform.NO_LIST, parameters, transform.NONE, transform.NONE, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.visit_arrow_function(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let saved = tx.enclosing_function_flags
+    tx.enclosing_function_flags = c.reader(p).get_function_flags(n)
+    let modifiers = c.reader(p).modifiers(n)
+    let arrow = c.reader(p).arrow_function_equals_greater_than_token(n)
+    let parameters = c.visit_parameters(p, c.reader(p).parameters(n), { mut c, child => tx.visit(mut c, p, child) })
+    let body = c.visit_function_body(p, c.reader(p).body(n), { mut c, child => tx.visit(mut c, p, child) })
+    tx.enclosing_function_flags = saved
+    let updated = c.overlay.new_arrow_function(modifiers, transform.NO_LIST, parameters, transform.NONE, transform.NONE, arrow, body)
+    c.update(p, updated, n)
+}
+
+priv fn ForAwait.transform_async_generator_function_parameter_list(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.List {
+    let parameters = c.reader(p).parameters(n)
+    if is_simple_parameter_list(c.reader(p), parameters) {
+        return c.visit_parameters(p, parameters, { mut c, child => tx.visit(mut c, p, child) })
+    }
+    // Add fixed parameters to preserve the function's `length` property.
+    let new_parameters: Vec<ast.Node> = []
+    let count = c.reader(p).list_len(parameters)
+    for i in 0..count {
+        let parameter = c.reader(p).list_at(parameters, i)
+        if c.reader(p).initializer(parameter).id != 0 || c.reader(p).dot_dot_dot_token(parameter).id != 0 { break }
+        let options = emit.AutoGenerateOptions { flags: emit.GEN_RESERVED_IN_NESTED_SCOPES }
+        let new_name = c.new_generated_name_for_node_ex(p, c.reader(p).name(parameter), options)
+        let new_parameter = c.overlay.new_parameter(transform.NO_LIST, transform.NONE, new_name, transform.NONE, transform.NONE, transform.NONE)
+        new_parameters.push(new_parameter)
+    }
+    let span = c.reader(p).list_span(parameters)
+    c.overlay.new_list(new_parameters, span, false)
+}
+
+priv fn ForAwait.transform_async_generator_function_body(mut tx: ForAwait, mut c: emit.EmitContext, p: ast.Program, n: ast.Node) -> ast.Node {
+    let old_parameters = c.reader(p).parameters(n)
+    let inner_parameters = if !is_simple_parameter_list(c.reader(p), old_parameters) {
+        c.visit_parameters(p, old_parameters, { mut c, child => tx.visit(mut c, p, child) })
+    } else {
+        transform.NO_LIST
+    }
+    let saved_capturing = tx.super_access.capturing
+    let saved_properties = std.mem.take(mut tx.super_access.captured_super_properties)
+    let saved_has_element = tx.super_access.has_super_element_access
+    let saved_has_assignment = tx.super_access.has_super_property_assignment
+    let saved_super_binding = tx.super_access.super_binding
+    let saved_super_index_binding = tx.super_access.super_index_binding
+    tx.super_access.capturing = true
+    tx.super_access.captured_super_properties = []
+    tx.super_access.has_super_element_access = false
+    tx.super_access.has_super_property_assignment = false
+    let super_options = emit.AutoGenerateOptions { flags: emit.GEN_OPTIMISTIC | emit.GEN_FILE_LEVEL }
+    tx.super_access.super_binding = c.new_unique_name_ex(p, "_super", super_options)
+    tx.super_access.super_index_binding = c.new_unique_name_ex(p, "_superIndex", super_options)
+
+    let old_body = c.reader(p).body(n)
+    let old_statements = c.reader(p).block_statements(old_body)
+    let multi_line = c.reader(p).block_multi_line(old_body)
+    let visited_statements = c.visit_nodes(p, old_statements, { mut c, child => tx.visit(mut c, p, child) })
+    let updated_body = c.overlay.new_block(visited_statements, multi_line)
+    let mut_async_body = c.update(p, updated_body, old_body)
+    let merged_statements = c.end_and_merge_variable_environment_list(p, c.reader(p).block_statements(mut_async_body))
+    let block_multi_line = c.reader(p).block_multi_line(mut_async_body)
+    let updated_async_body = c.overlay.new_block(merged_statements, block_multi_line)
+    let async_body_with_env = c.update(p, updated_async_body, mut_async_body)
+    let mut_async_body = async_body_with_env
+
+    // Substitute super property accesses with _super/_superIndex helpers.
+    let emit_super_helpers = tx.super_access.captured_super_properties.len() > 0 || tx.super_access.has_super_element_access
+    if emit_super_helpers {
+        mut_async_body = substitute_super_accesses_in_body(mut tx.super_access, mut c, p, mut_async_body)
+    }
+    let inner_params = if inner_parameters.id != 0 { inner_parameters } else { c.overlay.new_node_list([]) }
+    let old_name = c.reader(p).name(n)
+    let name = if old_name.id != 0 { c.new_generated_name_for_node(p, old_name) } else { transform.NONE }
+    let asterisk = c.overlay.new_token(.AsteriskToken)
+    let generator_func = c.overlay.new_function_expression(transform.NO_LIST, asterisk, name, transform.NO_LIST, inner_params, transform.NONE, transform.NONE, mut_async_body)
+    let has_lexical_this = (tx.hierarchy_facts & FORAWAIT_FACTS_HAS_LEXICAL_THIS) != 0
+    let generator_helper = c.new_async_generator_helper(p, generator_func, has_lexical_this)
+    let return_statement = c.overlay.new_return_statement(generator_helper)
+
+    c.start_variable_environment()
+    if emit_super_helpers {
+        if tx.super_access.captured_super_properties.len() > 0 {
+            let statement = create_super_access_variable_statement(mut tx.super_access, mut c, p)
+            c.add_initialization_statement(statement)
+        }
+    }
+    let outer_statements = c.overlay.new_node_list([return_statement])
+    let merged_outer = c.end_and_merge_variable_environment_list(p, outer_statements)
+    let body_block = c.reader(p).body(n)
+    let body_multi_line = c.reader(p).block_multi_line(body_block)
+    let outer_block = c.update(p, c.overlay.new_block(merged_outer, body_multi_line), body_block)
+    let result = outer_block
+    if emit_super_helpers && tx.super_access.has_super_element_access {
+        if tx.super_access.has_super_property_assignment {
+            c.add_emit_helper(result, [emit.EmitHelper.AdvancedAsyncSuper])
+        } else {
+            c.add_emit_helper(result, [emit.EmitHelper.AsyncSuper])
+        }
+    }
+    tx.super_access.capturing = saved_capturing
+    tx.super_access.captured_super_properties = saved_properties
+    tx.super_access.has_super_element_access = saved_has_element
+    tx.super_access.has_super_property_assignment = saved_has_assignment
+    tx.super_access.super_binding = saved_super_binding
+    tx.super_access.super_index_binding = saved_super_index_binding
+    result
 }
