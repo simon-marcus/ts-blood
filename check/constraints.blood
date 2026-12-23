@@ -3,142 +3,458 @@ namespace check
 
 // checker.go:17560
 pub fn Checker.get_constraint_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOfType")
+    let flags = c.flags(t)
+    if (flags & ast.TF_TYPE_PARAMETER) != 0 { c.get_constraint_of_type_parameter(p, t) }
+    else if (flags & ast.TF_INDEXED_ACCESS) != 0 { c.get_constraint_of_indexed_access(p, t) }
+    else if (flags & ast.TF_CONDITIONAL) != 0 { c.get_constraint_of_conditional_type(p, t) }
+    else { c.get_base_constraint_of_type(p, t) }
 }
 
 // checker.go:17572
 pub fn Checker.get_constraint_of_type_parameter(mut c: Checker, p: ast.Program, move type_parameter: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOfTypeParameter")
+    if c.has_non_circular_base_constraint(p, type_parameter) { c.get_constraint_from_type_parameter(p, type_parameter) } else { ast.Ty {} }
 }
 
 // checker.go:17579
 pub fn Checker.has_non_circular_base_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: hasNonCircularBaseConstraint")
+    let stack: Vec<BaseConstraintFrame> = []
+    c.get_resolved_base_constraint(p, t, mut stack) != c.circular_constraint_type
 }
 
 // checker.go:17584
+/// Does the work without a guard against circular constraints: use `get_constraint_of_type_parameter`.
 pub fn Checker.get_constraint_from_type_parameter(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintFromTypeParameter")
+    if (c.flags(t) & ast.TF_TYPE_PARAMETER) == 0 { return ast.Ty {} }
+    let at = c.as_type_parameter(t)
+    if c.type_parameters[at].constraint.id == 0 {
+        let constraint = c.compute_constraint_from_type_parameter(p, t)
+        c.type_parameters[at].constraint = if constraint.id == 0 { c.no_constraint_type } else { constraint }
+    }
+    let constraint = c.type_parameters[at].constraint
+    if constraint == c.no_constraint_type { ast.Ty {} } else { constraint }
+}
+
+priv fn Checker.compute_constraint_from_type_parameter(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    let tp = c.type_parameter(t)
+    if tp.target.id != 0 {
+        let of_target = c.get_constraint_of_type_parameter(p, tp.target)
+        return if of_target.id == 0 { of_target } else { c.instantiate_type(p, of_target, tp.mapper) }
+    }
+    let declaration = c.get_constraint_declaration(p, t)
+    if declaration.id == 0 { return c.get_inferred_type_parameter_constraint(p, t, false) }
+    let constraint = c.get_type_from_type_node(p, declaration)
+    if (c.flags(constraint) & ast.TF_ANY) == 0 || c.is_error_type(p, constraint) { return constraint }
+    // For keys of mapped types string | number | symbol, to which `unknown` isn't assignable while `any` was; else unknown.
+    if p.kind(p.parent(p.parent(declaration))) == .MappedType { c.string_number_symbol_type } else { c.unknown_type }
 }
 
 // checker.go:17622
 pub fn Checker.get_constraint_or_unknown_from_type_parameter(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOrUnknownFromTypeParameter")
+    let result = c.get_constraint_from_type_parameter(p, t)
+    if result.id != 0 { result } else { c.unknown_type }
 }
 
 // checker.go:17627
 pub fn Checker.get_inferred_type_parameter_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, omit_type_references: bool) -> ast.Ty {
-    base.todo("check: getInferredTypeParameterConstraint")
+    let symbol = c.type_symbol(t)
+    if symbol.id == 0 { return ast.Ty {} }
+    let inferences: Vec<ast.Ty> = []
+    let declarations = c.sym_declarations(p, symbol)
+    for i in 0..declarations.len() {
+        let infer_node = p.parent(declarations.at(c, p, i))
+        if p.kind(infer_node) != .InferType { continue }
+        let child = infer_node
+        let parent = p.parent(child)
+        while parent.id != 0 && p.kind(parent) == .ParenthesizedType {
+            child = parent
+            parent = p.parent(child)
+        }
+        match p.kind(parent) {
+            // For an `infer T` that is an argument of a type reference, as in `Foo<infer T>`, the constraint of T comes
+            // from that of the type parameter of Foo. Several `infer T` give an intersection.
+            .TypeReference => if !omit_type_references {
+                let constraint = c.get_constraint_from_reference(p, parent, child)
+                if constraint.id != 0 && constraint != t { inferences.push(constraint) }
+            },
+            .Parameter => if p.parameter_dot_dot_dot_token(parent).id != 0 { inferences.push(c.create_array_type(p, c.unknown_type)) },
+            .RestType => inferences.push(c.create_array_type(p, c.unknown_type)),
+            .NamedTupleMember => if p.named_tuple_member_dot_dot_dot_token(parent).id != 0 { inferences.push(c.create_array_type(p, c.unknown_type)) },
+            .TemplateLiteralTypeSpan => inferences.push(c.string_type),
+            .TypeParameter => if p.kind(p.parent(parent)) == .MappedType { inferences.push(c.string_number_symbol_type) },
+            .MappedType => {
+                let template = p.type_node(parent)
+                let conditional = p.parent(parent)
+                if template.id == 0 || p.tree.skip_parentheses(template) != infer_node { continue }
+                if p.kind(conditional) != .ConditionalType || p.conditional_type_extends_type(conditional) != parent { continue }
+                let check_mapped_type = p.conditional_type_check_type(conditional)
+                if p.kind(check_mapped_type) != .MappedType || p.type_node(check_mapped_type).id == 0 { continue }
+                let node_type = c.get_type_from_type_node(p, p.type_node(check_mapped_type))
+                let parameter = p.mapped_type_type_parameter(check_mapped_type)
+                let source = c.get_declared_type_of_type_parameter(p, c.get_symbol_of_declaration(p, parameter))
+                let constraint_node = p.type_parameter_constraint(parameter)
+                let target = if constraint_node.id != 0 { c.get_type_from_type_node(p, constraint_node) } else { c.string_number_symbol_type }
+                let mapper = c.new_simple_type_mapper(source, target)
+                inferences.push(c.instantiate_type(p, node_type, mapper))
+            },
+            _ => {}
+        }
+    }
+    if inferences.len() != 0 { c.get_intersection_type(p, inferences) } else { ast.Ty {} }
+}
+
+/// The constraint that the type parameter for the argument `child` of `reference` declares, or none. It can refer to
+/// other type parameters and is instantiated for that. If the instance is the type parameter asked for, it says nothing:
+///   type Foo<T extends string, U extends T> = [T, U];
+///   type Bar<T> = T extends Foo<infer X, infer X> ? Foo<X, X> : T;
+/// Here the instantiated constraint of U is X.
+priv fn Checker.get_constraint_from_reference(mut c: Checker, p: ast.Program, reference: ast.Node, child: ast.Node) -> ast.Ty {
+    let type_parameters = c.get_type_parameters_for_type_reference_or_import(p, reference)
+    if type_parameters.len() == 0 { return ast.Ty {} }
+    let arguments = p.type_arguments(reference)
+    for i in 0..p.list_len(arguments) {
+        if p.list_at(arguments, i) != child { continue }
+        if i >= type_parameters.len() { break }
+        let declared_constraint = c.get_constraint_of_type_parameter(p, type_parameters.at(c, i))
+        if declared_constraint.id == 0 { break }
+        let mapper = c.new_mapper(.Deferred { sources: type_parameters, node: reference })
+        return c.instantiate_type(p, declared_constraint, mapper)
+    }
+    ast.Ty {}
 }
 
 // checker.go:17700
 pub fn Checker.get_type_parameters_for_type_reference_or_import(mut c: Checker, p: ast.Program, node: ast.Node) -> Tys {
-    base.todo("check: getTypeParametersForTypeReferenceOrImport")
+    let t = c.get_type_from_type_node(p, node)
+    if c.is_error_type(p, t) { return Tys {} }
+    let symbol = c.get_resolved_symbol_or_nil(p, node)
+    if symbol.id == 0 { Tys {} } else { c.get_type_parameters_for_type_and_symbol(p, t, symbol) }
 }
 
 // checker.go:17711
 pub fn Checker.get_type_parameters_for_type_and_symbol(c: Checker, p: ast.Program, t: ast.Ty, symbol: ast.Sym) -> Tys {
-    base.todo("check: getTypeParametersForTypeAndSymbol")
+    if c.is_error_type(p, t) { return Tys {} }
+    if (c.sym_flags(p, symbol) & ast.SF_TYPE_ALIAS) != 0 {
+        let type_parameters = c.type_alias_links.get(symbol.id).type_parameters
+        if type_parameters.len() != 0 { return type_parameters }
+    }
+    if (c.object_flags(t) & ast.OF_REFERENCE) != 0 { c.local_type_parameters(c.object(t).target) } else { Tys {} }
 }
 
 // checker.go:17725
 pub fn Checker.get_effective_type_argument_at_index(mut c: Checker, p: ast.Program, node: ast.Node, type_parameters: Tys, index: u32) -> ast.Ty {
-    base.todo("check: getEffectiveTypeArgumentAtIndex")
+    let type_arguments = p.type_arguments(node)
+    if index < p.list_len(type_arguments) { return c.get_type_from_type_node(p, p.list_at(type_arguments, index)) }
+    c.get_effective_type_arguments(p, node, type_parameters).at(c, index)
 }
 
 // checker.go:17733
 pub fn Checker.get_constraint_of_indexed_access(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOfIndexedAccess")
+    if c.has_non_circular_base_constraint(p, t) { c.get_constraint_from_indexed_access(p, t) } else { ast.Ty {} }
 }
 
 // checker.go:17740
+/// Kept because it can take long, when the index type is constrained to a large union for example, and because relations
+/// can ask for it often, once for every constituent of a target union.
 pub fn Checker.get_constraint_from_indexed_access(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintFromIndexedAccess")
+    let at = c.as_indexed_access(t)
+    if c.indexed_accesses[at].resolved_constraint.id == 0 {
+        let constraint = c.compute_constraint_from_indexed_access(p, t)
+        c.indexed_accesses[at].resolved_constraint = if constraint.id == 0 { c.no_constraint_type } else { constraint }
+    }
+    let constraint = c.indexed_accesses[at].resolved_constraint
+    if constraint == c.no_constraint_type { ast.Ty {} } else { constraint }
 }
 
 // checker.go:17753
 pub fn Checker.compute_constraint_from_indexed_access(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: computeConstraintFromIndexedAccess")
+    let d = c.indexed_access(t)
+    // { [P in K]: E }[X] with a K that isn't generic and a generic X: E with X for P.
+    if c.is_mapped_type_generic_indexed_access(p, t) { return c.substitute_indexed_mapped_type(p, d.object_type, d.index_type) }
+    let index_constraint = c.get_simplified_type_or_constraint(p, d.index_type)
+    if index_constraint.id != 0 && index_constraint != d.index_type {
+        let indexed_access = c.get_indexed_access_type_or_undefined(p, d.object_type, index_constraint, d.access_flags, ast.Node {}, TypeAlias {})
+        if indexed_access.id != 0 { return indexed_access }
+    }
+    let object_constraint = c.get_simplified_type_or_constraint(p, d.object_type)
+    if object_constraint.id == 0 || object_constraint == d.object_type { return ast.Ty {} }
+    c.get_indexed_access_type_or_undefined(p, object_constraint, d.index_type, d.access_flags, ast.Node {}, TypeAlias {})
 }
 
 // checker.go:17774
 pub fn Checker.get_constraint_of_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOfConditionalType")
+    if c.has_non_circular_base_constraint(p, t) { c.get_constraint_from_conditional_type(p, t) } else { ast.Ty {} }
 }
 
 // checker.go:17781
 pub fn Checker.get_constraint_from_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintFromConditionalType")
+    let constraint = c.get_constraint_of_distributive_conditional_type(p, t)
+    if constraint.id != 0 { constraint } else { c.get_default_constraint_of_conditional_type(p, t) }
 }
 
 // checker.go:17789
+/// A branch of type `any` counts as `never` here. Else the constraint would be `any`, and the conditional type assignable to
+/// everything, which mostly nobody wants.
 pub fn Checker.get_default_constraint_of_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getDefaultConstraintOfConditionalType")
+    let at = c.as_conditional(t)
+    if c.conditionals[at].resolved_default_constraint.id == 0 {
+        let true_constraint = c.get_inferred_true_type_from_conditional_type(p, t)
+        let false_constraint = c.get_false_type_from_conditional_type(p, t)
+        let constraint = if c.is_type_any(p, true_constraint) { false_constraint }
+            else if c.is_type_any(p, false_constraint) { true_constraint }
+            else { c.get_union_type(p, [true_constraint, false_constraint]) }
+        c.conditionals[at].resolved_default_constraint = constraint
+    }
+    c.conditionals[at].resolved_default_constraint
 }
 
 // checker.go:17810
+/// For 'T extends U ? X : Y' with a constrained type parameter T: the conditional type with the constraint in place of T. A
+/// union is distributed then and perhaps reduced: 'T extends undefined ? never : T' takes `undefined` out of T.
+/// Not for a restrictive instantiation, whose type parameters all have `unknown` for a constraint: that would give even more
+/// wrong results than this does already. It stands in for negated types, which TypeScript doesn't have.
 pub fn Checker.get_constraint_of_distributive_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getConstraintOfDistributiveConditionalType")
+    let at = c.as_conditional(t)
+    let d = c.conditionals[at]
+    if d.resolved_constraint_of_distributive.id != 0 {
+        return if d.resolved_constraint_of_distributive == c.no_constraint_type { ast.Ty {} } else { d.resolved_constraint_of_distributive }
+    }
+    let root = c.conditional_root(d.root)
+    if root.is_distributive && c.cached_type(.RestrictiveInstantiation, t) != t {
+        let constraint = c.get_simplified_type(p, d.check_type, false)
+        if constraint == d.check_type { constraint = c.get_constraint_of_type(p, constraint) }
+        if constraint.id != 0 && constraint != d.check_type {
+            let mapper = c.prepend_type_mapping(p, root.check_type, constraint, d.mapper)
+            let instantiated = c.get_conditional_type_instantiation(p, t, mapper, true, TypeAlias {})
+            if (c.flags(instantiated) & ast.TF_NEVER) == 0 {
+                c.conditionals[at].resolved_constraint_of_distributive = instantiated
+                return instantiated
+            }
+        }
+    }
+    c.conditionals[at].resolved_constraint_of_distributive = c.no_constraint_type
+    ast.Ty {}
 }
 
 // checker.go:28531
 pub fn Checker.get_base_constraint_or_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getBaseConstraintOrType")
+    let constraint = c.get_base_constraint_of_type(p, t)
+    if constraint.id != 0 { constraint } else { t }
 }
 
 // checker.go:28539
 pub fn Checker.get_base_constraint_of_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getBaseConstraintOfType")
+    let constrained = ast.TF_INSTANTIABLE_NON_PRIMITIVE | ast.TF_UNION_OR_INTERSECTION | ast.TF_TEMPLATE_LITERAL
+        | ast.TF_STRING_MAPPING | ast.TF_INDEX
+    if (c.flags(t) & constrained) == 0 && !c.is_generic_tuple_type(p, t) { return ast.Ty {} }
+    let stack: Vec<BaseConstraintFrame> = []
+    c.get_next_base_constraint(p, t, mut stack)
 }
 
 // checker.go:28563
-pub fn repeats_in_base_constraint_walk(p: ast.Program, identity: RecursionId, id: u32, mut stack: Vec<BaseConstraintFrame>) -> bool {
-    base.todo("check: repeatsInBaseConstraintWalk")
+/// Whether `stack` has a type of the same identity whose id isn't higher. Ids count up: instantiations that expand,
+/// Foo<T> to Foo<Foo<T>>, make types with higher ids, while the way into parts of a type of the same identity, T["a"]["a"]
+/// to T["a"], leads to lower ones and ends.
+pub fn repeats_in_base_constraint_walk(identity: RecursionId, id: u32, stack: [BaseConstraintFrame]) -> bool {
+    stack.any({ f => f.identity == identity && id >= f.id })
 }
 
 // checker.go:28572
 pub fn Checker.get_resolved_base_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, mut stack: Vec<BaseConstraintFrame>) -> ast.Ty {
-    base.todo("check: getResolvedBaseConstraint")
+    // Go: AsConstrainedType is nil for these.
+    if c.kind(t) <= TypeKind.UniqueESSymbol { return t }
+    let known = c.resolved_base_constraint.get(t.id)
+    if known.id != 0 { return known }
+    if !c.push_type_resolution(.Type(t), .ResolvedBaseConstraint) { return c.circular_constraint_type }
+    let constraint = ast.Ty {}
+    // 10 levels in any case, and up to 50 if no type on the stack repeats itself. Whoever gets to 50 is most likely in a
+    // pattern with a long cycle; Go knows of no such case.
+    let identity = c.get_recursion_identity(p, t)
+    if stack.len() < 10 || stack.len() < 50 && !repeats_in_base_constraint_walk(identity, t.id, stack) {
+        let simplified = c.get_simplified_type(p, t, false)
+        stack.push(BaseConstraintFrame { identity, id: t.id })
+        constraint = c.compute_base_constraint(p, simplified, mut stack)
+        stack.truncate(stack.len() - 1)
+    }
+    if !c.pop_type_resolution() {
+        if (c.flags(t) & ast.TF_TYPE_PARAMETER) != 0 { c.report_circular_constraint(p, t) }
+        constraint = c.circular_constraint_type
+    }
+    if constraint.id == 0 { constraint = c.no_constraint_type }
+    if c.resolved_base_constraint.get(t.id).id == 0 { c.resolved_base_constraint.set(t.id, constraint) }
+    constraint
+}
+
+priv fn Checker.report_circular_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty) {
+    let error_node = c.get_constraint_declaration(p, t)
+    if error_node.id == 0 { return }
+    let name = c.type_to_string(p, t, ast.Node {})
+    let diagnostic = c.error(p, error_node, diag.TYPE_PARAMETER_0_HAS_A_CIRCULAR_CONSTRAINT, [.Text(name)])
+    let current = c.current_node
+    if current.id != 0 && !is_node_descendant_of(p, error_node, current) && !is_node_descendant_of(p, current, error_node) {
+        let related = c.new_diagnostic_for_node(p, current, diag.CIRCULARITY_ORIGINATES_IN_TYPE_AT_THIS_LOCATION, [])
+        c.add_related_info(diagnostic, related)
+    }
 }
 
 // checker.go:28615
 pub fn Checker.compute_base_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, mut stack: Vec<BaseConstraintFrame>) -> ast.Ty {
-    base.todo("check: computeBaseConstraint")
+    let flags = c.flags(t)
+    if (flags & ast.TF_TYPE_PARAMETER) != 0 {
+        let constraint = c.get_constraint_from_type_parameter(p, t)
+        return if c.type_parameter(t).is_this_type { constraint } else { c.get_next_base_constraint(p, constraint, mut stack) }
+    }
+    if (flags & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        // Most often nothing changes: then there is no list to make.
+        let constraints: Vec<ast.Ty> = []
+        let different = false
+        for i in 0..types.len() {
+            let s = types.at(c, i)
+            let constraint = c.get_next_base_constraint(p, s, mut stack)
+            if constraint != s && !different {
+                different = true
+                constraints.reserve(types.len().to_u64())
+                for j in 0..i { constraints.push(types.at(c, j)) }
+            }
+            if different && constraint.id != 0 { constraints.push(constraint) }
+        }
+        if !different { return t }
+        if (flags & ast.TF_UNION) != 0 && constraints.len() == types.len().to_u64() { return c.get_union_type(p, constraints) }
+        if (flags & ast.TF_INTERSECTION) != 0 && constraints.len() != 0 { return c.get_intersection_type(p, constraints) }
+        return ast.Ty {}
+    }
+    if (flags & ast.TF_INDEX) != 0 {
+        let mapped_type = c.index_type(t).target
+        if c.is_generic_mapped_type(p, mapped_type) && c.get_name_type_from_mapped_type(p, mapped_type).id != 0
+            && !c.is_mapped_type_with_keyof_constraint_declaration(p, mapped_type) {
+            let index = c.get_index_type_for_mapped_type(p, mapped_type, ast.INDEX_NONE)
+            return c.get_next_base_constraint(p, index, mut stack)
+        }
+        return c.string_number_symbol_type
+    }
+    if (flags & ast.TF_TEMPLATE_LITERAL) != 0 {
+        let d = c.template_literal(t)
+        let constraints: Vec<ast.Ty> = Vec.with_capacity(d.types.len().to_u64())
+        for i in 0..d.types.len() {
+            let constraint = c.get_next_base_constraint(p, d.types.at(c, i), mut stack)
+            if constraint.id != 0 { constraints.push(constraint) }
+        }
+        if constraints.len() != d.types.len().to_u64() { return c.string_type }
+        return c.get_template_literal_type(p, d.texts.to_vec(c), constraints)
+    }
+    if (flags & ast.TF_STRING_MAPPING) != 0 {
+        let target = c.string_mapping(t).target
+        let constraint = c.get_next_base_constraint(p, target, mut stack)
+        if constraint.id == 0 || constraint == target { return c.string_type }
+        return c.get_string_mapping_type(p, c.type_symbol(t), constraint)
+    }
+    if (flags & ast.TF_INDEXED_ACCESS) != 0 {
+        let d = c.indexed_access(t)
+        if c.is_mapped_type_generic_indexed_access(p, t) {
+            // { [P in K]: E }[X] with a K that isn't generic and a generic X: E with X for P.
+            let substituted = c.substitute_indexed_mapped_type(p, d.object_type, d.index_type)
+            return c.get_next_base_constraint(p, substituted, mut stack)
+        }
+        let base_object_type = c.get_next_base_constraint(p, d.object_type, mut stack)
+        let base_index_type = c.get_next_base_constraint(p, d.index_type, mut stack)
+        if base_object_type.id == 0 || base_index_type.id == 0 { return ast.Ty {} }
+        let access = c.get_indexed_access_type_or_undefined(p, base_object_type, base_index_type, d.access_flags, ast.Node {}, TypeAlias {})
+        return c.get_next_base_constraint(p, access, mut stack)
+    }
+    if (flags & ast.TF_CONDITIONAL) != 0 {
+        if c.conditional_constraint_depth >= 100 { return ast.Ty {} }
+        c.conditional_constraint_depth += 1
+        let constraint = c.get_constraint_from_conditional_type(p, t)
+        c.conditional_constraint_depth -= 1
+        return c.get_next_base_constraint(p, constraint, mut stack)
+    }
+    if (flags & ast.TF_SUBSTITUTION) != 0 {
+        let intersection = c.get_substitution_intersection(p, t)
+        return c.get_next_base_constraint(p, intersection, mut stack)
+    }
+    if c.is_generic_tuple_type(p, t) { return c.compute_base_constraint_of_generic_tuple(p, t, mut stack) }
+    t
+}
+
+/// Constraints replace variadic elements only if they are array types or tuple types that aren't variadic: that keeps us
+/// from recursion that perhaps never ends.
+priv fn Checker.compute_base_constraint_of_generic_tuple(mut c: Checker, p: ast.Program, move t: ast.Ty, mut stack: Vec<BaseConstraintFrame>) -> ast.Ty {
+    let element_types = c.get_element_types(p, t)
+    let tuple = c.target_tuple(t)
+    let element_infos: Vec<TupleElementInfo> = Vec.with_capacity(tuple.element_count.to_u64())
+    for i in 0..tuple.element_count { element_infos.push(c.tuple_element_info(tuple, i)) }
+    let new_elements: Vec<ast.Ty> = Vec.with_capacity(element_types.len().to_u64())
+    for i in 0..element_types.len() {
+        let v = element_types.at(c, i)
+        let new_element = v
+        if (c.flags(v) & ast.TF_TYPE_PARAMETER) != 0 && (element_infos[i.to_u64()].flags & ast.EF_VARIADIC) != 0 {
+            let constraint = c.get_next_base_constraint(p, v, mut stack)
+            if constraint.id != 0 && constraint != v
+                && c.every_type(p, constraint, { c, p, n => c.is_array_or_tuple_type(p, n) && !c.is_generic_tuple_type(p, n) }) {
+                new_element = constraint
+            }
+        }
+        new_elements.push(new_element)
+    }
+    c.create_tuple_type_ex(p, c.tys(new_elements), element_infos, tuple.is_readonly)
 }
 
 // checker.go:28718
 pub fn Checker.get_next_base_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, mut stack: Vec<BaseConstraintFrame>) -> ast.Ty {
-    base.todo("check: getNextBaseConstraint")
+    if t.id == 0 { return t }
+    let constraint = c.get_resolved_base_constraint(p, t, mut stack)
+    if constraint == c.no_constraint_type || constraint == c.circular_constraint_type { ast.Ty {} } else { constraint }
 }
 
 // checker.go:28731
+/// Whether the type can be of this kind: for a union or intersection if one constituent is.
 pub fn Checker.maybe_type_of_kind(c: Checker, p: ast.Program, t: ast.Ty, kind: u32) -> bool {
-    base.todo("check: maybeTypeOfKind")
+    let flags = c.flags(t)
+    if (flags & kind) != 0 { return true }
+    if (flags & ast.TF_UNION_OR_INTERSECTION) == 0 { return false }
+    c.types_of(t).view_of(c).any({ u => c.maybe_type_of_kind(p, u, kind) })
 }
 
 // checker.go:28745
 pub fn Checker.maybe_type_of_kind_considering_base_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty, kind: u32) -> bool {
-    base.todo("check: maybeTypeOfKindConsideringBaseConstraint")
+    if c.maybe_type_of_kind(p, t, kind) { return true }
+    let base_constraint = c.get_base_constraint_or_type(p, t)
+    c.maybe_type_of_kind(p, base_constraint, kind)
 }
 
 // checker.go:28753
 pub fn Checker.all_types_assignable_to_kind(mut c: Checker, p: ast.Program, move source: ast.Ty, kind: u32) -> bool {
-    base.todo("check: allTypesAssignableToKind")
+    c.all_types_assignable_to_kind_ex(p, source, kind, false)
 }
 
 // checker.go:28757
 pub fn Checker.all_types_assignable_to_kind_ex(mut c: Checker, p: ast.Program, move source: ast.Ty, kind: u32, strict: bool) -> bool {
-    base.todo("check: allTypesAssignableToKindEx")
+    if (c.flags(source) & ast.TF_UNION) == 0 { return c.is_type_assignable_to_kind_ex(p, source, kind, strict) }
+    let types = c.types_of(source)
+    for i in 0..types.len() { if !c.all_types_assignable_to_kind_ex(p, types.at(c, i), kind, strict) { return false } }
+    true
 }
 
 // checker.go:28766
 pub fn Checker.is_type_assignable_to_kind(mut c: Checker, p: ast.Program, move source: ast.Ty, kind: u32) -> bool {
-    base.todo("check: isTypeAssignableToKind")
+    c.is_type_assignable_to_kind_ex(p, source, kind, false)
 }
 
 // checker.go:28770
 pub fn Checker.is_type_assignable_to_kind_ex(mut c: Checker, p: ast.Program, move source: ast.Ty, kind: u32, strict: bool) -> bool {
-    base.todo("check: isTypeAssignableToKindEx")
+    let flags = c.flags(source)
+    if (flags & kind) != 0 { return true }
+    if strict && (flags & (ast.TF_ANY_OR_UNKNOWN | ast.TF_VOID | ast.TF_UNDEFINED | ast.TF_NULL)) != 0 { return false }
+    (kind & ast.TF_NUMBER_LIKE) != 0 && c.is_type_assignable_to(p, source, c.number_type)
+        || (kind & ast.TF_BIG_INT_LIKE) != 0 && c.is_type_assignable_to(p, source, c.bigint_type)
+        || (kind & ast.TF_STRING_LIKE) != 0 && c.is_type_assignable_to(p, source, c.string_type)
+        || (kind & ast.TF_BOOLEAN_LIKE) != 0 && c.is_type_assignable_to(p, source, c.boolean_type)
+        || (kind & ast.TF_VOID) != 0 && c.is_type_assignable_to(p, source, c.void_type)
+        || (kind & ast.TF_NEVER) != 0 && c.is_type_assignable_to(p, source, c.never_type)
+        || (kind & ast.TF_NULL) != 0 && c.is_type_assignable_to(p, source, c.null_type)
+        || (kind & ast.TF_UNDEFINED) != 0 && c.is_type_assignable_to(p, source, c.undefined_type)
+        || (kind & ast.TF_ES_SYMBOL) != 0 && c.is_type_assignable_to(p, source, c.es_symbol_type)
+        || (kind & ast.TF_NON_PRIMITIVE) != 0 && c.is_type_assignable_to(p, source, c.non_primitive_type)
 }
 
 // checker.go:28789
@@ -152,153 +468,440 @@ pub fn Checker.is_const_enum_symbol(c: Checker, p: ast.Program, symbol: ast.Sym)
 }
 
 // checker.go:28797
+/// Two members are identical if they are public with the same name, optionality and type, or private or protected from the
+/// same declaration with the same type.
 pub fn Checker.compare_properties(mut c: Checker, p: ast.Program, move source_prop: ast.Sym, move target_prop: ast.Sym, compare_types: TypeComparer) -> Ternary {
-    base.todo("check: compareProperties")
+    if source_prop == target_prop { return TERNARY_TRUE }
+    let accessibility = c.get_declaration_modifier_flags_from_symbol(p, source_prop) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER
+    if accessibility != c.get_declaration_modifier_flags_from_symbol(p, target_prop) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER { return TERNARY_FALSE }
+    if accessibility != 0 {
+        if c.get_target_symbol(p, source_prop) != c.get_target_symbol(p, target_prop) { return TERNARY_FALSE }
+    } else if (c.sym_flags(p, source_prop) & ast.SF_OPTIONAL) != (c.sym_flags(p, target_prop) & ast.SF_OPTIONAL) { return TERNARY_FALSE }
+    if c.is_readonly_symbol(p, source_prop) != c.is_readonly_symbol(p, target_prop) { return TERNARY_FALSE }
+    let source = c.get_non_missing_type_of_symbol(p, source_prop)
+    let target = c.get_non_missing_type_of_symbol(p, target_prop)
+    c.apply_type_comparer(p, compare_types, source, target, false)
 }
 
 // checker.go:28824
 pub fn Checker.compare_types_equal(c: Checker, p: ast.Program, s: ast.Ty, t: ast.Ty) -> Ternary {
-    base.todo("check: compareTypesEqual")
+    if s == t { TERNARY_TRUE } else { TERNARY_FALSE }
 }
 
 // checker.go:28831
 pub fn Checker.mark_property_as_referenced(mut c: Checker, p: ast.Program, move prop: ast.Sym, node_for_check_write_only: ast.Node, is_self_type_access: bool) {
-    base.todo("check: markPropertyAsReferenced")
+    let flags = c.sym_flags(p, prop)
+    let declaration = c.sym_value_declaration(p, prop)
+    if (flags & ast.SF_CLASS_MEMBER) == 0 || declaration.id == 0 { return }
+    if !p.tree.has_modifier(declaration, ast.MF_PRIVATE) {
+        let name = p.name(declaration)
+        if name.id == 0 || p.kind(name) != .PrivateIdentifier { return }
+    }
+    if node_for_check_write_only.id != 0 && p.tree.is_write_only_access(node_for_check_write_only) && (flags & ast.SF_SET_ACCESSOR) == 0 { return }
+    if is_self_type_access {
+        // Any function-like declaration has its own `this`. That should only matter for methods and accessors.
+        let containing_method = p.tree.find_ancestor(node_for_check_write_only, { n => p.tree.is_function_like_declaration(n) })
+        if containing_method.id != 0 && p.symbol(containing_method) == prop { return }
+    }
+    let target = c.get_target_symbol(p, prop)
+    c.symbol_reference_links.set(target.id, c.symbol_reference_links.get(target.id) | ast.SF_ALL)
 }
 
 // checker.go:28912
 pub fn has_rest_parameter(p: ast.Program, signature: ast.Node) -> bool {
-    let params = p.tree.parameters(signature)
-    let n = p.list_len(params)
-    n != 0 && is_rest_parameter(p, p.list_at(params, n - 1))
+    let parameters = p.parameters(signature)
+    let n = p.list_len(parameters)
+    n != 0 && is_rest_parameter(p, p.list_at(parameters, n - 1))
 }
 
 // checker.go:28917
-pub fn is_rest_parameter(p: ast.Program, param: ast.Node) -> bool {
-    p.tree.parameter_dot_dot_dot_token(param).id != 0
-}
+pub fn is_rest_parameter(p: ast.Program, param: ast.Node) -> bool { p.parameter_dot_dot_dot_token(param).id != 0 }
 
 // checker.go:28921
 pub fn Checker.get_name_from_index_info(mut c: Checker, p: ast.Program, move info: IndexInfo) -> ast.Atom {
-    base.todo("check: getNameFromIndexInfo")
+    let declaration = c.index_info(info).declaration
+    if declaration.id == 0 { return c.atom(p, "x") }
+    let name = p.name(p.list_at(p.parameters(declaration), 0))
+    c.atom(p, syntax.scan.declaration_name_to_string(p.tree, p.atoms, p.file_of(declaration).text, name))
 }
 
 // checker.go:28928
 pub fn Checker.is_unknown_like_union_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: isUnknownLikeUnionType")
+    if !c.strict_null_checks || (c.flags(t) & ast.TF_UNION) == 0 { return false }
+    if (c.object_flags(t) & ast.OF_IS_UNKNOWN_LIKE_UNION_COMPUTED) == 0 {
+        c.set_object_flags(t, c.object_flags(t) | ast.OF_IS_UNKNOWN_LIKE_UNION_COMPUTED)
+        let types = c.types_of(t)
+        if types.len() >= 3 && (c.flags(types.at(c, 0)) & ast.TF_UNDEFINED) != 0 && (c.flags(types.at(c, 1)) & ast.TF_NULL) != 0 {
+            for i in 0..types.len() {
+                if c.is_empty_anonymous_object_type(p, types.at(c, i)) {
+                    c.set_object_flags(t, c.object_flags(t) | ast.OF_IS_UNKNOWN_LIKE_UNION)
+                    break
+                }
+            }
+        }
+    }
+    (c.object_flags(t) & ast.OF_IS_UNKNOWN_LIKE_UNION) != 0
 }
 
 // checker.go:28945
+/// Whether the type is a union of primitives in which no two literal types are comparable: it has no literals of different
+/// enums, and not both literals of enums and of strings or numbers.
 pub fn Checker.is_uniform_union_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: isUniformUnionType")
+    if (c.object_flags(t) & ast.OF_PRIMITIVE_UNION) == 0 { return false }
+    if (c.object_flags(t) & ast.OF_IS_UNIFORM_ENUM_COMPUTED) == 0 {
+        let uniform = if c.compute_is_uniform_union_type(p, c.types_of(t)) { ast.OF_IS_UNIFORM_ENUM } else { 0 }
+        c.set_object_flags(t, c.object_flags(t) | ast.OF_IS_UNIFORM_ENUM_COMPUTED | uniform)
+    }
+    (c.object_flags(t) & ast.OF_IS_UNIFORM_ENUM) != 0
 }
 
 // checker.go:28955
 pub fn Checker.compute_is_uniform_union_type(mut c: Checker, p: ast.Program, types: Tys) -> bool {
-    base.todo("check: computeIsUniformUnionType")
+    let enum_symbol = ast.Sym {}
+    let has_string_or_number_literal = false
+    for i in 0..types.len() {
+        let t = types.at(c, i)
+        if (c.flags(t) & ast.TF_ENUM_LIKE) != 0 {
+            if has_string_or_number_literal { return false }
+            let parent = c.get_parent_of_symbol(p, c.type_symbol(t))
+            if enum_symbol.id == 0 { enum_symbol = parent }
+            else if enum_symbol != parent { return false }
+        } else if (c.flags(t) & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+            if enum_symbol.id != 0 { return false }
+            has_string_or_number_literal = true
+        }
+    }
+    true
 }
 
 // checker.go:28979
 pub fn Checker.contains_undefined_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: containsUndefinedType")
+    let first = if (c.flags(t) & ast.TF_UNION) != 0 { c.types_of(t).at(c, 0) } else { t }
+    (c.flags(first) & ast.TF_UNDEFINED) != 0
 }
 
 // checker.go:28986
 pub fn Checker.type_has_call_or_construct_signatures(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: typeHasCallOrConstructSignatures")
+    if (c.flags(t) & ast.TF_STRUCTURED_TYPE) == 0 { return false }
+    let _ = c.resolve_structured_type_members(p, t)
+    c.structured(t).signatures.len() != 0
 }
 
 // checker.go:28990
 pub fn Checker.get_normalized_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getNormalizedType")
+    let u = t
+    while true {
+        let flags = c.flags(u)
+        let n = if c.is_fresh_literal_type(p, u) { c.literal(u).regular_type }
+            else if c.is_generic_tuple_type(p, u) { c.get_normalized_tuple_type(p, u, writing) }
+            else if (c.object_flags(u) & ast.OF_REFERENCE) != 0 { c.get_normalized_reference(p, u) }
+            else if (flags & ast.TF_UNION_OR_INTERSECTION) != 0 { c.get_normalized_union_or_intersection_type(p, u, writing) }
+            else if (flags & ast.TF_SUBSTITUTION) != 0 {
+                if writing { c.substitution(u).base_type } else { c.get_substitution_intersection(p, u) }
+            }
+            else if (flags & ast.TF_SIMPLIFIABLE) != 0 { c.get_simplified_type(p, u, writing) }
+            else { u }
+        if n == u { break }
+        u = n
+    }
+    u
+}
+
+priv fn Checker.get_normalized_reference(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    let d = c.object(t)
+    if d.node.id != 0 { return c.create_type_reference(d.target, c.get_type_arguments(p, t)) }
+    let base = c.get_single_base_for_non_augmenting_subtype(p, t)
+    if base.id != 0 { base } else { t }
 }
 
 // checker.go:29027
+@inline
 pub fn Checker.get_simplified_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getSimplifiedType")
+    if (c.flags(t) & ast.TF_SIMPLIFIABLE) == 0 { t } else { c.get_simplified_type_worker(p, t, writing) }
+}
+
+priv fn Checker.get_simplified_type_worker(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
+    let flags = c.flags(t)
+    if (flags & ast.TF_INDEXED_ACCESS) != 0 { c.get_simplified_indexed_access_type(p, t, writing) }
+    else if (flags & ast.TF_CONDITIONAL) != 0 { c.get_simplified_conditional_type(p, t, writing) }
+    else { c.get_simplified_index_type(p, t) }
 }
 
 // checker.go:29039
 pub fn Checker.get_simplified_index_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getSimplifiedIndexType")
+    let target = c.index_type(t).target
+    if c.is_generic_mapped_type(p, target) && c.get_name_type_from_mapped_type(p, target).id != 0
+        && !c.is_mapped_type_with_keyof_constraint_declaration(p, target) {
+        return c.get_index_type_for_mapped_type(p, target, ast.INDEX_NONE)
+    }
+    t
 }
 
 // checker.go:29050
+/// A simpler form of an indexed access, or the type itself. `writing` says that the type is the target of an assignment.
 pub fn Checker.get_simplified_indexed_access_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getSimplifiedIndexedAccessType")
+    let kind: CachedTypeKind = if writing { .IndexedAccessForWriting } else { .IndexedAccessForReading }
+    let cached = c.cached_type(kind, t)
+    if cached.id != 0 { return if cached == c.circular_constraint_type { t } else { cached } }
+    c.set_cached_type(kind, t, t)
+    let result = c.get_simplified_indexed_access_type_worker(p, t, writing)
+    if result == t { return t }
+    // A union that includes the type itself loses it.
+    result = c.remove_type(p, result, t)
+    c.set_cached_type(kind, t, result)
+    result
 }
 
 // checker.go:29065
 pub fn Checker.get_simplified_indexed_access_type_worker(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getSimplifiedIndexedAccessTypeWorker")
+    let d = c.indexed_access(t)
+    // The object type can be an indexed access itself: '{ [P in T]: { [Q in U]: number } }[T][U]'.
+    let object_type = c.get_simplified_type(p, d.object_type, writing)
+    let index_type = c.get_simplified_type(p, d.index_type, writing)
+    // T[A | B] -> T[A] | T[B] (reading)
+    // T[A | B] -> T[A] & T[B] (writing)
+    let distributed_over_index = c.distribute_object_over_index_type(p, object_type, index_type, writing)
+    if distributed_over_index.id != 0 { return distributed_over_index }
+    let index_flags = c.flags(index_type)
+    // Distribute inside only if an instantiation of the index can't make it distribute again.
+    if (index_flags & ast.TF_INSTANTIABLE) == 0 {
+        // (T | U)[K] -> T[K] | U[K] (reading)
+        // (T | U)[K] -> T[K] & U[K] (writing)
+        // (T & U)[K] -> T[K] & U[K]
+        let distributed_over_object = c.distribute_index_over_object_type(p, object_type, index_type, writing)
+        if distributed_over_object.id != 0 { return distributed_over_object }
+    }
+    // In the end (reading):
+    // ((A & B) | C)[K1 | K2] -> ((A & B) | C)[K1] | ((A & B) | C)[K2] -> (A & B)[K1] | C[K1] | (A & B)[K2] | C[K2] -> (A[K1] & B[K1]) | C[K1] | (A[K2] & B[K2]) | C[K2]
+    // A generic tuple indexed by a number is there only if the index doesn't select a fixed element: for `number` it's the
+    // type of all elements together, else that of all that aren't fixed.
+    if c.is_generic_tuple_type(p, object_type) && (index_flags & ast.TF_NUMBER_LIKE) != 0 {
+        let from = if (index_flags & ast.TF_NUMBER) != 0 { 0 } else { c.target_tuple(object_type).fixed_length }
+        let element_type = c.get_element_type_of_slice_of_tuple_type(p, object_type, from, 0, writing, false)
+        if element_type.id != 0 { return element_type }
+    }
+    // { [P in K]: E } with a generic K, or { [P in K as N]: E } with an N assignable to P: E with the index type for P. So
+    // { [P in K]: Box<T[P]> }[X] is Box<T[X]>.
+    if c.is_generic_mapped_type(p, object_type) && c.get_mapped_type_name_type_kind(p, object_type) != .Remapping {
+        let substituted = c.substitute_indexed_mapped_type(p, object_type, d.index_type)
+        return c.map_type(p, substituted, { c, p, u => c.get_simplified_type(p, u, writing) })
+    }
+    t
 }
 
 // checker.go:29110
 pub fn Checker.distribute_object_over_index_type(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move index_type: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: distributeObjectOverIndexType")
+    if (c.flags(index_type) & ast.TF_UNION) == 0 { return ast.Ty {} }
+    let of = c.types_of(index_type)
+    let types: Vec<ast.Ty> = Vec.with_capacity(of.len().to_u64())
+    for i in 0..of.len() {
+        let access = c.get_indexed_access_type(p, object_type, of.at(c, i))
+        types.push(c.get_simplified_type(p, access, writing))
+    }
+    if writing { c.get_intersection_type(p, types) } else { c.get_union_type(p, types) }
 }
 
 // checker.go:29125
 pub fn Checker.distribute_index_over_object_type(mut c: Checker, p: ast.Program, move object_type: ast.Ty, move index_type: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: distributeIndexOverObjectType")
+    let is_intersection = (c.flags(object_type) & ast.TF_INTERSECTION) != 0
+    if (c.flags(object_type) & ast.TF_UNION) == 0 && !(is_intersection && !c.should_defer_index_type(p, object_type, ast.INDEX_NONE)) { return ast.Ty {} }
+    let of = c.types_of(object_type)
+    let types: Vec<ast.Ty> = Vec.with_capacity(of.len().to_u64())
+    for i in 0..of.len() {
+        let access = c.get_indexed_access_type(p, of.at(c, i), index_type)
+        types.push(c.get_simplified_type(p, access, writing))
+    }
+    if is_intersection || writing { c.get_intersection_type(p, types) } else { c.get_union_type(p, types) }
 }
 
 // checker.go:29141
 pub fn Checker.get_simplified_conditional_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getSimplifiedConditionalType")
+    let kind: CachedTypeKind = if writing { .SimplifiedConditionalTypeForWriting } else { .SimplifiedConditionalTypeForReading }
+    let cached = c.cached_type(kind, t)
+    if cached.id != 0 { return cached }
+    let result = c.get_simplified_conditional_type_worker(p, t, writing)
+    c.set_cached_type(kind, t, result)
+    result
 }
 
 // checker.go:29151
+/// Simplifies `T extends U ? T : never` and `T extends U ? never : T`.
 pub fn Checker.get_simplified_conditional_type_worker(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getSimplifiedConditionalTypeWorker")
+    let d = c.conditional(t)
+    let true_type = c.get_true_type_from_conditional_type(p, t)
+    let false_type = c.get_false_type_from_conditional_type(p, t)
+    let is_any = (c.flags(d.check_type) & ast.TF_ANY) != 0
+    if (c.flags(false_type) & ast.TF_NEVER) != 0 && c.get_actual_type_variable(p, true_type) == c.get_actual_type_variable(p, d.check_type) {
+        if is_any || c.is_restrictively_assignable(p, d.check_type, d.extends_type) { return c.get_simplified_type(p, true_type, writing) }
+        if c.is_intersection_empty(p, d.check_type, d.extends_type) { return c.never_type }
+    } else if (c.flags(true_type) & ast.TF_NEVER) != 0 && c.get_actual_type_variable(p, false_type) == c.get_actual_type_variable(p, d.check_type) {
+        if !is_any && c.is_restrictively_assignable(p, d.check_type, d.extends_type) { return c.never_type }
+        if is_any || c.is_intersection_empty(p, d.check_type, d.extends_type) { return c.get_simplified_type(p, false_type, writing) }
+    }
+    t
+}
+
+priv fn Checker.is_restrictively_assignable(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty) -> bool {
+    let restrictive_source = c.get_restrictive_instantiation(p, source)
+    let restrictive_target = c.get_restrictive_instantiation(p, target)
+    c.is_type_assignable_to(p, restrictive_source, restrictive_target)
 }
 
 // checker.go:29174
+/// Whether the simplification of unions takes the intersection for empty.
 pub fn Checker.is_intersection_empty(mut c: Checker, p: ast.Program, move type1: ast.Ty, move type2: ast.Ty) -> bool {
-    base.todo("check: isIntersectionEmpty")
+    let intersection = c.intersect_types(p, type1, type2)
+    let union = c.get_union_type(p, [intersection, c.never_type])
+    (c.flags(union) & ast.TF_NEVER) != 0
 }
 
 // checker.go:29178
 pub fn Checker.get_simplified_type_or_constraint(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getSimplifiedTypeOrConstraint")
+    let simplified = c.get_simplified_type(p, t, false)
+    if simplified != t { simplified } else { c.get_constraint_of_type(p, t) }
 }
 
 // checker.go:29185
 pub fn Checker.get_normalized_union_or_intersection_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getNormalizedUnionOrIntersectionType")
+    let reduced = c.get_reduced_type(p, t)
+    if reduced != t { return reduced }
+    if (c.flags(t) & ast.TF_INTERSECTION) == 0 || !c.should_normalize_intersection(p, t) { return t }
+    // For cases like
+    // Partial<T>[K] & ({} | null) ==>
+    // Partial<T>[K] & {} | Partial<T>[K} & null ==>
+    // (T[K] | undefined) & {} | (T[K] | undefined) & null ==>
+    // T[K] & {} | undefined & {} | T[K] & null | undefined & null ==>
+    // T[K] & {} | T[K] & null
+    let types = c.types_of(t).to_vec(c)
+    let changed = false
+    for u in mut types {
+        let n = c.get_normalized_type(p, u, writing)
+        if n != u { changed = true }
+        u = n
+    }
+    if changed { c.get_intersection_type(p, types) } else { t }
 }
 
 // checker.go:29205
 pub fn Checker.should_normalize_intersection(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: shouldNormalizeIntersection")
+    let has_instantiable = false
+    let has_nullable_or_empty = false
+    let types = c.types_of(t)
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        has_instantiable = has_instantiable || (c.flags(u) & ast.TF_INSTANTIABLE) != 0
+        has_nullable_or_empty = has_nullable_or_empty || (c.flags(u) & ast.TF_NULLABLE) != 0 || c.is_empty_anonymous_object_type(p, u)
+        if has_instantiable && has_nullable_or_empty { return true }
+    }
+    false
 }
 
 // checker.go:29218
 pub fn Checker.get_normalized_tuple_type(mut c: Checker, p: ast.Program, move t: ast.Ty, writing: bool) -> ast.Ty {
-    base.todo("check: getNormalizedTupleType")
+    let elements = c.get_element_types(p, t)
+    let normalized: Vec<ast.Ty> = []            // empty as long as nothing changes
+    for i in 0..elements.len() {
+        let e = elements.at(c, i)
+        let n = c.get_simplified_type(p, e, writing)
+        if n != e && normalized.len() == 0 { normalized = elements.to_vec(c) }
+        if n != e { normalized[i.to_u64()] = n }
+    }
+    if normalized.len() == 0 { t } else { c.create_normalized_tuple_type(p, c.object(t).target, c.tys(normalized)) }
 }
 
 // checker.go:29232
 pub fn Checker.get_single_base_for_non_augmenting_subtype(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getSingleBaseForNonAugmentingSubtype")
+    let flags = c.object_flags(t)
+    if (flags & ast.OF_REFERENCE) == 0 { return ast.Ty {} }
+    let target = c.object(t).target
+    if (c.object_flags(target) & ast.OF_CLASS_OR_INTERFACE) == 0 { return ast.Ty {} }
+    if (flags & ast.OF_IDENTICAL_BASE_TYPE_CALCULATED) != 0 { return c.cached_type(.EquivalentBaseType, t) }
+    c.set_object_flags(t, flags | ast.OF_IDENTICAL_BASE_TYPE_CALCULATED)
+    if (c.object_flags(target) & ast.OF_CLASS) != 0 {
+        // A base expression can refer to the class itself, as an argument of a call for example: only plain names count.
+        let base_type_node = c.get_base_type_node_of_class(p, target)
+        if base_type_node.id != 0 {
+            let kind = p.kind(p.expression(base_type_node))
+            if kind != .Identifier && kind != .PropertyAccessExpression { return ast.Ty {} }
+        }
+    }
+    let bases = c.get_base_types(p, target)
+    if bases.len() != 1 { return ast.Ty {} }
+    // Members of its own can be subtypes of members of the base: then only the comparison of the structures tells.
+    if c.table_len(p, c.get_members_of_symbol(p, c.type_symbol(t))) != 0 { return ast.Ty {} }
+    let type_parameters = c.interface_type_parameters(target)
+    let instantiated_base = bases.at(c, 0)
+    if type_parameters.len() != 0 {
+        let arguments = c.get_type_arguments(p, t).slice(0, type_parameters.len())
+        let mapper = c.new_type_mapper(type_parameters, arguments)
+        instantiated_base = c.instantiate_type(p, instantiated_base, mapper)
+    }
+    let type_arguments = c.get_type_arguments(p, t)
+    if type_arguments.len() > type_parameters.len() {
+        instantiated_base = c.get_type_with_this_argument(p, instantiated_base, type_arguments.at(c, type_arguments.len() - 1), false)
+    }
+    c.set_cached_type(.EquivalentBaseType, t, instantiated_base)
+    instantiated_base
 }
 
 // checker.go:29272
 pub fn Checker.get_modifiers_type_from_mapped_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getModifiersTypeFromMappedType")
+    let at = c.as_mapped(t)
+    if c.mapped_types[at].modifiers_type.id == 0 {
+        let modifiers_type = c.compute_modifiers_type_from_mapped_type(p, t)
+        c.mapped_types[at].modifiers_type = modifiers_type
+    }
+    c.mapped_types[at].modifiers_type
+}
+
+priv fn Checker.compute_modifiers_type_from_mapped_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
+    let mapper = c.object(t).mapper
+    if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        // The constraint is declared as 'keyof T': the modifiers type is that T. We look at the nodes, because 'keyof T' of a
+        // T that isn't generic is resolved below to a union of literals, from which T can't be had again.
+        let operand = c.get_type_from_type_node(p, p.type_node(c.get_constraint_declaration_for_mapped_type(p, t)))
+        return c.instantiate_type(p, operand, mapper)
+    }
+    // Else from the declared constraint, or if that is a type parameter from its constraint: T for a 'keyof T', and
+    // `unknown` for anything else.
+    let declared_type = c.get_type_from_mapped_type_node(p, c.mapped(t).declaration)
+    let constraint = c.get_constraint_type_from_mapped_type(p, declared_type)
+    if constraint.id != 0 && (c.flags(constraint) & ast.TF_TYPE_PARAMETER) != 0 {
+        constraint = c.get_constraint_of_type_parameter(p, c.get_non_distributed_type_parameter(p, constraint))
+    }
+    if constraint.id == 0 || (c.flags(constraint) & ast.TF_INDEX) == 0 { return c.unknown_type }
+    c.instantiate_type(p, c.index_type(constraint).target, mapper)
 }
 
 // checker.go:29300
 pub fn Checker.extract_types_of_kind(mut c: Checker, p: ast.Program, move t: ast.Ty, kind: u32) -> ast.Ty {
-    base.todo("check: extractTypesOfKind")
+    c.filter_type(p, t, { c, _, u => (c.flags(u) & kind) != 0 })
 }
 
 // checker.go:29304
 pub fn Checker.get_regular_type_of_object_literal(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getRegularTypeOfObjectLiteral")
+    if !c.is_object_literal_type(p, t) || (c.object_flags(t) & ast.OF_FRESH_LITERAL) == 0 { return t }
+    let cached = c.cached_type(.RegularObjectLiteral, t)
+    if cached.id != 0 { return cached }
+    let _ = c.resolve_structured_type_members(p, t)
+    let members = c.transform_type_of_members(p, t, { c, p, u => c.get_regular_type_of_object_literal(p, u) })
+    let regular = c.new_anonymous_type(p, c.type_symbol(t), members, c.call_signatures(t), c.construct_signatures(t), c.structured(t).index_infos)
+    c.types[regular.id.to_u64()].flags = c.flags(t)
+    c.set_object_flags(regular, c.object_flags(regular) | c.object_flags(t) & ~ast.OF_FRESH_LITERAL)
+    c.set_cached_type(.RegularObjectLiteral, t, regular)
+    regular
 }
 
 // checker.go:29321
 pub fn Checker.transform_type_of_members(mut c: Checker, p: ast.Program, move t: ast.Ty, f: (mut Checker, ast.Program, ast.Ty) -> ast.Ty) -> ast.Table {
-    base.todo("check: transformTypeOfMembers")
+    let members = c.new_table()
+    let properties = c.get_properties_of_object_type(p, t)
+    for i in 0..properties.len() {
+        let property = properties.at(c, i)
+        let original = c.get_type_of_symbol(p, property)
+        let updated = f(mut c, p, original)
+        if updated != original { property = c.create_symbol_with_type(p, property, updated) }
+        c.table_set(members, c.sym_name(p, property), property)
+    }
+    members
 }
