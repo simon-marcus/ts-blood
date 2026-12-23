@@ -251,17 +251,58 @@ pub fn Checker.check_declaration_initializer(mut c: Checker, p: ast.Program, dec
 
 // checker.go:17336
 pub fn Checker.pad_object_literal_type(mut c: Checker, p: ast.Program, t: ast.Ty, pattern: ast.Node) -> ast.Ty {
-    base.todo("check: padObjectLiteralType")
+    let missing: Vec<ast.Node> = []
+    let elements = p.tree.elements(pattern)
+    for i in 0..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        if p.tree.initializer(e).id != 0 {
+            let name = c.get_property_name_from_binding_element(p, e)
+            if name != ast.ATOM_INTERNAL_MISSING && c.get_property_of_type(p, t, name).id == 0 { missing.push(e) }
+        }
+    }
+    if missing.is_empty() { return t }
+    let members = c.new_table()
+    let properties = c.get_properties_of_object_type(p, t)
+    for i in 0..properties.len() {
+        let prop = properties.at(c, i)
+        c.table_set(members, c.sym_name(p, prop), prop)
+    }
+    for e in missing {
+        let s = c.new_symbol(ast.SF_PROPERTY | ast.SF_OPTIONAL, c.get_property_name_from_binding_element(p, e))
+        let at = c.value_symbol_links.place(s.id)
+        c.value_symbol_links.rows[at].resolved_type = c.get_type_from_binding_element(p, e, false, false)
+        c.table_set(members, c.sym_name(p, s), s)
+    }
+    let result = c.new_anonymous_type(p, c.type_symbol(t), members, Sigs {}, Sigs {}, c.get_index_infos_of_type(p, t))
+    c.set_object_flags(result, c.object_flags(t))
+    result
 }
 
 // checker.go:17363
 pub fn Checker.get_property_name_from_binding_element(mut c: Checker, p: ast.Program, e: ast.Node) -> ast.Atom {
-    base.todo("check: getPropertyNameFromBindingElement")
+    let t = c.get_literal_type_from_property_name(p, p.tree.property_name_or_name(e))
+    if c.is_type_usable_as_property_name(p, t) { c.get_property_name_from_type(p, t) } else { ast.ATOM_INTERNAL_MISSING }
 }
 
 // checker.go:17371
 pub fn Checker.pad_tuple_type(mut c: Checker, p: ast.Program, t: ast.Ty, pattern: ast.Node) -> ast.Ty {
-    base.todo("check: padTupleType")
+    let elements = p.tree.elements(pattern)
+    let tuple = c.target_tuple(t)
+    if (tuple.combined_flags & ast.EF_VARIABLE) != 0 || c.get_type_reference_arity(p, t) >= p.list_len(elements) { return t }
+    let types = c.get_element_types(p, t).to_vec(c)
+    let infos = Vec.with_capacity<TupleElementInfo>(p.list_len(elements).to_u64())
+    for i in 0..tuple.element_count { infos.push(c.tuple_element_info(tuple, i)) }
+    for i in c.get_type_reference_arity(p, t)..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        if i + 1 < p.list_len(elements) || !(p.kind(e) == .BindingElement && has_dot_dot_dot_token(p, e)) {
+            let element_type = c.any_type
+            if p.kind(e) != .OmittedExpression && c.has_default_value(p, e) { element_type = c.get_type_from_binding_element(p, e, false, false) }
+            types.push(element_type)
+            infos.push(TupleElementInfo { flags: ast.EF_OPTIONAL })
+            if p.kind(e) != .OmittedExpression && !c.has_default_value(p, e) { c.report_implicit_any(p, e, c.any_type, .Normal) }
+        }
+    }
+    c.create_tuple_type_ex(p, c.tys(types), infos, tuple.is_readonly)
 }
 
 // checker.go:17395
@@ -399,37 +440,161 @@ pub fn Checker.get_widened_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> as
 
 // checker.go:18912
 pub fn Checker.get_widened_type_with_context(mut c: Checker, p: ast.Program, t: ast.Ty, context: WideningContext) -> ast.Ty {
-    base.todo("check: getWidenedTypeWithContext")
+    if (c.object_flags(t) & ast.OF_REQUIRES_WIDENING) == 0 { return t }
+    if context.id == 0 {
+        let cached = c.cached_type(.Widened, t)
+        if cached.id != 0 { return cached }
+    }
+    let result = ast.Ty {}
+    if (c.flags(t) & (ast.TF_ANY | ast.TF_NULLABLE)) != 0 { result = c.any_type }
+    else if c.is_object_literal_type(p, t) { result = c.get_widened_type_of_object_literal(p, t, context) }
+    else if (c.flags(t) & ast.TF_UNION) != 0 {
+        let types = c.types_of(t)
+        let union_context = context
+        if union_context.id == 0 {
+            union_context = WideningContext { id: c.widening_contexts.len().to_u32() }
+            c.widening_contexts.push(WideningContextRec { siblings: types })
+        }
+        let widened = Vec.with_capacity<ast.Ty>(types.len().to_u64())
+        for i in 0..types.len() {
+            let u = types.at(c, i)
+            widened.push(if (c.flags(u) & ast.TF_NULLABLE) != 0 { u } else { c.get_widened_type_with_context(p, u, union_context) })
+        }
+        let reduction = UnionReduction.Literal
+        for u in widened {
+            if c.is_empty_object_type(p, u) { reduction = .Subtype; break }
+        }
+        result = c.get_union_type_ex(p, widened, reduction, TypeAlias {}, ast.Ty {})
+    } else if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        let widened = Vec.with_capacity<ast.Ty>(types.len().to_u64())
+        for i in 0..types.len() { widened.push(c.get_widened_type(p, types.at(c, i))) }
+        result = c.get_intersection_type(p, widened)
+    } else if c.is_array_or_tuple_type(p, t) {
+        let target = c.target(t)
+        let args = c.get_type_arguments(p, t)
+        let widened = args
+        let changed = false
+        for i in 0..args.len() {
+            let arg = args.at(c, i)
+            let u = c.get_widened_type(p, arg)
+            if u != arg && !changed { changed = true; widened = args.slice(0, i) }
+            if changed { widened = c.append_tys(widened, u) }
+        }
+        result = c.create_type_reference(target, widened)
+    }
+    if result.id != 0 && context.id == 0 { c.set_cached_type(.Widened, t, result) }
+    if result.id == 0 { t } else { result }
 }
 
 // checker.go:18953
 pub fn Checker.get_widened_type_of_object_literal(mut c: Checker, p: ast.Program, t: ast.Ty, context: WideningContext) -> ast.Ty {
-    base.todo("check: getWidenedTypeOfObjectLiteral")
+    let at = context.id.to_u64()
+    if context.id != 0 {
+        let cached = c.widening_contexts[at].widened_types.get(id_key(t.id))
+        if cached.id != 0 { return cached }
+    }
+    let members = c.new_table()
+    let props = c.get_properties_of_object_type(p, t)
+    for i in 0..props.len() {
+        let prop = props.at(c, i)
+        c.table_set(members, c.sym_name(p, prop), c.get_widened_property(p, prop, context))
+    }
+    if context.id != 0 {
+        let others = c.get_properties_of_context(p, context)
+        for i in 0..others.len() {
+            let prop = others.at(c, i)
+            let name = c.sym_name(p, prop)
+            if c.table_get(p, members, name).id == 0 { c.table_set(members, name, c.get_undefined_property(p, prop)) }
+        }
+    }
+    let symbol = c.type_symbol(t)
+    let indexes = c.get_index_infos_of_type(p, t)
+    let infos = indexes
+    for i in 0..indexes.len() {
+        if i == 0 { infos = IndexInfos {} }
+        let info = c.index_info(indexes.at(c, i))
+        let new_info = c.new_index_info(info.key_type, c.get_widened_type(p, info.value_type), info.is_readonly, info.declaration, info.components)
+        infos = c.append_index_infos(infos, new_info)
+    }
+    let result = c.new_anonymous_type(p, symbol, members, Sigs {}, Sigs {}, infos)
+    c.set_object_flags(result, c.object_flags(result) | (c.object_flags(t) & (ast.OF_JS_LITERAL | ast.OF_NON_INFERRABLE_TYPE)))
+    if context.id != 0 && c.widening_contexts[at].parent.id != 0 { c.widening_contexts[at].widened_types.set(id_key(t.id), result) }
+    result
 }
 
 // checker.go:18985
 pub fn Checker.get_widened_property(mut c: Checker, p: ast.Program, prop: ast.Sym, context: WideningContext) -> ast.Sym {
-    base.todo("check: getWidenedProperty")
+    if (c.sym_flags(p, prop) & ast.SF_PROPERTY) == 0 { return prop }
+    let original = c.get_type_of_symbol(p, prop)
+    let child = if context.id != 0 { c.widening_context_get_child_context(p, context, c.sym_name(p, prop)) } else { WideningContext {} }
+    let widened = c.get_widened_type_with_context(p, original, child)
+    if widened == original { prop } else { c.create_symbol_with_type(p, prop, widened) }
 }
 
 // checker.go:19003 WideningContext.getChildContext
 pub fn Checker.widening_context_get_child_context(mut c: Checker, p: ast.Program, w: WideningContext, property_name: ast.Atom) -> WideningContext {
-    base.todo("check: WideningContext.getChildContext")
+    let key = id_key(property_name.id)
+    let cached = c.widening_contexts[w.id.to_u64()].child_contexts.get(key)
+    if cached.id != 0 { return cached }
+    let result = WideningContext { id: c.widening_contexts.len().to_u32() }
+    c.widening_contexts.push(WideningContextRec { parent: w, property_name })
+    c.widening_contexts[w.id.to_u64()].child_contexts.set(key, result)
+    result
 }
 
 // checker.go:19015
 pub fn Checker.get_properties_of_context(mut c: Checker, p: ast.Program, context: WideningContext) -> Syms {
-    base.todo("check: getPropertiesOfContext")
+    let at = context.id.to_u64()
+    if c.widening_contexts[at].resolved_properties.is_nil() {
+        let names = c.new_table()
+        let siblings = c.get_siblings_of_context(p, context)
+        for i in 0..siblings.len() {
+            let t = siblings.at(c, i)
+            if c.is_object_literal_type(p, t) && (c.object_flags(t) & ast.OF_CONTAINS_SPREAD) == 0 {
+                let props = c.get_properties_of_type(p, t)
+                for j in 0..props.len() {
+                    let prop = props.at(c, j)
+                    c.table_set(names, c.sym_name(p, prop), prop)
+                }
+            }
+        }
+        let properties = Syms {}
+        for i in 0..c.table_len(p, names) { properties = c.append_syms(properties, c.table_entry(p, names, i).symbol) }
+        c.widening_contexts[at].resolved_properties = properties
+    }
+    c.widening_contexts[at].resolved_properties
 }
 
 // checker.go:19030
 pub fn Checker.get_siblings_of_context(mut c: Checker, p: ast.Program, context: WideningContext) -> Tys {
-    base.todo("check: getSiblingsOfContext")
+    let at = context.id.to_u64()
+    if c.widening_contexts[at].siblings.is_nil() {
+        let siblings: Vec<ast.Ty> = []
+        let parents = c.get_siblings_of_context(p, c.widening_contexts[at].parent)
+        for i in 0..parents.len() {
+            let t = parents.at(c, i)
+            if c.is_object_literal_type(p, t) {
+                let prop = c.get_property_of_object_type(p, t, c.widening_contexts[at].property_name)
+                if prop.id != 0 {
+                    let parts = c.distributed(c.get_type_of_symbol(p, prop))
+                    for j in 0..parts.len() { siblings.push(parts.at(c, j)) }
+                }
+            }
+        }
+        c.widening_contexts[at].siblings = c.tys(siblings)
+    }
+    c.widening_contexts[at].siblings
 }
 
 // checker.go:19046
 pub fn Checker.get_undefined_property(mut c: Checker, p: ast.Program, prop: ast.Sym) -> ast.Sym {
-    base.todo("check: getUndefinedProperty")
+    let cached = c.undefined_properties.get(id_key(prop.id))
+    if cached.id != 0 { return cached }
+    let result = c.create_symbol_with_type(p, prop, c.undefined_or_missing_type)
+    c.set_sym_flags(result, c.sym_flags(p, result) | ast.SF_OPTIONAL)
+    c.undefined_properties.set(id_key(prop.id), result)
+    result
 }
 
 // checker.go:19056
@@ -443,17 +608,89 @@ pub fn Checker.get_type_of_enum_member(mut c: Checker, p: ast.Program, symbol: a
 
 // checker.go:19064
 pub fn Checker.get_type_of_accessors(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfAccessors")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id != 0 { return c.value_symbol_links.rows[at].resolved_type }
+    if !c.push_type_resolution(.Symbol(symbol), .Type) { return c.error_type }
+    let getter = c.get_declaration_of_kind(p, symbol, .GetAccessor)
+    let setter = c.get_declaration_of_kind(p, symbol, .SetAccessor)
+    let ds = c.sym_declarations(p, symbol)
+    let accessor = ast.Node {}
+    for i in 0..ds.len() {
+        let d = ds.at(c, p, i)
+        if p.tree.is_auto_accessor_property_declaration(d) { accessor = d; break }
+    }
+    let t = c.get_annotated_accessor_type(p, getter)
+    if t.id == 0 { t = c.get_annotated_accessor_type(p, setter) }
+    if t.id == 0 { t = c.get_annotated_accessor_type(p, accessor) }
+    if t.id == 0 && getter.id != 0 && p.tree.body(getter).id != 0 { t = c.get_return_type_from_body(p, getter, ast.MODE_NORMAL) }
+    if t.id == 0 && accessor.id != 0 { t = c.get_widened_type_for_variable_like_declaration(p, accessor, true) }
+    if t.id == 0 {
+        if setter.id != 0 && !is_private_within_ambient(p, setter) {
+            c.error_or_suggestion(p, c.no_implicit_any, setter, diag.PROPERTY_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_ITS_SET_ACCESSOR_LACKS_A_PARAMETER_TYPE_ANNOTATION, [.Text(c.symbol_to_string(p, symbol))])
+        } else if getter.id != 0 && !is_private_within_ambient(p, getter) {
+            c.error_or_suggestion(p, c.no_implicit_any, getter, diag.PROPERTY_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_ITS_GET_ACCESSOR_LACKS_A_RETURN_TYPE_ANNOTATION, [.Text(c.symbol_to_string(p, symbol))])
+        } else if accessor.id != 0 && !is_private_within_ambient(p, accessor) {
+            c.error_or_suggestion(p, c.no_implicit_any, accessor, diag.MEMBER_0_IMPLICITLY_HAS_AN_1_TYPE, [.Text(c.symbol_to_string(p, symbol)), .Atom(c.atom(p, "any"))])
+        }
+        t = c.any_type
+    }
+    if !c.pop_type_resolution() {
+        let msg = diag.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION
+        if c.get_annotated_accessor_type_node(p, getter).id != 0 {
+            let _ = c.error(p, getter, msg, [.Text(c.symbol_to_string(p, symbol))])
+        } else if c.get_annotated_accessor_type_node(p, setter).id != 0 || c.get_annotated_accessor_type_node(p, accessor).id != 0 {
+            let _ = c.error(p, setter, msg, [.Text(c.symbol_to_string(p, symbol))])
+        } else if getter.id != 0 && c.no_implicit_any {
+            let _ = c.error(p, getter, diag.X_0_IMPLICITLY_HAS_RETURN_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_RETURN_TYPE_ANNOTATION_AND_IS_REFERENCED_DIRECTLY_OR_IND_51804dfbf, [.Text(c.symbol_to_string(p, symbol))])
+        }
+        t = c.any_type
+    }
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 { c.value_symbol_links.rows[at].resolved_type = t }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:19119
 pub fn Checker.get_write_type_of_accessors(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getWriteTypeOfAccessors")
+    let at = c.value_symbol_extra.place(symbol.id)
+    if c.value_symbol_extra.rows[at].write_type.id == 0 {
+        if !c.push_type_resolution(.Symbol(symbol), .WriteType) { return c.error_type }
+        let setter = c.get_declaration_of_kind(p, symbol, .SetAccessor)
+        if setter.id == 0 {
+            let prop = c.get_declaration_of_kind(p, symbol, .PropertyDeclaration)
+            if prop.id != 0 && p.tree.is_auto_accessor_property_declaration(prop) { setter = prop }
+        }
+        let t = c.get_annotated_accessor_type(p, setter)
+        if !c.pop_type_resolution() {
+            if c.get_annotated_accessor_type_node(p, setter).id != 0 {
+                let _ = c.error(p, setter, diag.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION, [.Text(c.symbol_to_string(p, symbol))])
+            }
+            t = c.any_type
+        }
+        if c.value_symbol_extra.rows[at].write_type.id == 0 {
+            c.value_symbol_extra.rows[at].write_type = if t.id != 0 { t } else { c.get_type_of_accessors(p, symbol) }
+        }
+    }
+    c.value_symbol_extra.rows[at].write_type
 }
 
 // checker.go:19151
 pub fn Checker.get_type_of_alias(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfAlias")
+    let at = c.value_symbol_links.place(symbol.id)
+    if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+        if !c.push_type_resolution(.Symbol(symbol), .Type) { return c.error_type }
+        let target = c.resolve_alias(p, symbol)
+        let exported = c.get_target_of_alias_declaration(p, c.get_declaration_of_alias_symbol(p, symbol), false)
+        if c.value_symbol_links.rows[at].resolved_type.id == 0 {
+            c.value_symbol_links.rows[at].resolved_type = if (c.get_symbol_flags(p, target) & ast.SF_VALUE) != 0 {
+                c.get_type_of_symbol(p, target)
+            } else { c.error_type }
+        }
+        if !c.pop_type_resolution() {
+            let _ = c.report_circularity_error(p, if exported.id != 0 { exported } else { symbol })
+            if c.value_symbol_links.rows[at].resolved_type.id == 0 { c.value_symbol_links.rows[at].resolved_type = c.error_type }
+        }
+    }
+    c.value_symbol_links.rows[at].resolved_type
 }
 
 // checker.go:19182
@@ -521,12 +758,23 @@ pub fn Checker.is_var_const_like(mut c: Checker, p: ast.Program, node: ast.Node)
 
 // checker.go:19256
 pub fn Checker.get_effective_property_name_for_property_name_node(mut c: Checker, p: ast.Program, node: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: getEffectivePropertyNameForPropertyNameNode")
+    let name = c.atom(p, p.tree.get_property_name_for_property_name_node(node, p.atoms))
+    if name != ast.ATOM_INTERNAL_MISSING { return (name, true) }
+    if p.kind(node) == .ComputedPropertyName {
+        let at = c.computed_name_links.place(node.id)
+        let cached = c.computed_name_links.rows[at]
+        if cached.has_name != .Unknown { return (cached.name, cached.has_name == .True) }
+        let result = c.try_get_name_from_type(p, c.get_type_of_expression(p, p.tree.expression(node)))
+        c.computed_name_links.rows[at].name = result.0
+        c.computed_name_links.rows[at].has_name = if result.1 { .True } else { .False }
+        return result
+    }
+    (ast.Atom {}, false)
 }
 
 // checker.go:19275
 pub fn Checker.try_get_name_from_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> (ast.Atom, bool) {
-    base.todo("check: tryGetNameFromType")
+    if c.is_type_usable_as_property_name(p, t) { (c.get_property_name_from_type(p, t), true) } else { (ast.Atom {}, false) }
 }
 
 // checker.go:19290
