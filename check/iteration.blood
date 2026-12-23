@@ -3,145 +3,653 @@ namespace check
 
 // checker.go:6320
 pub fn Checker.check_iterated_type_or_element_type(mut c: Checker, p: ast.Program, use_: u32, input_type: ast.Ty, sent_type: ast.Ty, error_node: ast.Node) -> ast.Ty {
-    base.todo("check: checkIteratedTypeOrElementType")
+    if c.is_type_any(p, input_type) {
+        return input_type
+    }
+    let t = c.get_iterated_type_or_element_type(p, use_, input_type, sent_type, error_node, true)
+    if t.id != 0 {
+        return t
+    }
+    c.any_type
 }
 
 // checker.go:6331
 pub fn Checker.get_iterated_type_or_element_type(mut c: Checker, p: ast.Program, use_: u32, input_type: ast.Ty, sent_type: ast.Ty, error_node: ast.Node, check_assignability: bool) -> ast.Ty {
-    base.todo("check: getIteratedTypeOrElementType")
+    let allow_async_iterables = (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0
+    if input_type == c.never_type {
+        if error_node.id != 0 {
+            let _ = c.report_type_not_iterable_error(p, error_node, input_type, allow_async_iterables)
+        }
+        return ast.Ty {}
+    }
+    let iterable_exists = c.global_type(p, .Iterable) != c.empty_generic_type
+    let possible_out_of_bounds = c.options.no_unchecked_indexed_access && (use_ & ast.ITER_POSSIBLY_OUT_OF_BOUNDS) != 0
+    if iterable_exists || allow_async_iterables {
+        let iteration_types = c.get_iteration_types_of_iterable(p, input_type, use_, if iterable_exists { error_node } else { ast.Node {} })
+        if check_assignability {
+            if iteration_types.next_type.id != 0 {
+                let diagnostic = if (use_ & ast.ITER_FOR_OF_FLAG) != 0 {
+                    diag.CANNOT_ITERATE_VALUE_BECAUSE_THE_NEXT_METHOD_OF_ITS_ITERATOR_EXPECTS_TYPE_1_BUT_FOR_OF_WILL_ALWAYS_SEND_0
+                } else if (use_ & ast.ITER_SPREAD_FLAG) != 0 {
+                    diag.CANNOT_ITERATE_VALUE_BECAUSE_THE_NEXT_METHOD_OF_ITS_ITERATOR_EXPECTS_TYPE_1_BUT_ARRAY_SPREAD_WILL_ALWAYS_SEND_0
+                } else if (use_ & ast.ITER_DESTRUCTURING_FLAG) != 0 {
+                    diag.CANNOT_ITERATE_VALUE_BECAUSE_THE_NEXT_METHOD_OF_ITS_ITERATOR_EXPECTS_TYPE_1_BUT_ARRAY_DESTRUCTURING_WILL_ALWAYS_SEND_0
+                } else if (use_ & ast.ITER_YIELD_STAR_FLAG) != 0 {
+                    diag.CANNOT_DELEGATE_ITERATION_TO_VALUE_BECAUSE_THE_NEXT_METHOD_OF_ITS_ITERATOR_EXPECTS_TYPE_1_BUT_THE_CONTAINING_GENERATOR_d9299770d
+                } else {
+                    diag.Message.none()
+                }
+                if diagnostic.id != 0 {
+                    let _ = c.check_type_assignable_to(p, sent_type, iteration_types.next_type, error_node, diagnostic)
+                }
+            }
+        }
+        if iteration_types.yield_type.id != 0 || iterable_exists {
+            if iteration_types.yield_type.id == 0 {
+                return ast.Ty {}
+            }
+            if possible_out_of_bounds {
+                return c.include_undefined_in_index_signature(p, iteration_types.yield_type)
+            }
+            return iteration_types.yield_type
+        }
+    }
+    let array_type = input_type
+    let has_string_constituent = false
+    // If strings are permitted, remove any string-like constituents from the array type.
+    // This allows us to find other non-string element types from an array unioned with
+    // a string.
+    if (use_ & ast.ITER_ALLOWS_STRING_INPUT_FLAG) != 0 {
+        if (c.flags(array_type) & ast.TF_UNION) != 0 {
+            // After we remove all types that are StringLike, we will know if there was a string constituent
+            // based on whether the result of filter is a new array.
+            let array_types = c.types_of(input_type)
+            let filtered_types: Vec<ast.Ty> = []
+            for i in 0..array_types.len() {
+                let u = array_types.at(c, i)
+                if (c.flags(u) & ast.TF_STRING_LIKE) == 0 { filtered_types.push(u) }
+            }
+            if filtered_types.len() != array_types.len().to_u64() {
+                array_type = c.get_union_type_ex(p, filtered_types, UnionReduction.Subtype, TypeAlias {}, ast.Ty {})
+            }
+        } else if (c.flags(array_type) & ast.TF_STRING_LIKE) != 0 {
+            array_type = c.never_type
+        }
+        has_string_constituent = array_type != input_type
+        if has_string_constituent {
+            // Now that we've removed all the StringLike types, if no constituents remain, then the entire
+            // arrayOrStringType was a string.
+            if (c.flags(array_type) & ast.TF_NEVER) != 0 {
+                if possible_out_of_bounds {
+                    return c.include_undefined_in_index_signature(p, c.string_type)
+                }
+                return c.string_type
+            }
+        }
+    }
+    if !c.is_array_like_type(p, array_type) {
+        if error_node.id != 0 {
+            // Which error we report depends on whether we allow strings or if there was a
+            // string constituent. For example, if the input type is number | string, we
+            // want to say that number is not an array type. But if the input was just
+            // number and string input is allowed, we want to say that number is not an
+            // array type or a string type.
+            let allows_strings = (use_ & ast.ITER_ALLOWS_STRING_INPUT_FLAG) != 0 && !has_string_constituent
+            let (default_diagnostic, maybe_missing_await) = c.get_iteration_diagnostic_details(p, use_, input_type, allows_strings)
+            let awaited = maybe_missing_await && c.get_awaited_type_of_promise(p, array_type).id != 0
+            let text = c.type_to_string(p, array_type, ast.Node {})
+            let _ = c.error_and_maybe_suggest_await(p, error_node, awaited, default_diagnostic, [.Text(text)])
+        }
+        if has_string_constituent {
+            if possible_out_of_bounds {
+                return c.include_undefined_in_index_signature(p, c.string_type)
+            }
+            return c.string_type
+        }
+        return ast.Ty {}
+    }
+    let array_element_type = c.get_index_type_of_type(p, array_type, c.number_type)
+    if has_string_constituent && array_element_type.id != 0 {
+        // This is just an optimization for the case where arrayOrStringType is string | string[]
+        if (c.flags(array_element_type) & ast.TF_STRING_LIKE) != 0 && !c.options.no_unchecked_indexed_access {
+            return c.string_type
+        }
+        if possible_out_of_bounds {
+            return c.get_union_type_ex(p, [array_element_type, c.string_type, c.undefined_type], UnionReduction.Subtype, TypeAlias {}, ast.Ty {})
+        }
+        return c.get_union_type_ex(p, [array_element_type, c.string_type], UnionReduction.Subtype, TypeAlias {}, ast.Ty {})
+    }
+    if (use_ & ast.ITER_POSSIBLY_OUT_OF_BOUNDS) != 0 {
+        return c.include_undefined_in_index_signature(p, array_element_type)
+    }
+    array_element_type
 }
 
 // checker.go:6441
 pub fn Checker.get_iteration_type_of_generator_function_return_type(mut c: Checker, p: ast.Program, type_kind: IterationTypeKind, return_type: ast.Ty, is_async_generator: bool) -> ast.Ty {
-    base.todo("check: getIterationTypeOfGeneratorFunctionReturnType")
+    if c.is_type_any(p, return_type) {
+        return ast.Ty {}
+    }
+    let iteration_types = c.get_iteration_types_of_generator_function_return_type(p, return_type, is_async_generator)
+    c.iteration_types_get_type(p, iteration_types, type_kind)
 }
 
 // checker.go:6449
 pub fn Checker.get_iteration_types_of_generator_function_return_type(mut c: Checker, p: ast.Program, t: ast.Ty, is_async_generator: bool) -> IterationTypes {
-    base.todo("check: getIterationTypesOfGeneratorFunctionReturnType")
+    if c.is_type_any(p, t) {
+        return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+    }
+    let use_ = if is_async_generator { ast.ITER_ASYNC_GENERATOR_RETURN_TYPE } else { ast.ITER_GENERATOR_RETURN_TYPE }
+    let resolver = if is_async_generator { IterationTypesResolver.Async } else { IterationTypesResolver.Sync }
+    let result = c.get_iteration_types_of_iterable(p, t, use_, ast.Node {})
+    if c.iteration_types_has_types(p, result) {
+        return result
+    }
+    c.get_iteration_types_of_iterator(p, t, resolver, ast.Node {}, DiagnosticOutput {})
 }
 
 // checker.go:6463
 pub fn Checker.get_iteration_type_of_iterable(mut c: Checker, p: ast.Program, use_: u32, type_kind: IterationTypeKind, input_type: ast.Ty, error_node: ast.Node) -> ast.Ty {
-    base.todo("check: getIterationTypeOfIterable")
+    if c.is_type_any(p, input_type) {
+        return ast.Ty {}
+    }
+    let iteration_types = c.get_iteration_types_of_iterable(p, input_type, use_, error_node)
+    c.iteration_types_get_type(p, iteration_types, type_kind)
 }
 
 // checker.go:6490
 pub fn Checker.get_iteration_types_of_iterable(mut c: Checker, p: ast.Program, t: ast.Ty, use_: u32, error_node: ast.Node) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIterable")
+    let t2 = c.get_reduced_type(p, t)
+    if c.is_type_any(p, t2) {
+        return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+    }
+    let key = pair_key(t2.id, use_ & ast.ITER_CACHE_FLAGS, 0)
+    // If we are reporting errors and encounter a cached `noIterationTypes`, we should ignore the cached value and continue as if nothing was cached.
+    // In addition, we should not cache any new results for this call.
+    let no_cache = false
+    if c.iteration_types_cache.has(key) {
+        let cached = c.iteration_types_cache.get(key)
+        if error_node.id == 0 || c.iteration_types_has_types(p, cached) {
+            return cached
+        }
+        no_cache = true
+    }
+    let result = c.get_iteration_types_of_iterable_worker(p, t2, use_, error_node)
+    if !no_cache {
+        c.iteration_types_cache.set(key, result)
+    }
+    result
 }
 
 // checker.go:6512
 pub fn Checker.get_iteration_types_of_iterable_worker(mut c: Checker, p: ast.Program, t: ast.Ty, use_: u32, error_node: ast.Node) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIterableWorker")
+    if (c.flags(t) & ast.TF_UNION) != 0 {
+        let types = c.types_of(t)
+        let all_iteration_types: Vec<IterationTypes> = Vec.with_capacity(types.len().to_u64())
+        for i in 0..types.len() {
+            let constituent = types.at(c, i)
+            let iteration_types = c.get_iteration_types_of_iterable_worker(p, constituent, use_, ast.Node {})
+            if !c.iteration_types_has_types(p, iteration_types) {
+                if error_node.id != 0 {
+                    c.add_deferred_diagnostic(.TypeNotIterable {
+                        node: error_node, t, allow_async_iterables: (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0, related: Diagnostics {}
+                    })
+                }
+                return IterationTypes {}
+            }
+            all_iteration_types.push(iteration_types)
+        }
+        return c.combine_iteration_types(p, all_iteration_types)
+    }
+    let output = c.open_output()
+    if (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0 {
+        let iteration_types = c.get_iteration_types_of_iterable_fast(p, t, .Async)
+        if c.iteration_types_has_types(p, iteration_types) {
+            let result = if (use_ & ast.ITER_FOR_OF_FLAG) != 0 {
+                c.get_async_from_sync_iteration_types(p, iteration_types, error_node)
+            } else { iteration_types }
+            let _ = c.close_output(output)
+            return result
+        }
+        let slow_types = c.get_iteration_types_of_iterable_slow(p, t, .Async, error_node, output)
+        if c.iteration_types_has_types(p, slow_types) {
+            let diags = c.close_output(output)
+            for i in 0..diags.len() { let _ = c.add_diagnostic(p, diags[i]) }
+            return slow_types
+        }
+    }
+    if (use_ & ast.ITER_ALLOWS_SYNC_ITERABLES_FLAG) != 0 {
+        let iteration_types = c.get_iteration_types_of_iterable_fast(p, t, .Sync)
+        if c.iteration_types_has_types(p, iteration_types) {
+            if (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0 {
+                let result = c.get_async_from_sync_iteration_types(p, iteration_types, error_node)
+                let _ = c.close_output(output)
+                return result
+            }
+            let _ = c.close_output(output)
+            return iteration_types
+        }
+        let slow_types = c.get_iteration_types_of_iterable_slow(p, t, .Sync, error_node, output)
+        if c.iteration_types_has_types(p, slow_types) {
+            let diags = c.close_output(output)
+            for i in 0..diags.len() { let _ = c.add_diagnostic(p, diags[i]) }
+            if (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0 {
+                return c.get_async_from_sync_iteration_types(p, slow_types, error_node)
+            }
+            return slow_types
+        }
+    }
+    let diags = c.close_output(output)
+    if error_node.id != 0 {
+        // We defer the diagnostic because TypeToString may attempt to resolve symbols that are already being
+        // resolved, possibly causing circularities.
+        let related = c.diagnostics(diags)
+        c.add_deferred_diagnostic(.TypeNotIterable {
+            node: error_node, t, allow_async_iterables: (use_ & ast.ITER_ALLOWS_ASYNC_ITERABLES_FLAG) != 0, related
+        })
+    }
+    IterationTypes {}
 }
 
 // checker.go:6582
 pub fn Checker.get_iteration_types_of_iterable_fast(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIterableFast")
+    // As an optimization, if the type is an instantiation of the following global type, then
+    // just grab its related type arguments:
+    // - `Iterable<T, TReturn, TNext>` or `AsyncIterable<T, TReturn, TNext>`
+    // - `IteratorObject<T, TReturn, TNext>` or `AsyncIteratorObject<T, TReturn, TNext>`
+    // - `IterableIterator<T, TReturn, TNext>` or `AsyncIterableIterator<T, TReturn, TNext>`
+    // - `Generator<T, TReturn, TNext>` or `AsyncGenerator<T, TReturn, TNext>`
+    if c.is_reference_to_type(p, t, c.global_type(p, r.iterable_type(false))) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.iterator_object_type())) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.iterable_iterator_type(false))) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.generator_type())) {
+        let type_arguments = c.get_type_arguments(p, t)
+        return c.get_resolved_iteration_types(p, r, type_arguments.at(c, 0), type_arguments.at(c, 1), type_arguments.at(c, 2))
+    }
+    // As an optimization, if the type is an instantiation of one of the following global types, then
+    // just grab the related type argument:
+    // - `ArrayIterator<T>`
+    // - `MapIterator<T>`
+    // - `SetIterator<T>`
+    // - `StringIterator<T>`
+    // - `ReadableStreamAsyncIterator<T>`
+    if c.is_reference_to_some_type(p, t, c.global_builtin_iterator_types(p, r)) {
+        let type_arguments = c.get_type_arguments(p, t)
+        let yield_type = type_arguments.at(c, 0)
+        let return_type = c.get_builtin_iterator_return_type(p)
+        return c.get_resolved_iteration_types(p, r, yield_type, return_type, c.unknown_type)
+    }
+    IterationTypes {}
+}
+
+/// Go: IterationTypesResolver.getResolvedIterationTypes.
+priv fn Checker.get_resolved_iteration_types(mut c: Checker, p: ast.Program, r: IterationTypesResolver, yield_type: ast.Ty, return_type: ast.Ty, next_type: ast.Ty) -> IterationTypes {
+    let resolved_yield = c.resolve_iteration_type(p, r, yield_type, ast.Node {})
+    let resolved_return = c.resolve_iteration_type(p, r, return_type, ast.Node {})
+    IterationTypes {
+        yield_type: if resolved_yield.id != 0 { resolved_yield } else { yield_type },
+        return_type: if resolved_return.id != 0 { resolved_return } else { return_type },
+        next_type
+    }
 }
 
 // checker.go:6617
 pub fn Checker.is_reference_to_type(c: Checker, p: ast.Program, t: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: isReferenceToType")
+    t.id != 0 && (c.object_flags(t) & ast.OF_REFERENCE) != 0 && c.target(t) == target
 }
 
 // checker.go:6621
 pub fn Checker.is_reference_to_some_type(c: Checker, p: ast.Program, t: ast.Ty, targets: Tys) -> bool {
-    base.todo("check: isReferenceToSomeType")
+    t.id != 0 && (c.object_flags(t) & ast.OF_REFERENCE) != 0 && targets.contains(c, c.target(t))
 }
 
 // checker.go:6625
 pub fn Checker.get_builtin_iterator_return_type(c: Checker, p: ast.Program) -> ast.Ty {
-    base.todo("check: getBuiltinIteratorReturnType")
+    if c.strict_builtin_iterator_return { c.undefined_type } else { c.any_type }
 }
 
 // checker.go:6629 IterationTypes.hasTypes
 pub fn Checker.iteration_types_has_types(c: Checker, p: ast.Program, t: IterationTypes) -> bool {
-    base.todo("check: IterationTypes.hasTypes")
+    t.yield_type.id != 0 || t.return_type.id != 0 || t.next_type.id != 0
 }
 
 // checker.go:6633 IterationTypes.getType
 pub fn Checker.iteration_types_get_type(c: Checker, p: ast.Program, t: IterationTypes, type_kind: IterationTypeKind) -> ast.Ty {
-    base.todo("check: IterationTypes.getType")
+    match type_kind {
+        .Yield => t.yield_type,
+        .Return => t.return_type,
+        .Next => t.next_type
+    }
 }
 
 // checker.go:6645
 pub fn Checker.combine_iteration_types(mut c: Checker, p: ast.Program, iteration_types: [IterationTypes]) -> IterationTypes {
-    base.todo("check: combineIterationTypes")
+    let yield_type = c.get_iteration_type_union(p, iteration_types, { _c, _p, t => t.yield_type })
+    let return_type = c.get_iteration_type_union(p, iteration_types, { _c, _p, t => t.return_type })
+    let next_type = c.get_iteration_type_union(p, iteration_types, { _c, _p, t => t.next_type })
+    IterationTypes { yield_type, return_type, next_type }
 }
 
 // checker.go:6653
 pub fn Checker.get_iteration_type_union(mut c: Checker, p: ast.Program, iteration_types: [IterationTypes], f: (mut Checker, ast.Program, IterationTypes) -> ast.Ty) -> ast.Ty {
-    base.todo("check: getIterationTypeUnion")
+    let types: Vec<ast.Ty> = []
+    for t in iteration_types {
+        let u = f(mut c, p, t)
+        if u.id != 0 { types.push(u) }
+    }
+    if types.len() == 0 {
+        return ast.Ty {}
+    }
+    c.get_union_type(p, types)
 }
 
 // checker.go:6661
 pub fn Checker.get_async_from_sync_iteration_types(mut c: Checker, p: ast.Program, iteration_types: IterationTypes, error_node: ast.Node) -> IterationTypes {
-    base.todo("check: getAsyncFromSyncIterationTypes")
+    if !c.iteration_types_has_types(p, iteration_types)
+        || iteration_types.yield_type == c.any_type && iteration_types.return_type == c.any_type && iteration_types.next_type == c.any_type {
+        return iteration_types
+    }
+    // if we're requesting diagnostics, report errors for a missing `Awaited<T>`.
+    if error_node.id != 0 {
+        let _ = c.global_symbol(p, .Awaited)
+    }
+    let yield_type = c.get_awaited_type_ex(p, iteration_types.yield_type, error_node, diag.Message.none(), [])
+    let return_type = c.get_awaited_type_ex(p, iteration_types.return_type, error_node, diag.Message.none(), [])
+    IterationTypes {
+        yield_type: if yield_type.id != 0 { yield_type } else { c.any_type },
+        return_type: if return_type.id != 0 { return_type } else { c.any_type },
+        next_type: iteration_types.next_type
+    }
 }
 
 // checker.go:6685
 pub fn Checker.get_iteration_types_of_iterable_slow(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver, error_node: ast.Node, diagnostic_output: DiagnosticOutput) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIterableSlow")
+    let symbol_name = c.atom(p, r.iterator_symbol_name())
+    let property_name = c.get_property_name_for_known_symbol_name(p, symbol_name)
+    let method = c.get_property_of_type(p, t, property_name)
+    if method.id != 0 && (c.sym_flags(p, method) & ast.SF_OPTIONAL) == 0 {
+        let method_type = c.get_type_of_symbol(p, method)
+        if c.is_type_any(p, method_type) {
+            return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+        }
+        let all_signatures = c.get_signatures_of_type(p, method_type, .Call)
+        let valid_signatures: Vec<ast.Sig> = []
+        for i in 0..all_signatures.len() {
+            let sig = all_signatures.at(c, i)
+            if c.get_min_argument_count(p, sig) == 0 { valid_signatures.push(sig) }
+        }
+        if valid_signatures.len() != 0 {
+            let return_types: Vec<ast.Ty> = []
+            for i in 0..valid_signatures.len() {
+                return_types.push(c.get_return_type_of_signature(p, valid_signatures[i]))
+            }
+            let iterator_type = c.get_intersection_type(p, return_types)
+            return c.get_iteration_types_of_iterator_worker(p, iterator_type, r, error_node, diagnostic_output)
+        }
+        if error_node.id != 0 && all_signatures.len() != 0 {
+            let checked_iterable = c.global_type(p, r.iterable_type(true))
+            let _ = c.check_type_assignable_to_ex(p, t, checked_iterable, error_node, diag.Message.none(), diagnostic_output)
+        }
+    }
+    IterationTypes {}
 }
 
 // checker.go:6710
 pub fn Checker.get_iteration_types_of_iterator(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver, error_node: ast.Node, diagnostic_output: DiagnosticOutput) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIterator")
+    c.get_iteration_types_of_iterator_worker(p, t, r, error_node, diagnostic_output)
 }
 
 // checker.go:6720
 pub fn Checker.get_iteration_types_of_iterator_worker(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver, error_node: ast.Node, diagnostic_output: DiagnosticOutput) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIteratorWorker")
+    if c.is_type_any(p, t) {
+        return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+    }
+    let iteration_types = c.get_iteration_types_of_iterator_fast(p, t, r)
+    if c.iteration_types_has_types(p, iteration_types) {
+        return iteration_types
+    }
+    c.get_iteration_types_of_iterator_slow(p, t, r, error_node, diagnostic_output)
 }
 
 // checker.go:6731
 pub fn Checker.get_iteration_types_of_iterator_fast(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIteratorFast")
+    // As an optimization, if the type is an instantiation of the following global type, then
+    // just grab its related type arguments:
+    // - `Iterable<T, TReturn, TNext>` or `AsyncIterable<T, TReturn, TNext>`
+    // - `IteratorObject<T, TReturn, TNext>` or `AsyncIteratorObject<T, TReturn, TNext>`
+    // - `IterableIterator<T, TReturn, TNext>` or `AsyncIterableIterator<T, TReturn, TNext>`
+    // - `Generator<T, TReturn, TNext>` or `AsyncGenerator<T, TReturn, TNext>`
+    if c.is_reference_to_type(p, t, c.global_type(p, r.iterator_type())) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.iterator_object_type())) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.iterable_iterator_type(false))) ||
+        c.is_reference_to_type(p, t, c.global_type(p, r.generator_type())) {
+        let type_arguments = c.get_type_arguments(p, t)
+        return c.get_resolved_iteration_types(p, r, type_arguments.at(c, 0), type_arguments.at(c, 1), type_arguments.at(c, 2))
+    }
+    // As an optimization, if the type is an instantiation of one of the following global types, then
+    // just grab the related type argument:
+    // - `ArrayIterator<T>`
+    // - `MapIterator<T>`
+    // - `SetIterator<T>`
+    // - `StringIterator<T>`
+    // - `ReadableStreamAsyncIterator<T>`
+    if c.is_reference_to_some_type(p, t, c.global_builtin_iterator_types(p, r)) {
+        let type_arguments = c.get_type_arguments(p, t)
+        let yield_type = type_arguments.at(c, 0)
+        let return_type = c.get_builtin_iterator_return_type(p)
+        return c.get_resolved_iteration_types(p, r, yield_type, return_type, c.unknown_type)
+    }
+    IterationTypes {}
 }
 
 // checker.go:6758
 pub fn Checker.get_iteration_types_of_iterator_slow(mut c: Checker, p: ast.Program, t: ast.Ty, r: IterationTypesResolver, error_node: ast.Node, diagnostic_output: DiagnosticOutput) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIteratorSlow")
+    let next_types = c.get_iteration_types_of_method(p, t, r, ast.ATOM_NEXT, error_node, diagnostic_output)
+    let return_types = c.get_iteration_types_of_method(p, t, r, ast.ATOM_RETURN, error_node, diagnostic_output)
+    let throw_types = c.get_iteration_types_of_method(p, t, r, ast.ATOM_THROW, error_node, diagnostic_output)
+    c.combine_iteration_types(p, [next_types, return_types, throw_types])
 }
 
 // checker.go:6766
 pub fn Checker.get_iteration_types_of_method(mut c: Checker, p: ast.Program, t: ast.Ty, resolver: IterationTypesResolver, method_name: ast.Atom, error_node: ast.Node, diagnostic_output: DiagnosticOutput) -> IterationTypes {
-    base.todo("check: getIterationTypesOfMethod")
+    let method = c.get_property_of_type(p, t, method_name)
+    // Ignore 'return' or 'throw' if they are missing.
+    if method.id == 0 && method_name != ast.ATOM_NEXT {
+        return IterationTypes {}
+    }
+    let method_type = ast.Ty {}
+    if method.id != 0 && !(method_name == ast.ATOM_NEXT && (c.sym_flags(p, method) & ast.SF_OPTIONAL) != 0) {
+        if method_name == ast.ATOM_NEXT {
+            method_type = c.get_type_of_symbol(p, method)
+        } else {
+            method_type = c.get_type_with_facts(p, c.get_type_of_symbol(p, method), ast.FACT_NE_UNDEFINED_OR_NULL)
+        }
+    }
+    if c.is_type_any(p, method_type) {
+        return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+    }
+    // Both async and non-async iterators *must* have a `next` method.
+    let method_signatures = Sigs {}
+    if method_type.id != 0 {
+        method_signatures = c.get_signatures_of_type(p, method_type, .Call)
+    }
+    if method_signatures.len() == 0 {
+        if error_node.id != 0 {
+            let diagnostic = if method_name == ast.ATOM_NEXT { resolver.must_have_a_next_method_diagnostic() } else { resolver.must_be_a_method_diagnostic() }
+            let d = c.new_diagnostic_for_node(p, error_node, diagnostic, [.Atom(method_name)])
+            c.report_diagnostic(p, d, diagnostic_output)
+        }
+        return IterationTypes {}
+    }
+    // If the method signature comes exclusively from the global iterator or generator type,
+    // create iteration types from its type arguments like `getIterationTypesOfIteratorFast`
+    // does (so as to remove `undefined` from the next and return types). We arrive here when
+    // a contextual type for a generator was not a direct reference to one of those global types,
+    // but looking up `methodType` referred to one of them (and nothing else). E.g., in
+    // `interface SpecialIterator extends Iterator<number> {}`, `SpecialIterator` is not a
+    // reference to `Iterator`, but its `next` member derives exclusively from `Iterator`.
+    let method_type_symbol = c.type_symbol(method_type)
+    if method_signatures.len() == 1 && method_type_symbol.id != 0 {
+        let global_generator_type = c.global_type(p, resolver.generator_type())
+        let global_iterator_type = c.global_type(p, resolver.iterator_type())
+        let is_generator_method = c.type_symbol(global_generator_type).id != 0
+            && c.table_get(p, c.sym_members(p, c.type_symbol(global_generator_type)), method_name) == method_type_symbol
+        let is_iterator_method = !is_generator_method && c.type_symbol(global_iterator_type).id != 0
+            && c.table_get(p, c.sym_members(p, c.type_symbol(global_iterator_type)), method_name) == method_type_symbol
+        if is_generator_method || is_iterator_method {
+            let type_parameters = c.interface_type_parameters(if is_generator_method { global_generator_type } else { global_iterator_type })
+            let mapper = c.mapper(method_type)
+            let next_type = ast.Ty {}
+            if method_name == ast.ATOM_NEXT {
+                let tp = type_parameters.at(c, 2)
+                next_type = if mapper.id == 0 { tp } else { c.get_mapped_type(p, tp, mapper) }
+            }
+            let ytp = type_parameters.at(c, 0)
+            let rtp = type_parameters.at(c, 1)
+            let yield_type = if mapper.id == 0 { ytp } else { c.get_mapped_type(p, ytp, mapper) }
+            let return_type = if mapper.id == 0 { rtp } else { c.get_mapped_type(p, rtp, mapper) }
+            return IterationTypes { yield_type, return_type, next_type }
+        }
+    }
+    // Extract the first parameter and return type of each signature.
+    let method_parameter_types: Vec<ast.Ty> = []
+    let method_return_types: Vec<ast.Ty> = []
+    for i in 0..method_signatures.len() {
+        let signature = method_signatures.at(c, i)
+        if method_name != ast.ATOM_THROW && c.signature(signature).parameters.len() != 0 {
+            method_parameter_types.push(c.get_type_at_position(p, signature, 0))
+        }
+        method_return_types.push(c.get_return_type_of_signature(p, signature))
+    }
+    // Resolve the *next* or *return* type from the first parameter of a `next()` or
+    // `return()` method, respectively.
+    let return_types: Vec<ast.Ty> = []
+    let next_type = ast.Ty {}
+    if method_name != ast.ATOM_THROW {
+        let method_parameter_type = if method_parameter_types.len() != 0 { c.get_union_type(p, method_parameter_types) } else { c.unknown_type }
+        if method_name == ast.ATOM_NEXT {
+            // The value of `next(value)` is *not* awaited by async generators
+            next_type = method_parameter_type
+        } else if method_name == ast.ATOM_RETURN {
+            // The value of `return(value)` *is* awaited by async generators
+            let resolved = c.resolve_iteration_type(p, resolver, method_parameter_type, error_node)
+            return_types.push(if resolved.id != 0 { resolved } else { c.any_type })
+        }
+    }
+    // Resolve the *yield* and *return* types from the return type of the method (i.e. `IteratorResult`)
+    let yield_type = ast.Ty {}
+    let method_return_type = if method_return_types.len() != 0 { c.get_intersection_type(p, method_return_types) } else { c.never_type }
+    let resolved_method_return = c.resolve_iteration_type(p, resolver, method_return_type, error_node)
+    let resolved_method_return_type = if resolved_method_return.id != 0 { resolved_method_return } else { c.any_type }
+    let iteration_types = c.get_iteration_types_of_iterator_result(p, resolved_method_return_type)
+    if !c.iteration_types_has_types(p, iteration_types) {
+        if error_node.id != 0 {
+            let d = c.new_diagnostic_for_node(p, error_node, resolver.must_have_a_value_diagnostic(), [.Atom(method_name)])
+            c.report_diagnostic(p, d, diagnostic_output)
+        }
+        yield_type = c.any_type
+        return_types.push(c.any_type)
+    } else {
+        yield_type = iteration_types.yield_type
+        return_types.push(iteration_types.return_type)
+    }
+    let return_union = c.get_union_type(p, return_types)
+    IterationTypes { yield_type, return_type: return_union, next_type }
 }
 
 // checker.go:6874
 pub fn Checker.get_iteration_types_of_iterator_result(mut c: Checker, p: ast.Program, t: ast.Ty) -> IterationTypes {
-    base.todo("check: getIterationTypesOfIteratorResult")
+    if c.is_type_any(p, t) {
+        return IterationTypes { yield_type: c.any_type, return_type: c.any_type, next_type: c.any_type }
+    }
+    // As an optimization, if the type is an instantiation of one of the global `IteratorYieldResult<T>`
+    // or `IteratorReturnResult<TReturn>` types, then just grab its type argument.
+    if c.is_reference_to_type(p, t, c.global_type(p, .IteratorYieldResult)) {
+        return IterationTypes { yield_type: c.get_type_arguments(p, t).at(c, 0), return_type: ast.Ty {}, next_type: ast.Ty {} }
+    }
+    if c.is_reference_to_type(p, t, c.global_type(p, .IteratorReturnResult)) {
+        return IterationTypes { yield_type: ast.Ty {}, return_type: c.get_type_arguments(p, t).at(c, 0), next_type: ast.Ty {} }
+    }
+    // Choose any constituents that can produce the requested iteration type.
+    let yield_iterator_result = c.filter_type(p, t, { c, p, u => c.is_yield_iterator_result(p, u) })
+    let yield_type = ast.Ty {}
+    if yield_iterator_result != c.never_type {
+        yield_type = c.get_type_of_property_of_type(p, yield_iterator_result, ast.ATOM_VALUE)
+    }
+    let return_iterator_result = c.filter_type(p, t, { c, p, u => c.is_return_iterator_result(p, u) })
+    let return_type = ast.Ty {}
+    if return_iterator_result != c.never_type {
+        return_type = c.get_type_of_property_of_type(p, return_iterator_result, ast.ATOM_VALUE)
+    }
+    if yield_type.id == 0 && return_type.id == 0 {
+        return IterationTypes {}
+    }
+    // From https://tc39.github.io/ecma262/#sec-iteratorresult-interface
+    // > ... If the iterator does not have a return value, `value` is `undefined`. In that case, the
+    // > `value` property may be absent from the conforming object if it does not inherit an explicit
+    // > `value` property.
+    IterationTypes { yield_type, return_type: if return_type.id != 0 { return_type } else { c.void_type }, next_type: ast.Ty {} }
 }
 
 // checker.go:6907
 pub fn Checker.is_yield_iterator_result(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isYieldIteratorResult")
+    c.is_iterator_result(p, t, .Yield)
 }
 
 // checker.go:6911
 pub fn Checker.is_return_iterator_result(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isReturnIteratorResult")
+    c.is_iterator_result(p, t, .Return)
 }
 
 // checker.go:6915
 pub fn Checker.is_iterator_result(mut c: Checker, p: ast.Program, t: ast.Ty, kind: IterationTypeKind) -> bool {
-    base.todo("check: isIteratorResult")
+    // From https://tc39.github.io/ecma262/#sec-iteratorresult-interface:
+    // > [done] is the result status of an iterator `next` method call. If the end of the iterator was reached `done` is `true`.
+    // > If the end was not reached `done` is `false` and a value is available.
+    // > If a `done` property (either own or inherited) does not exist, it is consider to have the value `false`.
+    let done_type = c.get_type_of_property_of_type(p, t, ast.ATOM_DONE)
+    let dt = if done_type.id != 0 { done_type } else { c.false_type }
+    c.is_type_assignable_to(p, if kind == IterationTypeKind.Yield { c.false_type } else { c.true_type }, dt)
 }
 
 // checker.go:6924
 pub fn Checker.report_type_not_iterable_error(mut c: Checker, p: ast.Program, error_node: ast.Node, t: ast.Ty, allow_async_iterables: bool) -> Diagnostic {
-    base.todo("check: reportTypeNotIterableError")
+    let message = if allow_async_iterables {
+        diag.TYPE_0_MUST_HAVE_A_SYMBOL_ASYNCITERATOR_METHOD_THAT_RETURNS_AN_ASYNC_ITERATOR
+    } else {
+        diag.TYPE_0_MUST_HAVE_A_SYMBOL_ITERATOR_METHOD_THAT_RETURNS_AN_ITERATOR
+    }
+    let parent = p.parent(error_node)
+    let suggest_await = c.get_awaited_type_of_promise(p, t).id != 0
+        || (!allow_async_iterables
+            && p.tree.is_for_of_statement(parent)
+            && p.expression(parent) == error_node
+            && c.global_type(p, .AsyncIterable) != c.empty_generic_type
+            && c.is_type_assignable_to(p, t, c.create_type_from_generic_global_type(p, c.global_type(p, .AsyncIterable), c.tys([c.any_type, c.any_type, c.any_type]))))
+    let text = c.type_to_string(p, t, ast.Node {})
+    c.error_and_maybe_suggest_await(p, error_node, suggest_await, message, [.Text(text)])
 }
 
 // checker.go:6939
 pub fn Checker.get_iteration_diagnostic_details(mut c: Checker, p: ast.Program, use_: u32, input_type: ast.Ty, allows_strings: bool) -> (diag.Message, bool) {
-    base.todo("check: getIterationDiagnosticDetails")
+    let yield_type = c.get_iteration_type_of_iterable(p, use_, .Yield, input_type, ast.Node {})
+    if yield_type.id != 0 {
+        return (diag.TYPE_0_CAN_ONLY_BE_ITERATED_THROUGH_WHEN_USING_THE_DOWNLEVELITERATION_FLAG_OR_WITH_A_TARGET_OF_ES2015_OR_HIGHER, false)
+    }
+    let symbol = c.type_symbol(input_type)
+    if symbol.id != 0 && is_es2015_or_later_iterable(p, c.atom_text(p, c.sym_name(p, symbol))) {
+        return (diag.TYPE_0_CAN_ONLY_BE_ITERATED_THROUGH_WHEN_USING_THE_DOWNLEVELITERATION_FLAG_OR_WITH_A_TARGET_OF_ES2015_OR_HIGHER, true)
+    }
+    if allows_strings {
+        return (diag.TYPE_0_IS_NOT_AN_ARRAY_TYPE_OR_A_STRING_TYPE, true)
+    }
+    (diag.TYPE_0_IS_NOT_AN_ARRAY_TYPE, true)
 }
 
 // checker.go:6953
 pub fn is_es2015_or_later_iterable(p: ast.Program, n: [u8]) -> bool {
-    base.todo("check: isES2015OrLaterIterable")
+    std.bytes.eq(n, "Float32Array") || std.bytes.eq(n, "Float64Array") || std.bytes.eq(n, "Int16Array")
+        || std.bytes.eq(n, "Int32Array") || std.bytes.eq(n, "Int8Array") || std.bytes.eq(n, "NodeList")
+        || std.bytes.eq(n, "Uint16Array") || std.bytes.eq(n, "Uint32Array") || std.bytes.eq(n, "Uint8Array")
+        || std.bytes.eq(n, "Uint8ClampedArray")
 }
