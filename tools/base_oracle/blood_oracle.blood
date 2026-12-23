@@ -1,403 +1,253 @@
 namespace base_oracle
 
-priv const FNV_OFFSET: u64 = 14695981039346656037u64
-priv const FNV_PRIME: u64 = 1099511628211u64
-priv const HEX_LO: [u8; 16] = b"0123456789abcdef"
-
-@overflow(wrap)
-priv fn splitmix64(mut state: u64) -> u64 {
-    state = state + 0x9e37_79b9_7f4a_7c15u64
-    let z: u64 = state
-    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
-    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
-    z ^ (z >> 31)
-}
-
-@overflow(wrap)
-priv fn fnv_step(h: u64, v: u64) -> u64 {
-    (h ^ v) * FNV_PRIME
-}
-
-priv fn push_hex_u64_16(mut buf: std.bytes.Bytes, x: u64) {
-    let sh: u64 = 60
-    loop {
-        buf.push_byte(HEX_LO[((x >> sh) & 0xFu64)])
-        if sh == 0 { break }
-        sh -= 4
-    }
-}
-
-priv fn push_hex_u32_min(mut buf: std.bytes.Bytes, x: u32) {
-    if x == 0 {
-        buf.push_byte('0')
-        return
-    }
-    let tmp: [u8; 8] = [0u8; 8]
-    let k: u64 = 0
-    let v: u32 = x
-    while v > 0 {
-        tmp[k] = HEX_LO[(v & 0xFu32).to_u64()]
-        v = v >> 4
-        k += 1
-    }
-    while k > 0 {
-        k -= 1
-        buf.push_byte(tmp[k])
-    }
-}
-
-priv fn push_hex_bytes(mut buf: std.bytes.Bytes, data: [u8]) {
-    for i in 0..data.len() {
-        let b: u8 = data[i]
-        buf.push_byte(HEX_LO[(b >> 4).to_u64()])
-        buf.push_byte(HEX_LO[(b & 0x0Fu8).to_u64()])
-    }
-}
-
-priv fn flush_buf(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn flush(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if buf.len() > 0 {
         std.sys.Stdio.write_out(buf.view_of())?
         buf.clear()
     }
 }
 
-priv fn emit_float_case(mut buf: std.bytes.Bytes, bits: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let n: base.jsnum.Number = base.jsnum.Number.from_bits(bits)
-    let start: u64 = buf.len()
-    base.jsnum.push_number_str(mut buf, n)
-    let end: u64 = buf.len()
-    let rt: base.jsnum.Number = base.jsnum.from_string(buf.view_range(start, end))
-    buf.push_byte('\t')
-    push_hex_u64_16(mut buf, rt.to_bits())
-    buf.push_byte('\n')
-    if buf.len() >= 65536 {
-        flush_buf(mut buf)?
-    }
+priv fn put(mut buf: std.bytes.Bytes, s: [u8]) {
+    buf.push_u64_le(s.len())
+    buf.push_bytes(s)
 }
 
-priv fn run_jsnum_floats(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let edges: [u64; 26] = [
-        0u64,
-        0x8000_0000_0000_0000u64,
-        0x7ff0_0000_0000_0000u64,
-        0xfff0_0000_0000_0000u64,
-        0x7ff8_0000_0000_0000u64,
-        1u64,
-        0x8000_0000_0000_0001u64,
-        0x000f_ffff_ffff_ffffu64,
-        0x0010_0000_0000_0000u64,
-        0x7fef_ffff_ffff_ffffu64,
-        0xffef_ffff_ffff_ffffu64,
-        0x3ff0_0000_0000_0000u64,
-        0xbff0_0000_0000_0000u64,
-        1e-6f64.to_bits(),
-        1e-7f64.to_bits(),
-        1e20f64.to_bits(),
-        1e21f64.to_bits(),
-        9007199254740991.0f64.to_bits(),
-        9007199254740992.0f64.to_bits(),
-        (-9007199254740991.0f64).to_bits(),
-        (-9007199254740992.0f64).to_bits(),
-        0.1f64.to_bits(),
-        0.2f64.to_bits(),
-        0.3f64.to_bits(),
-        std.f64.PI.to_bits(),
-        std.f64.E.to_bits(),
-    ]
-    for i in 0..edges.len() {
-        emit_float_case(mut buf, edges[i])?
-    }
-    for exp in 0u64..=2046u64 {
-        let b: u64 = exp << 52
-        emit_float_case(mut buf, b)?
-        emit_float_case(mut buf, b | 1u64)?
-        emit_float_case(mut buf, b | 0x000f_ffff_ffff_ffffu64)?
-        emit_float_case(mut buf, b | 0x0008_0000_0000_0000u64)?
-    }
-    let e: i64 = -323
-    while e <= 308 {
-        let s: str = "1e"
-        std.text.push_i64(mut s, e)
-        let f: f64 = std.num.parse_f64(s) ?? 0.0
-        let b: u64 = f.to_bits()
-        emit_float_case(mut buf, b)?
-        if b > 0 { emit_float_case(mut buf, b - 1)? }
-        if b < 0x7fef_ffff_ffff_ffffu64 { emit_float_case(mut buf, b + 1)? }
-        e += 1
-    }
-    let state: u64 = 0x1234_5678_9abc_def0u64
-    for _ in 0u64..5_000_000u64 {
-        emit_float_case(mut buf, splitmix64(mut state))?
-    }
-    flush_buf(mut buf)?
-}
-
-priv fn run_jsnum_ops(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let state: u64 = 0xfeed_face_cafe_beefu64
-    for i in 0u64..100_000u64 {
-        let x: base.jsnum.Number = base.jsnum.Number.from_bits(splitmix64(mut state))
-        let y: base.jsnum.Number = base.jsnum.Number.from_bits(splitmix64(mut state))
-        if i % 5 == 0 {
-            let bx: i64 = (splitmix64(mut state) % 200u64).to_i64() - 100
-            let ey: i64 = (splitmix64(mut state) % 400u64).to_i64()
-            x = base.jsnum.Number.new(bx.to_f64())
-            y = base.jsnum.Number.new(ey.to_f64())
+priv fn pairs(mut buf: std.bytes.Bytes, data: [u8], mode: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < data.len() {
+        let x = base.jsnum.Number.from_bits(std.bytes.load_u64_le(data, i))
+        let y = base.jsnum.Number.from_bits(std.bytes.load_u64_le(data, i + 8))
+        i += 16
+        if mode == "math" {
+            buf.push_u64_le(base.jsnum.oracle_log(x.value).to_bits())
+            buf.push_u64_le(base.jsnum.oracle_log2(x.value).to_bits())
+            buf.push_u64_le(base.jsnum.oracle_exp(y.value).to_bits())
+            if buf.len() >= 65536 { flush(mut buf)? }
+            continue
         }
-        let rem: base.jsnum.Number = x.remainder(y)
-        let rem_bits: u64 = if rem.is_nan() { 0x7ff8_0000_0000_0000u64 } else { rem.to_bits() }
-        push_hex_u32_min(mut buf, x.bitwise_not().to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.bitwise_and(y).to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.bitwise_or(y).to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.bitwise_xor(y).to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.left_shift(y).to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.signed_right_shift(y).to_int32().to_u32())
-        buf.push_byte(' ')
-        push_hex_u32_min(mut buf, x.unsigned_right_shift(y).to_uint32())
-        buf.push_byte(' ')
-        push_hex_u64_16(mut buf, rem_bits)
-        buf.push_byte('|')
-        push_hex_u64_16(mut buf, x.exponentiate(y).to_bits())
-        buf.push_byte('\n')
-        if buf.len() >= 65536 { flush_buf(mut buf)? }
-    }
-    flush_buf(mut buf)?
-}
-
-priv fn run_unicode_all(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let h_flags: u64 = FNV_OFFSET
-    let h_lower: u64 = FNV_OFFSET
-    let h_case: u64 = FNV_OFFSET
-    let cnt_start: u64 = 0
-    let cnt_part: u64 = 0
-    let cnt_ws: u64 = 0
-    let cnt_lb: u64 = 0
-    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
-
-    for r in 0u32..=0x10_FFFFu32 {
-        let flags: u64 = 0
-        if base.text.is_unicode_identifier_start(r) { flags = flags | 1; cnt_start += 1 }
-        if base.text.is_unicode_identifier_part(r) { flags = flags | 2; cnt_part += 1 }
-        if base.text.is_white_space_like(r) { flags = flags | 4; cnt_ws += 1 }
-        if base.text.is_white_space_single_line(r) { flags = flags | 8 }
-        if base.text.is_line_break(r) { flags = flags | 16; cnt_lb += 1 }
-        h_flags = fnv_step(h_flags, flags)
-
-        let lo: u32 = base.text.go_to_lower_rune(r)
-        h_lower = fnv_step(h_lower, lo.to_u64())
-
-        if !base.text.is_surrogate(r) {
-            enc.clear()
-            base.text.push_utf8_rune(mut enc, r)
-            let ljs: Vec<u8> = base.text.to_lower_js(enc.view_of())
-            for j in 0..ljs.len() { h_case = fnv_step(h_case, ljs[j].to_u64()) }
-            h_case = fnv_step(h_case, 0xFFu64)
-            let ujs: Vec<u8> = base.text.to_upper_js(enc.view_of())
-            for j in 0..ujs.len() { h_case = fnv_step(h_case, ujs[j].to_u64()) }
-            h_case = fnv_step(h_case, 0xFEu64)
+        if mode == "ops" {
+            buf.push_u64_le(x.bitwise_not().to_bits())
+            buf.push_u64_le(x.bitwise_and(y).to_bits())
+            buf.push_u64_le(x.bitwise_or(y).to_bits())
+            buf.push_u64_le(x.bitwise_xor(y).to_bits())
+            buf.push_u64_le(x.left_shift(y).to_bits())
+            buf.push_u64_le(x.signed_right_shift(y).to_bits())
+            buf.push_u64_le(x.unsigned_right_shift(y).to_bits())
+            buf.push_u64_le(x.remainder(y).to_bits())
+            buf.push_u64_le(x.floor().to_bits())
+            buf.push_u64_le(x.abs().to_bits())
+            buf.push_u64_le(x.to_int32().to_f64().to_bits())
+            buf.push_u64_le(x.to_uint32().to_f64().to_bits())
         }
-    }
-
-    buf.push_u64(cnt_start)
-    buf.push_byte(' ')
-    buf.push_u64(cnt_part)
-    buf.push_byte(' ')
-    buf.push_u64(cnt_ws)
-    buf.push_byte(' ')
-    buf.push_u64(cnt_lb)
-    buf.push_byte(' ')
-    push_hex_u64_16(mut buf, h_flags)
-    buf.push_byte(' ')
-    push_hex_u64_16(mut buf, h_lower)
-    buf.push_byte(' ')
-    push_hex_u64_16(mut buf, h_case)
-    buf.push_byte('\n')
-    flush_buf(mut buf)?
-}
-
-priv fn run_utf8_sequences(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let h: u64 = FNV_OFFSET
-    let buf2: [u8; 2] = [0u8; 2]
-    for a in 0u64..256u64 {
-        buf2[0] = a.to_u8()
-        for b in 0u64..256u64 {
-            buf2[1] = b.to_u8()
-            let d1: base.text.DecodedRune = base.text.decode_rune(buf2, 0)
-            let d2: base.text.DecodedRune = base.text.decode_last_rune(buf2)
-            h = fnv_step(h, d1.ch.to_u64())
-            h = fnv_step(h, d1.size)
-            h = fnv_step(h, d2.ch.to_u64())
-            h = fnv_step(h, d2.size)
-        }
-    }
-    let state: u64 = 0xabcd_ef01_2345_6789u64
-    let rbuf: [u8; 8] = [0u8; 8]
-    for _ in 0u64..100_000u64 {
-        let w: u64 = splitmix64(mut state)
-        let ln: u64 = (w & 7u64) + 1
-        let v: u64 = splitmix64(mut state)
-        for k in 0..ln {
-            rbuf[k] = ((v >> (8 * k)) & 0xFFu64).to_u8()
-        }
-        let sl: [u8] = rbuf[0..ln]
-        let pos: u64 = 0
-        while pos < ln {
-            let d: base.text.DecodedRune = base.text.decode_rune(sl, pos)
-            h = fnv_step(h, d.ch.to_u64())
-            h = fnv_step(h, d.size)
-            pos += d.size
-        }
-        let dl: base.text.DecodedRune = base.text.decode_last_rune(sl)
-        h = fnv_step(h, dl.ch.to_u64())
-        h = fnv_step(h, dl.size)
-        h = fnv_step(h, base.text.utf16_len(sl))
-    }
-    push_hex_u64_16(mut buf, h)
-    buf.push_byte('\n')
-    flush_buf(mut buf)?
-}
-
-priv fn run_real_ts_files(mut buf: std.bytes.Bytes, list_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let list_text: str = std.sys.Fs.read_text(list_path)?
-    let paths: Vec<str> = list_text.lines()
-    for i in 0..paths.len() {
-        let p: str = paths[i]
-        if p.len() == 0 { continue }
-        let data: Vec<u8> = std.sys.Fs.read(p)?
-        let starts: Vec<u32> = base.text.compute_ecma_line_starts(data)
-        let u16: u64 = base.text.utf16_len(data)
-        let h: u64 = FNV_OFFSET
-        for j in 0..starts.len() {
-            h = fnv_step(h, starts[j].to_u64())
-        }
-        buf.push_u64(starts.len())
-        buf.push_byte(' ')
-        push_hex_u64_16(mut buf, h)
-        buf.push_byte(' ')
-        buf.push_u64(u16)
-        buf.push_byte('\n')
-        if buf.len() >= 65536 { flush_buf(mut buf)? }
-    }
-    flush_buf(mut buf)?
-}
-
-priv fn run_semver(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let versions: [str; 42] = [
-        "0.0.0", "0.0.0-0", "0.0.0-alpha", "0.0.1", "0.1.0", "0.1.2", "0.1.9", "0.2.0",
-        "1.0.0-0", "1.0.0-1", "1.0.0-2", "1.0.0-10", "1.0.0-a", "1.0.0-A", "1.0.0-alpha",
-        "1.0.0-alpha.0", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-pre", "1.0.0", "1.0.0+build",
-        "1.0.0+build.2", "1.0.1-0", "1.0.1", "1.1.0-0", "1.1.0", "1.2.0", "1.2.3-pre", "1.2.3",
-        "1.2.9", "1.9.0", "2.0.0-0", "2.0.0", "2.1.0", "3.0.0", "3.6.0", "3.8.0-0", "3.8.0",
-        "4.8.0", "4.9.0-beta", "4.9.0", "10.20.30-rc.1+sha.abc",
-    ]
-    let ranges: [str; 60] = [
-        "", "*", "*.*", "*.*.*", "x", "X.x.*", "1", "1.*", "1.x.x", "1.2", "1.2.*", "1.2.3",
-        "1.2.3-pre", "=*", "=1", "=1.0", "=1.1.0", ">*", ">1", ">1.0", ">1.1.0", ">4.8",
-        ">=*", ">=1", ">=1.0", ">=1.1.0", ">=4.9", "<*", "<1", "<1.0", "<1.1.0", "<3.8.0-0", "<4.9",
-        "<=*", "<=1", "<=1.0", "<=1.1.0", "<=3.8.0-0", "<=4.8",
-        ">1.0.0 <2.0.0", ">1 >2", ">1.0.0 || <1.0.0", ">=1.0.0 <2.0.0 || >=3.0.0 <4.0.0",
-        "1.0.0 - 2.0.0", "1.0 - 2.1", "1 - 2", "* - 2.0.0", "1.0.0 - *",
-        "~0", "~0.1", "~0.1.2", "~1", "~1.2", "~1.2.3",
-        "^0", "^0.1", "^0.1.2", "^1", "^1.2", "^1.2.3",
-    ]
-    let parsed: Vec<base.semver.Version> = []
-    for i in 0..versions.len() {
-        parsed.push(base.semver.must_parse(versions[i]))
-    }
-    let h_cmp: u64 = FNV_OFFSET
-    for i in 0..parsed.len() {
-        for j in 0..parsed.len() {
-            let code: u64 = match parsed[i].compare(parsed[j]) {
-                .Less => 0u64,
-                .Equal => 1u64,
-                .Greater => 2u64,
-            }
-            h_cmp = fnv_step(h_cmp, code)
-        }
-    }
-    let h_rng: u64 = FNV_OFFSET
-    for i in 0..ranges.len() {
-        let .Some(vr) = base.semver.try_parse_version_range(ranges[i]) else {
-            assert false
-            return
-        }
-        let s: str = vr.to_str()
-        let sb: [u8] = s
-        for k in 0..sb.len() { h_rng = fnv_step(h_rng, sb[k].to_u64()) }
-        h_rng = fnv_step(h_rng, 0xFFu64)
-        for j in 0..parsed.len() {
-            let b: u64 = if vr.test(parsed[j]) { 1u64 } else { 0u64 }
-            h_rng = fnv_step(h_rng, b)
-        }
-    }
-    push_hex_u64_16(mut buf, h_cmp)
-    buf.push_byte(' ')
-    push_hex_u64_16(mut buf, h_rng)
-    buf.push_byte('\n')
-    flush_buf(mut buf)?
-}
-
-priv fn run_real_json_files(mut buf: std.bytes.Bytes, list_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let list_text: str = std.sys.Fs.read_text(list_path)?
-    let paths: Vec<str> = list_text.lines()
-    for i in 0..paths.len() {
-        let p: str = paths[i]
-        if p.len() == 0 { continue }
-        let data: Vec<u8> = std.sys.Fs.read(p)?
-        let r_strict: Result<base.json.Value, base.json.JsonError> = try base.json.parse(data)
-        let r_dup: Result<base.json.Value, base.json.JsonError> = try base.json.parse_with(
-            data,
-            base.json.ParseOptions { allow_duplicate_names: true },
-        )
-        if r_strict.is_err() && r_dup.is_err() {
-            buf.push_str("ERR\n")
-        } else {
-            let strict_ok: u64 = if r_strict.is_ok() { 1u64 } else { 0u64 }
-            let val: base.json.Value = try {
-                if strict_ok == 1 {
-                    base.json.parse(data)?
-                } else {
-                    base.json.parse_with(data, base.json.ParseOptions { allow_duplicate_names: true })?
-                }
-            } catch {
-                base.json.JsonError { .. } => .Null,
-            }
-            let compact: Vec<u8> = (try base.json.marshal(val)).ok() ?? []
-            let indented: Vec<u8> = (try base.json.marshal_indent(val, "", "  ")).ok() ?? []
-            buf.push_str("OK ")
-            buf.push_u64(strict_ok)
-            buf.push_byte(' ')
-            push_hex_bytes(mut buf, compact)
-            buf.push_byte(' ')
-            push_hex_bytes(mut buf, indented)
-            buf.push_byte('\n')
-        }
-        flush_buf(mut buf)?
+        buf.push_u64_le(base.jsnum.oracle_pow(x.value, y.value).to_bits())
+        buf.push_u64_le(x.exponentiate(y).to_bits())
+        if buf.len() >= 65536 { flush(mut buf)? }
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let args: Vec<str> = std.os.args()
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("usage: blood-base-oracle <ts-file-list> <json-file-list>")
-        return 2u8
-    }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+    let args = std.os.args()
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    put(mut buf, if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" })
     try {
-        run_jsnum_floats(mut buf)?
-        run_jsnum_ops(mut buf)?
-        run_unicode_all(mut buf)?
-        run_utf8_sequences(mut buf)?
-        run_real_ts_files(mut buf, args[0])?
-        run_semver(mut buf)?
-        run_real_json_files(mut buf, args[1])?
+        let data = std.sys.Fs.read(args[1])?
+        match args[0] {
+            "pow" | "ops" | "math" => pairs(mut buf, data, args[0])?,
+            "floats" => floats(mut buf, data)?,
+            "semver" => semver(mut buf, data),
+            "unicode" => unicode(mut buf)?,
+            _ => {
+                let i: u64 = 0
+                while i < data.len() {
+                    let s: [u8] = take(data, mut i)
+                    match args[0] {
+                        "depth" => {
+                            let value = base.json.parse(s)?
+                            put(mut buf, base.json.marshal(value)?)
+                        },
+                        "json" => {
+                            json_case(mut buf, s, false)?
+                            json_case(mut buf, s, true)?
+                        },
+                        "numbers" => {
+                            buf.push_u64_le(base.jsnum.from_string(s).to_bits())
+                            flag(mut buf, base.jsnum.is_numeric_literal_name(s))
+                        },
+                        "bytes" => byte_case(mut buf, s),
+                        "files" => lines(mut buf, std.sys.Fs.read(std.text.from_utf8_slice(s)?)?),
+                        _ => return 2u8,
+                    }
+                    if buf.len() >= 65536 { flush(mut buf)? }
+                }
+            },
+        }
+        flush(mut buf)?
         0u8
     } catch {
-        std.sys.IoError { .. } => 1u8,
-        std.Malformed { .. } => 1u8,
+        base.json.JsonError { kind, offset } => {
+            std.sys.Stdio.eprintln("unexpected marshal error $kind at $offset")
+            1u8
+        },
+        std.sys.IoError { .. } | std.Malformed { .. } => 1u8,
     }
+}
+
+priv fn take(data: [u8], mut i: u64) -> [u8] from { data } {
+    let n = std.bytes.load_u64_le(data, i)
+    i += 8
+    let start = i
+    i += n
+    data[start..i]
+}
+
+priv fn flag(mut buf: std.bytes.Bytes, yes: bool) {
+    buf.push_u64_le(if yes { 1 } else { 0 })
+}
+
+priv fn unicode(mut buf: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = std.bytes.Bytes.with_capacity(16)
+    for r in 0u32..=0x10ffffu32 {
+        flag(mut buf, base.text.is_unicode_identifier_start(r))
+        flag(mut buf, base.text.is_unicode_identifier_part(r))
+        flag(mut buf, base.text.is_white_space_like(r))
+        flag(mut buf, base.text.is_white_space_single_line(r))
+        flag(mut buf, base.text.is_line_break(r))
+        buf.push_u64_le(base.text.go_to_lower_rune(r).to_u64())
+        s.clear()
+        base.text.push_js_string_rune(mut s, r)
+        put(mut buf, s.view_of())
+        put(mut buf, base.text.to_lower_js(s.view_of()))
+        put(mut buf, base.text.to_upper_js(s.view_of()))
+        s.push_str("Σ")
+        put(mut buf, base.text.to_lower_js(s.view_of()))
+        s.clear()
+        s.push_str("AΣ")
+        base.text.push_js_string_rune(mut s, r)
+        s.push_str("A")
+        put(mut buf, base.text.to_lower_js(s.view_of()))
+        if buf.len() >= 65536 { flush(mut buf)? }
+    }
+}
+
+priv fn lines(mut buf: std.bytes.Bytes, s: [u8]) {
+    buf.push_u64_le(base.text.utf16_len(s))
+    let starts = base.text.compute_ecma_line_starts(s)
+    buf.push_u64_le(starts.len())
+    for start in starts { buf.push_u64_le(start.to_u64()) }
+}
+
+priv fn decoded(mut buf: std.bytes.Bytes, d: base.text.DecodedRune) {
+    buf.push_u64_le(d.ch.to_u64())
+    buf.push_u64_le(d.size)
+}
+
+priv fn byte_case(mut buf: std.bytes.Bytes, s: [u8]) {
+    for i in 0..=s.len() {
+        decoded(mut buf, base.text.decode_rune(s, i))
+        decoded(mut buf, base.text.decode_last_rune(s[0..i]))
+        decoded(mut buf, base.text.decode_js_string_rune(s, i))
+    }
+    lines(mut buf, s)
+    put(mut buf, base.text.combine_surrogate_pairs(s))
+    put(mut buf, base.text.to_lower_js(s))
+    put(mut buf, base.text.to_upper_js(s))
+    let quoted = std.bytes.Bytes.new()
+    base.json.push_json_string(mut quoted, s)
+    put(mut buf, quoted.view_of())
+}
+
+priv fn floats(mut buf: std.bytes.Bytes, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < data.len() {
+        let x = base.jsnum.Number.from_bits(std.bytes.load_u64_le(data, i))
+        let s = x.to_str()
+        put(mut buf, s)
+        buf.push_u64_le(base.jsnum.from_string(s).to_bits())
+        i += 8
+        if buf.len() >= 65536 { flush(mut buf)? }
+    }
+}
+
+priv fn semver(mut buf: std.bytes.Bytes, data: [u8]) {
+    let versions: Vec<base.semver.Version> = []
+    let i: u64 = 8
+    for _ in 0..std.bytes.load_u64_le(data, 0) {
+        let s: [u8] = take(data, mut i)
+        let res: Result<base.semver.Version, base.semver.SemverParseError> = try base.semver.try_parse_version(s)
+        match move res {
+            .Ok(v) => {
+                flag(mut buf, true)
+                put(mut buf, v.to_str())
+                versions.push(move v)
+            },
+            .Err(e) => {
+                flag(mut buf, false)
+                put(mut buf, e.input)
+                if e.overflow_component is .Some(c) { put(mut buf, c) } else { put(mut buf, "") }
+            },
+        }
+    }
+    for a in versions {
+        for b in versions {
+            buf.push_u64_le(match a.compare(b) { .Less => 0, .Equal => 1, .Greater => 2 })
+        }
+    }
+    while i < data.len() {
+        let s: [u8] = take(data, mut i)
+        if base.semver.try_parse_version_range(s) is .Some(vr) {
+            flag(mut buf, true)
+            put(mut buf, vr.to_str())
+            for v in versions { flag(mut buf, vr.test(v)) }
+        } else {
+            flag(mut buf, false)
+        }
+    }
+}
+
+priv fn tree(mut buf: std.bytes.Bytes, v: base.json.Value) {
+    match v {
+        .Null => buf.push_u64_le(0),
+        .Bool(b) => { buf.push_u64_le(1); flag(mut buf, b) },
+        .Number(n) => { buf.push_u64_le(2); buf.push_u64_le(n.to_bits()) },
+        .Str(s) => { buf.push_u64_le(3); put(mut buf, s) },
+        .Array(a) => {
+            buf.push_u64_le(4)
+            buf.push_u64_le(a.len())
+            for e in a { tree(mut buf, e) }
+        },
+        .Object(object) => {
+            let obj: view base.json.Object = object
+            buf.push_u64_le(5)
+            buf.push_u64_le(obj.len())
+            for i in 0..obj.len() {
+                let .Some(k) = obj.key_view_at(i) else { assert false; return }
+                let .Some(e) = obj.value_view_at(i) else { assert false; return }
+                put(mut buf, k)
+                tree(mut buf, e)
+            }
+        },
+    }
+}
+
+priv fn json_case(mut buf: std.bytes.Bytes, s: [u8], duplicate: bool) fails { base.json.JsonError } {
+    let v: base.json.Value = try {
+        if duplicate {
+            base.json.parse_with(s, base.json.ParseOptions { allow_duplicate_names: true })?
+        } else {
+            base.json.parse(s)?
+        }
+    } catch {
+        base.json.JsonError { kind, offset } => {
+            put(mut buf, "$kind")
+            buf.push_u64_le(offset)
+            return
+        },
+    }
+    put(mut buf, "OK")
+    let raw = std.bytes.Bytes.new()
+    tree(mut raw, v)
+    put(mut buf, raw.view_of())
+    put(mut buf, base.json.marshal(v)?)
+    put(mut buf, base.json.marshal_indent(v, "", "  ")?)
+    put(mut buf, base.json.marshal_indent(v, " ", "\t")?)
 }
