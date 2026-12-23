@@ -5,8 +5,9 @@ It verifies the pinned Blood 0.0.19 release (x86-64-v3 with FMA), uses Go 1.27.3
 and caches the TypeScript checkout, reference binary and Go-generated packs on Linux.
 The jobs run independently. `baselines` and `execute` run twice, with the ordinary build and `guided`: built with a profile
 as below, since other optimisation can bring out a hidden mistake. There [cases.py](../tools/pgo/cases.py) also runs every fourth
-of TypeScript's cases through the finished compiler's command line and compares with Go's (all 13,240 take 23 minutes). Any mismatch, trap or timeout fails its job, except the known cases that need
-an editor's requests (`--known` in the workflow).
+of TypeScript's cases through the finished compiler's command line and compares with Go's (all 13,240 take 23 minutes).
+Any mismatch, trap or timeout fails its job, except the known cases that need an editor's requests (`--known` in the
+workflow) and the six that `cases.py` names, which differ in the ordinary build as well.
 
 To reproduce on a case-sensitive filesystem with Blood, Clang 16+, Go and Python 3 installed:
 
