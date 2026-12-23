@@ -1,0 +1,170 @@
+/// WalkDir-like traversal over Files, visiting root and accessible descendants in lexical order.
+namespace base.vfs
+
+@derive(Copy, Eq, Show)
+pub enum WalkControl {
+    Continue
+    SkipDir
+    SkipAll
+}
+
+@derive(Eq, Show)
+pub struct WalkEntry {
+    pub name: str = ""
+    pub kind: FileKind = FileKind.Other
+}
+
+pub fn WalkEntry.is_dir(entry: WalkEntry) -> bool {
+    entry.kind is .Dir
+}
+
+pub fn WalkEntry.is_symlink(entry: WalkEntry) -> bool {
+    entry.kind is .Symlink
+}
+
+/// WalkDir calls `walk_fn` for root and each accessible descendant in lexical order.
+/// Symbolic links are reported but not followed. When root is missing, walk_fn is called
+/// once with `missing = true`.
+pub fn walk_dir(root: view str, walk_fn: (str, WalkEntry, bool) -> WalkControl) needs { Files } {
+    let root_path: str = root.to_owned()
+    let root_info: Option<FileInfo> = Files.stat(root_path)
+    let root_info2: FileInfo = match root_info {
+        .Some(info) => info,
+        .None => {
+            let _ = walk_fn(root_path, WalkEntry { name: "", kind: .Other }, true)
+            return
+        },
+    }
+    let cs: base.path.CaseSensitivity = Files.case_sensitivity()
+    let visited: Map<base.path.PathKey, bool> = Map.new<base.path.PathKey, bool>()
+    let root_prefix: view str = base.path.rooted_path_root(root_path)
+    let root_realpath: str = Files.realpath(root_path)
+
+    let root_kind: FileKind = root_info2.kind
+    let mut_root_kind: FileKind = root_kind
+    if root_path != root_prefix.to_owned() {
+        let parent: str = base.path.rooted_path_directory(root_path)
+        let parent_real: str = Files.realpath(parent)
+        let expected: str = base.path.rooted_directory_path_resolve_directory(parent_real, base.path.get_base_file_name_from_normalized(root_path).to_owned())
+        if !cs_equivalent(cs, root_realpath, expected) {
+            mut_root_kind = .Symlink
+        }
+    }
+    let root_entry: WalkEntry = WalkEntry {
+        name: base.path.get_base_file_name_from_normalized(root_path).to_owned(),
+        kind: mut_root_kind,
+    }
+    let _ = walk_visit(mut visited, cs, root_path, root_entry, root_realpath, walk_fn)
+}
+
+priv struct ChildResolution {
+    symlink: bool
+    realpath: str
+}
+
+priv fn resolve_child(links: Option<Vec<str>>, cs: base.path.CaseSensitivity, realpath: str, name: str, is_dir_entry: bool, child_path: str) -> ChildResolution needs { Files } {
+    match links {
+        .Some(link_names) => {
+            if string_in(link_names, name) {
+                ChildResolution { symlink: true, realpath: "" }
+            } else if is_dir_entry {
+                ChildResolution { symlink: false, realpath: base.path.rooted_directory_path_resolve_directory(realpath, name) }
+            } else {
+                ChildResolution { symlink: false, realpath: "" }
+            }
+        },
+        .None => {
+            let resolved_path: str = Files.realpath(child_path)
+            let expected: str = if is_dir_entry {
+                base.path.rooted_directory_path_resolve_directory(realpath, name)
+            } else {
+                base.path.rooted_directory_path_resolve_file(realpath, name)
+            }
+            let is_link: bool = !cs_equivalent(cs, resolved_path, expected)
+            ChildResolution { symlink: is_link, realpath: resolved_path }
+        },
+    }
+}
+
+priv fn walk_visit(
+    mut visited: Map<base.path.PathKey, bool>,
+    cs: base.path.CaseSensitivity,
+    path: str,
+    entry: WalkEntry,
+    realpath: str,
+    walk_fn: (str, WalkEntry, bool) -> WalkControl,
+) -> WalkControl needs { Files } {
+    if entry.is_dir() {
+        let canonical: base.path.PathKey = cs.path_key(realpath)
+        if visited.contains(canonical) { return .Continue }
+        visited.insert(move canonical, true)
+    }
+
+    let control: WalkControl = walk_fn(path, entry, false)
+    if control is .SkipAll { return .SkipAll }
+    if control is .SkipDir {
+        if entry.is_dir() { return .Continue }
+        return .SkipDir
+    }
+    if !entry.is_dir() { return .Continue }
+
+    let entries: Entries = Files.get_accessible_entries(path)
+    let directories: Vec<str> = entries.directories.clone()
+    let names: Vec<str> = Vec.with_capacity<str>(directories.len() + entries.files.len())
+    for name in entries.directories { names.push(name.clone()) }
+    for name in entries.files { names.push(name.clone()) }
+    sort_names(mut names)
+    let links: Option<Vec<str>> = entries.symlinks
+    for name in move names {
+        let is_dir_entry: bool = directory_contains(directories, name)
+        let mut_kind: FileKind = if is_dir_entry { .Dir } else { .File }
+        let child_path: str = if is_dir_entry {
+            base.path.rooted_directory_path_resolve_directory(path, name)
+        } else {
+            base.path.rooted_directory_path_resolve_file(path, name)
+        }
+        if !same_root(cs, child_path, base.path.rooted_path_root(path)) {
+            continue
+        }
+        let resolved: ChildResolution = resolve_child(links, cs, realpath, name, is_dir_entry, child_path)
+        let is_symlink: bool = resolved.symlink
+        let child_realpath: str = resolved.realpath
+        let mut_kind2: FileKind = if is_symlink { .Symlink } else { mut_kind }
+        mut_kind = mut_kind2
+        let child_entry: WalkEntry = WalkEntry { name: name.clone(), kind: mut_kind }
+        let child_real: str = if !is_dir_entry {
+            ""
+        } else if child_realpath == "" {
+            Files.realpath(child_path)
+        } else {
+            child_realpath.clone()
+        }
+        let ctrl: WalkControl = walk_visit(mut visited, cs, child_path, child_entry, child_real, walk_fn)
+        if ctrl is .SkipAll { return .SkipAll }
+        if ctrl is .SkipDir { return .Continue }
+    }
+    .Continue
+}
+
+priv fn cs_equivalent(cs: base.path.CaseSensitivity, a: view str, b: view str) -> bool {
+    base.path.compare_paths(a.to_owned(), b.to_owned(), cs) == 0
+}
+
+priv fn same_root(cs: base.path.CaseSensitivity, path: str, root_prefix: view str) -> bool {
+    let pr: view str = base.path.rooted_path_root(path)
+    cs_equivalent(cs, pr, root_prefix)
+}
+
+priv fn string_in(names: Vec<str>, needle: view str) -> bool {
+    for n in names {
+        if n == needle { return true }
+    }
+    false
+}
+
+priv fn directory_contains(names: Vec<str>, needle: view str) -> bool {
+    for n in names {
+        if n == needle { return true }
+    }
+    false
+}

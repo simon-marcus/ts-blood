@@ -1,0 +1,268 @@
+/// LSP-style glob patterns (internal/glob).
+namespace base.vfs
+
+priv fn own(s: view str) -> str {
+    s.to_owned()
+}
+
+enum GlobElem {
+    Slash
+    Literal { text: str }
+    Star
+    AnyChar
+    StarStar
+    Group { alternatives: Vec<Glob> }
+    CharRange { negate: bool, low: u32, high: u32 }
+}
+
+pub struct Glob {
+    elems: Vec<GlobElem>
+}
+
+struct ParsePart {
+    glob: Glob
+    pos: u64
+}
+
+/// Parse builds a Glob for pattern; `.None` when the pattern is invalid.
+pub fn parse_glob(pattern: str) -> Option<Glob> {
+    match parse_glob_at(pattern, 0u64, false) {
+        .Some(part) => {
+            if part.pos == pattern.len() { .Some(part.glob) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_glob_at(pattern: str, start: u64, nested: bool) -> Option<ParsePart> {
+    let g: Glob = Glob { elems: Vec.new<GlobElem>() }
+    let pos: u64 = start
+    while pos < pattern.len() {
+        let c: u8 = pattern.byte(pos)
+        if c == '/' {
+            pos += 1
+            g.elems.push(GlobElem.Slash)
+        } else if c == '*' {
+            if pos + 1 < pattern.len() && pattern.byte(pos + 1) == '*' {
+                if g.elems.len() > 0 {
+                    let last: view GlobElem = g.elems[g.elems.len() - 1]
+                    if !(last is .Slash) { return .None }
+                }
+                if pos + 2 < pattern.len() && pattern.byte(pos + 2) != '/' { return .None }
+                pos += 2
+                g.elems.push(GlobElem.StarStar)
+            } else {
+                pos += 1
+                g.elems.push(GlobElem.Star)
+            }
+        } else if c == '?' {
+            pos += 1
+            g.elems.push(GlobElem.AnyChar)
+        } else if c == '{' {
+            let alternatives: Vec<Glob> = Vec.new<Glob>()
+            pos += 1
+            while true {
+                if pos >= pattern.len() { return .None }
+                let part: ParsePart = match parse_glob_at(pattern, pos, true) {
+                    .Some(p) => p,
+                    .None => return .None,
+                }
+                if part.pos == pattern.len() { return .None }
+                alternatives.push(part.glob)
+                pos = part.pos
+                let delim: u8 = pattern.byte(pos)
+                if delim == '}' {
+                    pos += 1
+                    break
+                }
+                pos += 1
+            }
+            g.elems.push(GlobElem.Group { alternatives })
+        } else if (c == '}' || c == ',') && nested {
+            return .Some(ParsePart { glob: g, pos })
+        } else if c == '[' {
+            pos += 1
+            if pos >= pattern.len() { return .None }
+            let negate: bool = pattern.byte(pos) == '!'
+            if negate { pos += 1; if pos >= pattern.len() { return .None } }
+            let low_r: (u32, u64) = match read_range_rune(pattern, pos) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let low: u32 = low_r.0
+            pos += low_r.1
+            if pos >= pattern.len() || pattern.byte(pos) != '-' { return .None }
+            pos += 1
+            if pos >= pattern.len() { return .None }
+            let high_r: (u32, u64) = match read_range_rune(pattern, pos) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let high: u32 = high_r.0
+            pos += high_r.1
+            if pos >= pattern.len() || pattern.byte(pos) != ']' { return .None }
+            pos += 1
+            g.elems.push(GlobElem.CharRange { negate, low, high })
+        } else {
+            pos = parse_glob_literal(mut g, pattern, pos, nested)
+        }
+    }
+    .Some(ParsePart { glob: g, pos })
+}
+
+priv fn parse_glob_literal(mut g: Glob, pattern: str, start: u64, nested: bool) -> u64 {
+    let pos: u64 = start
+    while pos < pattern.len() {
+        let c: u8 = pattern.byte(pos)
+        let stop: bool = c == '*' || c == '?' || c == '{' || c == '[' || c == '/'
+            || (nested && (c == '}' || c == ','))
+        if stop { break }
+        pos += 1
+    }
+    if pos > start {
+        let text: str = own(pattern[start..pos])
+        g.elems.push(GlobElem.Literal { text })
+    }
+    pos
+}
+
+priv fn read_range_rune(input: str, at: u64) -> Option<(u32, u64)> {
+    if at >= input.len() { return .None }
+    let d: std.text.Decoded = std.text.decode_char_bounded(input, at, input.len())
+    if d.len == 0 { return .None }
+    let code: u32 = d.c
+    .Some((code, d.len))
+}
+
+pub fn Glob.match(g: Glob, input: str) -> bool {
+    match_elems(g.elems.view_of(), input, 0u64)
+}
+
+pub fn Glob.to_string(g: Glob) -> str {
+    let out: str = std.text.with_capacity(32)
+    append_glob_string(g, mut out)
+    out
+}
+
+priv fn append_glob_string(g: Glob, mut out: str) {
+    for elem in g.elems {
+        match elem {
+            .Slash => out.push_byte('/'),
+            .Literal { text } => out.push(text),
+            .Star => out.push_byte('*'),
+            .AnyChar => out.push_byte('?'),
+            .StarStar => out.push("**"),
+            .Group { alternatives } => {
+                out.push_byte('{')
+                for i in 0..alternatives.len() {
+                    if i > 0 { out.push_byte(',') }
+                    append_glob_string(alternatives[i], mut out)
+                }
+                out.push_byte('}')
+            },
+            .CharRange { negate, low, high } => {
+                out.push_byte('[')
+                if negate { out.push_byte('!') }
+                std.text.push_scalar(mut out, low)
+                out.push_byte('-')
+                std.text.push_scalar(mut out, high)
+                out.push_byte(']')
+            },
+        }
+    }
+}
+
+priv fn match_elems(elems: [GlobElem], input: str, start_pos: u64) -> bool {
+    let pos: u64 = start_pos
+    let ei: u64 = 0
+    while ei < elems.len() {
+        let elem: view GlobElem = elems[ei]
+        if elem is .Slash {
+            if pos >= input.len() || input.byte(pos) != '/' { return false }
+            while pos < input.len() && input.byte(pos) == '/' { pos += 1 }
+            ei += 1
+        } else if elem is .StarStar {
+            let next_ei: u64 = ei + 1
+            let rest_ei: u64 = if next_ei < elems.len() { next_ei + 1 } else { next_ei }
+            // If ** is followed by anything it is '/', so skip that slash element.
+            let rest: [GlobElem] = if rest_ei < elems.len() { elems[rest_ei..] } else { [] }
+            if rest.len() == 0 { return true }
+            let mut_pos: u64 = pos
+            while mut_pos < input.len() {
+                if match_elems(rest, input, mut_pos) { return true }
+                let split: (u64, u64) = split_segment(input, mut_pos)
+                mut_pos = split.1
+            }
+            return false
+        } else if elem is .Literal { text } {
+            if pos + text.len > input.len() || !std.text.matches_at(input, pos, text) { return false }
+            pos += text.len
+            ei += 1
+        } else if elem is .Star {
+            let seg_start: u64 = pos
+            let slash: u64 = std.text.find_byte_in(input, pos, input.len(), '/')
+            let next_pos: u64 = slash
+            let seg_end: u64 = slash
+            let elem_end: u64 = find_slash_elem(elems, ei + 1)
+            let seg_elems: [GlobElem] = elems[ei + 1..elem_end]
+            let rest: [GlobElem] = if elem_end < elems.len() { elems[elem_end..] } else { [] }
+            if seg_elems.len() > 0 {
+                let matched: bool = false
+                let mut_i: u64 = seg_start
+                while mut_i <= seg_end {
+                    if match_elems(seg_elems, input[seg_start..seg_end], mut_i - seg_start) {
+                        matched = true
+                        break
+                    }
+                    mut_i += 1
+                }
+                if !matched { return false }
+            }
+            pos = next_pos
+            return match_elems(rest, input, pos)
+        } else if elem is .AnyChar {
+            if pos >= input.len() || input.byte(pos) == '/' { return false }
+            pos += 1
+            ei += 1
+        } else if elem is .Group { alternatives } {
+            for alt in alternatives {
+                let branch: Vec<GlobElem> = Vec.with_capacity<GlobElem>(alt.elems.len() + (elems.len() - ei - 1))
+                for e in alt.elems { branch.push(e.clone()) }
+                for j in ei + 1..elems.len() { branch.push(elems[j].clone()) }
+                if match_elems(branch.view_of(), input, pos) { return true }
+            }
+            return false
+        } else if elem is .CharRange { negate, low, high } {
+            if pos >= input.len() || input.byte(pos) == '/' { return false }
+            let d: std.text.Decoded = std.text.decode_char_bounded(input, pos, input.len())
+            if d.len == 0 { return false }
+            let c: u32 = d.c
+            if ((c >= low && c <= high) == negate) { return false }
+            pos += d.len
+            ei += 1
+        } else {
+            return false
+        }
+    }
+    pos == input.len()
+}
+
+priv fn find_slash_elem(elems: [GlobElem], start: u64) -> u64 {
+    let i: u64 = start
+    while i < elems.len() {
+        if elems[i] is .Slash { return i }
+        i += 1
+    }
+    elems.len()
+}
+
+priv fn split_segment(input: str, pos: u64) -> (u64, u64) {
+    let slash: u64 = std.text.find_byte_in(input, pos, input.len(), '/')
+    if slash == input.len() { return (slash, input.len()) }
+    let j: u64 = slash
+    while j < input.len() {
+        if input.byte(j) != '/' { return (slash, j) }
+        j += 1
+    }
+    (slash, input.len())
+}

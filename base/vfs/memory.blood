@@ -1,0 +1,501 @@
+/// In-memory Files layer with symlinks, realpath tracking and case-insensitive mode.
+namespace base.vfs
+
+struct MemEntry {
+    canonical: str
+    real_path: str
+    name: str
+    kind: FileKind
+    data: Vec<u8>
+    target: str
+    modified_ns: i64
+    sys: u64
+    present: bool
+}
+
+/// The state behind one in-memory Files layer. Public only so layer state can name it.
+pub struct MemState {
+    priv case_sensitivity: base.path.CaseSensitivity
+    priv entries: Vec<MemEntry>
+    priv index: Map<base.path.PathKey, u64>
+    priv now_ns: i64
+    priv saw_posix: bool
+    priv saw_windows: bool
+}
+
+enum FollowResult {
+    Found { index: u64 }
+    Missing { effective: str }
+    Broken { target: str }
+}
+
+pub fn memory_new(case_sensitivity: base.path.CaseSensitivity) -> std.sync.Shared<std.sync.Mutex<MemState>> {
+    let state: MemState = MemState {
+        case_sensitivity,
+        entries: Vec.new<MemEntry>(),
+        index: Map.new<base.path.PathKey, u64>(),
+        now_ns: 1_000_000_000i64,
+        saw_posix: false,
+        saw_windows: false,
+    }
+    let key = base.path.path_key_from_raw("/")
+    state.index.insert(move key, 0u64)
+    state.entries.push(MemEntry {
+        canonical: "/",
+        real_path: "/",
+        name: "",
+        kind: FileKind.Dir,
+        data: Vec.new<u8>(),
+        target: "",
+        modified_ns: state.now_ns,
+        sys: 0u64,
+        present: true,
+    })
+    std.sync.Shared.new_mutex<MemState>(state)
+}
+
+priv fn mem_tick(mut state: MemState) -> i64 {
+    state.now_ns += 1i64
+    state.now_ns
+}
+
+priv fn canonical_of(cs: base.path.CaseSensitivity, path: view str) -> str {
+    cs.canonicalize(path)
+}
+
+priv fn mem_find_canonical(state: MemState, canonical: view str) -> Option<u64> {
+    let key = base.path.path_key_from_raw(canonical.to_owned())
+    match state.index.lookup(key) {
+        .Some(idx) => {
+            if idx < state.entries.len() && state.entries[idx].present {
+                .Some(idx)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn mem_find(state: MemState, path: view str) -> Option<u64> {
+    let canon: str = canonical_of(state.case_sensitivity, path)
+    mem_find_canonical(state, canon)
+}
+
+priv fn mem_follow(state: MemState, path: view str) -> FollowResult {
+    mem_follow_depth(state, path, 0u64)
+}
+
+priv fn mem_follow_depth(state: MemState, path: view str, depth: u64) -> FollowResult {
+    if depth > 64u64 { return .Broken { target: path.to_owned() } }
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let canon: str = canonical_of(cs, path)
+    match mem_find_canonical(state, canon) {
+        .Some(idx) => {
+            let entry: MemEntry = state.entries[idx]
+            if entry.kind is .Symlink {
+                match mem_follow_depth(state, entry.target, depth + 1) {
+                    .Found { index } => .Found { index },
+                    .Missing { effective } => .Broken { target: effective },
+                    .Broken { target } => .Broken { target },
+                }
+            } else {
+                .Found { index: idx }
+            }
+        },
+        .None => {
+            // Could be underneath a symlinked directory: find the longest symlink prefix.
+            let mut_best: u64 = 0
+            let best_idx: u64 = 0
+            let best_real_len: u64 = 0
+            let i: u64 = 0
+            while i < state.entries.len() {
+                let entry: MemEntry = state.entries[i]
+                if entry.present && entry.kind is .Symlink {
+                    let prefix: view str = entry.real_path
+                    let prefix_canon: str = canonical_of(cs, prefix)
+                    if canonical_starts_dir(canon, prefix_canon) && prefix_canon.len() > best_real_len {
+                        best_real_len = prefix_canon.len()
+                        best_idx = i
+                        mut_best = 1u64
+                    }
+                }
+                i += 1
+            }
+            if mut_best != 0u64 {
+                let link: MemEntry = state.entries[best_idx]
+                let suffix: view str = canon[best_real_len..]
+                let next_path: str = "${link.target}${suffix}"
+                match mem_follow_depth(state, next_path, depth + 1) {
+                    .Found { index } => .Found { index },
+                    .Missing { effective } => {
+                        match mem_follow_depth(state, link.target, depth + 1) {
+                            .Found { index: t } => {
+                                if state.entries[t].kind is .Dir { .Missing { effective } } else { .Broken { target: effective } }
+                            },
+                            _ => .Broken { target: effective },
+                        }
+                    },
+                    .Broken { target } => .Broken { target },
+                }
+            } else {
+                .Missing { effective: path.to_owned() }
+            }
+        },
+    }
+}
+
+priv fn canonical_starts_dir(child: view str, parent: view str) -> bool {
+    if child.len() <= parent.len() { return false }
+    if !child.starts_with(parent) { return false }
+    if parent.len() > 0 && parent.byte(parent.len() - 1) == '/' { return true }
+    child.byte(parent.len()) == '/'
+}
+
+priv fn mem_entry_file_info(entry: MemEntry) -> FileInfo {
+    let len: u64 = if entry.kind is .File { entry.data.len() } else { 0u64 }
+    FileInfo { kind: entry.kind, len, modified_ns: entry.modified_ns, sys: entry.sys }
+}
+
+priv fn mem_read_file(state: MemState, path: view str) -> Option<Vec<u8>> {
+    match mem_follow(state, path) {
+        .Found { index } => {
+            let entry: MemEntry = state.entries[index]
+            if entry.kind is .File { .Some(entry.data.clone()) } else { .None }
+        },
+        .Missing { .. } => .None,
+        .Broken { .. } => .None,
+    }
+}
+
+priv fn mem_file_exists(state: MemState, path: view str) -> bool {
+    match mem_follow(state, path) {
+        .Found { index } => !(state.entries[index].kind is .Dir),
+        _ => false,
+    }
+}
+
+priv fn mem_directory_exists(state: MemState, path: view str) -> bool {
+    match mem_follow(state, path) {
+        .Found { index } => state.entries[index].kind is .Dir,
+        _ => false,
+    }
+}
+
+priv fn mem_stat(state: MemState, path: view str) -> Option<FileInfo> {
+    match mem_follow(state, path) {
+        .Found { index } => .Some(mem_entry_file_info(state.entries[index])),
+        _ => .None,
+    }
+}
+
+priv fn mem_realpath(state: MemState, path: view str) -> str {
+    match mem_follow(state, path) {
+        .Found { index } => state.entries[index].real_path.clone(),
+        _ => path.to_owned(),
+    }
+}
+
+priv fn mem_entries(state: MemState, path: view str) -> Entries {
+    let dir_idx: u64 = match mem_follow(state, path) {
+        .Found { index } => {
+            if !(state.entries[index].kind is .Dir) { return Entries.new() }
+            index
+        },
+        _ => return Entries.new(),
+    }
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let dir_canon: str = state.entries[dir_idx].canonical.clone()
+    let files: Vec<str> = Vec.new<str>()
+    let directories: Vec<str> = Vec.new<str>()
+    let links: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < state.entries.len() {
+        let entry: MemEntry = state.entries[i]
+        if entry.present && i != dir_idx {
+            let parent_real: view str = base.path.get_directory_path_from_normalized(entry.real_path)
+            let parent_canon: str = canonical_of(cs, parent_real)
+            if parent_canon == dir_canon {
+                match entry.kind {
+                    .Dir => directories.push(entry.name.clone()),
+                    .File => files.push(entry.name.clone()),
+                    .Symlink => {
+                        match mem_follow(state, entry.real_path) {
+                            .Found { index: t } => {
+                                match state.entries[t].kind {
+                                    .Dir => directories.push(entry.name.clone()),
+                                    .File => files.push(entry.name.clone()),
+                                    _ => {},
+                                }
+                                links.push(entry.name)
+                            },
+                            _ => {},
+                        }
+                    },
+                    .Other => {},
+                }
+            }
+        }
+        i += 1
+    }
+    sort_names(mut files)
+    sort_names(mut directories)
+    sort_names(mut links)
+    Entries { files, directories, symlinks: .Some(links) }
+}
+
+pub fn memory_case_sensitivity(state: std.sync.Shared<std.sync.Mutex<MemState>>) -> base.path.CaseSensitivity {
+    std.sync.Shared.with_mutex<MemState, base.path.CaseSensitivity>(state, |mut s: MemState| -> base.path.CaseSensitivity { s.case_sensitivity })
+}
+
+priv fn mem_insert_entry(mut state: MemState, move canonical: str, move real_path: str, move name: str, kind: FileKind, move data: Vec<u8>, move target: str, sys: u64) -> u64 {
+    let now: i64 = mem_tick(mut state)
+    let idx: u64 = state.entries.len()
+    let key = base.path.path_key_from_raw(canonical)
+    state.index.insert(move key, idx)
+    state.entries.push(MemEntry {
+        canonical,
+        real_path,
+        name,
+        kind,
+        data,
+        target,
+        modified_ns: now,
+        sys,
+        present: true,
+    })
+    idx
+}
+
+priv fn mem_mkdir_all(mut state: MemState, path: view str) -> bool {
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    match mem_follow(state, path) {
+        .Found { index } => return state.entries[index].kind is .Dir,
+        .Broken { .. } => return false,
+        .Missing { effective } => {
+            let components: Vec<str> = base.path.get_path_components(effective)
+            if components.len() == 0 { return false }
+            let mut_prefix: str = components[0].clone()
+            let i: u64 = 0
+            while i < components.len() {
+                if i > 0 { mut_prefix = base.path.combine_paths(mut_prefix, [components[i].clone()]) }
+                match mem_follow(state, mut_prefix) {
+                    .Found { index } => {
+                        if !(state.entries[index].kind is .Dir) { return false }
+                    },
+                    .Broken { .. } => return false,
+                    .Missing { effective: ep } => {
+                        let canon: str = canonical_of(cs, ep)
+                        if mem_find_canonical(state, canon) is .Some(_) { return false }
+                        let component: str = components[i]
+                        let _ = mem_insert_entry(mut state, move canon, move ep, component.clone(), .Dir, Vec.new<u8>(), "", 0u64)
+                    },
+                }
+                i += 1
+            }
+            return true
+        },
+    }
+}
+
+priv fn mem_write_new(mut state: MemState, effective: view str, data: [u8], append: bool) -> bool {
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let canon: str = canonical_of(cs, effective)
+    match mem_find_canonical(state, canon) {
+        .Some(idx) => {
+            let entry: MemEntry = state.entries[idx]
+            if !(entry.kind is .File) { return false }
+            if append {
+                for b in data { state.entries[idx].data.push(b) }
+            } else {
+                state.entries[idx].data = data.to_vec()
+            }
+            state.entries[idx].modified_ns = mem_tick(mut state)
+            true
+        },
+        .None => {
+            let name: view str = base.path.get_base_file_name_from_normalized(effective)
+            let _ = mem_insert_entry(mut state, move canon, effective.to_owned(), name.to_owned(), .File, data.to_vec(), "", 0u64)
+            true
+        },
+    }
+}
+
+priv fn mem_write_attempt(mut state: MemState, path: view str, data: [u8], append: bool) -> bool {
+    let parent: str = base.path.get_directory_path(path)
+    if parent != "" {
+        match mem_follow(state, parent) {
+            .Found { index } => {
+                if !(state.entries[index].kind is .Dir) { return false }
+            },
+            _ => return false,
+        }
+    }
+    match mem_follow(state, path) {
+        .Found { index } => {
+            let entry: MemEntry = state.entries[index]
+            if !(entry.kind is .File) { return false }
+            if append {
+                for b in data { state.entries[index].data.push(b) }
+            } else {
+                state.entries[index].data = data.to_vec()
+            }
+            state.entries[index].modified_ns = mem_tick(mut state)
+            true
+        },
+        .Missing { effective } => mem_write_new(mut state, effective, data, append),
+        .Broken { target } => {
+            let parent: str = base.path.get_directory_path(target)
+            if false { let _ = parent }
+            mem_write_new(mut state, target, data, append)
+        },
+    }
+}
+
+priv fn mem_write_file(mut state: MemState, path: view str, data: [u8], append: bool) -> bool {
+    if mem_write_attempt(mut state, path, data, append) { return true }
+    let dir: str = base.path.get_directory_path(path)
+    if !mem_mkdir_all(mut state, dir) { return false }
+    mem_write_attempt(mut state, path, data, append)
+}
+
+priv fn mem_remove(mut state: MemState, path: view str) -> bool {
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let canon: str = canonical_of(cs, path)
+    match mem_find_canonical(state, canon) {
+        .None => true,
+        .Some(idx) => {
+            let is_dir: bool = state.entries[idx].kind is .Dir
+            let mut_prefix: str = "${canon}/"
+            let i: u64 = 0
+            while i < state.entries.len() {
+                if state.entries[i].present {
+                    let remove_me: bool = if is_dir {
+                        let ec: view str = state.entries[i].canonical
+                        (i == idx) || (ec.starts_with(mut_prefix) && ec.len() > canon.len())
+                    } else {
+                        i == idx
+                    }
+                    if remove_me {
+                        let key = base.path.path_key_from_raw(state.entries[i].canonical.clone())
+                        let _ = state.index.remove(key)
+                        state.entries[i].present = false
+                    }
+                }
+                i += 1
+            }
+            true
+        },
+    }
+}
+
+priv fn mem_chtimes(mut state: MemState, path: view str, mtime_ns: i64) -> bool {
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let canon: str = canonical_of(cs, path)
+    match mem_find_canonical(state, canon) {
+        .None => false,
+        .Some(idx) => {
+            state.entries[idx].modified_ns = mtime_ns
+            true
+        },
+    }
+}
+
+priv fn validate_map_path(path: view str) {
+    assert base.path.is_rooted_disk_path(path)
+    assert base.path.normalize_path(path) == path
+    assert base.path.remove_trailing_directory_separator(path) == path
+}
+
+priv fn mem_add_entry_common(mut state: MemState, path: view str, kind: FileKind, move data: Vec<u8>, target: view str, sys: u64) {
+    validate_map_path(path)
+    let is_posix: bool = path.byte(0) == '/'
+    if is_posix { state.saw_posix = true } else { state.saw_windows = true }
+    assert !(state.saw_posix && state.saw_windows)
+    let cs: base.path.CaseSensitivity = state.case_sensitivity
+    let canon: str = canonical_of(cs, path)
+    if mem_find_canonical(state, canon) is .Some(_) { assert false }
+    let parent: str = base.path.get_directory_path(path)
+    if parent != "" {
+        if !mem_mkdir_all(mut state, parent) { assert false }
+    }
+    let name: str = base.path.get_base_file_name_from_normalized(path).to_owned()
+    let _ = mem_insert_entry(mut state, move canon, path.to_owned(), move name, kind, move data, target.to_owned(), sys)
+}
+
+/// Add a file to an in-memory FS; panics when the path is not rooted and normalized.
+pub fn memory_add_file(state: std.sync.Shared<std.sync.Mutex<MemState>>, path: view str, data: [u8]) {
+    memory_add_file_with_sys(state, path, data, 0u64)
+}
+
+pub fn memory_add_file_with_sys(state: std.sync.Shared<std.sync.Mutex<MemState>>, path: view str, data: [u8], sys: u64) {
+    std.sync.Shared.with_mutex<MemState, ()>(state, |mut s: MemState| {
+        mem_add_entry_common(mut s, path, .File, data.to_vec(), "", sys)
+    })
+}
+
+pub fn memory_add_symlink(state: std.sync.Shared<std.sync.Mutex<MemState>>, path: view str, target: view str) {
+    validate_map_path(target)
+    std.sync.Shared.with_mutex<MemState, ()>(state, |mut s: MemState| {
+        mem_add_entry_common(mut s, path, .Symlink, Vec.new<u8>(), target, 0u64)
+    })
+}
+
+pub fn memory_add_dir(state: std.sync.Shared<std.sync.Mutex<MemState>>, path: view str) {
+    std.sync.Shared.with_mutex<MemState, ()>(state, |mut s: MemState| {
+        let cs: base.path.CaseSensitivity = s.case_sensitivity
+        let canon: str = canonical_of(cs, path)
+        if mem_find_canonical(s, canon) is .Some(_) { return }
+        let _ = mem_mkdir_all(mut s, path)
+    })
+}
+
+pub layer Files.Memory(move state: std.sync.Shared<std.sync.Mutex<MemState>>): Files {
+    fn case_sensitivity() -> base.path.CaseSensitivity {
+        memory_case_sensitivity(state)
+    }
+
+    fn file_exists(path: view str) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_file_exists(s, path) })
+    }
+
+    fn directory_exists(path: view str) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_directory_exists(s, path) })
+    }
+
+    fn read_file(path: view str) -> Option<Vec<u8>> {
+        let raw: Option<Vec<u8>> = std.sync.Shared.with_mutex<MemState, Option<Vec<u8>>>(state, |mut s: MemState| -> Option<Vec<u8>> { mem_read_file(s, path) })
+        match raw {
+            .Some(bytes) => .Some(decode_file_bytes(bytes)),
+            .None => .None,
+        }
+    }
+
+    fn write_file(path: view str, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_write_file(mut s, path, data, false) })
+    }
+
+    fn append_file(path: view str, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_write_file(mut s, path, data, true) })
+    }
+
+    fn remove(path: view str) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_remove(mut s, path) })
+    }
+
+    fn chtimes(path: view str, _atime_ns: i64, mtime_ns: i64) -> bool {
+        std.sync.Shared.with_mutex<MemState, bool>(state, |mut s: MemState| -> bool { mem_chtimes(mut s, path, mtime_ns) })
+    }
+
+    fn get_accessible_entries(path: view str) -> Entries {
+        std.sync.Shared.with_mutex<MemState, Entries>(state, |mut s: MemState| -> Entries { mem_entries(s, path) })
+    }
+
+    fn stat(path: view str) -> Option<FileInfo> {
+        std.sync.Shared.with_mutex<MemState, Option<FileInfo>>(state, |mut s: MemState| -> Option<FileInfo> { mem_stat(s, path) })
+    }
+
+    fn realpath(path: view str) -> str {
+        std.sync.Shared.with_mutex<MemState, str>(state, |mut s: MemState| -> str { mem_realpath(s, path) })
+    }
+}

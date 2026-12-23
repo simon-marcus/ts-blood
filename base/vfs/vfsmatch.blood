@@ -1,0 +1,796 @@
+/// Glob matching of include/exclude patterns over Files (internal/vfs/vfsmatch).
+namespace base.vfs
+
+@derive(Copy, Eq, Show)
+pub enum Usage {
+    Files
+    Directories
+    Exclude
+    ContentMapperInclude
+}
+
+pub fn Usage.as_string(usage: Usage) -> str {
+    match usage {
+        .Files => "Files",
+        .Directories => "Directories",
+        .Exclude => "Exclude",
+        .ContentMapperInclude => "ContentMapperInclude",
+    }
+}
+
+pub const UNLIMITED_DEPTH: i64 = 9_223_372_036_854_775_807i64
+
+/// ReadDirectory returns the files below path matching the include and exclude patterns.
+pub fn read_directory(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64) -> Vec<str> needs { Files } {
+    match_file_names(path, extensions, excludes, includes, depth)
+}
+
+pub fn read_directory_single_threaded(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64) -> Vec<str> needs { Files } {
+    match_file_names_with_prefetch(path, extensions, excludes, includes, depth, 0u64)
+}
+
+/// IsImplicitGlob checks if a path component is implicitly a glob.
+pub fn is_implicit_glob(last_path_component: view str) -> bool {
+    !last_path_component.contains(".") && !last_path_component.contains("*") && !last_path_component.contains("?")
+}
+
+priv fn get_include_base_path(absolute: view str) -> str {
+    let star: u64 = std.text.find_byte_in(absolute, 0, absolute.len(), '*')
+    let q: u64 = std.text.find_byte_in(absolute, 0, absolute.len(), '?')
+    let wildcard_offset: u64 = if star < q { star } else { q }
+    if wildcard_offset == absolute.len() {
+        if !base.path.has_extension(absolute.to_owned()) {
+            return absolute.to_owned()
+        }
+        return base.path.remove_trailing_directory_separator(base.path.get_directory_path(absolute)).to_owned()
+    }
+    let last: u64 = last_slash_before(absolute, wildcard_offset)
+    let root_length: u64 = base.path.get_root_length(absolute)
+    let cut: u64 = if last < wildcard_offset && last > root_length { last } else { root_length }
+    own(absolute[0..cut])
+}
+
+priv fn last_slash_before(s: view str, limit: u64) -> u64 {
+    let at: u64 = limit
+    while at > 0 {
+        at -= 1
+        if s.byte(at) == '/' { return at }
+    }
+    s.len()
+}
+
+/// getBasePaths computes the unique non-wildcard base paths amongst the provided include patterns.
+pub fn get_base_paths(path: view str, includes: [str], case_sensitivity: base.path.CaseSensitivity) -> Vec<str> {
+    let base_paths: Vec<str> = Vec.new<str>()
+    base_paths.push(path.to_owned())
+    if includes.len() > 0 {
+        let include_base_paths: Vec<str> = Vec.new<str>()
+        for include in includes {
+            let absolute: str = if base.path.is_rooted_disk_path(include) {
+                base.path.normalize_path(include)
+            } else {
+                base.path.normalize_path(base.path.combine_paths(path, [include.clone()]))
+            }
+            include_base_paths.push(base.path.to_rooted_directory_path(own(get_include_base_path(absolute)), path))
+        }
+        include_base_paths.sort_by { a: str, b: str => ordering_of(case_sensitivity.compare_paths(a, b)) }
+        for include_base_path in include_base_paths {
+            let contained: bool = for basepath in base_paths {
+                if case_sensitivity.contains_path(basepath, include_base_path) { break true }
+            } else { false }
+            if !contained {
+                base_paths.push(include_base_path.clone())
+            }
+        }
+    }
+    base_paths
+}
+
+@derive(Copy, Eq)
+enum ComponentKind {
+    Literal
+    Wildcard
+    DoubleAsterisk
+}
+
+@derive(Copy, Eq)
+enum SegmentKind {
+    Literal
+    Star
+    Question
+}
+
+struct Segment {
+    kind: SegmentKind
+    literal: str
+}
+
+struct Component {
+    kind: ComponentKind
+    literal: str
+    segments: Vec<Segment>
+    skip_package_folders: bool
+}
+
+struct GlobPattern {
+    components: Vec<Component>
+    is_exclude: bool
+    case_sensitivity: base.path.CaseSensitivity
+    exclude_min_js: bool
+    match_all_names: bool
+}
+
+pub fn compile_glob_pattern(spec: view str, base_path: view str, usage: Usage, case_sensitivity: base.path.CaseSensitivity) -> Option<GlobPattern> {
+    let parts: Vec<str> = base.path.get_normalized_path_components(own(spec), own(base_path))
+    if parts.len() == 0 { return .None }
+    let cs: base.path.CaseSensitivity = if base.path.is_encoded_dynamic_file_name(parts[0]) { .CaseSensitive } else { case_sensitivity }
+    if usage != .Exclude && parts[parts.len() - 1] == "**" {
+        return .None
+    }
+    let root_parts0: str = base.path.remove_trailing_directory_separator(parts[0]).to_owned()
+    parts[0] = root_parts0
+    if base.path.is_encoded_dynamic_file_name(parts[0]) {
+        let split_root: Vec<str> = split_all(parts[0], "/")
+        let rest: Vec<str> = Vec.with_capacity<str>(parts.len() - 1)
+        for i in 1..parts.len() { rest.push(parts[i].clone()) }
+        let combined: Vec<str> = Vec.with_capacity<str>(split_root.len() + rest.len())
+        for r in move split_root { combined.push(r) }
+        for r in move rest { combined.push(r) }
+        parts = combined
+    }
+    if parts.len() > 0 && is_implicit_glob(parts[parts.len() - 1]) {
+        parts.push("**")
+        parts.push("*")
+    }
+    let is_include: bool = usage != .Exclude && usage != .ContentMapperInclude
+    let components: Vec<Component> = Vec.with_capacity<Component>(parts.len())
+    for part in parts {
+        components.push(parse_component(part, is_include))
+    }
+    .Some(GlobPattern {
+        components,
+        is_exclude: usage == .Exclude,
+        case_sensitivity: cs,
+        exclude_min_js: usage == .Files,
+        match_all_names: usage == .ContentMapperInclude,
+    })
+}
+
+pub fn parse_component(s: view str, is_include: bool) -> Component {
+    if s == "**" {
+        return Component { kind: .DoubleAsterisk, literal: "", segments: Vec.new<Segment>(), skip_package_folders: false }
+    }
+    if !s.contains("*") && !s.contains("?") {
+        return Component { kind: .Literal, literal: s.to_owned(), segments: Vec.new<Segment>(), skip_package_folders: false }
+    }
+    Component { kind: .Wildcard, literal: "", segments: parse_segments(s), skip_package_folders: is_include }
+}
+
+pub fn parse_segments(s: view str) -> Vec<Segment> {
+    let result: Vec<Segment> = Vec.new<Segment>()
+    let n: u64 = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '*' || c == '?' {
+            if i > start {
+                result.push(Segment { kind: .Literal, literal: own(s[start..i]) })
+            }
+            if c == '*' {
+                result.push(Segment { kind: .Star, literal: "" })
+            } else {
+                result.push(Segment { kind: .Question, literal: "" })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        result.push(Segment { kind: .Literal, literal: own(s[start..n]) })
+    }
+    result
+}
+
+pub fn GlobPattern.matches(p: GlobPattern, path: view str) -> bool {
+    match_path_parts(p, "", path, 0u64, 0u64, false)
+}
+
+pub fn GlobPattern.matches_parts(p: GlobPattern, prefix: view str, suffix: view str) -> bool {
+    match_path_parts(p, prefix, suffix, 0u64, 0u64, false)
+}
+
+pub fn GlobPattern.matches_prefix_parts(p: GlobPattern, prefix: view str, suffix: view str) -> bool {
+    match_path_parts(p, prefix, suffix, 0u64, 0u64, true)
+}
+
+priv fn match_path_parts(p: GlobPattern, prefix: view str, suffix: view str, path_offset0: u64, comp_idx0: u64, prefix_only: bool) -> bool {
+    let path_offset: u64 = path_offset0
+    let comp_idx: u64 = comp_idx0
+    while true {
+        let part: (u64, u64, u64, bool) = next_path_part_parts(prefix, suffix, path_offset)
+        let part_start: u64 = part.0
+        let part_end: u64 = part.1
+        let next_offset: u64 = part.2
+        let ok: bool = part.3
+        if !ok {
+            if prefix_only { return true }
+            return p.pattern_satisfied(comp_idx)
+        }
+        if comp_idx >= p.components.len() {
+            return p.is_exclude && !prefix_only
+        }
+        let comp: view Component = p.components[comp_idx]
+        if comp.kind is .DoubleAsterisk {
+            if match_path_parts(p, prefix, suffix, path_offset, comp_idx + 1, prefix_only) {
+                return true
+            }
+            if !p.is_exclude && !p.match_all_names
+                && (is_hidden_path(prefix, suffix, part_start, part_end) || is_package_folder(prefix, suffix, part_start, part_end))
+            {
+                return false
+            }
+            path_offset = next_offset
+            continue
+        } else if comp.kind is .Literal {
+            if !p.strings_equal_virtual(prefix, suffix, part_start, part_end, comp.literal) {
+                return false
+            }
+        } else if comp.kind is .Wildcard {
+            if comp.skip_package_folders && is_package_folder(prefix, suffix, part_start, part_end) {
+                return false
+            }
+            if !p.match_wildcard(prefix, suffix, part_start, part_end, comp.segments) {
+                return false
+            }
+        }
+        path_offset = next_offset
+        comp_idx += 1
+    }
+    false
+}
+
+pub fn GlobPattern.pattern_satisfied(p: GlobPattern, comp_idx: u64) -> bool {
+    for i in comp_idx..p.components.len() {
+        if !(p.components[i].kind is .DoubleAsterisk) { return false }
+    }
+    true
+}
+
+pub fn next_path_part_single(s: view str, offset0: u64) -> (u64, u64, u64, bool) {
+    let offset: u64 = offset0
+    if offset >= s.len() { return (0, 0, offset, false) }
+    if offset == 0 && s.len() > 0 && s.byte(0) == '/' { return (0, 0, 1, true) }
+    while offset < s.len() && s.byte(offset) == '/' { offset += 1 }
+    if offset >= s.len() { return (0, 0, offset, false) }
+    let idx: u64 = std.text.find_byte_in(s, offset, s.len(), '/')
+    if idx < s.len() { return (offset, idx, idx, true) }
+    (offset, s.len(), s.len(), true)
+}
+
+pub fn next_path_part_parts(prefix: view str, suffix: view str, offset0: u64) -> (u64, u64, u64, bool) {
+    if suffix.len() == 0 { return next_path_part_single(prefix, offset0) }
+    if prefix.len() == 0 { return next_path_part_single(suffix, offset0) }
+    let total_len: u64 = prefix.len() + suffix.len()
+    let offset: u64 = offset0
+    if offset >= total_len { return (0, 0, offset, false) }
+    if offset == 0 && prefix.len() > 0 && prefix.byte(0) == '/' { return (0, 0, 1, true) }
+    if offset < prefix.len() {
+        let p: u64 = offset
+        while p < prefix.len() && prefix.byte(p) == '/' { p += 1 }
+        if p < prefix.len() {
+            let idx0: u64 = std.text.find_byte_in(prefix, p, prefix.len(), '/')
+            let idx: u64 = if idx0 < prefix.len() { idx0 } else { prefix.len() }
+            return (p, idx, idx, true)
+        }
+        let sOff: u64 = 0
+        if sOff >= suffix.len() { return (0, 0, p, false) }
+        return (prefix.len() + sOff, total_len, total_len, true)
+    }
+    let sOff: u64 = offset - prefix.len()
+    if sOff >= suffix.len() { return (0, 0, offset, false) }
+    (prefix.len() + sOff, total_len, total_len, true)
+}
+
+priv fn vlen(prefix: view str, suffix: view str) -> u64 {
+    prefix.len() + suffix.len()
+}
+
+priv fn vbyte(prefix: view str, suffix: view str, off: u64) -> u8 {
+    if off < prefix.len() { prefix.byte(off) } else { suffix.byte(off - prefix.len()) }
+}
+
+priv fn vmatches(prefix: view str, suffix: view str, off: u64, text: view str) -> bool {
+    let end: u64 = vlen(prefix, suffix)
+    if off + text.len > end { return false }
+    let i: u64 = 0
+    while i < text.len {
+        if vbyte(prefix, suffix, off + i) != text.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn vdecode(prefix: view str, suffix: view str, pos: u64, limit: u64) -> (u32, u64) {
+    if pos >= limit { return (0u32, 0u64) }
+    let b0: u8 = vbyte(prefix, suffix, pos)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    let (want, min_cp): (u64, u32) = if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        (2u64, 0x80u32)
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        (3u64, 0x800u32)
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        (4u64, 0x10000u32)
+    } else {
+        return (0xFFFDu32, 1u64)
+    }
+    if pos + want > limit { return (0xFFFDu32, 1u64) }
+    let cp: u32 = b0.to_u32() & (0x7Fu32 >> want.to_u32())
+    let i: u64 = 1
+    while i < want {
+        let b: u8 = vbyte(prefix, suffix, pos + i)
+        if b < 0x80u8 || b > 0xBFu8 { return (0xFFFDu32, 1u64) }
+        cp = (cp << 6u32) | (b.to_u32() & 0x3Fu32)
+        i += 1
+    }
+    if cp < min_cp || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return (0xFFFDu32, 1u64)
+    }
+    (cp, want)
+}
+
+priv fn str_decode(text: view str, pos: u64, limit: u64) -> (u32, u64) {
+    if pos >= limit { return (0u32, 0u64) }
+    let b0: u8 = text.byte(pos)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    let (want, min_cp): (u64, u32) = if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        (2u64, 0x80u32)
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        (3u64, 0x800u32)
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        (4u64, 0x10000u32)
+    } else {
+        return (0xFFFDu32, 1u64)
+    }
+    if pos + want > limit { return (0xFFFDu32, 1u64) }
+    let cp: u32 = b0.to_u32() & (0x7Fu32 >> want.to_u32())
+    let i: u64 = 1
+    while i < want {
+        let b: u8 = text.byte(pos + i)
+        if b < 0x80u8 || b > 0xBFu8 { return (0xFFFDu32, 1u64) }
+        cp = (cp << 6u32) | (b.to_u32() & 0x3Fu32)
+        i += 1
+    }
+    if cp < min_cp || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return (0xFFFDu32, 1u64)
+    }
+    (cp, want)
+}
+
+priv fn fold_code(code: u32) -> u32 {
+    let c: std.text.Char = std.text.Char(code)
+    let f: u32 = std.text.fold_char(c)
+    f
+}
+
+priv fn v_equal(prefix: view str, suffix: view str, start: u64, end: u64, text: view str, case_sensitive: bool) -> bool {
+    if end < start { return false }
+    if case_sensitive {
+        if end - start != text.len { return false }
+        return vmatches(prefix, suffix, start, text)
+    }
+    let i: u64 = start
+    let j: u64 = 0
+    while i < end && j < text.len {
+        let a: (u32, u64) = vdecode(prefix, suffix, i, end)
+        let b: (u32, u64) = str_decode(text, j, text.len)
+        if a.1 == 0 || b.1 == 0 { return false }
+        if fold_code(a.0) != fold_code(b.0) { return false }
+        i += a.1
+        j += b.1
+    }
+    i == end && j == text.len
+}
+
+priv fn v_equal_fold(prefix: view str, suffix: view str, start: u64, end: u64, text: view str) -> bool {
+    let i: u64 = start
+    let j: u64 = 0
+    while i < end && j < text.len {
+        let a: (u32, u64) = vdecode(prefix, suffix, i, end)
+        let b: (u32, u64) = str_decode(text, j, text.len)
+        if a.1 == 0 || b.1 == 0 { return false }
+        if fold_code(a.0) != fold_code(b.0) { return false }
+        i += a.1
+        j += b.1
+    }
+    i == end && j == text.len
+}
+
+pub fn GlobPattern.strings_equal_virtual(p: GlobPattern, prefix: view str, suffix: view str, start: u64, end: u64, text: view str) -> bool {
+    v_equal(prefix, suffix, start, end, text, p.case_sensitivity.is_case_sensitive())
+}
+
+fn is_hidden_path(prefix: view str, suffix: view str, start: u64, end: u64) -> bool {
+    end > start && vbyte(prefix, suffix, start) == '.'
+}
+
+fn is_package_folder(prefix: view str, suffix: view str, start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if len == 12u64 { return v_equal_fold(prefix, suffix, start, end, "node_modules") }
+    if len == 13u64 { return v_equal_fold(prefix, suffix, start, end, "jspm_packages") }
+    if len == 16u64 { return v_equal_fold(prefix, suffix, start, end, "bower_components") }
+    false
+}
+
+pub fn GlobPattern.match_wildcard(p: GlobPattern, prefix: view str, suffix: view str, start: u64, end: u64, segs: [Segment]) -> bool {
+    if !p.is_exclude && !p.match_all_names && segs.len() > 0
+        && is_hidden_path(prefix, suffix, start, end)
+        && (segs[0].kind is .Star || segs[0].kind is .Question)
+    {
+        return false
+    }
+    if segs.len() == 2 && segs[0].kind is .Star && segs[1].kind is .Literal {
+        let suffix_text: view str = segs[1].literal
+        let part_len: u64 = end - start
+        if part_len < suffix_text.len { return false }
+        let tail_start: u64 = end - suffix_text.len
+        if !v_equal(prefix, suffix, tail_start, end, suffix_text, p.case_sensitivity.is_case_sensitive()) {
+            return false
+        }
+        return p.should_include_min_js(prefix, suffix, start, end, segs)
+    }
+    p.match_segments(prefix, suffix, start, end, segs) && p.should_include_min_js(prefix, suffix, start, end, segs)
+}
+
+pub fn GlobPattern.match_segments(p: GlobPattern, prefix: view str, suffix: view str, start: u64, end: u64, segs: [Segment]) -> bool {
+    let seg_idx: u64 = 0
+    let s_idx: u64 = start
+    let star_seg_idx: i64 = -1
+    let star_s_idx: u64 = 0
+    while s_idx < end {
+        let matched_step: bool = false
+        if seg_idx < segs.len() {
+            let seg: view Segment = segs[seg_idx]
+            if seg.kind is .Literal {
+                let lit_len: u64 = seg.literal.len
+                if s_idx + lit_len <= end {
+                    let eq: bool = v_equal(prefix, suffix, s_idx, s_idx + lit_len, seg.literal, p.case_sensitivity.is_case_sensitive())
+                    if eq {
+                        s_idx += lit_len
+                        seg_idx += 1
+                        matched_step = true
+                    }
+                }
+            } else if seg.kind is .Question {
+                if vbyte(prefix, suffix, s_idx) != '/' {
+                    let dec: (u32, u64) = vdecode(prefix, suffix, s_idx, end)
+                    let sz: u64 = if dec.1 == 0 { 1 } else { dec.1 }
+                    s_idx += sz
+                    seg_idx += 1
+                    matched_step = true
+                }
+            } else if seg.kind is .Star {
+                star_seg_idx = seg_idx.to_i64()
+                star_s_idx = s_idx
+                seg_idx += 1
+                matched_step = true
+            }
+        }
+        if matched_step { continue }
+        if star_seg_idx >= 0 && star_s_idx < end && vbyte(prefix, suffix, star_s_idx) != '/' {
+            let dec: (u32, u64) = vdecode(prefix, suffix, star_s_idx, end)
+            let sz: u64 = if dec.1 == 0 { 1 } else { dec.1 }
+            star_s_idx += sz
+            s_idx = star_s_idx
+            seg_idx = star_seg_idx.to_u64() + 1
+            continue
+        }
+        return false
+    }
+    while seg_idx < segs.len() && segs[seg_idx].kind is .Star { seg_idx += 1 }
+    seg_idx >= segs.len()
+}
+
+pub fn GlobPattern.should_include_min_js(p: GlobPattern, prefix: view str, suffix: view str, start: u64, end: u64, segs: [Segment]) -> bool {
+    if !p.exclude_min_js { return true }
+    if !p.has_min_js_suffix(prefix, suffix, start, end) { return true }
+    if p.pattern_mentions_min_suffix(segs) { return true }
+    false
+}
+
+pub fn GlobPattern.has_min_js_suffix(p: GlobPattern, prefix: view str, suffix: view str, start: u64, end: u64) -> bool {
+    let min_len: u64 = 7u64
+    if end < start || end - start < min_len { return false }
+    let tail_start: u64 = end - min_len
+    if p.case_sensitivity.is_case_sensitive() {
+        return v_equal(prefix, suffix, tail_start, end, ".min.js", true)
+    }
+    v_equal(prefix, suffix, tail_start, end, ".min.js", false)
+}
+
+pub fn GlobPattern.pattern_mentions_min_suffix(p: GlobPattern, segs: [Segment]) -> bool {
+    for seg in segs {
+        if seg.kind is .Literal {
+            let lit: str = if p.case_sensitivity.is_case_insensitive() { std.text.ascii_lower_str(own(seg.literal)) } else { own(seg.literal) }
+            if lit.contains(".min.js") || lit.contains(".min.") { return true }
+        }
+    }
+    false
+}
+
+struct GlobMatcher {
+    includes: Vec<GlobPattern>
+    excludes: Vec<GlobPattern>
+    had_includes: bool
+}
+
+fn new_glob_matcher(include_specs: [str], exclude_specs: [str], base_path: view str, case_sensitivity: base.path.CaseSensitivity, usage: Usage) -> GlobMatcher {
+    let includes: Vec<GlobPattern> = Vec.new<GlobPattern>()
+    let excludes: Vec<GlobPattern> = Vec.new<GlobPattern>()
+    for spec in include_specs {
+        match compile_glob_pattern(spec, base_path, usage, case_sensitivity) {
+            .Some(p) => includes.push(p),
+            .None => {},
+        }
+    }
+    for spec in exclude_specs {
+        match compile_glob_pattern(spec, base_path, .Exclude, case_sensitivity) {
+            .Some(p) => excludes.push(p),
+            .None => {},
+        }
+    }
+    GlobMatcher { includes, excludes, had_includes: include_specs.len() > 0 }
+}
+
+pub fn GlobMatcher.matches_file_parts(m: GlobMatcher, prefix: view str, suffix: view str) -> (u64, bool) {
+    for i in 0..m.excludes.len() {
+        if m.excludes[i].matches_parts(prefix, suffix) { return (0, false) }
+    }
+    if m.includes.len() == 0 {
+        if m.had_includes { return (0, false) }
+        return (0, true)
+    }
+    for i in 0..m.includes.len() {
+        if m.includes[i].matches_parts(prefix, suffix) { return (i, true) }
+    }
+    (0, false)
+}
+
+pub fn GlobMatcher.matches_directory_parts(m: GlobMatcher, prefix: view str, suffix: view str) -> bool {
+    for i in 0..m.excludes.len() {
+        if m.excludes[i].matches_parts(prefix, suffix) { return false }
+    }
+    if m.includes.len() == 0 { return !m.had_includes }
+    for i in 0..m.includes.len() {
+        if m.includes[i].matches_prefix_parts(prefix, suffix) { return true }
+    }
+    false
+}
+
+struct PrefetchedDirectory {
+    real_path: str
+    entries: Entries
+}
+
+struct PrefetchItem {
+    path: str
+    real_path: str
+    depth: i64
+}
+
+struct GlobVisitor {
+    file_matcher: GlobMatcher
+    directory_matcher: GlobMatcher
+    extensions: Vec<str>
+    case_sensitivity: base.path.CaseSensitivity
+    visited: Map<base.path.PathKey, bool>
+    results: Vec<Vec<str>>
+    prefetched: Map<base.path.PathKey, PrefetchedDirectory>
+}
+
+priv fn glob_visit(mut v: GlobVisitor, absolute_path: str, depth_in: i64, resolved_real_path: str) needs { Files } {
+    let pre_key: base.path.PathKey = base.path.path_key_from_raw(absolute_path)
+    let prefetched_opt: Option<PrefetchedDirectory> = v.prefetched.lookup(pre_key)
+    let has_prefetched: bool = prefetched_opt is .Some(_)
+    let prefetched: PrefetchedDirectory = match prefetched_opt {
+        .Some(p) => p,
+        .None => PrefetchedDirectory { real_path: "", entries: Entries.new() },
+    }
+    let real_path: str = if resolved_real_path != "" {
+        resolved_real_path
+    } else if has_prefetched {
+        prefetched.real_path.clone()
+    } else {
+        Files.realpath(absolute_path)
+    }
+    let canonical_path: base.path.PathKey = v.case_sensitivity.path_key(real_path)
+    if v.visited.contains(canonical_path) { return }
+    v.visited.insert(move canonical_path, true)
+
+    let entries: Entries = if has_prefetched {
+        prefetched.entries.clone()
+    } else {
+        Files.get_accessible_entries(absolute_path)
+    }
+    let abs_prefix: str = base.path.ensure_trailing_directory_separator(absolute_path)
+    for file in entries.files {
+        if v.extensions.len() > 0 && !base.path.file_extension_is_one_of(file, v.extensions) { continue }
+        let hit: (u64, bool) = v.file_matcher.matches_file_parts(abs_prefix, file)
+        if hit.1 {
+            let full: str = base.path.rooted_directory_path_resolve_file(absolute_path, file)
+            v.results[hit.0].push(full)
+        }
+    }
+    let depth: i64 = depth_in
+    if depth != UNLIMITED_DEPTH {
+        depth -= 1i64
+        if depth == 0i64 { return }
+    }
+    for dir in entries.directories {
+        if !v.directory_matcher.matches_directory_parts(abs_prefix, dir) { continue }
+        let abs_dir: str = base.path.rooted_directory_path_resolve_directory(absolute_path, dir)
+        let child_real: str = ""
+        match entries.symlinks {
+            .Some(links) => {
+                if !string_in_views(links, dir) {
+                    child_real = base.path.rooted_directory_path_resolve_directory(real_path, dir)
+                }
+            },
+            .None => {},
+        }
+        glob_visit(mut v, abs_dir, depth, child_real)
+    }
+}
+
+priv fn string_in_views(names: Vec<str>, needle: view str) -> bool {
+    for n in names { if n == needle { return true } }
+    false
+}
+
+priv fn prefetch_directories(directory_matcher: GlobMatcher, case_sensitivity: base.path.CaseSensitivity, base_paths: Vec<str>, depth: i64) -> Map<base.path.PathKey, PrefetchedDirectory> needs { Files } {
+    let scheduled: Map<base.path.PathKey, bool> = Map.new<base.path.PathKey, bool>()
+    let results: Map<base.path.PathKey, PrefetchedDirectory> = Map.new<base.path.PathKey, PrefetchedDirectory>()
+    let queue: Vec<PrefetchItem> = Vec.new<PrefetchItem>()
+    for base_path in base_paths {
+        let key: base.path.PathKey = base.path.path_key_from_raw(base_path.clone())
+        if !scheduled.contains(key) {
+            scheduled.insert(move key, true)
+            queue.push(PrefetchItem { path: base_path.clone(), real_path: "", depth })
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let item: PrefetchItem = queue[qi].clone()
+        qi += 1
+        let real_path: str = if item.real_path != "" { item.real_path.clone() } else { Files.realpath(item.path) }
+        let entries: Entries = Files.get_accessible_entries(item.path)
+        let path_key: base.path.PathKey = base.path.path_key_from_raw(item.path)
+        results.insert(move path_key, PrefetchedDirectory { real_path: real_path.clone(), entries: entries.clone() })
+        let depth_val: i64 = item.depth
+        let next_depth: i64 = depth_val
+        if depth_val != UNLIMITED_DEPTH {
+            next_depth = depth_val - 1i64
+            if next_depth == 0i64 { continue }
+        }
+        let abs_prefix: str = base.path.ensure_trailing_directory_separator(item.path)
+        for name in entries.directories {
+            if !directory_matcher.matches_directory_parts(abs_prefix, name) { continue }
+            let child_path: str = base.path.rooted_directory_path_resolve_directory(item.path, name)
+            let child_real: str = base.path.rooted_directory_path_resolve_directory(real_path, name)
+            let is_symlink: bool = match entries.symlinks {
+                .Some(links) => string_in_views(links, name),
+                .None => false,
+            }
+            if is_symlink { continue }
+            let canonical_child: str = if entries.symlinks is .None {
+                let resolved: str = Files.realpath(child_path)
+                if case_sensitivity.path_key(resolved) != case_sensitivity.path_key(child_real) { continue }
+                resolved
+            } else {
+                child_real
+            }
+            let child_key: base.path.PathKey = base.path.path_key_from_raw(child_path)
+            if !scheduled.contains(child_key) {
+                scheduled.insert(move child_key, true)
+                queue.push(PrefetchItem { path: child_path, real_path: canonical_child, depth: next_depth })
+            }
+        }
+    }
+    results
+}
+
+pub fn match_file_names(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64) -> Vec<str> needs { Files } {
+    match_file_names_with_prefetch(path, extensions, excludes, includes, depth, 1u64)
+}
+
+pub fn match_file_names_with_prefetch(path: view str, extensions: [str], excludes: [str], includes: [str], depth: i64, _prefetch_workers: u64) -> Vec<str> needs { Files } {
+    let case_sensitivity: base.path.CaseSensitivity = Files.case_sensitivity()
+    let file_matcher: GlobMatcher = new_glob_matcher(includes, excludes, path, case_sensitivity, .Files)
+    let directory_matcher: GlobMatcher = new_glob_matcher(includes, excludes, path, case_sensitivity, .Directories)
+    let buckets: u64 = if file_matcher.includes.len() > 1 { file_matcher.includes.len() } else { 1 }
+    let results: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(buckets)
+    for _ in 0..buckets { results.push(Vec.new<str>()) }
+    let base_paths: Vec<str> = get_base_paths(path, includes, case_sensitivity)
+    let prefetched: Map<base.path.PathKey, PrefetchedDirectory> = if _prefetch_workers > 0u64 {
+        prefetch_directories(directory_matcher, case_sensitivity, base_paths, depth)
+    } else {
+        Map.new<base.path.PathKey, PrefetchedDirectory>()
+    }
+    let v2: GlobVisitor = GlobVisitor {
+        file_matcher,
+        directory_matcher,
+        extensions: extensions.to_vec(),
+        case_sensitivity,
+        visited: Map.new<base.path.PathKey, bool>(),
+        results,
+        prefetched,
+    }
+    for base_path in base_paths {
+        glob_visit(mut v2, base_path, depth, "")
+    }
+    if v2.results.len() == 1 { return v2.results[0].clone() }
+    let out: Vec<str> = Vec.new<str>()
+    for bucket in move v2.results {
+        for item in move bucket { out.push(item) }
+    }
+    out
+}
+
+/// SpecMatcher wraps multiple glob patterns for matching paths.
+pub struct SpecMatcher {
+    patterns: Vec<GlobPattern>
+}
+
+pub fn SpecMatcher.match_string(m: SpecMatcher, path: view str) -> bool {
+    for i in 0..m.patterns.len() {
+        if m.patterns[i].matches(path) { return true }
+    }
+    false
+}
+
+pub fn SpecMatcher.match_file_name(m: SpecMatcher, path: view str) -> bool {
+    m.match_string(path)
+}
+
+pub fn SpecMatcher.match_index(m: SpecMatcher, path: view str) -> i64 {
+    for i in 0..m.patterns.len() {
+        if m.patterns[i].matches(path) { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn SpecMatcher.match_file_name_index(m: SpecMatcher, path: view str) -> i64 {
+    m.match_index(path)
+}
+
+pub fn new_spec_matcher(specs: [str], base_path: view str, usage: Usage, case_sensitivity: base.path.CaseSensitivity) -> Option<SpecMatcher> {
+    if specs.len() == 0 { return .None }
+    let patterns: Vec<GlobPattern> = Vec.new<GlobPattern>()
+    for spec in specs {
+        match compile_glob_pattern(spec, base_path, usage, case_sensitivity) {
+            .Some(p) => patterns.push(p),
+            .None => {},
+        }
+    }
+    if patterns.len() == 0 { return .None }
+    .Some(SpecMatcher { patterns })
+}
+
+priv fn split_all(s: view str, sep: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let at: u64 = 0
+    while true {
+        match std.text.find_sub_in(s, at, n, sep) {
+            .Some(idx) => {
+                out.push(own(s[at..idx]))
+                at = idx + sep.len()
+            },
+            .None => {
+                out.push(own(s[at..n]))
+                break
+            },
+        }
+    }
+    out
+}

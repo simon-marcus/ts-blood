@@ -1,0 +1,139 @@
+/// Port of internal/vfs/osvfs tests and real-disk behaviour of Files.System.
+namespace base.vfs
+
+priv fn disk_bytes_equal(data: Vec<u8>, want: str) -> bool {
+    let b: [u8] = data.view_of()
+    let w: [u8] = want
+    if b.len != w.len { return false }
+    for i in 0..b.len {
+        if b[i] != w[i] { return false }
+    }
+    true
+}
+
+test "disk read write remove times and entries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vfsdisk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = base.path.rooted_path_from_absolute(t.path())
+        provide { Files.System } {
+            assert Files.case_sensitivity() is .CaseSensitive || Files.case_sensitivity() is .CaseInsensitive
+            let file_path: str = base.path.rooted_directory_path_resolve_file(root, "a.txt")
+            assert Files.write_file(file_path, b"hello, world")
+            assert Files.file_exists(file_path)
+            assert !Files.directory_exists(file_path)
+            match Files.read_file(file_path) {
+                .Some(data) => assert disk_bytes_equal(data, "hello, world"),
+                .None => assert false,
+            }
+            match Files.stat(file_path) {
+                .Some(info) => assert info.kind is .File && info.len == 12u64,
+                .None => assert false,
+            }
+            assert Files.append_file(file_path, b"!")
+            match Files.read_file(file_path) {
+                .Some(data) => assert disk_bytes_equal(data, "hello, world!"),
+                .None => assert false,
+            }
+            assert Files.chtimes(file_path, 1_000_000_000i64, 2_000_000_000i64)
+            match Files.stat(file_path) {
+                .Some(info) => assert info.modified_ns == 2_000_000_000i64,
+                .None => assert false,
+            }
+            // Nested write creates the missing directory.
+            let nested: str = base.path.rooted_directory_path_resolve_file(root, "sub/dir/b.txt")
+            assert Files.write_file(nested, b"nested")
+            assert Files.directory_exists(base.path.rooted_directory_path_resolve_directory(root, "sub/dir"))
+            let entries = Files.get_accessible_entries(root)
+            assert entries.files.len() == 1 && entries.files[0] == "a.txt"
+            assert entries.directories.len() == 1 && entries.directories[0] == "sub"
+            assert entries.contains_symlink("sub") == false
+            assert Files.remove(base.path.rooted_directory_path_resolve_directory(root, "sub"))
+            assert !Files.directory_exists(base.path.rooted_directory_path_resolve_directory(root, "sub"))
+            assert Files.remove(file_path)
+            assert !Files.file_exists(file_path)
+            assert Files.remove(file_path)
+        }
+    }
+}
+
+test "disk realpath symlinks and accessible entries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vfssym")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = base.path.rooted_path_from_absolute(t.path())
+        let target_dir: str = base.path.rooted_directory_path_resolve_directory(root, "target")
+        let link_dir: str = base.path.rooted_directory_path_resolve_directory(root, "link")
+        std.sys.Fs.create_dir(target_dir)?
+        std.sys.Fs.create_dir(link_dir)?
+        let target_file: str = base.path.rooted_directory_path_resolve_file(target_dir, "file1")
+        let target_file2: str = base.path.rooted_directory_path_resolve_file(target_dir, "file2")
+        std.sys.write_text(target_file, "hello")?
+        std.sys.write_text(target_file2, "world")?
+        let target_sub: str = base.path.rooted_directory_path_resolve_directory(target_dir, "dir1")
+        std.sys.Fs.create_dir(target_sub)?
+        std.sys.Fs.symlink(target_file, base.path.rooted_directory_path_resolve_file(link_dir, "file1"))?
+        std.sys.Fs.symlink(target_file2, base.path.rooted_directory_path_resolve_file(link_dir, "file2"))?
+        std.sys.Fs.symlink(target_sub, base.path.rooted_directory_path_resolve_directory(link_dir, "dir1"))?
+        let linked_file: str = base.path.rooted_directory_path_resolve_file(link_dir, "file1")
+        provide { Files.System } {
+            let real_target: str = Files.realpath(target_file)
+            let real_link: str = Files.realpath(linked_file)
+            assert real_target == real_link
+            match Files.read_file(linked_file) {
+                .Some(data) => assert disk_bytes_equal(data, "hello"),
+                .None => assert false,
+            }
+            let entries = Files.get_accessible_entries(link_dir)
+            assert entries.files.len() == 2 && entries.files[0] == "file1" && entries.files[1] == "file2"
+            assert entries.directories.len() == 1 && entries.directories[0] == "dir1"
+            assert entries.contains_symlink("file1") && entries.contains_symlink("file2") && entries.contains_symlink("dir1")
+            let plain = Files.get_accessible_entries(target_dir)
+            assert plain.contains_symlink("file1") == false
+            assert plain.contains_symlink("dir1") == false
+        }
+    }
+}
+
+test "disk network paths are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vfsnet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir0: str = t.path()
+        let dir: str = if dir0.starts_with("/") { "/${dir0}" } else { "//${dir0}" }
+        let network_dir: str = base.path.remove_trailing_directory_separator(dir).to_owned()
+        let network_file: str = "${network_dir}/a.txt"
+        let new_network_file: str = "${network_dir}/b.txt"
+        assert is_network_path(network_file)
+        provide { Files.System } {
+            assert !Files.directory_exists(network_dir)
+            assert !Files.file_exists(network_file)
+            assert Files.read_file(network_file) is .None
+            assert Files.stat(network_file) is .None
+            let entries = Files.get_accessible_entries(network_dir)
+            assert entries.files.len() == 0 && entries.directories.len() == 0
+            assert Files.realpath(network_file) == network_file
+            assert !Files.write_file(new_network_file, b"b")
+            assert !Files.append_file(new_network_file, b"b")
+            assert !Files.chtimes(network_file, 0i64, 0i64)
+            assert !Files.remove(network_file)
+        }
+    }
+}
+
+test "global typings cache location" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert get_global_typings_cache_location() == ""
+    }
+    let m: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/tmp/cache-root"), ("XDG_CACHE_HOME", "/tmp/cache-root")])?
+    provide { std.sys.Env.Fixed(move m) } {
+        let expected: str = if std.os.target() is .Windows {
+            "/tmp/cache-root/Microsoft/TypeScript/7.1"
+        } else if std.os.target() is .MacOs {
+            "/tmp/cache-root/Library/Caches/typescript/7.1"
+        } else {
+            "/tmp/cache-root/.cache/typescript/7.1"
+        }
+        assert get_global_typings_cache_location() == expected
+    }
+}

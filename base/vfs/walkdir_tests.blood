@@ -1,0 +1,219 @@
+/// Port of internal/vfs/walkdir_test.go.
+namespace base.vfs
+
+layer WalkOverrideFiles: Files needs { Files } {
+    fn get_accessible_entries(path: view str) -> Entries {
+        let entries: Entries = Files.get_accessible_entries(path)
+        entries.symlinks = .None
+        if path == "/root" {
+            entries.files.push("C:/foreign.ts")
+        }
+        entries
+    }
+    fn realpath(path: view str) -> str {
+        if path == "/root/link" { return "/target" }
+        if path == "/root/link/hidden.ts" { return "/target/hidden.ts" }
+        Files.realpath(path)
+    }
+    ..
+}
+
+layer WalkNoSymlinkRootLink: Files needs { Files } {
+    fn get_accessible_entries(path: view str) -> Entries {
+        let entries: Entries = Files.get_accessible_entries(path)
+        entries.symlinks = .None
+        entries
+    }
+    fn realpath(path: view str) -> str {
+        if path == "/root/link" { return "/target" }
+        Files.realpath(path)
+    }
+    ..
+}
+
+layer WalkRootFileSymlink: Files needs { Files } {
+    fn stat(path: view str) -> Option<FileInfo> {
+        if path == "/root/link.ts" { return Files.stat("/target/file.ts") }
+        Files.stat(path)
+    }
+    fn realpath(path: view str) -> str {
+        if path == "/root/link.ts" { return "/target/file.ts" }
+        Files.realpath(path)
+    }
+    ..
+}
+
+service RealpathLog {
+    fn has(path: view str) -> bool;
+}
+
+layer WalkRecordRealpath(move calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Files, RealpathLog needs { Files } {
+    fn has(path: view str) -> bool {
+        std.sync.Shared.with_mutex<Vec<str>, bool>(calls, |mut v: Vec<str>| -> bool {
+            for x in v { if x == path { return true } }
+            false
+        })
+    }
+    fn realpath(path: view str) -> str {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(calls, |mut v: Vec<str>| { v.push(path.to_owned()) })
+        Files.realpath(path)
+    }
+    fn case_sensitivity() -> base.path.CaseSensitivity { Files.case_sensitivity() }
+    fn file_exists(path: view str) -> bool { Files.file_exists(path) }
+    fn read_file(path: view str) -> Option<Vec<u8>> { Files.read_file(path) }
+    fn write_file(path: view str, data: [u8]) -> bool { Files.write_file(path, data) }
+    fn append_file(path: view str, data: [u8]) -> bool { Files.append_file(path, data) }
+    fn remove(path: view str) -> bool { Files.remove(path) }
+    fn chtimes(path: view str, atime_ns: i64, mtime_ns: i64) -> bool { Files.chtimes(path, atime_ns, mtime_ns) }
+    fn directory_exists(path: view str) -> bool { Files.directory_exists(path) }
+    fn get_accessible_entries(path: view str) -> Entries { Files.get_accessible_entries(path) }
+    fn stat(path: view str) -> Option<FileInfo> { Files.stat(path) }
+}
+
+test "walk dir reports modes and filters foreign root" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/root/a.ts", b"")
+    memory_add_file(st, "/root/dir/b.ts", b"")
+    memory_add_file(st, "/root/link/hidden.ts", b"")
+    memory_add_file(st, "/target/hidden.ts", b"")
+    provide { Files.Memory(move st) } {
+        provide { WalkOverrideFiles } {
+            let paths: Vec<str> = Vec.new<str>()
+            let kinds: Vec<FileKind> = Vec.new<FileKind>()
+            walk_dir("/root", |path: str, entry: WalkEntry, missing: bool| -> WalkControl {
+                assert !missing
+                paths.push(path.clone())
+                kinds.push(entry.kind)
+                if entry.is_symlink() {
+                    assert !entry.is_dir()
+                }
+                .Continue
+            })
+            assert_eq_walk_paths(paths, ["/root", "/root/a.ts", "/root/dir", "/root/dir/b.ts", "/root/link"])
+            assert_eq_walk_kinds(kinds, [.Dir, .File, .Dir, .File, .Symlink])
+        }
+    }
+}
+
+priv fn assert_eq_walk_paths(got: Vec<str>, want: [str]) needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        std.test.fail_msg("walk paths length ${got.len()} != ${want.len()}, got: ${std.text.join(got, ",")}")
+        return
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] { std.test.fail_msg("walk path[${i}] ${got[i]} != ${want[i]}") }
+    }
+}
+
+priv fn assert_eq_walk_kinds(got: Vec<FileKind>, want: [FileKind]) needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        std.test.fail_msg("walk kinds length ${got.len()} != ${want.len()}")
+        return
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] { std.test.fail_msg("walk kind[${i}] mismatch") }
+    }
+}
+
+test "walk dir does not follow root symlink" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/root/link/hidden.ts", b"")
+    memory_add_file(st, "/target/hidden.ts", b"")
+    provide { Files.Memory(move st) } {
+        provide { WalkNoSymlinkRootLink } {
+            let paths: Vec<str> = Vec.new<str>()
+            walk_dir("/root/link", |path: str, entry: WalkEntry, missing: bool| -> WalkControl {
+                assert !missing
+                paths.push(path.clone())
+                assert entry.kind is .Symlink && !entry.is_dir()
+                .Continue
+            })
+            assert_eq_walk_paths(paths, ["/root/link"])
+        }
+    }
+}
+
+test "walk dir reports root file symlink" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/target/file.ts", b"")
+    provide { Files.Memory(move st) } {
+        provide { WalkRootFileSymlink } {
+            let seen: Vec<str> = Vec.new<str>()
+            walk_dir("/root/link.ts", |path: str, entry: WalkEntry, missing: bool| -> WalkControl {
+                assert !missing
+                assert path == "/root/link.ts"
+                assert entry.name == "link.ts"
+                assert entry.kind is .Symlink
+                seen.push(path.clone())
+                .Continue
+            })
+            assert seen.len() == 1
+        }
+    }
+}
+
+test "walk dir skip dir skip all and missing root" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/root/a/hidden.ts", b"")
+    memory_add_file(st, "/root/b.ts", b"")
+    provide { Files.Memory(move st) } {
+        let paths: Vec<str> = Vec.new<str>()
+        walk_dir("/root", |path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+            assert !missing
+            paths.push(path.clone())
+            if path == "/root/a" { return .SkipDir }
+            .Continue
+        })
+        assert_eq_walk_paths(paths, ["/root", "/root/a", "/root/b.ts"])
+    }
+    let st2 = memory_new(.CaseSensitive)
+    memory_add_file(st2, "/root/a.ts", b"")
+    memory_add_file(st2, "/root/b.ts", b"")
+    provide { Files.Memory(move st2) } {
+        let paths: Vec<str> = Vec.new<str>()
+        walk_dir("/root", |path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+            assert !missing
+            paths.push(path.clone())
+            if path == "/root/a.ts" { return .SkipAll }
+            .Continue
+        })
+        assert_eq_walk_paths(paths, ["/root", "/root/a.ts"])
+    }
+    let st3 = memory_new(.CaseSensitive)
+    memory_add_file(st3, "/root.ts", b"")
+    provide { Files.Memory(move st3) } {
+        walk_dir("/root.ts", |_path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+            assert !missing
+            .SkipDir
+        })
+    }
+    let st4 = memory_new(.CaseSensitive)
+    provide { Files.Memory(move st4) } {
+        let seen: Vec<str> = Vec.new<str>()
+        walk_dir("/missing", |path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+            assert missing
+            seen.push(path.clone())
+            .SkipDir
+        })
+        walk_dir("/missing", |_path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+            assert missing
+            .SkipAll
+        })
+        assert seen.len() == 1 && seen[0] == "/missing"
+    }
+}
+
+test "walk dir uses symlink metadata without realpath calls" {
+    let st = memory_new(.CaseSensitive)
+    memory_add_file(st, "/root/dir/file.ts", b"")
+    let calls = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    provide { Files.Memory(move st) } {
+        provide { WalkRecordRealpath(move calls) } {
+            walk_dir("/root", |_path: str, _entry: WalkEntry, missing: bool| -> WalkControl {
+                let _ = missing
+                .Continue
+            })
+            assert !RealpathLog.has("/root/dir")
+        }
+    }
+}

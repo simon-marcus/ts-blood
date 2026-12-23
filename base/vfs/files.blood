@@ -1,0 +1,191 @@
+/// The file-system service the compiler uses, with decoded reads and path-keyed metadata.
+namespace base.vfs
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    File
+    Dir
+    Symlink
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileInfo {
+    pub kind: FileKind
+    pub len: u64
+    pub modified_ns: i64
+    pub sys: u64 = 0
+}
+
+pub fn FileInfo.is_dir(info: FileInfo) -> bool {
+    info.kind is .Dir
+}
+
+pub fn FileInfo.is_regular(info: FileInfo) -> bool {
+    info.kind is .File
+}
+
+/// The files, directories and symlinks in one directory.
+pub struct Entries {
+    pub files: Vec<str>
+    pub directories: Vec<str>
+    /// Link names present in files or directories; `.None` means the layer does not report
+    /// symlinks and callers must use Realpath to tell.
+    pub symlinks: Option<Vec<str>>
+}
+
+pub fn Entries.new() -> Entries {
+    Entries { files: Vec.new<str>(), directories: Vec.new<str>(), symlinks: .Some(Vec.new<str>()) }
+}
+
+pub fn Entries.contains_symlink(entries: Entries, name: view str) -> bool {
+    match entries.symlinks {
+        .Some(names) => {
+            for n in names {
+                if n == name { return true }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// FS is a file system abstraction over rooted, normalized paths. Operations declare
+/// whether they require a file, directory, or either kind of path.
+pub shareable service Files default Files.System {
+    /// CaseSensitivity returns whether path comparison is case-sensitive.
+    fn case_sensitivity() -> base.path.CaseSensitivity;
+
+    /// FileExists returns true if the file exists.
+    fn file_exists(path: view str) -> bool;
+
+    /// ReadFile reads the file specified by path and returns its bytes after Go's BOM and
+    /// UTF-16 decoding. `.None` when the file cannot be read.
+    fn read_file(path: view str) -> Option<Vec<u8>>;
+
+    fn write_file(path: view str, data: [u8]) -> bool;
+
+    /// AppendFile appends data to the file at path, creating it if it does not exist.
+    fn append_file(path: view str, data: [u8]) -> bool;
+
+    /// Removes `path` and all its contents. Returns the first error it encounters.
+    fn remove(path: view str) -> bool;
+
+    /// Chtimes changes the access and modification times of the named path (nanoseconds since epoch).
+    fn chtimes(path: view str, atime_ns: i64, mtime_ns: i64) -> bool;
+
+    /// DirectoryExists returns true if the path is a directory.
+    fn directory_exists(path: view str) -> bool;
+
+    /// GetAccessibleEntries returns the files/directories in the specified directory.
+    /// If any entry is a symlink, it will be followed.
+    fn get_accessible_entries(path: view str) -> Entries;
+
+    fn stat(path: view str) -> Option<FileInfo>;
+
+    /// Realpath returns the "real path" of the specified path,
+    /// following symlinks and correcting filename casing.
+    fn realpath(path: view str) -> str;
+
+    /// Cache controls; layers without a cache do nothing.
+    fn clear_cache() {}
+    fn disable_and_clear_cache() {}
+    fn enable() {}
+}
+
+/// Nativepath.IsNetworkPath: Windows path forms that may reach a network redirector.
+pub fn is_network_path(path: view str) -> bool {
+    if path.len() < 2 || !base.path.is_any_directory_separator(path.byte(0)) { return false }
+    if base.path.is_any_directory_separator(path.byte(1)) { return true }
+    path.len() >= 3 && path.byte(1) == '?' && path.byte(2) == '?'
+        && (path.len() == 3 || base.path.is_any_directory_separator(path.byte(3)))
+}
+
+/// Go's decodeBytes: a UTF-16 LE/BE BOM decodes to UTF-8 (unpaired surrogates become
+/// U+FFFD), a UTF-8 BOM is dropped, otherwise bytes are returned unchanged.
+pub fn decode_file_bytes(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 2 { return data }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move data)
+    let raw: [u8] = bytes.view_of()
+    let b0: u8 = raw[0]
+    let b1: u8 = raw[1]
+    if b0 == 0xFFu8 && b1 == 0xFEu8 {
+        return decode_utf16(raw[2..], true)
+    }
+    if b0 == 0xFEu8 && b1 == 0xFFu8 {
+        return decode_utf16(raw[2..], false)
+    }
+    if raw.len() >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        let trimmed: std.bytes.Bytes = bytes
+        trimmed.consume(3u64)
+        return std.bytes.Bytes.into_vec(move trimmed)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn decode_utf16(raw: [u8], little_endian: bool) -> Vec<u8> {
+    let pairs: u64 = raw.len / 2
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 8u64)
+    let i: u64 = 0
+    while i < pairs {
+        let a: u8 = raw[i * 2]
+        let b: u8 = raw[i * 2 + 1]
+        let unit: u32 = if little_endian { a.to_u32() | (b.to_u32() << 8u32) } else { (a.to_u32() << 8u32) | b.to_u32() }
+        if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+            if i + 1 < pairs {
+                let a2: u8 = raw[(i + 1) * 2]
+                let b2: u8 = raw[(i + 1) * 2 + 1]
+                let unit2: u32 = if little_endian { a2.to_u32() | (b2.to_u32() << 8u32) } else { (a2.to_u32() << 8u32) | b2.to_u32() }
+                if unit2 >= 0xDC00u32 && unit2 <= 0xDFFFu32 {
+                    let scalar: u32 = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (unit2 - 0xDC00u32)
+                    push_utf8_scalar(mut out, scalar)
+                    i += 2
+                    continue
+                }
+            }
+            push_utf8_scalar(mut out, 0xFFFDu32)
+            i += 1
+        } else if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+            i += 1
+        } else {
+            push_utf8_scalar(mut out, unit)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, scalar: u32) {
+    if scalar < 0x80u32 {
+        out.push_byte(scalar.to_u8())
+    } else if scalar < 0x800u32 {
+        out.push_byte((0xC0u32 | (scalar >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    } else if scalar < 0x10000u32 {
+        out.push_byte((0xE0u32 | (scalar >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (scalar >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((scalar >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (scalar & 0x3Fu32)).to_u8())
+    }
+}
+
+// Byte comparisons for sorted directory entries.
+
+pub fn compare_names(a: view str, b: view str) -> i64 {
+    base.path.compare_strings_case_sensitive(a, b)
+}
+
+pub fn sort_names(mut names: Vec<str>) {
+    names.sort_by { a: str, b: str => ordering_of(compare_names(a, b)) }
+}
+
+priv fn ordering_of(c: i64) -> Ordering {
+    if c < 0 { return .Less }
+    if c > 0 { return .Greater }
+    .Equal
+}

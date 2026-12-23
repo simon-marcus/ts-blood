@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfsmatch"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 )
 
 func main() {
@@ -100,9 +102,91 @@ func gen(suite string, args []string) {
 			b := randUnicodeA(r, a)
 			fmt.Fprintf(w, "%s\t%s\n", hx(a), hx(b))
 		}
+	case "vfsmatch":
+		for i := 0; i < count; i++ {
+			cs := "0"
+			if r.Intn(2) == 0 { cs = "1" }
+			depth := 0
+			if r.Intn(3) == 0 { depth = 1 + r.Intn(4) }
+			exts := pickList(r, extLists)
+			excludes := pickPatterns(r, excludePool)
+			includes := pickPatterns(r, includePool)
+			root := "/root"
+			if r.Intn(4) == 0 { root = "/root/src" }
+			files, links := randTree(r, root)
+			var linkSpecs []string
+			for link, target := range links {
+				linkSpecs = append(linkSpecs, link+"\x01"+target)
+			}
+			sortStrings(linkSpecs)
+			fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				cs, depth,
+				hx(strings.Join(exts, "\x00")),
+				hx(strings.Join(excludes, "\x00")),
+				hx(strings.Join(includes, "\x00")),
+				hx(strings.Join(files, "\x00")),
+				hx(strings.Join(linkSpecs, "\x00")),
+				hx(root))
+		}
 	default:
 		fmt.Fprintln(os.Stderr, "unknown gen suite", suite)
 		os.Exit(2)
+	}
+}
+
+var extLists = [][]string{{".ts"}, {".ts", ".tsx", ".d.ts"}, {".js"}, {".js", ".jsx"}, {}, {".ts", ".d.ts"}}
+var includePool = []string{"**/*", "**/*.ts", "*.ts", "src/**/*", "a/*.ts", "node_modules", "**/a.ts", "a", "sub", "**/x/**/*", "*.min.js"}
+var excludePool = []string{"**/b.ts", "node_modules", "**/node_modules/**", "a/sub", "*.min.js", "**/.hidden/**", "b", "src/skip"}
+
+func pickList(r *rand.Rand, lists [][]string) []string {
+	return lists[r.Intn(len(lists))]
+}
+
+func pickPatterns(r *rand.Rand, pool []string) []string {
+	n := r.Intn(3)
+	if n == 0 { return nil }
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		p := pool[r.Intn(len(pool))]
+		dup := false
+		for _, x := range out { if x == p { dup = true } }
+		if !dup { out = append(out, p) }
+	}
+	return out
+}
+
+var treeDirs = []string{"", "a", "b", "a/sub", "x", "x/y", "node_modules", "src", "src/a", "src/sub", "sub", ".hidden", "a/sub/x"}
+var treeFiles = []string{"a.ts", "b.ts", "a.d.ts", "c.js", "D.MIN.js", "a.tsx", "é.ts", "x.min.js", "node_modules.ts", "sub/a.ts"}
+
+func randTree(r *rand.Rand, root string) ([]string, map[string]string) {
+	files := map[string]bool{}
+	links := map[string]string{}
+	n := 2 + r.Intn(10)
+	for i := 0; i < n; i++ {
+		dir := treeDirs[r.Intn(len(treeDirs))]
+		file := treeFiles[r.Intn(len(treeFiles))]
+		p := root
+		if dir != "" { p += "/" + dir }
+		p += "/" + file
+		files[p] = true
+	}
+	if r.Intn(3) == 0 {
+		if _, ok := files[root+"/a"]; !ok {
+			// add a dir symlink to root itself under a missing name
+			links[root+"/loop"] = root
+		}
+	}
+	var out []string
+	for p := range files { out = append(out, p) }
+	sortStrings(out)
+	return out, links
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
 	}
 }
 
@@ -322,6 +406,36 @@ func run(suite string) {
 			}
 			fmt.Fprintln(w, strings.Join(out, "\t"))
 		}
+	case "vfsmatch":
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" { continue }
+			f := strings.Split(line, "\t")
+			ci := f[0] == "1"
+			depth := 0
+			fmt.Sscanf(f[1], "%d", &depth)
+			exts := splitNul(uhx(f[2]))
+			excludes := splitNul(uhx(f[3]))
+			includes := splitNul(uhx(f[4]))
+			files := splitNul(uhx(f[5]))
+			linkSpecs := splitNul(uhx(f[6]))
+			root := uhx(f[7])
+			m := map[string]any{}
+			for _, p := range files { m[p] = "" }
+			for _, spec := range linkSpecs {
+				parts := strings.SplitN(spec, "\x01", 2)
+				if len(parts) == 2 { m[parts[0]] = vfstest.Symlink(parts[1]) }
+			}
+			cs := tspath.CaseInsensitive
+			if ci { cs = tspath.CaseSensitive }
+			host := vfstest.FromMap(m, cs)
+			d := depth
+			if d == 0 { d = vfsmatch.UnlimitedDepth }
+			got := vfsmatch.ReadDirectorySingleThreaded(host, tspath.RootedDirectoryPathFromNormalized(root), exts, excludes, includes, d)
+			strs := make([]string, len(got))
+			for i, g := range got { strs[i] = g.AsString() }
+			fmt.Fprintln(w, hx(strings.Join(strs, "\x00")))
+		}
 	default:
 		fmt.Fprintln(os.Stderr, "unknown run suite", suite)
 		os.Exit(2)
@@ -501,3 +615,8 @@ func randUnicodeA(r *rand.Rand, a string) string {
 }
 
 func boolStr(v bool) string { if v { return "1" }; return "0" }
+
+func splitNul(s string) []string {
+	if s == "" { return nil }
+	return strings.Split(s, "\x00")
+}
