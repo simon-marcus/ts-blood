@@ -1,0 +1,436 @@
+/// SemVer version ranges ported from Go's `internal/semver/version_range.go`.
+namespace base.semver
+
+@derive(Copy, Eq, Show)
+priv enum ComparatorOp {
+    LessThan
+    LessThanEqual
+    Equal
+    GreaterThanEqual
+    GreaterThan
+}
+
+priv fn ComparatorOp.as_str(op: ComparatorOp) -> str {
+    match op {
+        .LessThan => "<",
+        .LessThanEqual => "<=",
+        .Equal => "=",
+        .GreaterThanEqual => ">=",
+        .GreaterThan => ">",
+    }
+}
+
+priv struct VersionComparator {
+    op: ComparatorOp
+    operand: Version
+}
+
+/// A parsed npm/node-semver version range (disjunction of conjunctions of comparators).
+pub struct VersionRange {
+    priv alternatives: Vec<Vec<VersionComparator>>
+}
+
+priv fn is_ascii_re_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 0x0C || b == '\r'
+}
+
+priv fn is_go_space(ch: u32) -> bool {
+    if ch <= 0x20 {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == 0x0B || ch == 0x0C || ch == '\r'
+    }
+    ch == 0x0085 || ch == 0x00A0 || base.text.is_unicode_zs(ch)
+}
+
+priv fn trim_go_space(bytes: [u8]) -> [u8] from { bytes } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0
+    while start < n {
+        let d: base.text.DecodedRune = base.text.decode_rune(bytes, start)
+        if !is_go_space(d.ch) { break }
+        start += d.size
+    }
+    let end: u64 = n
+    while end > start {
+        let d: base.text.DecodedRune = base.text.decode_last_rune(bytes[start..end])
+        if !is_go_space(d.ch) { break }
+        end -= d.size
+    }
+    bytes[start..end]
+}
+
+priv fn is_range_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '+' || b == '.' || b == '*'
+}
+
+priv struct PartialVersion {
+    version: Version
+    major_wild: bool
+    minor_wild: bool
+    patch_wild: bool
+}
+
+priv fn scan_partial_part(bytes: [u8], start: u64) -> Option<(u64, bool)> {
+    let n: u64 = bytes.len()
+    if start >= n { return .None }
+    let b0: u8 = bytes[start]
+    if b0 == '*' || b0 == 'x' || b0 == 'X' {
+        return .Some((start + 1, true))
+    }
+    if b0 == '0' {
+        return .Some((start + 1, false))
+    }
+    if b0 >= '1' && b0 <= '9' {
+        let i: u64 = start + 1
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1
+        }
+        return .Some((i, false))
+    }
+    .None
+}
+
+/// Parses a partial version matching Go's `partialRegExp`:
+/// `(?i)^([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:-([a-z0-9-.]+))?(?:\+([a-z0-9-.]+))?)?)?$`
+priv fn parse_partial(text: [u8]) -> Option<PartialVersion> {
+    let n: u64 = text.len()
+    let .Some((maj_end, maj_wild)) = scan_partial_part(text, 0) else { return .None }
+    let maj_slice: [u8] = text[0..maj_end]
+
+    let min_wild: bool = true
+    let pat_wild: bool = true
+    let min_slice: [u8] = text[0..0]
+    let pat_slice: [u8] = text[0..0]
+    let has_min: bool = false
+    let has_pat: bool = false
+    let pos: u64 = maj_end
+
+    if pos < n {
+        if text[pos] != '.' { return .None }
+        let min_start: u64 = pos + 1
+        let .Some((min_end, mw)) = scan_partial_part(text, min_start) else { return .None }
+        has_min = true
+        min_wild = mw
+        min_slice = text[min_start..min_end]
+        pos = min_end
+
+        if pos < n {
+            if text[pos] != '.' { return .None }
+            let pat_start: u64 = pos + 1
+            let .Some((pat_end, pw)) = scan_partial_part(text, pat_start) else { return .None }
+            has_pat = true
+            pat_wild = pw
+            pat_slice = text[pat_start..pat_end]
+            pos = pat_end
+        }
+    }
+
+    let prerelease: Vec<str> = []
+    let build: Vec<str> = []
+    if has_pat {
+        if pos < n && text[pos] == '-' {
+            let pre_start: u64 = pos + 1
+            let pre_end: u64 = pre_start
+            while pre_end < n && (is_ascii_alnum_dash(text[pre_end]) || text[pre_end] == '.') {
+                pre_end += 1
+            }
+            if pre_end == pre_start { return .None }
+            prerelease = split_dot_parts(text[pre_start..pre_end])
+            pos = pre_end
+        }
+        if pos < n && text[pos] == '+' {
+            let bld_start: u64 = pos + 1
+            let bld_end: u64 = bld_start
+            while bld_end < n && (is_ascii_alnum_dash(text[bld_end]) || text[bld_end] == '.') {
+                bld_end += 1
+            }
+            if bld_end == bld_start { return .None }
+            build = split_dot_parts(text[bld_start..bld_end])
+            pos = bld_end
+        }
+    }
+    if pos != n { return .None }
+
+    let major_num: u32 = 0
+    let minor_num: u32 = 0
+    let patch_num: u32 = 0
+    if !maj_wild {
+        let .Some(m) = parse_u32_component(maj_slice) else { return .None }
+        major_num = m
+        if has_min && !min_wild {
+            let .Some(mi) = parse_u32_component(min_slice) else { return .None }
+            minor_num = mi
+            if has_pat && !pat_wild {
+                let .Some(pa) = parse_u32_component(pat_slice) else { return .None }
+                patch_num = pa
+            }
+        }
+    }
+
+    .Some(PartialVersion {
+        version: Version {
+            major: major_num,
+            minor: minor_num,
+            patch: patch_num,
+            prerelease,
+            build,
+        },
+        major_wild: maj_wild,
+        minor_wild: min_wild,
+        patch_wild: pat_wild,
+    })
+}
+
+priv fn parse_hyphen(left: [u8], right: [u8]) -> Option<Vec<VersionComparator>> {
+    let .Some(lr) = parse_partial(left) else { return .None }
+    let .Some(rr) = parse_partial(right) else { return .None }
+
+    let out: Vec<VersionComparator> = []
+    if !lr.major_wild {
+        out.push(VersionComparator { op: .GreaterThanEqual, operand: lr.version })
+    }
+    if !rr.major_wild {
+        if rr.minor_wild {
+            out.push(VersionComparator { op: .LessThan, operand: rr.version.increment_major() })
+        } else if rr.patch_wild {
+            out.push(VersionComparator { op: .LessThan, operand: rr.version.increment_minor() })
+        } else {
+            out.push(VersionComparator { op: .LessThanEqual, operand: rr.version })
+        }
+    }
+    .Some(out)
+}
+
+priv fn make_zero_pre() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("0")
+    v
+}
+
+priv fn parse_comparator(op: [u8], text: [u8]) -> Option<Vec<VersionComparator>> {
+    let .Some(res) = parse_partial(text) else { return .None }
+    let out: Vec<VersionComparator> = []
+
+    if !res.major_wild {
+        if op.eq("~") {
+            let second_v: Version = if res.minor_wild {
+                res.version.increment_major()
+            } else {
+                res.version.increment_minor()
+            }
+            out.push(VersionComparator { op: .GreaterThanEqual, operand: res.version })
+            out.push(VersionComparator { op: .LessThan, operand: second_v })
+        } else if op.eq("^") {
+            let second_v: Version = if res.version.major > 0 || res.minor_wild {
+                res.version.increment_major()
+            } else if res.version.minor > 0 || res.patch_wild {
+                res.version.increment_minor()
+            } else {
+                res.version.increment_patch()
+            }
+            out.push(VersionComparator { op: .GreaterThanEqual, operand: res.version })
+            out.push(VersionComparator { op: .LessThan, operand: second_v })
+        } else if op.eq("<") || op.eq(">=") {
+            let cop: ComparatorOp = if op.eq("<") { .LessThan } else { .GreaterThanEqual }
+            let v: Version = res.version
+            if res.minor_wild || res.patch_wild {
+                v.prerelease = make_zero_pre()
+            }
+            out.push(VersionComparator { op: cop, operand: v })
+        } else if op.eq("<=") || op.eq(">") {
+            let is_lte: bool = op.eq("<=")
+            let cop: ComparatorOp = if is_lte { .LessThanEqual } else { .GreaterThan }
+            let v: Version = res.version
+            if res.minor_wild {
+                cop = if is_lte { .LessThan } else { .GreaterThanEqual }
+                v = v.increment_major()
+                v.prerelease = make_zero_pre()
+            } else if res.patch_wild {
+                cop = if is_lte { .LessThan } else { .GreaterThanEqual }
+                v = v.increment_minor()
+                v.prerelease = make_zero_pre()
+            }
+            out.push(VersionComparator { op: cop, operand: v })
+        } else if op.eq("=") || op.len() == 0 {
+            if res.minor_wild || res.patch_wild {
+                let first_v: Version = Version {
+                    major: res.version.major,
+                    minor: res.version.minor,
+                    patch: res.version.patch,
+                    prerelease: make_zero_pre(),
+                    build: res.version.build.clone(),
+                }
+                let second_v: Version = if res.minor_wild {
+                    res.version.increment_major()
+                } else {
+                    res.version.increment_minor()
+                }
+                second_v.prerelease = make_zero_pre()
+                out.push(VersionComparator { op: .GreaterThanEqual, operand: first_v })
+                out.push(VersionComparator { op: .LessThan, operand: second_v })
+            } else {
+                out.push(VersionComparator { op: .Equal, operand: res.version })
+            }
+        } else {
+            return .None
+        }
+    } else {
+        if op.eq("<") || op.eq(">") {
+            out.push(VersionComparator { op: .LessThan, operand: version_zero_pre() })
+        }
+    }
+    .Some(out)
+}
+
+/// Checks if `r` matches Go's `hyphenRegExp`: `(?i)^\s*([a-z0-9-+.*]+)\s+-\s+([a-z0-9-+.*]+)\s*$`.
+priv fn match_hyphen(r: [u8]) -> Option<([u8], [u8])> from { r } {
+    let n: u64 = r.len()
+    let i: u64 = 0
+    while i < n && is_ascii_re_ws(r[i]) { i += 1 }
+    let l_start: u64 = i
+    while i < n && is_range_token_byte(r[i]) { i += 1 }
+    let l_end: u64 = i
+    if l_end == l_start { return .None }
+
+    let ws1_start: u64 = i
+    while i < n && is_ascii_re_ws(r[i]) { i += 1 }
+    if i == ws1_start || i >= n || r[i] != '-' { return .None }
+    i += 1
+
+    let ws2_start: u64 = i
+    while i < n && is_ascii_re_ws(r[i]) { i += 1 }
+    if i == ws2_start { return .None }
+
+    let r_start: u64 = i
+    while i < n && is_range_token_byte(r[i]) { i += 1 }
+    let r_end: u64 = i
+    if r_end == r_start { return .None }
+
+    while i < n && is_ascii_re_ws(r[i]) { i += 1 }
+    if i != n { return .None }
+    .Some((r[l_start..l_end], r[r_start..r_end]))
+}
+
+/// Matches Go's `rangeRegExp`: `(?i)^([~^<>=]|<=|>=)?\s*([a-z0-9-+.*]+)$`.
+priv fn match_simple_range(s: [u8]) -> Option<([u8], [u8])> from { s } {
+    let n: u64 = s.len()
+    if n == 0 { return .None }
+    let op_end: u64 = 0
+    if n >= 2 && (s[0] == '<' || s[0] == '>') && s[1] == '=' {
+        op_end = 2
+    } else if s[0] == '~' || s[0] == '^' || s[0] == '<' || s[0] == '>' || s[0] == '=' {
+        op_end = 1
+    }
+    let i: u64 = op_end
+    while i < n && is_ascii_re_ws(s[i]) { i += 1 }
+    let val_start: u64 = i
+    while i < n && is_range_token_byte(s[i]) { i += 1 }
+    if i == val_start || i != n { return .None }
+    .Some((s[0..op_end], s[val_start..n]))
+}
+
+priv fn parse_one_alternative(r: [u8]) -> Option<Vec<VersionComparator>> {
+    if match_hyphen(r) is .Some((left, right)) {
+        return parse_hyphen(left, right)
+    }
+
+    let comparators: Vec<VersionComparator> = []
+    let n: u64 = r.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_re_ws(r[i]) { i += 1 }
+        if i >= n { break }
+        let tok_start: u64 = i
+        while i < n && !is_ascii_re_ws(r[i]) { i += 1 }
+        let tok: [u8] = trim_go_space(r[tok_start..i])
+        let .Some((op, body)) = match_simple_range(tok) else { return .None }
+        let .Some(parsed) = parse_comparator(op, body) else { return .None }
+        std.Vec.append_move(mut comparators, move parsed)
+    }
+    .Some(comparators)
+}
+
+/// Parses a SemVer version range string, matching Go's `semver.TryParseVersionRange`.
+pub fn try_parse_version_range(text: [u8]) -> Option<VersionRange> {
+    let trimmed: [u8] = trim_go_space(text)
+    let alternatives: Vec<Vec<VersionComparator>> = []
+    let n: u64 = trimmed.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_or: bool = i + 1 < n && trimmed[i] == '|' && trimmed[i + 1] == '|'
+        if i == n || at_or {
+            let r: [u8] = trim_go_space(trimmed[seg_start..i])
+            if r.len() > 0 {
+                let .Some(comps) = parse_one_alternative(r) else { return .None }
+                alternatives.push(move comps)
+            }
+            if at_or {
+                i += 2
+                seg_start = i
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    .Some(VersionRange { alternatives })
+}
+
+priv fn test_comparator(c: VersionComparator, v: Version) -> bool {
+    let ord: Ordering = v.compare(c.operand)
+    match c.op {
+        .LessThan => ord == .Less,
+        .LessThanEqual => ord != .Greater,
+        .Equal => ord == .Equal,
+        .GreaterThanEqual => ord != .Less,
+        .GreaterThan => ord == .Greater,
+    }
+}
+
+priv fn test_alternative(alt: Vec<VersionComparator>, v: Version) -> bool {
+    for i in 0..alt.len() {
+        if !test_comparator(alt[i], v) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reports whether `version` satisfies this `VersionRange`, matching Go's `VersionRange.Test`.
+pub fn VersionRange.test(r: VersionRange, version: Version) -> bool {
+    if r.alternatives.len() == 0 {
+        return true
+    }
+    for i in 0..r.alternatives.len() {
+        if test_alternative(r.alternatives[i], version) {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats `r` canonically (empty disjunction prints `"*"`), matching Go's `VersionRange.String`.
+pub fn VersionRange.to_str(r: VersionRange) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..r.alternatives.len() {
+        if i > 0 { out.push_str(" || ") }
+        let alt: view Vec<VersionComparator> = r.alternatives[i]
+        for j in 0..alt.len() {
+            if j > 0 { out.push_byte(' ') }
+            out.push_str(alt[j].op.as_str())
+            out.push_str(alt[j].operand.to_str())
+        }
+    }
+    if out.len() == 0 {
+        out.push_byte('*')
+    }
+    out.to_str() ?? "*"
+}
+
+impl std.Show for VersionRange {
+    fn show(x: VersionRange, mut s: str) {
+        s.push(x.to_str())
+    }
+}
