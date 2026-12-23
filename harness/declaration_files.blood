@@ -1,0 +1,73 @@
+/// Go: prepareDeclarationCompilationContext and compileDeclarationFiles. The declarations that a case without errors emits are
+/// compiled as a program of their own, with the case's options.
+namespace harness
+
+struct DeclarationProgram {
+    /// What Go passes as input files, then the others.
+    files: Vec<CaseUnit> = []
+    inputs: u64 = 0
+}
+
+/// Go: findResultCodeFile. Only looks at outDir, whatever declarationDir says.
+priv fn result_code_file(cfg: program.Config, p: program.Program, source: view str, outputs: Outputs) -> Option<u64> {
+    let g = p.graph
+    let name = source.to_owned()
+    if cfg.resolution.out_dir != "" && g.cs.relative_path_from_directory(g.common, source) is .Some(relative) {
+        name = base.path.rooted_directory_path_resolve_relative_file(cfg.resolution.out_dir, relative)
+    }
+    find_unit(outputs.dts, emit.sourcemap.change_to_declaration_extension(name, program.EmitHost { p, cfg }))
+}
+
+/// Go: addDtsFile.
+priv fn DeclarationProgram.add(mut d: DeclarationProgram, cfg: program.Config, p: program.Program, unit: CaseUnit, outputs: Outputs) {
+    let name = unit.unit_name.clone()
+    if base.path.is_declaration_file_name(name) || base.path.has_json_file_extension(name) { d.files.push(unit.dup()); return }
+    let .Some(i) = p.graph.by_path.lookup_str(p.graph.cs.canonicalize(name)) else { return }
+    let f = p.syntax.files[i.to_u64()]
+    if !base.path.has_ts_file_extension(name) && !(base.path.has_js_file_extension(name) && cfg.resolution.get_allow_js()) && f.content_mapper() == "" { return }
+    let .Some(at) = result_code_file(cfg, p, f.file_name, outputs) else { return }
+    if find_unit(d.files, outputs.dts[at].unit_name).is_some() { return }
+    let bytes = outputs.dts[at].content.view_of()
+    let text = if bytes.starts_with("\u{feff}") { bytes[3..].to_vec() } else { bytes.to_vec() }
+    d.files.push(CaseUnit { unit_name: outputs.dts[at].unit_name.clone(), content: move text })
+}
+
+priv fn has_library_name(text: [u8]) -> bool {
+    for i in 0..text.len() { if text[i] == '/' && text[i..].starts_with("/.lib/") { return true } }
+    false
+}
+
+/// The error baseline of that program, or nothing.
+fn declaration_file_errors(c: CaseInput, p: program.Program, fixture: BaselineCase, files: [CaseUnit], outputs: Outputs, h: MapperFixtures, mut cache: program.CaseCache) -> str needs { std.tasks.Tasks } {
+    if !c.cfg.resolution.declaration.is_true() || outputs.dts.is_empty() { return "" }
+    let d = DeclarationProgram {}
+    for i in 0..files.len() {
+        if i == fixture.inputs.len() { d.inputs = d.files.len() }
+        d.add(c.cfg, p, files[i], outputs)
+    }
+    if files.len() == fixture.inputs.len() { d.inputs = d.files.len() }
+    let cfg = c.cfg.clone()
+    cfg.single_threaded = true
+    cfg.base_directory = fixture.current_directory.clone()
+    cfg.references = program.References {}
+    cfg.syntax.errors = []
+    cfg.roots = []
+    for i in 0..d.inputs {
+        let name = d.files[i].unit_name.clone()
+        if name.ends_with(".json") || name.ends_with(".tsbuildinfo") { continue }
+        cfg.roots.push(move name)
+    }
+    let state = base.vfs.memory_new(c.cs)
+    for unit in d.files { base.vfs.memory_add_file(state, unit.unit_name, unit.content) }
+    let libraries = for i in 0..d.inputs { if has_library_name(d.files[i].content) { break true } } else { false }
+    if libraries { for f in c.libraries { base.vfs.memory_add_file(state, f.unit_name, f.content) } }
+    c.add_links(state)
+    provide { base.vfs.Files.Memory(move state) } {
+        let program = cache.load(h, cfg)
+        let found = diagnose(cfg, program, fixture)
+        let text = if found.errors.is_empty() { "" }
+            else { error_baseline(program.Sources { p: program.syntax, config: cfg.syntax }, found.ds.sink, found.errors, d.files, false) }
+        cache.recycle(move program)
+        text
+    }
+}

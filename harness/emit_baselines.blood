@@ -1,104 +1,88 @@
 namespace harness
 
-/// The ordinary VFS reader removes a BOM. Capture the actual bytes of a
-/// write, as Go's compiler test host does.
+/// Go: OutputRecorderFS. What is read back from a file has lost its byte order mark.
 @derive(Copy)
-struct OutputWriter { files: view std.sync.Mutex<Map<str, Vec<u8>>> }
-
-impl program.WriteFile for OutputWriter {
-    fn write_file(w: OutputWriter, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
-        std.sync.Mutex.with<Map<str, Vec<u8>>, ()>(w.files, |mut files: Map<str, Vec<u8>>| {
-            files.insert(path.to_owned(), text.to_vec())
-        })
-        .Written
+struct Recorder { state: view std.sync.Shared<std.sync.Mutex<Vec<CaseUnit>>> }
+impl program.WriteFile for Recorder {
+    fn write_file(w: Recorder, path: view str, text: [u8], data: program.WriteFileData) -> program.WriteResult {
+        let unit = CaseUnit { unit_name: path.to_owned(), content: text.to_vec() }
+        std.sync.Shared.with_mutex<Vec<CaseUnit>, ()>(w.state, |mut units: Vec<CaseUnit>| { units.push(move unit) })
+        .Disk
     }
 }
 
-// harnessutil.CompilationResult.getOutputPath
-priv fn mapped_output(p: program.Program, name: str, dir: str) -> str {
-    if dir != "" && p.graph.common != "" && p.graph.cs.relative_path_from_directory(p.graph.common, name) is .Some(path) {
-        return base.path.rooted_directory_path_resolve_file(dir, path)
-    }
-    name.clone()
+/// Go: harnessutil.CompilationResult, as far as the baselines need it.
+struct Outputs {
+    js: Vec<CaseUnit> = []
+    dts: Vec<CaseUnit> = []
+    maps: Vec<CaseUnit> = []
+    /// Those that belong to an input, in the order of the inputs: Go's Outputs().
+    matched: Vec<CaseUnit> = []
+    result: program.EmitResult = program.EmitResult {}
+}
+fn CaseUnit.dup(u: CaseUnit) -> CaseUnit { CaseUnit { unit_name: u.unit_name.clone(), content: u.content.clone() } }
+fn find_unit(units: [CaseUnit], name: view str) -> Option<u64> {
+    for i in 0..units.len() { if units[i].unit_name == name { return .Some(i) } }
+    .None
 }
 
-/// Go takes matching outputs in source file order, then any remaining
-/// ones (including declaration maps) in unit name order.
-priv fn collect_outputs(p: program.Program, cfg: program.Config, move files: Map<str, Vec<u8>>) -> Vec<CaseUnit> {
-    let result: Vec<CaseUnit> = []
-    let opts = cfg.output_options()
-    let dir = if opts.out_dir != "" { opts.out_dir.clone() } else { opts.declaration_dir.clone() }
-    for f in p.syntax.files {
-        if f.is_declaration_file || files.is_empty() { continue }
-        let path = mapped_output(p, f.file_name, opts.out_dir)
-        let ext = emit.sourcemap.get_output_extension_for_file_name(f.file_name, opts.jsx)
-        let js = base.path.change_extension(path, ext)
-        let dts = mapped_output(p, emit.sourcemap.change_to_declaration_extension(f.file_name, p.graph), dir)
-        for name in [js.clone(), move dts, "$js.map"] {
-            if files.remove(name) is .Some(content) { result.push(CaseUnit { unit_name: name.clone(), content: move content }) }
+/// Go: CompilationResult.getOutputPath.
+priv fn output_path(cfg: program.Config, g: program.Graph, path: view str, ext: view str) -> str {
+    let r = cfg.resolution
+    let declaration = ext == ".d.ts" || ext == ".d.mts" || ext == ".d.cts" || (ext.ends_with(".ts") && ext.contains(".d."))
+    let dir = if declaration && r.declaration_dir != "" { r.declaration_dir.clone() } else { r.out_dir.clone() }
+    let output = path.to_owned()
+    if dir != "" && g.common != "" {
+        if g.cs.relative_path_from_directory(g.common, path) is .Some(relative) {
+            output = base.path.rooted_directory_path_resolve_relative_file(if r.out_dir == "" { dir } else { r.out_dir }, relative)
         }
     }
-    let rest: Vec<str> = []
-    for (name, _) in files.entries() { rest.push(name.clone()) }
-    rest.sort_by({ a, b => a.cmp(b) })
-    for name in rest {
-        if files.remove(name) is .Some(content) { result.push(CaseUnit { unit_name: name.clone(), content: move content }) }
+    if ext == base.path.rooted_file_path_declaration_emit_extension(output) {
+        let name = emit.sourcemap.change_to_declaration_extension(path, g)
+        return base.path.rooted_directory_path_resolve_file(base.path.get_directory_path(output), base.path.get_base_file_name(name))
     }
-    result
+    base.path.rooted_file_path_change_extension(output, ext)
 }
 
-// tsbaseline.prepareDeclarationCompilationContext and compileDeclarationFiles.
-// Only the declarations and JSON units belong on the second filesystem.
-priv fn declaration_errors(mut c: CaseInput, mut cache: program.CaseCache, mappers: MapperFixtures, p: program.Program,
-    fixture: BaselineCase, files: [CaseUnit], outputs: [CaseUnit]) -> str needs { std.tasks.Tasks } {
-    let inputs: Vec<CaseUnit> = []
-    let roots: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    for i in 0..files.len() {
-        let unit = files[i]
+/// Go: newCompilationResult. Outputs in the order of the inputs, then the others by name.
+priv fn arrange(cfg: program.Config, p: program.Program, move written: Vec<CaseUnit>, move result: program.EmitResult) -> Outputs needs { base.vfs.Files } {
+    let out = Outputs { result: move result }
+    let js: Vec<CaseUnit> = []
+    let dts: Vec<CaseUnit> = []
+    let maps: Vec<CaseUnit> = []
+    for unit in move written {
+        unit.unit_name = base.vfs.Files.realpath(unit.unit_name)
         let name = unit.unit_name.clone()
-        if base.path.is_declaration_file_name(name) || base.path.has_json_file_extension(name) {
-            inputs.push(CaseUnit { unit_name: name.clone(), content: unit.content.clone() })
-        } else {
-            let .Some(index) = p.graph.by_path.lookup_str(c.cs.canonicalize(name)) else { continue }
-            let f = p.syntax.files[index.to_u64()]
-            if !base.path.has_ts_file_extension(name) && !(base.path.has_js_file_extension(name) && c.cfg.resolution.get_allow_js()) && f.content_mapper() == "" { continue }
-            let path = mapped_output(p, f.file_name, c.cfg.resolution.out_dir)
-            name = emit.sourcemap.change_to_declaration_extension(path, program.EmitHost { p, cfg: c.cfg })
-            if seen.contains(name) { continue }
-            let found = for output in outputs {
-                if output.unit_name == name {
-                    inputs.push(CaseUnit { unit_name: name.clone(), content: base.text.remove_byte_order_mark(output.content).to_vec() })
-                    break true
-                }
-            } else { false }
-            if !found { continue }
+        let list = if base.path.has_js_file_extension(name) || base.path.has_json_file_extension(name) { 0u32 }
+            else if base.path.is_declaration_file_name(name) { 1u32 } else if name.ends_with(".map") { 2u32 } else { continue }
+        match list {
+            0 => put_unit(mut js, move unit),
+            1 => put_unit(mut dts, move unit),
+            _ => put_unit(mut maps, move unit)
         }
-        seen.insert(name.clone())
-        if i < fixture.inputs.len() && !base.path.has_json_file_extension(name) { roots.push(move name) }
     }
-    let state = base.vfs.memory_new(c.cs)
-    for unit in inputs { base.vfs.memory_add_file(state, unit.unit_name, unit.content) }
+    let jsx = cfg.output_options().jsx
     for f in p.syntax.files {
-        if f.file_name.starts_with("/.lib/") { base.vfs.memory_add_file(state, f.file_name, f.text) }
+        let name = f.file_name.clone()
+        if base.path.is_declaration_file_name(name) { continue }
+        let ext = emit.sourcemap.get_output_extension_for_file_name(name, jsx)
+        let paths: Vec<str> = [output_path(cfg, p.graph, name, ext), output_path(cfg, p.graph, name, base.path.get_declaration_emit_extension_for_path(name)),
+            output_path(cfg, p.graph, name, "${ext}.map")]
+        if find_unit(js, paths[0]) is .Some(i) { let u = take_unit(mut js, i); out.matched.push(u.dup()); out.js.push(move u) }
+        if find_unit(dts, paths[1]) is .Some(i) { let u = take_unit(mut dts, i); out.matched.push(u.dup()); out.dts.push(move u) }
+        if find_unit(maps, paths[2]) is .Some(i) { let u = take_unit(mut maps, i); out.matched.push(u.dup()); out.maps.push(move u) }
     }
-    for root in c.cfg.roots {
-        if root.starts_with("/.lib/") { roots.push(root.clone()) }
-    }
-    populate_links(state, c)
-    c.cfg.base_directory = c.cwd.clone()
-    c.cfg.roots = move roots
-    c.cfg.root_display_names.clear()
-    provide { base.vfs.Files.Memory(move state) } {
-        let decl = cache.load(mappers, c.cfg)
-        let ds = program.before_checking(decl.syntax, decl.graph, c.cfg)
-        let workers = decl.create_checkers(c.cfg)
-        let errors = case_diagnostics(c, decl, fixture, mut ds, mut workers)
-        let sources = program.Sources { p: decl.syntax, config: c.cfg.syntax }
-        let text = error_baseline(sources, ds.sink, errors, inputs, false)
-        cache.recycle(move decl)
-        text
-    }
+    js.sort_by({ a, b => std.bytes.cmp(a.unit_name, b.unit_name) })
+    dts.sort_by({ a, b => std.bytes.cmp(a.unit_name, b.unit_name) })
+    maps.sort_by({ a, b => std.bytes.cmp(a.unit_name, b.unit_name) })
+    out.js.append_move(move js)
+    out.dts.append_move(move dts)
+    out.maps.append_move(move maps)
+    out
+}
+priv fn take_unit(mut units: Vec<CaseUnit>, i: u64) -> CaseUnit { units.remove(i) ?? base.todo("harness: no such output") }
+priv fn put_unit(mut units: Vec<CaseUnit>, move unit: CaseUnit) {
+    if find_unit(units, unit.unit_name) is .Some(i) { units[i] = unit } else { units.push(move unit) }
 }
 
 priv fn file_output(mut out: std.bytes.Bytes, f: CaseUnit, full: bool) {
@@ -107,25 +91,42 @@ priv fn file_output(mut out: std.bytes.Bytes, f: CaseUnit, full: bool) {
     out.push_bytes(f.content)
 }
 
-priv fn js_baseline(fixture: BaselineCase, files: [CaseUnit], outputs: [CaseUnit], unchecked: [CaseUnit]) -> std.bytes.Bytes {
+/// Go: DoJSEmitBaseline. `declaration_errors` is the error baseline of the declaration files, `unchecked` what the same
+/// program emits with noCheck.
+priv fn js_baseline(fixture: BaselineCase, files: [CaseUnit], outputs: Outputs, errors: bool, declaration_errors: str, unchecked: Option<Outputs>) -> std.bytes.Bytes {
     let code = std.bytes.Bytes.new()
-    for f in outputs {
-        if base.path.is_declaration_file_name(f.unit_name) || f.unit_name.ends_with(".map") { continue }
+    for f in outputs.js {
         if code.len() != 0 && code.view_of()[code.len()-1] != 10 { code.push_str("\r\n") }
+        if !errors && f.unit_name.ends_with(".json") {
+            let parsed = syntax.parse.parse_json(f.content, f.unit_name)
+            if !parsed.info.diagnostics.is_empty() { base.todo<()>("harness: errors in an emitted JSON file") }
+        }
         file_output(mut code, f, fixture.full_paths)
     }
-    let first = true
-    for f in outputs {
-        if !base.path.is_declaration_file_name(f.unit_name) { continue }
-        if first { code.push_str("\r\n\r\n"); first = false }
-        file_output(mut code, f, fixture.full_paths)
+    if !outputs.dts.is_empty() {
+        code.push_str("\r\n\r\n")
+        for f in outputs.dts { file_output(mut code, f, fixture.full_paths) }
     }
-    for dts in [true,false] {
-        for f in unchecked {
-            if f.unit_name.ends_with(".map") || base.path.is_declaration_file_name(f.unit_name) != dts { continue }
-            let name = remove_test_path_prefixes(f.unit_name)
-            code.push_str("\r\n\r\n!!!! File $name missing from original emit, but present in noCheck emit\r\n")
-            file_output(mut code, f, fixture.full_paths)
+    if declaration_errors != "" {
+        code.push_str("\r\n\r\n//// [DtsFileErrors]\r\n\r\n\r\n")
+        code.push_str(declaration_errors)
+    }
+    if unchecked is .Some(other) {
+        for pair in [(other.dts.view_of(), outputs.dts.view_of()), (other.js.view_of(), outputs.js.view_of())] {
+            for f in pair.0 {
+                let name = remove_test_path_prefixes(f.unit_name)
+                match find_unit(pair.1, f.unit_name) {
+                    .None => {
+                        code.push_str("\r\n\r\n!!!! File $name missing from original emit, but present in noCheck emit\r\n")
+                        file_output(mut code, f, fixture.full_paths)
+                    },
+                    .Some(i) => {
+                        if pair.1[i].content == f.content { continue }
+                        // Go prints a patience diff here. In 7.1.2 only two cases with makeEditorRequests have one.
+                        base.todo<()>("harness: diff of the noCheck emit")
+                    }
+                }
+            }
         }
     }
     if code.len() == 0 { return code }
@@ -166,26 +167,24 @@ priv fn preview_link(p: program.Program, map: program.SourceMapEmitResult, outpu
     ""
 }
 
-priv fn map_baseline(p: program.Program, result: program.EmitResult, outputs: [CaseUnit], full: bool) -> std.bytes.Bytes {
+priv fn map_baseline(p: program.Program, outputs: Outputs, full: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    for f in outputs {
-        if !f.unit_name.ends_with(".map") { continue }
+    for f in outputs.maps {
         if out.len() != 0 { out.push_str("\r\n") }
         file_output(mut out, f, full)
-        for map in result.source_maps {
-            if f.unit_name == "${map.generated_file}.map" { out.push_str(preview_link(p, map, outputs, f.content)); break }
+        for map in outputs.result.source_maps {
+            if f.unit_name == "${map.generated_file}.map" { out.push_str(preview_link(p, map, outputs.matched, f.content)); break }
         }
     }
     out
 }
 
-priv fn source_map_record(p: program.Program, result: program.EmitResult, outputs: [CaseUnit]) -> str {
+priv fn source_map_record(p: program.Program, outputs: Outputs) -> str {
     let out = ""
-    for map in result.source_maps {
-        let current = for f in outputs {
-            if f.unit_name == map.generated_file { break TestFile.new(f.unit_name, baseline_text(f.content)) }
-        } else { base.todo("harness: missing source map output") }
-        let writer = SourceMapRecorder.new(map.source_map, current)
+    for map in outputs.result.source_maps {
+        let units = if base.path.is_declaration_file_name(map.generated_file) { outputs.dts.view_of() } else { outputs.js.view_of() }
+        let current = find_unit(units, map.generated_file) ?? base.todo("harness: missing mapped output")
+        let writer = SourceMapRecorder.new(map.source_map, TestFile.new(units[current].unit_name, baseline_text(units[current].content)))
         let decoder = emit.sourcemap.decode_mappings(map.source_map.mappings.clone())
         let previous: Option<u32> = .None
         loop {
@@ -206,42 +205,38 @@ priv fn source_map_record(p: program.Program, result: program.EmitResult, output
     remove_test_path_prefixes(out)
 }
 
-/// When semantic errors blocked all writes, Go repeats with noCheck and
-/// reports each newly emitted declaration and script in the js baseline.
-priv fn unchecked_outputs(mut c: CaseInput, p: program.Program, fixture: BaselineCase, ds: program.Diagnostics) -> Vec<CaseUnit> needs { std.tasks.Tasks, base.vfs.Files } {
-    if c.cfg.no_check || c.cfg.no_emit.is_true() || !ds.config.is_empty() || !ds.program_errors.is_empty() ||
-        !ds.syntactic.is_empty() || !ds.include.is_empty() { return [] }
-    c.cfg.no_check = true
-    let workers = p.create_checkers(c.cfg)
-    let files_out = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new())
-    let writer = OutputWriter { files: files_out }
-    let _ = p.emit_files(c.cfg, ds.blocked, fixture.emit_options, mut workers, writer)
-    c.cfg.no_check = false
-    collect_outputs(p, c.cfg, std.sync.Mutex.into_inner(move files_out))
+/// Go: emitInOrder.
+priv fn emit_in_order(cfg: program.Config, p: program.Program, mut workers: Vec<check.Checker>, fixture: BaselineCase, blocked: Map<str, bool>, w: Recorder) -> program.EmitResult needs { base.vfs.Files, std.tasks.Tasks } {
+    let separate = (fixture.order == "reverse" || fixture.order == "isolated") && cfg.out_file == "" && !fixture.no_emit_on_error
+    if !separate { return p.emit_files(cfg, blocked, fixture.emit_options, mut workers, w) }
+    let result = program.EmitResult {}
+    let count = p.syntax.files.len()
+    let options = fixture.emit_options.clone()
+    for i in 0..count {
+        let file = if fixture.order == "reverse" { count - 1 - i } else { i }
+        options.target_source_files = .Some([file.to_u32()])
+        if fixture.order == "isolated" { workers = p.create_checkers(cfg) }
+        result.combine(p.emit_files(cfg, blocked, options, mut workers, w))
+    }
+    result
 }
 
-fn emit_baselines(mut c: CaseInput, mut declarations: program.CaseCache, mappers: MapperFixtures, p: program.Program, mut workers: Vec<check.Checker>, fixture: BaselineCase,
-    stages: Vec<str>, files: [CaseUnit], ds: program.Diagnostics, errors: bool) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
-    let files_out = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new())
-    let writer = OutputWriter { files: files_out }
-    let result = if fixture.no_emit_on_error && errors { program.EmitResult { emit_skipped: true } }
-        else { p.emit_files(c.cfg, ds.blocked, fixture.emit_options, mut workers, writer) }
-    let outputs = collect_outputs(p, c.cfg, std.sync.Mutex.into_inner(move files_out))
-    if stages.contains("js") {
-        let unchecked = if fixture.no_emit_on_error && errors { unchecked_outputs(mut c, p, fixture, ds) } else { [] }
-        let js = js_baseline(fixture, files, outputs, unchecked)
-        let has_declarations = for f in outputs {
-            if base.path.is_declaration_file_name(f.unit_name) { break true }
-        } else { false }
-        if !errors && has_declarations && c.cfg.resolution.declaration.is_true() {
-            let text = declaration_errors(mut c, mut declarations, mappers, p, fixture, files, outputs)
-            if text != "" {
-                js.push_str("\r\n\r\n//// [DtsFileErrors]\r\n\r\n\r\n")
-                js.push_str(text)
-            }
-        }
-        write_stage("js", js)?
-    }
-    if stages.contains("map") { write_stage("map", map_baseline(p, result, outputs, fixture.full_paths))? }
-    if stages.contains("sourcemap") { write_stage("sourcemap", source_map_record(p, result, outputs))? }
+/// Go: compileFilesWithHost's second program and its emit.
+fn emit_case(cfg: program.Config, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, errors: bool) -> Outputs needs { base.vfs.Files, std.tasks.Tasks } {
+    if fixture.no_emit_on_error && errors { return Outputs { result: program.EmitResult { emit_skipped: true } } }
+    if cfg.no_emit.is_true() { return Outputs {} }
+    let workers = p.create_checkers(cfg)
+    if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
+    let state = std.sync.Shared.new_mutex<Vec<CaseUnit>>([])
+    let result = emit_in_order(cfg, p, mut workers, fixture, blocked, Recorder { state })
+    let written = std.sync.Shared.with_mutex<Vec<CaseUnit>, Vec<CaseUnit>>(state, |mut units: Vec<CaseUnit>| -> Vec<CaseUnit> { std.mem.take(mut units) })
+    std.sync.Shared.release_mutex(move state)
+    arrange(cfg, p, move written, move result)
+}
+
+fn emit_baselines(p: program.Program, fixture: BaselineCase, stages: Vec<str>, files: [CaseUnit], outputs: Outputs, errors: bool,
+    declaration_errors: str, unchecked: Option<Outputs>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if stages.contains("js") { write_stage("js", js_baseline(fixture, files, outputs, errors, declaration_errors, unchecked))? }
+    if stages.contains("map") { write_stage("map", map_baseline(p, outputs, fixture.full_paths))? }
+    if stages.contains("sourcemap") { write_stage("sourcemap", source_map_record(p, outputs))? }
 }

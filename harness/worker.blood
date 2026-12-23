@@ -6,6 +6,7 @@ struct BaselineCase {
     others: Vec<str> = []
     unit_texts: Vec<str> = []
     order: str = ""
+    current_directory: str = ""
     suggestions: bool = false
     pretty: bool = false
     full_paths: bool = false
@@ -44,6 +45,7 @@ priv fn baseline_case(data: [u8], record: Range, index: Map<str, Range>) -> Base
         } else if key.eq("harness") {
             let h = base.json.parse(value) ?? { fail std.Malformed { at: i } }
             result.order = tjson_str(h, "CheckOrder")
+            result.current_directory = tjson_str(h, "CurrentDirectory")
             result.suggestions = tjson_tristate(h, "CaptureSuggestions").is_true()
             result.full_paths = tjson_tristate(h, "FullEmitPaths").is_true()
         }
@@ -102,59 +104,71 @@ priv fn visit_constants(mut worker: check.Checker, p: ast.Program, n: ast.Node, 
 /// declaration emit visit uses before semantic checking, which can change
 /// the origin of a circularity and which copy of a type comes first. Run
 /// those walks of the resolver even in checker-only runs.
-priv fn mark_emit_references(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut workers: Vec<check.Checker>) needs { base.vfs.Files } {
-    let opts = c.cfg.resolution
-    if c.cfg.no_emit.is_true() || fixture.no_emit_on_error || fixture.order == "isolated" { return }
-    let host = program.EmitHost { p, cfg: c.cfg }
-    let files = p.get_source_files_to_emit(c.cfg, fixture.emit_options)
+priv fn mark_emit_references(cfg: program.Config, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut workers: Vec<check.Checker>) needs { base.vfs.Files } {
+    let opts = cfg.resolution
+    if cfg.no_emit.is_true() || fixture.no_emit_on_error || fixture.order == "isolated" { return }
+    let host = program.EmitHost { p, cfg }
+    let files = p.get_source_files_to_emit(cfg, fixture.emit_options)
     for j in 0..files.len() {
         let i = files[files.len()-1-j].to_u64()
         let index = p.assignment.checker[i].to_u64()
-        visit_script(c, p, fixture, blocked, mut workers[index], i)
+        visit_script(cfg, p, fixture, blocked, mut workers[index], i)
         if opts.get_emit_declarations() { let _ = host.get_declaration_diagnostics(mut workers[index], i.to_u32(), fixture.emit_options) }
     }
 }
 
-priv fn visit_script(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut worker: check.Checker, i: u64) {
-    let opts = c.cfg.resolution
+priv fn visit_script(cfg: program.Config, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut worker: check.Checker, i: u64) {
+    let opts = cfg.resolution
     if opts.emit_declaration_only.is_true() || opts.verbatim_module_syntax.is_true() { return }
     let f = p.syntax.files[i]
     if p.syntax.tree.is_in_js_file(f.root) || f.is_json_source_file() { return }
     if !blocked.is_empty() {
-        let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), c.cfg.output_options(), p.graph, fixture.emit_options.force_paths())
+        let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), cfg.output_options(), p.graph, fixture.emit_options.force_paths())
         if blocked.contains(p.graph.cs.canonicalize(paths.js_file_path)) { return }
     }
     worker.resolver_mark_linked_references_recursively(p.syntax, f.root)
     if !opts.get_isolated_modules() { visit_constants(mut worker, p.syntax, f.root, opts.get_emit_script_target() < .ES2022) }
 }
 
-fn case_diagnostics(c: CaseInput, p: program.Program, fixture: BaselineCase, mut ds: program.Diagnostics,
-    mut workers: Vec<check.Checker>) -> Vec<diag.Diag> needs { base.vfs.Files, std.tasks.Tasks } {
+/// Go: the diagnostics that compileFilesWithHost collects from a program, and the checkers that found them.
+struct Diagnosed {
+    ds: program.Diagnostics
+    errors: Vec<diag.Diag> = []
+    /// Something that noEmitOnError looks at: suggestions aren't.
+    blocking: bool = false
+    workers: Vec<check.Checker>
+}
+
+fn diagnose(cfg: program.Config, p: program.Program, fixture: BaselineCase) -> Diagnosed needs { base.vfs.Files, std.tasks.Tasks } {
+    let ds = program.before_checking(p.syntax, p.graph, cfg)
+    let workers = p.create_checkers(cfg)
     let ids = ds.config.clone()
     ids.append_copy(ds.program_errors)
     ids.append_copy(ds.syntactic)
     if fixture.order == "editorfirst" { base.todo<()>("harness: makeEditorRequests") }
     if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
-    mark_emit_references(c, p, fixture, ds.blocked, mut workers)
+    mark_emit_references(cfg, p, fixture, ds.blocked, mut workers)
     if fixture.order == "isolated" {
         for i in 0..p.syntax.files.len() {
             if p.graph.files[i].skip { continue }
-            let isolated = p.create_checkers(c.cfg)
+            let isolated = p.create_checkers(cfg)
             let checks = p.check_one(mut isolated, i)
-            ids.append_move(ds.semantic_one(p.syntax, c.cfg, p.graph, i, checks))
+            ids.append_move(ds.semantic_one(p.syntax, cfg, p.graph, i, checks))
             ds.append_check(mut ids, p.globals(mut isolated))
         }
     } else {
         let checks = p.check_files(mut workers, fixture.order == "reverse", false)
-        ids.append_move(ds.semantic(p.syntax, c.cfg, p.graph, checks))
+        ids.append_move(ds.semantic(p.syntax, cfg, p.graph, checks))
         ds.append_check(mut ids, p.globals(mut workers))
     }
+    let suggestions = 0u64
     if fixture.suggestions {
-        let suggestions = p.check_files(mut workers, false, true)
-        for batch in suggestions { ds.append_check(mut ids, batch) }
+        let before = ids.len()
+        for batch in p.check_files(mut workers, false, true) { ds.append_check(mut ids, batch) }
+        suggestions = ids.len() - before
     }
-    if c.cfg.resolution.get_emit_declarations() {
-        let host = program.EmitHost { p, cfg: c.cfg }
+    if cfg.resolution.get_emit_declarations() {
+        let host = program.EmitHost { p, cfg }
         // Go's work group of a single thread runs the last file first.
         for j in 0..p.syntax.files.len() {
             let i = p.syntax.files.len()-1-j
@@ -163,37 +177,66 @@ fn case_diagnostics(c: CaseInput, p: program.Program, fixture: BaselineCase, mut
             ds.append_file_check(mut ids, i.to_u32()+1, diags)
         }
     }
-    ds.sink.sort_and_deduplicate(program.Sources { p: p.syntax, config: c.cfg.syntax }, ids)
+    let blocking = ids.len() > suggestions
+    let errors = ds.sink.sort_and_deduplicate(program.Sources { p: p.syntax, config: cfg.syntax }, ids)
+    Diagnosed { ds: move ds, errors: move errors, blocking, workers: move workers }
 }
 
-priv fn compiler_case(mut c: CaseInput, mut declarations: program.CaseCache, mappers: MapperFixtures, p: program.Program, fixture: BaselineCase, stages: Vec<str>) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
-    let ds = program.before_checking(p.syntax, p.graph, c.cfg)
-    let workers = p.create_checkers(c.cfg)
-    let errors = case_diagnostics(c, p, fixture, mut ds, mut workers)
+priv fn compiler_case(c: CaseInput, mut p: program.Program, fixture: BaselineCase, stages: Vec<str>, h: MapperFixtures, mut cache: program.CaseCache) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
+    let found = diagnose(c.cfg, p, fixture)
     let sources = program.Sources { p: p.syntax, config: c.cfg.syntax }
     let files = units(fixture, p)
-    if stages.contains("errors") { write_stage("errors", error_baseline(sources, ds.sink, errors, files, fixture.pretty))? }
+    let errors = !found.errors.is_empty()
+    if stages.contains("errors") { write_stage("errors", error_baseline(sources, found.ds.sink, found.errors, files, fixture.pretty))? }
     for stage in stages {
         if stage == "types" || stage == "symbols" {
-            let result = type_symbol_baseline(p, mut workers, files, fixture.header, stage == "symbols", !errors.is_empty())
+            let result = type_symbol_baseline(p, mut found.workers, files, fixture.header, stage == "symbols", errors)
             write_stage(stage, result)?
         }
     }
-    if stages.contains("js") || stages.contains("map") || stages.contains("sourcemap") {
-        // Go emits with a second program. Reuse the immutable syntax but
-        // keep declaration diagnostics' node cache out of the emit overlay.
-        if !fixture.no_emit_on_error && !c.cfg.no_emit.is_true() {
-            workers = p.create_checkers(c.cfg)
-            if fixture.order == "typesfirst" { query_nodes(p, mut workers) }
-        }
-        emit_baselines(mut c, mut declarations, mappers, p, mut workers, fixture, stages, files, ds, !errors.is_empty())?
+    if !stages.contains("js") && !stages.contains("map") && !stages.contains("sourcemap") { return }
+    // Go emits with a second program, so the checkers are new as well.
+    let outputs = emit_case(c.cfg, p, fixture, found.ds.blocked, found.blocking)
+    let unchecked: Option<Outputs> = .None
+    let declaration_errors = ""
+    if stages.contains("js") {
+        if !errors { declaration_errors = declaration_file_errors(c, p, fixture, files, outputs, h, mut cache) }
+        if !c.cfg.no_check && !c.cfg.no_emit.is_true() { unchecked = .Some(emit_unchecked(c, mut p, fixture)) }
     }
+    emit_baselines(p, fixture, stages, files, outputs, errors, declaration_errors, unchecked)?
+}
+
+/// Go: CompilationResult.Repeat with noCheck. The files are the same, so the program is used again.
+priv fn emit_unchecked(c: CaseInput, mut p: program.Program, fixture: BaselineCase) -> Outputs needs { base.vfs.Files, std.tasks.Tasks } {
+    let cfg = c.cfg.clone()
+    cfg.no_check = true
+    for i in 0..p.graph.files.len() {
+        let skip = program.skip_type_checking(p.syntax.files[i], p.graph.files[i], cfg, false)
+        p.graph.files[i].skip = skip
+    }
+    let ds = program.before_checking(p.syntax, p.graph, cfg)
+    let errors = false
+    if fixture.no_emit_on_error {
+        errors = !ds.config.is_empty() || !ds.syntactic.is_empty() || !ds.program_errors.is_empty()
+        if !errors {
+            let workers = p.create_checkers(cfg)
+            errors = !p.globals(mut workers).is_empty()
+            if !errors && cfg.resolution.get_emit_declarations() {
+                let host = program.EmitHost { p, cfg }
+                for i in 0..p.syntax.files.len() {
+                    let index = p.assignment.checker[i].to_u64()
+                    if !host.get_declaration_diagnostics(mut workers[index], i.to_u32(), fixture.emit_options).is_empty() { errors = true }
+                }
+            }
+        }
+    }
+    emit_case(cfg, p, fixture, ds.blocked, errors)
 }
 
 /// Exactly one request can be outstanding on a worker's pipe.
 pub fn checker_worker() -> i32 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let cache = program.CaseCache.new()
-    let declarations = program.CaseCache.new()
+    let declaration_cache = program.CaseCache.new()
     let packet = std.bytes.Bytes.new()
     loop {
         packet.clear()
@@ -225,7 +268,7 @@ pub fn checker_worker() -> i32 needs { std.sys.Stdio, std.tasks.Tasks } fails { 
             referenced_projects(mut c.cfg, c.cs)
             let fixtures = mapper_fixtures(mut c.cfg, c.target, c.jsx)
             let p = cache.load(fixtures, c.cfg)
-            compiler_case(mut c, mut declarations, fixtures, p, fixture, stages)?
+            compiler_case(c, mut p, fixture, stages, fixtures, mut declaration_cache)?
             cache.recycle(move p)
         }
         std.sys.Stdio.write_out("done\n")?

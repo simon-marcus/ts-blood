@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/bundled"
+	"github.com/microsoft/TypeScript/tsc/internal/collections"
 	"github.com/microsoft/TypeScript/tsc/internal/compiler"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/evaluator"
@@ -357,6 +359,75 @@ func (j *job) print() {
 	}
 	put(&j.out, "diagnostics", buf.String())
 }
+
+// The libraries are the same trees in all programs.
+type checkedHost struct{ compiler.CompilerHost }
+
+var libraries collections.SyncMap[tspath.RootedFilePath, *ast.SourceFile]
+
+func (h checkedHost) GetSourceFile(o ast.SourceFileParseOptions) *ast.SourceFile {
+	if !strings.HasPrefix(o.FileName.AsString(), bundled.LibPath().AsString()) {
+		return h.CompilerHost.GetSourceFile(o)
+	}
+	if f, ok := libraries.Load(o.FileName); ok {
+		return f
+	}
+	f, _ := libraries.LoadOrStore(o.FileName, h.CompilerHost.GetSourceFile(o))
+	return f
+}
+
+// The file is a program of its own with lib.es2022.d.ts. Its checker has not checked anything.
+func (j *job) check() {
+	defer func() {
+		if err := recover(); err != nil {
+			reason, ok := err.(unsupported)
+			if !ok {
+				reason = unsupported(fmt.Sprintf("Go panics: %v", err))
+			}
+			j.out.Reset()
+			put(&j.out, "skip", string(reason))
+		}
+	}()
+	opts := &core.CompilerOptions{AllowNonTsExtensions: core.TSTrue, SingleThreaded: core.TSTrue, Declaration: core.TSTrue, AllowJs: core.TSTrue, Target: core.ScriptTargetESNext, Module: core.ModuleKindESNext, Lib: []string{"lib.es2022.d.ts"}}
+	name := j.opts.FileName
+	fs := bundled.WrapFS(vfstest.FromMap(map[string]string{string(name): j.text}, tspath.CaseSensitive))
+	cfg := tsoptions.NewParsedCommandLine(opts, []tspath.RootedFilePath{name}, nil, "/", tspath.CaseSensitive)
+	ctx := context.Background()
+	program, err := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: cfg, Host: checkedHost{compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)}})
+	if err != nil {
+		panic(err)
+	}
+	program.BindSourceFiles()
+	file := program.GetSourceFile(name)
+	if file == nil {
+		panic(unsupported("not loaded"))
+	}
+	if file.IsDeclarationFile {
+		panic(unsupported("declaration input"))
+	}
+	if ast.IsJsonSourceFile(file) {
+		panic(unsupported("JSON input"))
+	}
+	checker, done := program.GetTypeChecker(ctx)
+	defer done()
+	ec := printer.NewEmitContext()
+	start := time.Now()
+	tx := declarations.NewDeclarationTransformer(emitHost{program}, checker.NewEmitResolver(ec), opts, "/out.d.ts")
+	root := tx.TransformSourceFile(file)
+	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF, NoEmitHelpers: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true, Target: core.ScriptTargetESNext}, printer.PrintHandlers{}, ec)
+	w := printer.NewTextWriter("\n", 0)
+	g := sourcemap.NewGenerator("out.d.ts", "", "/", tspath.CaseSensitive)
+	p.Write(root.AsNode(), root, w, g)
+	m := g.String()
+	j.elapsed = time.Since(start)
+	put(&j.out, "text", w.String())
+	put(&j.out, "map", m)
+	var buf bytes.Buffer
+	for _, d := range tx.GetDiagnostics() {
+		diagnostic(&buf, d)
+	}
+	put(&j.out, "diagnostics", buf.String())
+}
 func diagnostic(buf *bytes.Buffer, d *ast.Diagnostic) {
 	fmt.Fprintf(buf, "%d %d %d %d ", d.Code(), d.Pos(), d.End(), len(d.MessageArgs()))
 	for _, a := range d.MessageArgs() {
@@ -437,7 +508,11 @@ func main() {
 	for range runtime.GOMAXPROCS(0) {
 		wg.Go(func() {
 			for j := range next {
-				j.print()
+				if os.Getenv("CHECKER") == "1" {
+					j.check()
+				} else {
+					j.print()
+				}
 			}
 		})
 	}

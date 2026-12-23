@@ -21,3 +21,18 @@ Blood timer includes replay.
 For isolated declarations, run the Go command with ISOLATED=1 and append
 `isolated` after `verbose` in the Blood command. This excludes JavaScript.
 Use the same mode on both sides. The Go command replaces its previous pack.
+
+## With the checker
+
+The replay leaves out every file whose types the checker has to build. With
+CHECKER=1 nothing is recorded: each file is a program of its own with
+lib.es2022.d.ts, and both sides ask their own checker, which has checked
+nothing before. Text, source map and diagnostics must be equal. Only
+declaration files, JSON files and the bundled libraries are left out.
+
+    CHECKER=1 PACK=checked.pack bash tools/declarationbench/go.sh
+    out/declaration/blood-declaration out/ast.pack out/declaration/checked.pack checker
+
+A share such as `1/4` after `checker` takes every fourth file, a file name
+takes that file and prints both texts. A trap ends the run; the last line then
+names its file. DIR moves the files of go.sh out of out/declaration.

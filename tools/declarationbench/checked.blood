@@ -1,0 +1,75 @@
+namespace declarationbench
+
+/// Each file is a program of its own with lib.es2022.d.ts, and the resolver is the checker.
+/// "INDEX/COUNT" takes every COUNT-th file, a path only that one and prints both texts.
+fn run_checked(data: [u8],wanted: [u8],pack: harness.Pack,go: harness.Pack,only: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let slash = std.text.find(only,"/") ?? 0
+    let share = std.text.parse_u64(only[..slash]) ?? 0
+    let count = if only == "" || only.starts_with("/") { 1u64 } else { std.text.parse_u64(only[slash+1..]) ?? 1 }
+    let at: u64 = 0
+    let equal: u64 = 0
+    let different: u64 = 0
+    let elapsed: u64 = 0
+    let skipped: Map<str,u64> = Map.new()
+    let cache = program.CaseCache.new()
+    for item in pack.entries {
+        if !item.key.starts_with("file ") { continue }
+        assert go.entries[at].key == item.key
+        let pos = go.entries[at].record.at
+        at += 1
+        if at % count != share { continue }
+        let input = harness.input(data,item.record) ?? { return 2 }
+        if only.starts_with("/") && input.file_name != only { continue }
+        let field = harness.read_field(wanted,mut pos) ?? { return 2 }
+        if field.key.bytes(wanted).eq("skip") {
+            let reason = field.value.string(wanted)
+            let n = skipped.get(reason) ?? 0
+            skipped.insert(move reason,n+1)
+            continue
+        }
+        let text = field.value
+        let map = harness.read_value(wanted,mut pos,"map") ?? { return 2 }
+        let expected_errors = harness.read_value(wanted,mut pos,"diagnostics") ?? { return 2 }
+        // A trap ends the process: this line then names the file.
+        std.sys.Stdio.write_out("$at ${input.file_name}\n")?
+        let cfg = program.Config { roots: [input.file_name.clone()],allow_non_ts_extensions: true,single_threaded: true,libs: .Some(["lib.es2022.d.ts"]),
+            resolution: resolve.ResolveOptions { declaration: .True,allow_js: .True,target: .ESNext,module: .ESNext } }
+        let state = base.vfs.memory_new(.CaseSensitive)
+        base.vfs.memory_add_file(state,input.file_name,input.text.bytes(data))
+        let p = provide { base.vfs.Files.Memory(move state) } { cache.load(program.NoMapper {},cfg) }
+        let .Some(file) = p.graph.by_path.lookup_str(input.file_name) else {
+            different += 1
+            std.sys.Stdio.write_out("difference $at ${input.file_name} not loaded\n")?
+            continue
+        }
+        let checkers = p.create_checkers(cfg)
+        let start = std.perf.now_ns()
+        let c = emit.EmitContext.new(p.syntax)
+        let host = program.EmitHost { p,cfg }
+        let (root,diags) = host.transform_declarations(mut checkers[0],mut c,file,"/out.d.ts",program.EmitOptions {})
+        let printer = emit.printer.Printer.new(emit.printer.Options { only_print_jsdoc_style: true, omit_brace_source_map_positions: true, no_emit_helpers: true, target: .ESNext })
+        let gen = emit.sourcemap.Generator.new("out.d.ts","","/",.CaseSensitive)
+        let got = printer.emit_file_with_source_map(emit.printer.Source.new(p.syntax,c),root,mut gen)
+        let actual = gen.to_json_bytes()
+        elapsed += std.perf.now_ns()-start
+        let errors = std.bytes.Bytes.new()
+        for d in diags { diagnostic(mut errors,d) }
+        let same_text = text.bytes(wanted).eq(got)
+        let same_map = map.bytes(wanted).eq(actual)
+        let same_errors = expected_errors.bytes(wanted).eq(errors.view_of())
+        if same_text && same_map && same_errors { equal += 1 }
+        else {
+            different += 1
+            std.sys.Stdio.write_out("difference $at ${input.file_name} text=$same_text map=$same_map errors=$same_errors\n")?
+            if !same_text && harness.compare(text.bytes(wanted),got) is .Some(d) { std.sys.Stdio.write_out("  text ${d.message}\n")? }
+            if !same_errors { std.sys.Stdio.write_out("  expected errors ${expected_errors.string(wanted)}  actual ${std.text.from_utf8_lossy(errors.view_of())}")? }
+        }
+        if only.starts_with("/") {
+            std.sys.Stdio.write_out("--- Go\n${text.string(wanted)}--- Blood\n${std.text.from_utf8_lossy(got)}")?
+        }
+        cache.recycle(move p)
+    }
+    for reason in skipped.keys_view() { std.sys.Stdio.write_out("skipped ${skipped.get(reason) ?? 0} $reason\n")? }
+    std.sys.Stdio.write_out("compared ${equal+different} equal $equal different $different ns $elapsed\n")?
+    if different == 0 { 0 } else { 1 }
+}
