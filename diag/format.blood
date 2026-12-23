@@ -1,0 +1,200 @@
+/// Text used by diagnostics: spans into a shared byte buffer and Go's
+/// `diagnostics.Format` placeholder substitution.
+namespace diag
+
+/// A byte range in a shared text buffer.
+@derive(Copy, Eq)
+pub struct TextSpan {
+    pub start: u32
+    pub len: u32
+}
+
+const REPLACEMENT_UTF8: [u8; 3] = [0xEF, 0xBF, 0xBD]
+
+/// Width of the valid UTF-8 sequence at `at`, or 0 if it is invalid.
+fn utf8_width(bytes: [u8], at: u64) -> u64 {
+    let b0 = bytes[at]
+    if b0 < 0x80 {
+        return 1
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if at + 1 < bytes.len() && bytes[at + 1] >= 0x80 && bytes[at + 1] <= 0xBF {
+            return 2
+        }
+        return 0
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if at + 2 >= bytes.len() {
+            return 0
+        }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        if b2 < 0x80 || b2 > 0xBF {
+            return 0
+        }
+        if b0 == 0xE0 {
+            if b1 >= 0xA0 && b1 <= 0xBF {
+                return 3
+            }
+            return 0
+        }
+        if b0 == 0xED {
+            if b1 >= 0x80 && b1 <= 0x9F {
+                return 3
+            }
+            return 0
+        }
+        if b1 >= 0x80 && b1 <= 0xBF {
+            return 3
+        }
+        return 0
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if at + 3 >= bytes.len() {
+            return 0
+        }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        if b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+            return 0
+        }
+        if b0 == 0xF0 {
+            if b1 >= 0x90 && b1 <= 0xBF {
+                return 4
+            }
+            return 0
+        }
+        if b0 == 0xF4 {
+            if b1 >= 0x80 && b1 <= 0x8F {
+                return 4
+            }
+            return 0
+        }
+        if b1 >= 0x80 && b1 <= 0xBF {
+            return 4
+        }
+        return 0
+    }
+    0
+}
+
+/// Number of UTF-16 code units needed for these UTF-8 bytes, matching Go's
+/// `core.UTF16Len` (invalid bytes count as one replacement character each).
+pub fn utf16_len(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let width = utf8_width(bytes, at)
+        if width == 4 {
+            count += 2
+            at += 4
+        } else if width == 0 {
+            count += 1
+            at += 1
+        } else {
+            count += 1
+            at += width
+        }
+    }
+    count
+}
+
+/// Append `bytes` with each run of invalid UTF-8 replaced by one U+FFFD,
+/// matching Go's `strings.ToValidUTF8(s, "\uFFFD")`.
+fn append_valid_utf8(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let at: u64 = 0
+    let invalid = false
+    while at < bytes.len() {
+        let width = utf8_width(bytes, at)
+        if width == 0 {
+            if !invalid {
+                out.push_bytes(REPLACEMENT_UTF8)
+            }
+            invalid = true
+            at += 1
+        } else {
+            invalid = false
+            out.push_bytes(bytes[at..at + width])
+            at += width
+        }
+    }
+}
+
+fn trap_invalid_placeholder() {
+    // Go panics with "Invalid formatting placeholder" here.  A zero-length
+    // slice read traps with a bounds check rather than returning an answer.
+    let empty: [u8] = []
+    let index: u64 = 1
+    let _ = empty[index]
+}
+
+/// Append Go's `diagnostics.Format(text, args)` result for unsanitized byte
+/// arguments given as spans in `data`.
+pub fn format_spans_into(
+    mut out: std.bytes.Bytes,
+    text: [u8],
+    data: [u8],
+    args: [TextSpan],
+) {
+    if args.len() == 0 {
+        out.push_bytes(text)
+        return
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '{' {
+            let j = i + 1
+            let value: u64 = 0
+            let digits: u64 = 0
+            let too_big = false
+            while j < text.len() && text[j] >= '0' && text[j] <= '9' {
+                if !too_big {
+                    if value > 100_000_000 {
+                        too_big = true
+                    } else {
+                        value = value * 10 + (text[j] - '0').to_u64()
+                    }
+                }
+                digits += 1
+                j += 1
+            }
+            if digits > 0 && j < text.len() && text[j] == '}' {
+                if too_big || value >= args.len() {
+                    trap_invalid_placeholder()
+                    return
+                }
+                let span = args[value]
+                let from = span.start.to_u64()
+                let to = from + span.len.to_u64()
+                append_valid_utf8(mut out, data[from..to])
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(text[i])
+        i += 1
+    }
+}
+
+/// Go's `diagnostics.Format(text, args)`.
+pub fn format_spans(text: [u8], data: [u8], args: [TextSpan]) -> str {
+    let out = std.bytes.Bytes.new()
+    format_spans_into(mut out, text, data, args)
+    out.to_str() ?? ""
+}
+
+/// Go's `diagnostics.Format(text, args)` for string arguments.
+pub fn format(text: str, args: [str]) -> str {
+    if args.len() == 0 {
+        return text.clone()
+    }
+    let data = std.bytes.Bytes.new()
+    let spans = Vec.new<TextSpan>()
+    for arg in args {
+        let start = data.len()
+        data.push_str(arg)
+        spans.push(TextSpan { start: start.to_u32(), len: arg.len().to_u32() })
+    }
+    format_spans(text, data.view_of(), spans.view_of())
+}
