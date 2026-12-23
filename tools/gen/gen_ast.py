@@ -467,7 +467,7 @@ def predicates(layouts):
 
 def reader_utilities():
     """The queries of Tree, for a Reader: same bodies, names looked up through the reader."""
-    files = ("ancestors assignment context declarations decorators emit expressions facts compute_facts flow imports jsdoc meaning modifiers "
+    files = ("ancestors assignment context declarations decorators emit expressions facts compute_facts flow imports indexes jsdoc meaning modifiers "
              "module_state modules names parseoptions precedence predicates references source syntax utilities").split()
     known = set()
     for name in ("reader_accessors", "overlay"):
@@ -480,7 +480,7 @@ def reader_utilities():
             continue
         for m in re.finditer(r"^(@inline\n)?((?:pub |priv )?fn )(Tree\.)?(\w+)(\(t: Tree\b.*?\{)(.*?\}|\n(?:.*\n)*?\})\n", path.read_text(), re.M):
             inline, vis, method, fn, head, body = m.groups()
-            if "FileRec" in head or fn in known:
+            if "FileRec" in head or "atoms: Atoms" in head or fn in known:
                 continue
             code = head + body
             code = code.replace("t: Tree", "t: Reader", 1).replace(", names: Atoms", "")
