@@ -380,60 +380,230 @@ pub fn Checker.get_flow_type_in_static_blocks(mut c: Checker, p: ast.Program, sy
 
 // flow.go:2525
 pub fn Checker.is_reachable_flow_node(mut c: Checker, p: ast.Program, flow: ast.Flow) -> bool {
-    base.todo("check: isReachableFlowNode")
+    let f = c.get_flow_state()
+    let result = c.is_reachable_flow_node_worker(p, f, flow, false)
+    c.put_flow_state(f)
+    c.last_flow_node = flow
+    c.last_flow_node_reachable = result
+    result
 }
 
 // flow.go:2534
 pub fn Checker.is_reachable_flow_node_worker(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow, no_cache_check: bool) -> bool {
-    base.todo("check: isReachableFlowNodeWorker")
+    let at = f.id.to_u64()
+    let current = flow
+    let skip_cache = no_cache_check
+    loop {
+        if current == c.last_flow_node { return c.last_flow_node_reachable }
+        let r = c.flow(p, current)
+        let flags = r.flags
+        if (flags & ast.FF_SHARED) != 0 {
+            if !skip_cache && c.flow_states[at].reduce_labels.len() == 0 {
+                let key = id_key(current.id)
+                if c.flow_node_reachable.has(key) { return c.flow_node_reachable.get(key) }
+                let reachable = c.is_reachable_flow_node_worker(p, f, current, true)
+                c.flow_node_reachable.set(key, reachable)
+                return reachable
+            }
+            skip_cache = false
+        }
+        if (flags & (ast.FF_ASSIGNMENT | ast.FF_CONDITION | ast.FF_ARRAY_MUTATION)) != 0 {
+            current = r.antecedent
+        } else if (flags & ast.FF_CALL) != 0 {
+            let signature = c.get_effects_signature(p, r.node)
+            if signature.id != 0 {
+                let predicate = c.get_type_predicate_of_signature(p, signature)
+                if predicate.id != 0 {
+                    let pred = c.type_predicate(predicate)
+                    if pred.kind == .AssertsIdentifier && pred.t.id == 0 {
+                        let args = p.tree.arguments(r.node)
+                        if pred.parameter_index >= 0 && pred.parameter_index.to_u32() < p.tree.list_len(args) &&
+                            c.is_false_expression(p, p.tree.list_at(args, pred.parameter_index.to_u32())) { return false }
+                    }
+                }
+                let result = c.get_return_type_of_signature(p, signature)
+                if (c.flags(result) & ast.TF_NEVER) != 0 { return false }
+            }
+            current = r.antecedent
+        } else if (flags & ast.FF_BRANCH_LABEL) != 0 {
+            let list = c.get_branch_label_antecedents(p, current, c.flow_states[at].reduce_labels)
+            for i in 0..p.flows.list_len(list) {
+                if c.is_reachable_flow_node_worker(p, f, p.flows.list_at(list, i), false) { return true }
+            }
+            return false
+        } else if (flags & ast.FF_LOOP_LABEL) != 0 {
+            if p.flows.list_len(r.extra) == 0 { return false }
+            current = p.flows.list_at(r.extra, 0)
+        } else if (flags & ast.FF_SWITCH_CLAUSE) != 0 {
+            if p.tree.is_empty_flow_switch_clause(r.node) &&
+                c.is_exhaustive_switch_statement(p, p.flow_switch_clause_data_switch_statement(r.node)) { return false }
+            current = r.antecedent
+        } else if (flags & ast.FF_REDUCE_LABEL) != 0 {
+            // A reduced path through finally can change reachability at an otherwise shared label.
+            c.last_flow_node = ast.Flow {}
+            let start = c.flow_states[at].reduce_labels.len()
+            c.flow_states[at].reduce_labels.push(current)
+            let result = c.is_reachable_flow_node_worker(p, f, r.antecedent, false)
+            c.flow_states[at].reduce_labels.truncate(start)
+            return result
+        } else {
+            return (flags & ast.FF_UNREACHABLE) == 0
+        }
+    }
 }
 
 // flow.go:2601
 pub fn Checker.is_false_expression(c: Checker, p: ast.Program, expr: ast.Node) -> bool {
-    base.todo("check: isFalseExpression")
+    let node = p.tree.skip_parentheses(expr)
+    if p.kind(node) == .FalseKeyword { return true }
+    if p.kind(node) != .BinaryExpression { return false }
+    match p.kind(p.binary_expression_operator_token(node)) {
+        .AmpersandAmpersandToken => c.is_false_expression(p, p.binary_expression_left(node)) ||
+            c.is_false_expression(p, p.binary_expression_right(node)),
+        .BarBarToken => c.is_false_expression(p, p.binary_expression_left(node)) &&
+            c.is_false_expression(p, p.binary_expression_right(node)),
+        _ => false
+    }
 }
 
 // flow.go:2616
 pub fn Checker.is_post_super_flow_node(mut c: Checker, p: ast.Program, flow: ast.Flow, no_cache_check: bool) -> bool {
-    base.todo("check: isPostSuperFlowNode")
+    let f = c.get_flow_state()
+    let result = c.is_post_super_flow_node_worker(p, f, flow, no_cache_check)
+    c.put_flow_state(f)
+    result
 }
 
 // flow.go:2623
 pub fn Checker.is_post_super_flow_node_worker(mut c: Checker, p: ast.Program, f: FlowState, flow: ast.Flow, no_cache_check: bool) -> bool {
-    base.todo("check: isPostSuperFlowNodeWorker")
+    let at = f.id.to_u64()
+    let current = flow
+    let skip_cache = no_cache_check
+    loop {
+        let r = c.flow(p, current)
+        let flags = r.flags
+        if (flags & ast.FF_SHARED) != 0 {
+            if !skip_cache {
+                let key = id_key(current.id)
+                if c.flow_node_post_super.has(key) { return c.flow_node_post_super.get(key) }
+                let post_super = c.is_post_super_flow_node_worker(p, f, current, true)
+                c.flow_node_post_super.set(key, post_super)
+                return post_super
+            }
+            skip_cache = false
+        }
+        if (flags & (ast.FF_ASSIGNMENT | ast.FF_CONDITION | ast.FF_ARRAY_MUTATION | ast.FF_SWITCH_CLAUSE)) != 0 {
+            current = r.antecedent
+        } else if (flags & ast.FF_CALL) != 0 {
+            if p.kind(p.tree.expression(r.node)) == .SuperKeyword { return true }
+            current = r.antecedent
+        } else if (flags & ast.FF_BRANCH_LABEL) != 0 {
+            let list = c.get_branch_label_antecedents(p, current, c.flow_states[at].reduce_labels)
+            for i in 0..p.flows.list_len(list) {
+                if !c.is_post_super_flow_node_worker(p, f, p.flows.list_at(list, i), false) { return false }
+            }
+            return true
+        } else if (flags & ast.FF_LOOP_LABEL) != 0 {
+            current = p.flows.list_at(r.extra, 0)
+        } else if (flags & ast.FF_REDUCE_LABEL) != 0 {
+            let start = c.flow_states[at].reduce_labels.len()
+            c.flow_states[at].reduce_labels.push(current)
+            let result = c.is_post_super_flow_node_worker(p, f, r.antecedent, false)
+            c.flow_states[at].reduce_labels.truncate(start)
+            return result
+        } else {
+            return (flags & ast.FF_UNREACHABLE) != 0
+        }
+    }
 }
 
 // flow.go:2668
 pub fn Checker.is_symbol_assigned_definitely(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isSymbolAssignedDefinitely")
+    c.ensure_assignments_marked(p, symbol)
+    c.marked_assignment_symbol_links.get(symbol.id).has_definite_assignment
 }
 
 // flow.go:2674
 pub fn Checker.is_symbol_assigned(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> bool {
-    base.todo("check: isSymbolAssigned")
+    c.ensure_assignments_marked(p, symbol)
+    c.marked_assignment_symbol_links.get(symbol.id).last_assignment_pos != 0
 }
 
 // flow.go:2681
 pub fn Checker.is_past_last_assignment(mut c: Checker, p: ast.Program, symbol: ast.Sym, location: ast.Node) -> bool {
-    base.todo("check: isPastLastAssignment")
+    c.ensure_assignments_marked(p, symbol)
+    let pos = c.marked_assignment_symbol_links.get(symbol.id).last_assignment_pos
+    pos == 0 || (location.id != 0 && pos.to_i64() < c.read(p).span(location).pos.to_i64())
 }
 
 // flow.go:2687
 pub fn Checker.ensure_assignments_marked(mut c: Checker, p: ast.Program, symbol: ast.Sym) {
-    base.todo("check: ensureAssignmentsMarked")
+    let parent = p.tree.find_ancestor(c.sym_value_declaration(p, symbol)) { n => p.tree.is_function_or_source_file(n) }
+    if parent.id == 0 { return }
+    if (c.node_links.get(parent.id).flags & ast.NCF_ASSIGNMENTS_MARKED) == 0 {
+        c.node_links.rows[c.node_links.place(parent.id)].flags |= ast.NCF_ASSIGNMENTS_MARKED
+        if !c.has_parent_with_assignments_marked(p, parent) { let _ = c.mark_node_assignments_worker(p, parent) }
+    }
 }
 
 // flow.go:2701
 pub fn Checker.has_parent_with_assignments_marked(c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: hasParentWithAssignmentsMarked")
+    p.tree.find_ancestor(p.parent(node), { n =>
+        p.tree.is_function_or_source_file(n) && (c.node_links.get(n.id).flags & ast.NCF_ASSIGNMENTS_MARKED) != 0
+    }).id != 0
 }
 
 // flow.go:2713
 pub fn Checker.mark_node_assignments_worker(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: markNodeAssignmentsWorker")
+    match p.kind(node) {
+        .Identifier => {
+            let kind = get_assignment_target_kind(p, node)
+            if kind != .None {
+                let symbol = c.get_resolved_symbol(p, node)
+                if c.is_parameter_or_mutable_local_variable(p, symbol) {
+                    let row = c.marked_assignment_symbol_links.place(symbol.id)
+                    if c.marked_assignment_symbol_links.rows[row].last_assignment_pos != std.i32.MAX {
+                        let declaration = c.sym_value_declaration(p, symbol)
+                        let source = p.tree.find_ancestor(node) { n => p.tree.is_function_or_source_file(n) }
+                        let target = p.tree.find_ancestor(declaration) { n => p.tree.is_function_or_source_file(n) }
+                        c.marked_assignment_symbol_links.rows[row].last_assignment_pos =
+                            if source == target { c.extend_assignment_position(p, node, declaration).to_i32() } else { std.i32.MAX }
+                    }
+                    if kind == .Definite { c.marked_assignment_symbol_links.rows[row].has_definite_assignment = true }
+                }
+            }
+            return false
+        },
+        .ExportSpecifier => {
+            let export_decl = p.parent(p.parent(node))
+            let name = p.tree.property_name_or_name(node)
+            if !p.is_type_only(node) && !p.export_declaration_is_type_only(export_decl) &&
+                p.export_declaration_module_specifier(export_decl).id == 0 && p.kind(name) != .StringLiteral {
+                let symbol = c.resolve_entity_name(p, name, ast.SF_VALUE, true, true, ast.Node {})
+                if symbol.id != 0 && c.is_parameter_or_mutable_local_variable(p, symbol) {
+                    let row = c.marked_assignment_symbol_links.place(symbol.id)
+                    c.marked_assignment_symbol_links.rows[row].last_assignment_pos = std.i32.MAX
+                }
+            }
+            return false
+        },
+        .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .EnumDeclaration => { return false },
+        _ => {}
+    }
+    if p.tree.is_type_node(node) { return false }
+    p.tree.for_each_child(node) { child => c.mark_node_assignments_worker(p, child) }
 }
 
 // flow.go:2762
 pub fn Checker.extend_assignment_position(c: Checker, p: ast.Program, node: ast.Node, declaration: ast.Node) -> u32 {
-    base.todo("check: extendAssignmentPosition")
+    let pos = p.tree.span(node).pos
+    let n = node
+    while n.id != 0 && p.tree.span(n).pos > p.tree.span(declaration).pos {
+        if p.kind(n) is .VariableStatement | .ExpressionStatement | .IfStatement | .DoStatement | .WhileStatement |
+            .ForStatement | .ForInStatement | .ForOfStatement | .WithStatement | .SwitchStatement | .TryStatement | .ClassDeclaration {
+            pos = p.tree.span(n).end
+        }
+        n = p.parent(n)
+    }
+    pos
 }
