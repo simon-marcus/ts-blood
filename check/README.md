@@ -133,6 +133,10 @@ signatures of decorators; `children` in JSX; the entity of the JSX factory. Wher
 The node builder is different: it writes to the `mut o: emit.EmitContext` of its caller, Go's `b.f` and `b.e` in one: `o.overlay.new_union_type(l)`,
 `o.add_emit_flags(n, flags)`. It reads with `o.reader(p).kind(n)`.
 
+An `enclosing_declaration` never comes from `o`. It is a node of the program, or a scope that `nb_enter_new_scope` put above one: a Block of
+`c.made_nodes` with the names of parameters or type parameters. So accessibility walks up with `c.parent_of(p, n)`, `c.locals_of(p, n)` and
+`c.read(p).kind(n)`; `c.resolve_name` takes such a location; `c.program_node(p, n)` is the real declaration below which it hangs.
+
 ## Tests
 
 `core/support_tests.blood` has `program_of(["let x = 1"])` (parsed and bound), `checker_of(p)` (before the global types), `identifier(p, 0, "x")` and
