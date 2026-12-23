@@ -361,7 +361,7 @@ func (f *fn) signature() (string, string) {
 }
 
 // What needs the checker to be read. Atoms do: some belong to the checker.
-var checkerType = regexp.MustCompile(`\b(Ty|Tys|Sym|Syms|Sig|Sigs|Mapper|Table|Text|Atoms|Nodes|Key|TypeAlias|IndexInfo|IndexInfos|TypePredicate|Relater|InferenceContext|InferenceInfo|InferenceInfos|InferenceState|FlowState|Diagnostic|Diagnostics|DiagnosticOutput|NodeBuilder|SymbolTracker|RecoveryBoundary|PseudoType|PseudoTypes|PseudoParameters|WideningContext|EvalResult|Flow)\b|mut Checker`)
+var checkerType = regexp.MustCompile(`\b(Atom|Value|Args|Ty|Tys|Sym|Syms|Sig|Sigs|Mapper|Table|Text|Atoms|Nodes|Key|TypeAlias|IndexInfo|IndexInfos|TypePredicate|Relater|InferenceContext|InferenceInfo|InferenceInfos|InferenceState|FlowState|Diagnostic|Diagnostics|DiagnosticOutput|NodeBuilder|SymbolTracker|RecoveryBoundary|PseudoType|PseudoTypes|PseudoParameters|WideningContext|EvalResult|Flow)\b|mut Checker`)
 
 func (f *fn) usesChecker() bool {
 	for o := range f.uses {
