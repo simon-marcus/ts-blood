@@ -56,9 +56,11 @@ def resolve(name):
 
 
 class Result:
-    def __init__(self, program, where, more, limit=600):
+    def __init__(self, program, where, more, limit=600, count=False):
         cwd, config, options = where
         command = [str(program), "-p", config, "--noEmit", "--incremental", "false", "--pretty", "false", *options, *more]
+        if count:  # macOS: the only way to instruction counts without root
+            command = ["/usr/bin/time", "-l", *command]
         start = time.monotonic()
         env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
         env.update({k: v for k, v in os.environ.items() if k.startswith("BLOOD_") or k.startswith("GO")})
@@ -79,6 +81,11 @@ class Result:
         self.memory = use.ru_maxrss
         text = self.out.decode("utf8", "replace")
         self.counts = dict(COUNT.findall(text))
+        found = re.search(rb"(\d+)\s+instructions retired", self.err)
+        self.instructions = int(found[1]) if found else 0
+        found = re.search(rb"(\d+)\s+maximum resident", self.err)
+        if found:
+            self.memory = int(found[1])
         self.speed = dict(SPEED.findall(text))
 
 
@@ -137,13 +144,13 @@ def times(args):
             more = ["--checkers", str(n), "--extendedDiagnostics"]
             rows = {"go": [], "blood": []}
             for _ in range(args.runs):
-                rows["go"].append(Result(args.go, where, more))
-                rows["blood"].append(Result(args.blood, where, more))
+                rows["go"].append(Result(args.go, where, more, count=True))
+                rows["blood"].append(Result(args.blood, where, more, count=True))
             def of(who, get):
                 return statistics.median(get(r) for r in rows[who])
             texts = []
-            for title, get in (("check", lambda r: float(r.speed.get("Check time", 0))), ("wall", lambda r: r.wall),
-                               ("cpu", lambda r: r.cpu), ("GiB", lambda r: r.memory / 2**30)):
+            for title, get in (("check", lambda r: float(r.speed.get("Check time", 0))), ("total", lambda r: float(r.speed.get("Total time", 0))), ("wall", lambda r: r.wall),
+                               ("cpu", lambda r: r.cpu), ("Ginsn", lambda r: r.instructions / 1e9), ("GiB", lambda r: r.memory / 2**30)):
                 a, b = of("go", get), of("blood", get)
                 texts.append(f"{title} {a:.2f} {b:.2f} {a / b if b else 0:.2f}x")
             print(f"{name:20} checkers={n} " + " | ".join(texts), flush=True)
