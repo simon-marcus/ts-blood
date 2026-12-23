@@ -112,14 +112,16 @@ priv fn root_tasks(cfg: Config, r: resolve.Resolver, mut issues: Vec<ast.FileDia
     roots
 }
 
-priv fn resolve_type(mut task: Loaded, r: resolve.Resolver, name: str, mode: u32, index: i64) needs { base.vfs.Files } {
-    let (res, trace) = r.resolve_type_reference_directive(name, task.meta.name, mode_kind(mode), .None)
+priv fn resolve_type(mut task: Loaded, cfg: Config, r: resolve.Resolver, name: str, mode: u32, index: i64) needs { base.vfs.Files } {
+    let (res, trace) = if cfg.references.redirect(task.meta.key) is .Some(ref) {
+        r.resolve_type_reference_directive(name, ref.source, mode_kind(mode), .Some(cfg.references.projects[ref.project]))
+    } else { r.resolve_type_reference_directive(name, task.meta.name, mode_kind(mode), .None) }
     task.trace.append_move(move trace)
     if res.is_resolved() {
         let reason = if index < 0 {
             Reason { kind: 6, from: name.clone(), package_id: res.package_id.to_string() }
         } else { Reason { kind: 2, from: task.meta.key.clone(), index } }
-        let work = Work { name: res.resolved_file_name.clone(), depth: if res.is_external_library_import { 1 } else { 0 } }
+        let work = Work { name: cfg.references.parse_name(res.resolved_file_name, r.case_sensitivity), depth: if res.is_external_library_import { 1 } else { 0 } }
         task.children.push(Edge { work: move work, reason: move reason, package_id: package_key(res.package_id) })
     }
     else if index < 0 {
@@ -140,7 +142,9 @@ priv fn resolve_import(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: 
     let ambient = f.info.ambient_module_names.contains(f.atoms.lookup(name))
     let res = resolve.ResolvedModule {}
     if !ambient {
-        let (result, trace) = r.resolve_module_name(name, task.meta.name, mode_kind(mode), .None)
+        let (result, trace) = if cfg.references.redirect(task.meta.key) is .Some(ref) {
+            r.resolve_module_name(name, ref.source, mode_kind(mode), .Some(cfg.references.projects[ref.project]))
+        } else { r.resolve_module_name(name, task.meta.name, mode_kind(mode), .None) }
         task.trace.append_move(move trace)
         res = move result
     } else if cfg.resolution.trace_resolution.is_true() {
@@ -152,7 +156,7 @@ priv fn resolve_import(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: 
         let js = !res.resolved_using_extra_extensions && !base.path.has_ts_file_extension(res.resolved_file_name) &&
             !base.path.has_json_file_extension(res.resolved_file_name)
         if !js || cfg.resolution.get_allow_js() {
-            let work = Work { name: res.resolved_file_name.clone(), depth: if res.is_external_library_import { 1 } else { 0 },
+            let work = Work { name: cfg.references.parse_name(res.resolved_file_name, r.case_sensitivity), depth: if res.is_external_library_import { 1 } else { 0 },
                 elide: js && res.is_external_library_import && res.resolved_file_name.contains("/node_modules/") }
             let reason = Reason { kind: 0, from: task.meta.key.clone(), index, synthetic }
             task.children.push(Edge { work: move work, reason: move reason, package_id: package_key(res.package_id) })
@@ -182,7 +186,7 @@ priv fn discover(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: Config
         for i in 0..f.info.type_reference_directives.len() {
             let ref = f.info.type_reference_directives[i]
             let mode = if ref.resolution_mode == 0 { task.meta.default_mode } else { ref.resolution_mode }
-            resolve_type(mut task, r, ref.file_name, mode, i.to_i64())
+            resolve_type(mut task, cfg, r, ref.file_name, mode, i.to_i64())
             for entry in task.meta.types {
                 if entry.mode == mode && entry.name == ref.file_name && !entry.result.is_resolved() {
                     task.meta.issues.push(ast.FileDiagnostic { span: ref.span, message: diag.CANNOT_FIND_TYPE_DEFINITION_FILE_FOR_0, args: [ref.file_name.clone()] })
@@ -220,12 +224,12 @@ priv fn discover(mut task: Loaded, r: resolve.Resolver, f: ast.File, cfg: Config
     }
 }
 
-priv fn load_one(cache: LibraryCache, work: Work, cfg: Config, r: resolve.Resolver) -> Loaded needs { base.vfs.Files } {
+priv fn load_one<H: MapperHost>(host: H, mut extras: Vec<Loaded>, cache: LibraryCache, work: Work, cfg: Config, r: resolve.Resolver) -> Loaded needs { base.vfs.Files } {
     let key = r.case_sensitivity.canonicalize(work.name)
     let task = Loaded { meta: Metadata { name: work.name.clone(), key: move key, library: work.library } }
     if work.automatic {
         for name in resolve.get_automatic_type_directive_names(cfg.resolution, cfg.base_directory) {
-            resolve_type(mut task, r, name, 0, -1)
+            resolve_type(mut task, cfg, r, name, 0, -1)
         }
         return task
     }
@@ -245,11 +249,17 @@ priv fn load_one(cache: LibraryCache, work: Work, cfg: Config, r: resolve.Resolv
         parse_library(id, work.name.clone(), task.meta.key.clone())
     } else {
         let .Some(text) = base.vfs.Files.read_file(work.name) else { return task }
-        syntax.parse.parse_owned(move text, opts, work.name.clone(), task.meta.key.clone())
+        if cfg.mappers is .Some(m) && m.file_matcher is .Some(matcher) && matcher.get_mapper_index(work.name) is .Some(index) && index < cfg.mapper_names.len() {
+            parse_mapped(host, index, move text, opts, mut task, mut extras, cfg, r)
+        } else { syntax.parse.parse_owned(move text, opts, work.name.clone(), task.meta.key.clone()) }
     }
+    finish_loading(mut task, move f, r, cfg)
+    task
+}
+
+fn finish_loading(mut task: Loaded, move f: ast.File, r: resolve.Resolver, cfg: Config) needs { base.vfs.Files } {
     task.vertex = Vertex { nodes: f.info.node_count.to_u64(), bytes: f.info.text.len(), imports: f.info.imports.len(), declaration: f.info.is_declaration_file }
     discover(mut task, r, f, cfg)
     task.meta.skip = skip_type_checking(f.info, task.meta, cfg, false)
     task.file = .Some(move f)
-    task
 }

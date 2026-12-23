@@ -1,0 +1,149 @@
+namespace harness
+
+// The same in-process fixtures as internal/testutil/contentmappertest.
+// Never invoke an executable supplied by a test.
+struct MapperFixtures {
+    commands: Vec<str> = []
+    options: Vec<Map<str, str>> = []
+}
+
+priv fn manifest(package: str, directory: str) -> base.json.Value needs { base.vfs.Files } {
+    let dir = directory.clone()
+    loop {
+        let path = base.path.rooted_directory_path_resolve_file(dir, "node_modules/$package/package.json")
+        if base.vfs.Files.read_file(path) is .Some(bytes) {
+            let root = base.json.parse(bytes) ?? { return .Null }
+            if root.get_view("typescript") is .Some(ts) && ts.get_view("contentMapper") is .Some(mapper) { return mapper.to_owned() }
+            return .Null
+        }
+        let parent = base.path.get_directory_path(dir)
+        if parent == dir { return .Null }
+        dir = move parent
+    }
+}
+
+fn mapper_fixtures(mut cfg: program.Config, target: i64, jsx: i64) -> MapperFixtures needs { base.vfs.Files } {
+    let h = MapperFixtures {}
+    if cfg.mappers.is_none() { return h }
+    let root = base.json.parse(strip_jsonc(cfg.syntax.text)) ?? { return h }
+    let .Some(m) = root.get_view("contentMappers") else { return h }
+    let .Some(items) = m.as_array_view() else { return h }
+    for i in 0..items.len() {
+        let .Some(item) = items.get_view(i) else { continue }
+        let name = tjson_str(item, "package")
+        let spec = manifest(name, cfg.base_directory)
+        cfg.mapper_names.push(move name)
+        let cmd = tjson_str_list(spec, "exec")
+        h.commands.push(if cmd.is_empty() { "" } else { cmd[0].clone() })
+        let values: Map<str, str> = Map.new()
+        for key in tjson_str_list(spec, "compilerOptions") {
+            if key == "target" && target != 0 { values.insert("target","$target") }
+            if key == "jsx" && jsx != 0 { values.insert("jsx","$jsx") }
+        }
+        h.options.push(move values)
+        let output = if item.get_view("outputExtensions") is .Some(v) { v.to_owned() }
+            else if spec.get_view("outputExtensions") is .Some(v) { v.to_owned() } else { base.json.Value.Null }
+        if output.as_object_view() is .Some(obj) {
+            for j in 0..obj.len() {
+                let .Some(key) = obj.key_view_at(j) else { continue }
+                let ext = tjson_str(output,key)
+                if ext == key { continue }
+                if !cfg.resolution.rewrite_relative_import_extensions.is_true() && i < cfg.syntax.mappers.len() {
+                    cfg.syntax.errors.push(ast.FileDiagnostic { span: cfg.syntax.mappers[i].span, message: diag.CONTENT_MAPPER_OUTPUT_EXTENSION_MAPPING_FROM_0_TO_1_REQUIRES_REWRITERELATIVEIMPORTEXTENSIONS_TO_BE_ENABLED, args: [key.to_owned(),ext.clone()] })
+                }
+                cfg.rewrites.push(base.path.ExtensionRewrite { source: key.to_owned(), target: move ext, runtime: true })
+            }
+        }
+    }
+    h
+}
+
+priv fn segment(start: u64, end: u64, from: u64, to: u64, kind: u32) -> ast.SpanMapSegment {
+    ast.SpanMapSegment { virtual_span: ast.Span { pos: start.to_u32(), end: end.to_u32() },
+        original_span: ast.Span { pos: from.to_u32(), end: to.to_u32() }, kind, features: 1048575 }
+}
+
+priv fn failed(msg: diag.Message, move args: Vec<str>) -> program.Transform {
+    program.Transform { failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: msg, args: move args }) }
+}
+
+priv fn bytes(s: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(s)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn compiler_test_mapper(text: [u8], values: Map<str, str>) -> program.Transform {
+    let out = program.Transform {}
+    let v = std.bytes.Bytes.new()
+    v.push_str("const __VERSION = \"1.0.0\";\n")
+    let pos = 0u64
+    while pos < text.len() {
+        let start = pos + 0
+        while pos < text.len() && !(text[pos] == 35 && pos+1 < text.len() && text[pos+1] == 123) { pos += 1 }
+        if pos > start {
+            let at = v.len()
+            v.push_bytes(text[start..pos])
+            out.output.segments.push(segment(at,v.len(),start,pos,0))
+        }
+        if pos == text.len() { break }
+        let token = pos + 0
+        pos += 2
+        let at = v.len()
+        while pos < text.len() && text[pos] != 10 && text[pos] != 125 { pos += 1 }
+        if pos < text.len() && text[pos] == 125 {
+            let key = std.bytes.to_str(text[token+2..pos]) ?? ""
+            v.push_str(values.lookup_str(key) ?? "undefined")
+            pos += 1
+        } else {
+            v.push_str("undefined")
+            out.diagnostics.push(program.ExternalDiagnostic { source: "box", code: 1000, message: "Unclosed interpolation.", span: ast.Span { pos: token.to_u32(), end: pos.to_u32() } })
+        }
+        out.output.segments.push(segment(at,v.len(),token,pos,1))
+    }
+    out.output.text = std.bytes.Bytes.into_vec(move v)
+    let end = 0u64
+    while end < text.len() && text[end] != 10 { end += 1 }
+    let line = std.bytes.to_str(text[0..end]) ?? ""
+    let prefix = "// @box-extension: "
+    if line.starts_with(prefix) && end < text.len() { out.output.extension = line[prefix.len()..].clone() }
+    if line.starts_with("// @box-invalid-directive: ") {
+        if line.ends_with("invalid-range") { return failed(diag.DIAGNOSTIC_DIRECTIVE_0_RETURNED_BY_THE_CONTENT_MAPPER_HAS_AN_INVALID_RANGE, ["0"]) }
+        if line.ends_with("invalid-policy") { return failed(diag.THE_CONTENT_MAPPER_RETURNED_A_DIAGNOSTIC_DIRECTIVE_WITH_INVALID_POLICY_0, ["2"]) }
+        if line.ends_with("expect-without-unused-diagnostic") { return failed(diag.DIAGNOSTIC_DIRECTIVE_0_RETURNED_BY_THE_CONTENT_MAPPER_MUST_SPECIFY_UNUSEDEXPECTDIRECTIVEINDEX_WHEN_THERE_IS_NOT_EXACTL_c71551500, ["0"]) }
+        if line.ends_with("invalid-unused-diagnostic-index") { return failed(diag.DIAGNOSTIC_DIRECTIVE_0_RETURNED_BY_THE_CONTENT_MAPPER_HAS_AN_INVALID_UNUSEDEXPECTDIRECTIVEINDEX, ["0"]) }
+        if line.ends_with("overlap") { return failed(diag.THE_CONTENT_MAPPER_RETURNED_DIAGNOSTIC_DIRECTIVES_WITH_OVERLAPPING_VIRTUAL_RANGES, []) }
+    }
+    out
+}
+
+impl program.MapperHost for MapperFixtures {
+    fn transform(h: MapperFixtures, index: u64, path: str, text: [u8]) -> program.Transform {
+        let command = h.commands[index]
+        if command == "compiler-test-mapper" { return compiler_test_mapper(text, h.options[index]) }
+        if command == "lisp-mapper" {
+            return program.Transform { output: program.MappedOutput { text: bytes("add(1, 2, \"oops\");"),
+                segments: [segment(0,3,1,2,2),segment(4,5,3,4,0),segment(7,8,5,6,0),segment(10,16,7,13,0)] } }
+        }
+        if command.starts_with("supplemental-") {
+            let main = "export {};"
+            let extra = program.MappedOutput {}
+            if command == "supplemental-globals-mapper" {
+                main = "export default shared.value;"
+                extra.text = bytes(if path.ends_with("/a.vue") { "/// <reference path=\"./extra.d.ts\" />\ninterface Shared extends Extra { value: string }" } else { "declare const shared: Shared;" })
+            } else if command == "supplemental-module-mapper" {
+                main = "export default 1;"
+                extra.text = bytes("export const privateValue: number = \"wrong\";")
+            } else {
+                let buf = std.bytes.Bytes.new()
+                if command == "supplemental-diagnostics-mapper" { buf.push_str("missingSupplementalGlobal;\n") }
+                let start = buf.len()
+                buf.push_bytes(text)
+                extra.segments.push(segment(start,buf.len(),0,text.len(),0))
+                extra.text = std.bytes.Bytes.into_vec(move buf)
+            }
+            return program.Transform { output: program.MappedOutput { text: bytes(main) }, supplemental: [move extra] }
+        }
+        failed(diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST, [])
+    }
+}

@@ -26,6 +26,7 @@ priv fn Queue.finish(q: Queue) {
 
 priv fn Queue.publish(q: Queue, edges: [Edge], depth: u32, max_depth: u32) {
     for e in edges {
+        if e.reason.kind == 7 { continue }
         let d = depth + e.work.depth
         if e.work.elide && d > max_depth { continue }
         let shard = std.hash.xxh64(e.work.name, 0) % q.shards.len()
@@ -46,7 +47,7 @@ priv fn Queue.publish(q: Queue, edges: [Edge], depth: u32, max_depth: u32) {
 priv struct ResultFile { task: Loaded, depth: u32 }
 priv struct Worker { files: Vec<ResultFile> = [] }
 
-priv fn process_files(cache: LibraryCache, cfg: Config, r: resolve.Resolver, roots: [Edge]) -> Vec<Worker> needs { base.vfs.Files, std.tasks.Tasks } {
+priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCache, cfg: Config, r: resolve.Resolver, roots: [Edge]) -> Vec<Worker> needs { base.vfs.Files, std.tasks.Tasks } {
     let q = Queue.new()
     defer q.close()
     q.publish(roots, 0, cfg.max_js_depth)
@@ -57,7 +58,16 @@ priv fn process_files(cache: LibraryCache, cfg: Config, r: resolve.Resolver, roo
         let binder = bind.Binder.new()
         loop {
             let job = q.jobs.recv() ?? { break }
-            let task = load_one(cache, job, cfg, r)
+            let extras: Vec<Loaded> = []
+            let task = load_one(host, mut extras, cache, job, cfg, r)
+            for extra in move extras {
+                q.publish(extra.children, job.depth, cfg.max_js_depth)
+                if std.mem.replace(mut extra.file, .None) is .Some(f) {
+                    binder.bind_file(mut f, bind.Options {})
+                    extra.file = .Some(move f)
+                }
+                row[0].files.push(ResultFile { task: move extra, depth: job.depth })
+            }
             q.publish(task.children, job.depth, cfg.max_js_depth)
             if std.mem.replace(mut task.file, .None) is .Some(f) {
                 binder.bind_file(mut f, bind.Options {})
@@ -120,7 +130,7 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
             }
         }
     }
-    let g = Graph { cs, automatic: Metadata { name: "", key: "" } }
+    let g = Graph { cs, rewrites: cfg.rewrites.clone(), automatic: Metadata { name: "", key: "" } }
     enqueue(mut c, roots)
     while !c.stack.is_empty() {
         let v = c.stack.pop() ?? { break }
@@ -175,7 +185,7 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
         let meta = std.mem.replace(mut tasks[index].task.meta, Metadata { name: "", key: "" })
         meta.external = tasks[index].depth > 0
         if std.mem.replace(mut tasks[index].task.file, .None) is .Some(f) {
-            meta.emit = !meta.external && !f.info.is_declaration_file && !(cfg.no_emit_for_js && f.info.is_source_file_js()) &&
+            meta.emit = (!f.info.is_content_mapped() || cfg.resolution.get_emit_declarations()) && !meta.external && !f.info.is_declaration_file && !(cfg.no_emit_for_js && f.info.is_source_file_js()) &&
             (!f.info.is_json_source_file() || cfg.resolution.out_dir != "")
             if meta.emit { emit_names.push(meta.name.clone()) }
             files.push(move f)
@@ -183,6 +193,24 @@ priv fn collect_files(move workers: Vec<Worker>, roots: [Edge], cfg: Config, cs:
         g.by_path.insert(meta.key.clone(), g.files.len().to_u32())
         g.vertices.push(std.mem.replace(mut tasks[index].task.vertex, Vertex { nodes: 0, bytes: 0, imports: 0, declaration: false }))
         g.files.push(move meta)
+    }
+    if !cfg.mapper_names.is_empty() {
+        for i in 0..files.len() {
+            let meta = g.files[g.files.len() - files.len() + i]
+            for reason in meta.reasons {
+                if reason.kind != 7 { continue }
+                let .Some(j) = g.by_path.lookup_str(reason.from) else { continue }
+                let canonical = j.to_u64() - (g.files.len() - files.len())
+                if std.mem.replace(mut files[i].info.content_mapper_info, .None) is .Some(info) {
+                    info.canonical_source_file = .Some(canonical.to_u32())
+                    files[i].info.content_mapper_info = .Some(move info)
+                }
+                if std.mem.replace(mut files[canonical].info.content_mapper_info, .None) is .Some(info) {
+                    info.supplemental_source_files.push(i.to_u32())
+                    files[canonical].info.content_mapper_info = .Some(move info)
+                }
+            }
+        }
     }
     for key in c.redirects.keys_view() {
         let original = c.redirects.lookup_str(key) ?? { continue }
@@ -213,10 +241,14 @@ pub fn load(cfg: Config) -> Program needs { base.vfs.Files, std.tasks.Tasks } {
 /// With a nonempty cache, the graph is complete but syntax holds only
 /// non-library files. Do not use a summary to construct a checker.
 pub fn inspect(cfg: Config, cache: LibraryCache) -> (Graph, ast.Program) needs { base.vfs.Files, std.tasks.Tasks } {
+    inspect_with_mapper(Unavailable {}, cfg, cache)
+}
+
+pub fn inspect_with_mapper<H: MapperHost + std.Shareable>(host: H, cfg: Config, cache: LibraryCache) -> (Graph, ast.Program) needs { base.vfs.Files, std.tasks.Tasks } {
     let r = resolve.new_resolver(resolve.ResolverOptions { base_directory: cfg.base_directory.clone(), compiler_options: cfg.resolution.clone(), content_mappers: cfg.mappers.clone() })
     let issues: Vec<ast.FileDiagnostic> = []
     let roots = root_tasks(cfg, r, mut issues)
-    let workers = process_files(cache, cfg, r, roots)
+    let workers = process_files(host, cache, cfg, r, roots)
     let cs = r.case_sensitivity
     r.close()
     let (graph, files) = collect_files(move workers, roots, cfg, cs)

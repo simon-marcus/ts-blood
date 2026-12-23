@@ -1,0 +1,127 @@
+namespace program
+
+pub struct ExternalDiagnostic {
+    pub span: ast.Span
+    pub source: str
+    pub message: str
+    pub code: i32
+    pub category: diag.Category = .Error
+}
+
+pub struct MappedOutput {
+    pub extension: str = ".ts"
+    pub text: Vec<u8> = []
+    pub segments: Vec<ast.SpanMapSegment> = []
+    pub directives: Vec<ast.MappedDiagnosticDirective> = []
+}
+
+pub struct Transform {
+    pub output: MappedOutput = MappedOutput {}
+    pub identity: str = ""
+    pub supplemental: Vec<MappedOutput> = []
+    pub diagnostics: Vec<ExternalDiagnostic> = []
+    pub failure: Option<ast.FileDiagnostic> = .None
+}
+
+pub trait MapperHost {
+    fn transform(h: Self, index: u64, path: str, text: [u8]) -> Transform
+}
+
+@derive(Copy)
+priv struct Unavailable {}
+impl MapperHost for Unavailable {
+    fn transform(h: Unavailable, index: u64, path: str, text: [u8]) -> Transform {
+        Transform { failure: .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_COULD_NOT_BE_STARTED_OR_INITIALIZED }) }
+    }
+}
+
+priv fn output_problem(o: MappedOutput, original: [u8]) -> Option<ast.FileDiagnostic> {
+    if diag.validate_segments(o.segments, o.text, original).is_some() {
+        return .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_PROCESS_FAILED_WHILE_HANDLING_THE_TRANSFORM_REQUEST })
+    }
+    match o.extension {
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".json" => .None,
+        _ => .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.THE_CONTENT_MAPPER_RETURNED_AN_OUTPUT_WITH_UNSUPPORTED_VIRTUAL_EXTENSION_0, args: [o.extension.clone()] })
+    }
+}
+
+priv fn parse_output(move o: MappedOutput, opts: ast.ParseOptions, meta: Metadata, move original: Vec<u8>, identity: str, supplemental: bool) -> ast.File {
+    let name = if supplemental { meta.name.clone() } else { "${meta.name}${o.extension}" }
+    let force = opts.force || base.path.file_extension_is_one_of(name, [".mjs",".mts",".cjs",".cts"])
+    let virtual = ast.ParseOptions { script_kind: script_kind(name), force, ..opts }
+    let f = syntax.parse.parse_owned(move o.text, virtual, meta.name.clone(), meta.key.clone())
+    let mapping: Option<Vec<ast.SpanMapSegment>> = if meta.failure.is_some() || meta.unavailable { .None } else { .Some(move o.segments) }
+    f.info.set_content_mapper_info(ast.ContentMapperSourceFileInfo {
+        content_mapper: meta.mapper.clone(), transform_identity: identity.clone(), parse_options: opts, virtual_file_name: move name,
+        original_text: move original, span_map: move mapping, diagnostic_directives: move o.directives
+    })
+    f
+}
+
+fn parse_mapped<H: MapperHost>(host: H, index: u64, move text: Vec<u8>, opts: ast.ParseOptions, mut task: Loaded,
+    mut extras: Vec<Loaded>, cfg: Config, r: resolve.Resolver) -> ast.File needs { base.vfs.Files } {
+    let label = cfg.mapper_names[index]
+    task.meta.mapper = label.clone()
+    if cfg.mappers is .Some(m) && m.file_matcher is .Some(matcher) {
+        task.meta.extension = base.path.get_longest_extension_from_path(task.meta.name, matcher.mappers[index].extensions, r.case_sensitivity)
+    }
+    let result = if cfg.run_external_code { host.transform(index, task.meta.name, text) } else {
+        task.meta.unavailable = true
+        Transform {}
+    }
+    if result.failure.is_none() { result.failure = output_problem(result.output, text) }
+    if result.failure.is_none() {
+        for i in 0..result.supplemental.len() {
+            let out = result.supplemental[i]
+            result.failure = output_problem(out, text)
+            if result.failure.is_some() { break }
+            let path = "${task.meta.name}.$i${out.extension}"
+            if base.vfs.Files.file_exists(path) {
+                result.failure = .Some(ast.FileDiagnostic { span: ast.SYNTHETIC, message: diag.CONTENT_MAPPER_SUPPLEMENTAL_OUTPUT_FILE_0_CONFLICTS_WITH_AN_EXISTING_FILE, args: [move path] })
+                break
+            }
+        }
+    }
+    if result.failure.is_some() {
+        task.meta.failure = move result.failure
+        return parse_output(MappedOutput {}, opts, task.meta, move text, "", false)
+    }
+    let i = 0u64
+    for out in move result.supplemental {
+        let path = "${task.meta.name}.$i${out.extension}"
+        let child = Loaded { meta: Metadata { name: path.clone(), key: r.case_sensitivity.canonicalize(path), mapper: label.clone() } }
+        let f = parse_output(move out, opts, child.meta, text.clone(), result.identity, true)
+        finish_loading(mut child, move f, r, cfg)
+        extras.push(move child)
+        task.children.push(Edge { work: Work { name: move path }, reason: Reason { kind: 7, from: task.meta.key.clone() } })
+        i += 1
+    }
+    task.meta.external_diagnostics = move result.diagnostics
+    parse_output(move result.output, opts, task.meta, move text, result.identity, false)
+}
+
+fn mapper_diagnostics(mut ds: Diagnostics, file: u32, f: ast.FileRec, g: Graph, cfg: Config) {
+    let .Some(index) = g.by_path.lookup_str(f.path_key) else { return }
+    let meta = g.files[index.to_u64()]
+    if meta.unavailable {
+        let _ = ds.error(diag.CONTENT_MAPPERS_REQUIRE_THE_RUNEXTERNALCODE_COMMAND_LINE_FLAG_TO_BE_ENABLED, [])
+        return
+    }
+    if meta.failure is .Some(failure) {
+        let d = ds.sink.new_diagnostic1(file, 0, 0, diag.THE_CONTENT_MAPPER_0_FAILED_TO_TRANSFORM_THIS_FILE, meta.mapper)
+        let child = ds.sink.new_diagnostic_args(0, std.u32.MAX, 0, failure.message, failure.args)
+        ds.sink.add_chain(d,child)
+        ds.syntactic.push(d)
+        return
+    }
+    for item in meta.external_diagnostics {
+        ds.syntactic.push(ds.sink.new_external(file,item.span.pos,item.span.end-item.span.pos,item.source,item.category,item.code,item.message))
+    }
+    if f.is_content_mapper_supplemental() || f.is_json_source_file() { return }
+    let path = emit.sourcemap.get_output_declaration_file_name_worker(f.file_name, cfg.output_options(), g)
+    let virtual = f.virtual_file_name()
+    if ast.get_implied_node_format_for_file(virtual, meta.package_type) != ast.get_implied_node_format_for_file(path, meta.package_type) {
+        ds.syntactic.push(ds.sink.new_diagnostic3(file, 0, 0, diag.THE_CONTENT_MAPPER_0_RETURNED_VIRTUAL_EXTENSION_1_WHOSE_MODULE_FORMAT_DOES_NOT_MATCH_DECLARATION_OUTPUT_2,
+            meta.mapper, base.path.get_any_extension_from_normalized_path(virtual), base.path.get_base_file_name_from_normalized(path)))
+    }
+}
