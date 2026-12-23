@@ -682,6 +682,15 @@ priv fn module_shard(key: ModuleCacheKey) -> u64 {
     std.hash.xxh64(key.containing_directory, std.hash.xxh64(key.module_name, 0)) % MODULE_SHARDS
 }
 
+// Go's cache is a concurrent map of pointers. Here a hit copies the entry while
+// it holds the lock, and every import asks for several directories: with one
+// lock the workers spent more time waiting for it than reading manifests.
+priv const PACKAGE_JSON_SHARDS: u64 = 64
+
+priv fn package_json_shard(key: base.path.PathKey) -> u64 {
+    std.hash.xxh64(key.as_string(), 0) % PACKAGE_JSON_SHARDS
+}
+
 pub struct Resolver {
     pub compiler_options: ResolveOptions,
     pub base_directory: str,
@@ -690,7 +699,7 @@ pub struct Resolver {
     pub content_mappers: ContentMapperResolution,
     pub all_content_mapper_extensions: Vec<str>,
     pub case_sensitivity: base.path.CaseSensitivity,
-    pub package_json_cache: std.sync.Shared<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>,
+    priv package_json_cache: Vec<std.sync.CachePadded<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>>,
     priv package_ids: std.sync.Shared<std.sync.Mutex<Map<str, PackageId>>>,
     priv module_cache: Vec<std.sync.CachePadded<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>>,
     priv root_patterns: ParsedPatterns,
@@ -751,20 +760,16 @@ fn compute_all_content_mapper_extensions(m: ContentMapperResolution) -> Vec<str>
     m.extensions.clone()
 }
 
-fn package_cache_state_new(cs: base.path.CaseSensitivity, initial: Option<InfoCacheSnapshot>) -> Map<base.path.PathKey, InfoCacheEntry> {
-    let map: Map<base.path.PathKey, InfoCacheEntry> = Map.new<base.path.PathKey, InfoCacheEntry>()
-    match initial {
-        .Some(snap) => {
-            if snap.case_sensitivity != cs { assert false }
-            for i in 0..snap.entries.len() {
-                let k: base.path.PathKey = snap.entries[i].0.clone()
-                let e: InfoCacheEntry = snap.entries[i].1.clone()
-                map.insert(move k, move e)
-            }
-        },
-        .None => {},
+fn new_package_json_cache(cs: base.path.CaseSensitivity, initial: Option<view InfoCacheSnapshot>) -> Vec<std.sync.CachePadded<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>> {
+    let maps: Vec<Map<base.path.PathKey, InfoCacheEntry>> = Vec.with_capacity(PACKAGE_JSON_SHARDS)
+    for _ in 0..PACKAGE_JSON_SHARDS { maps.push(Map.new()) }
+    if initial is .Some(snapshot) {
+        if snapshot.case_sensitivity != cs { assert false }
+        for (key, entry) in snapshot.entries { maps[package_json_shard(key)].insert(key.clone(), entry.clone()) }
     }
-    map
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Map<base.path.PathKey, InfoCacheEntry>>>> = Vec.with_capacity(PACKAGE_JSON_SHARDS)
+    maps.drain_with { move map => shards.push(std.sync.CachePadded.new(std.sync.Mutex.new(move map))) }
+    shards
 }
 
 pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files } {
@@ -772,7 +777,10 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
     if options.base_directory == "" { assert false }
     let mappers: ContentMapperResolution = make_content_mapper_resolution(options.content_mappers.clone())
     let all_ext: Vec<str> = compute_all_content_mapper_extensions(mappers.clone())
-    let pkg_state: Map<base.path.PathKey, InfoCacheEntry> = package_cache_state_new(cs, options.package_json_cache.clone())
+    let initial: Option<view InfoCacheSnapshot> = match options.package_json_cache {
+        .Some(snapshot) => .Some(snapshot),
+        .None => .None,
+    }
     let modules: Vec<std.sync.CachePadded<std.sync.Mutex<Map<ModuleCacheKey, ResolvedModule>>>> = Vec.with_capacity(MODULE_SHARDS)
     for _ in 0..MODULE_SHARDS {
         modules.push(std.sync.CachePadded.new(std.sync.Mutex.new(Map.new<ModuleCacheKey, ResolvedModule>())))
@@ -785,7 +793,7 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
         content_mappers: mappers,
         all_content_mapper_extensions: all_ext,
         case_sensitivity: cs,
-        package_json_cache: std.sync.Shared.new_mutex<Map<base.path.PathKey, InfoCacheEntry>>(move pkg_state),
+        package_json_cache: new_package_json_cache(cs, initial),
         package_ids: std.sync.Shared.new_mutex(Map.new<str, PackageId>()),
         root_patterns: match options.compiler_options.paths {
             .Some(paths) => try_parse_patterns(paths),
@@ -798,7 +806,9 @@ pub fn new_resolver(options: ResolverOptions) -> Resolver needs { base.vfs.Files
 }
 
 pub fn Resolver.close(move r: Resolver) {
-    std.sync.Shared.release_mutex(move r.package_json_cache)
+    r.package_json_cache.drain_with { move shard =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard))
+    }
     std.sync.Shared.release_mutex(move r.package_ids)
     r.module_cache.drain_with { move shard =>
         let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard))
@@ -812,9 +822,7 @@ pub fn Resolver.base_directory(r: Resolver) -> str {
 }
 
 pub fn Resolver.get_resolution_data(r: Resolver) -> ResolutionData {
-    let entries: Vec<(base.path.PathKey, InfoCacheEntry)> = std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Vec<(base.path.PathKey, InfoCacheEntry)>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Vec<(base.path.PathKey, InfoCacheEntry)> {
-        s.entries()
-    })
+    let entries = r.package_json_cache_entries()
     ResolutionData {
         compiler_options: r.compiler_options.clone(),
         typings_location: r.typings_location.clone(),
@@ -851,28 +859,25 @@ pub fn ResolutionData.new_resolver(d: ResolutionData, base_directory: view str) 
 }
 
 pub fn Resolver.package_json_cache_entries(r: Resolver) -> Vec<(base.path.PathKey, InfoCacheEntry)> {
-    std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Vec<(base.path.PathKey, InfoCacheEntry)>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Vec<(base.path.PathKey, InfoCacheEntry)> {
-        s.entries()
-    })
+    let out: Vec<(base.path.PathKey, InfoCacheEntry)> = []
+    for i in 0..r.package_json_cache.len() {
+        let entries = r.package_json_cache[i].value.with { mut s => s.entries() }
+        entries.drain_with { move entry => out.push(move entry) }
+    }
+    out
 }
 
 pub fn Resolver.get_package_json_cache(r: Resolver, package_directory: PackageDirectory) -> Option<InfoCacheEntry> {
-    std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
-        s.lookup(package_directory.key)
-    })
+    r.package_json_cache[package_json_shard(package_directory.key)].value.with { mut s => s.lookup(package_directory.key) }
 }
 
 pub fn Resolver.set_package_json_cache(r: Resolver, package_directory: PackageDirectory, entry: InfoCacheEntry) -> InfoCacheEntry {
-    let winner: Option<InfoCacheEntry> = std.sync.Shared.with_mutex<Map<base.path.PathKey, InfoCacheEntry>, Option<InfoCacheEntry>>(r.package_json_cache, |mut s: Map<base.path.PathKey, InfoCacheEntry>| -> Option<InfoCacheEntry> {
-        match s.lookup(package_directory.key) {
-            .Some(existing) => .Some(existing),
-            .None => {
-                let copy: InfoCacheEntry = entry.clone()
-                s.insert(package_directory.key.clone(), move copy)
-                .None
-            },
-        }
-    })
+    let copy = entry.clone()
+    let winner: Option<InfoCacheEntry> = r.package_json_cache[package_json_shard(package_directory.key)].value.with { mut s =>
+        let existing = s.lookup(package_directory.key)
+        if existing.is_none() { s.insert(package_directory.key.clone(), move copy) }
+        existing
+    }
     match winner {
         .Some(existing) => existing,
         .None => entry,
@@ -1135,7 +1140,7 @@ priv fn scope_summary(entry: InfoCacheEntry, directory: view str) -> Option<Pack
 }
 
 priv fn cached_summary(r: Resolver, dir: PackageDirectory) -> Option<Option<PackageScope>> {
-    r.package_json_cache.with_mutex { mut cache =>
+    r.package_json_cache[package_json_shard(dir.key)].value.with { mut cache =>
         let .Some(entry) = cache.get_view(dir.key) else { return .None }
         .Some(scope_summary(entry, dir.name))
     }
