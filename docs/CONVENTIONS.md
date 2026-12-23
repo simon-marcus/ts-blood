@@ -23,6 +23,9 @@ review, but in the data layout of this repo. Don't look at other ports of TypeSc
 - Unit tests in `foo_tests.blood` beside `foo.blood`. Port Go's tests of the same package if there are any.
 - Compare with the reference on real data, not only with examples you made up: small Go programs can print Go's answer (keep them in `tools/`, built in
   Go's module as `tools/oracle/build.sh` does). `tsc/testdata` has 13,000 cases.
+- **Go's answer is the right one, also where it is less exact or looks wrong.** `9 ** 1.2` is 13.966610165238237 in Go and ...235 in libm: we print
+  Go's. A comparison has no tolerance, and counts and reports every difference. If you leave one, say so in the first line of your report:
+  never print or write "0 mismatches" about a comparison that forgives some.
 - Before you push: `blood check`, `blood lint`, `blood test PACKAGE`.
 - A bug in Blood itself: make the smallest example, add it to `docs/blood-notes.md` with the way around, go on. Don't report it upstream yourself.
 
