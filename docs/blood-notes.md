@@ -242,3 +242,18 @@ Inside a generic bounded by one trait, `h.method()` is refused as ambiguous if a
 workspace has an op of that name (`emit.sourcemap.OutputPathsHost.common_source_directory` vs
 `specifiers.ModuleSpecifierGenerationHost.common_source_directory`). Qualify `Trait.method(h)` at both
 the implementation and the call sites.
+
+## Notes from making the parser and the binder fast
+
+- Without `--lto` nothing is inlined from another package or shard unless it has `@inline`. For small functions that run per token or node that
+  attribute was the largest single gain. Whole-program build options, measured on the parser: `--lto thin` 5 % fewer cycles,
+  `--pgo generate` / `--pgo use` 6 to 8 %, both together 7 to 9 %; `--release` and `--opt 3` change nothing.
+  `xcrun llvm-profdata merge` makes the profile that `--pgo use` wants.
+- A guard with `@inline` that calls a worker without it (`check_js_syntax`, `parse_modifiers`) keeps the usual case, nothing to do, free of a call.
+- A `const` table can be filled by a function, `priv const T: [u32; 512] = fill()`: it runs at compile time. The length must be a literal.
+- `Vec.view_of_mut()` before a loop of writes checks once instead of at every write whether the memory is shared.
+- `std.simd.u8x64` with `bitmask()` becomes good NEON code: 64 bytes per step to find line ends.
+- Compare cycles and instructions (`/usr/bin/time -l`), not seconds, when others use the machine: instructions repeat to 0.1 %.
+- `priv fn T.method` can't be called with a dot from another file, also not in the same package.
+- Tried on the parser without gain: parents set in the builders instead of by `finish_node`, a hash tag in the buckets of `ast.Atoms`, buckets a quarter
+  full, and for whole programs libraries queued before the files.
