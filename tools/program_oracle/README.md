@@ -123,3 +123,34 @@ In a worktree with a shared output directory, use `--out out/my-run` and
 resolves config paths through the checkout symlink before invoking either
 compiler. A diagnostic exit from tsc is timed only if it reported the required
 stages. The snapshot comparison still includes the diagnostics.
+
+For standalone resolution measurements, build `resolve_probe.main` and pass
+`bench DIRECTORY IMPORTS OPTIONS cached` to use the same filesystem cache as
+the disk harness. The last argument also accepts `1` for the directory index
+and `0` for direct filesystem probes. Use `batch` in place of `bench` to
+compare full resolution records. The temporary options build also accepts
+`--out DIRECTORY` for a separate copy of the harness.
+
+The paired probe builds Go through an overlay on the pinned reference.
+Use one tab-separated line per import with the specifier, absolute containing
+file and mode (`esm`, `cjs` or `none`). The Blood options file is the
+compiler options object for the same config. Keep those inputs under `out`.
+
+```sh
+dest=out/my-run
+tools/resolve_probe/build.sh "$dest"
+name=excalidraw
+root=$(cd "out/projects/$name" && pwd -P)
+list="out/resolve/$name.list"
+opts="out/resolve/$name.options.json"
+"$dest/go-resolve" batch "$root/tsconfig.json" <"$list" >"$dest/go.out"
+"$dest/probe" batch "$root" "$list" "$opts" cached >"$dest/blood.out"
+cmp "$dest/go.out" "$dest/blood.out"
+GOMAXPROCS=1 "$dest/go-resolve" bench "$root/tsconfig.json" <"$list"
+BLOOD_THREADS=1 "$dest/probe" bench "$root" "$list" "$opts" cached
+```
+
+Both timers include splitting each line and resolving its import. Input
+loading, option parsing and resolver construction are outside the timer.
+The checksum in bench mode only guards against skipping work. Compare
+batch output for paths, extensions and package identities.

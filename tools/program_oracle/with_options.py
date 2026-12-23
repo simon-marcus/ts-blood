@@ -7,13 +7,14 @@ import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("options", type=Path, help="directory containing the options package")
+parser.add_argument("--out", type=Path, help="isolated build and output directory")
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
 root = here.parents[1]
-out = (root / "out/program").resolve()
+out = (args.out or root / "out/program").resolve()
 out.mkdir(parents=True, exist_ok=True)
 members = ["base", "diag", "ast", "syntax", "resolve", "specifiers", "program",
-           "bind", "harness", "emit", "options"]
+           "bind", "harness", "emit", "check", "transform", "options"]
 if not (args.options / "package.blood").is_file():
     parser.error("expected options/package.blood")
 with TemporaryDirectory(dir=out) as tmp:
