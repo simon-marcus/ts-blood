@@ -1,0 +1,159 @@
+namespace ast
+
+@derive(Copy, Eq)
+pub enum JSDeclarationKind {
+    None, ModuleExports, ExportsProperty, ThisProperty, Property, ObjectDefinePropertyValue, ObjectDefinePropertyExports
+}
+
+pub fn Tree.get_assignment_declaration_kind(t: Tree, n: Node) -> JSDeclarationKind {
+    if t.is_binary_expression(n) && t.get_operator(n) is .EqualsToken {
+        let left = t.binary_expression_left(n)
+        if !t.is_access_expression(left) { return .None }
+        let target = t.expression(left)
+        let js = t.is_in_js_file(left)
+        if js {
+            if t.is_module_exports_access_expression(left) && !t.is_exports_identifier(t.binary_expression_right(n)) { return .ModuleExports }
+            if (t.is_module_exports_access_expression(target) || t.is_exports_identifier(target)) &&
+                t.get_element_or_property_access_name(left).id != 0 { return .ExportsProperty }
+            if t.kind(target) is .ThisKeyword { return .ThisProperty }
+        }
+        if (t.is_element_access_expression(left) || t.is_identifier(t.name(left))) && t.is_entity_name_expression_ex(target, js) {
+            return .Property
+        }
+    } else if t.is_call_expression(n) && t.is_in_js_file(n) && t.is_bindable_object_define_property_call(n) {
+        let entity = t.list_at(t.arguments(n), 0)
+        if t.is_exports_identifier(entity) || t.is_module_exports_access_expression(entity) { return .ObjectDefinePropertyExports }
+        return .ObjectDefinePropertyValue
+    }
+    .None
+}
+
+pub fn Tree.get_name_of_declaration(t: Tree, n: Node) -> Node {
+    let name = t.get_non_assigned_name_of_declaration(n)
+    if name.id != 0 { return name }
+    if t.kind(n) is .FunctionExpression | .ArrowFunction | .ClassExpression { t.get_assigned_name(n) } else { Node {} }
+}
+pub fn Tree.get_non_assigned_name_of_declaration(t: Tree, n: Node) -> Node {
+    match t.kind(n) {
+        .BinaryExpression | .CallExpression => match t.get_assignment_declaration_kind(n) {
+            .Property | .ThisProperty | .ExportsProperty => {
+                let left = t.binary_expression_left(n)
+                let name = t.get_element_or_property_access_name(left)
+                if name.id == 0 { left } else { name }
+            },
+            .ObjectDefinePropertyValue | .ObjectDefinePropertyExports => t.list_at(t.arguments(n), 1),
+            _ => Node {}
+        },
+        .ExportAssignment => if t.is_identifier(t.expression(n)) { t.expression(n) } else { Node {} },
+        _ => t.name(n)
+    }
+}
+pub fn Tree.has_dynamic_name(t: Tree, n: Node) -> bool { t.is_dynamic_name(t.get_name_of_declaration(n)) }
+pub fn Tree.is_dynamic_name(t: Tree, name: Node) -> bool {
+    let expr = match t.kind(name) {
+        .ComputedPropertyName => t.expression(name),
+        .ElementAccessExpression => t.skip_parentheses(t.element_access_expression_argument_expression(name)),
+        _ => { return false }
+    }
+    !t.is_string_or_numeric_literal_like(expr) && !t.is_signed_numeric_literal(expr)
+}
+pub fn Tree.is_type_declaration_name(t: Tree, n: Node) -> bool {
+    t.is_identifier(n) && t.is_type_declaration(t.parent(n)) && t.get_name_of_declaration(t.parent(n)) == n
+}
+pub fn Tree.get_declaration_container(t: Tree, n: Node) -> Node {
+    let outer = t.find_ancestor(t.get_root_declaration(n)) { a =>
+        !(t.kind(a) is .VariableDeclaration | .VariableDeclarationList | .ImportSpecifier | .NamedImports | .NamespaceImport | .ImportClause)
+    }
+    t.parent(outer)
+}
+pub fn Tree.is_alias_symbol_declaration(t: Tree, n: Node) -> bool {
+    match t.kind(n) {
+        .ImportEqualsDeclaration | .NamespaceExportDeclaration | .NamespaceImport | .NamespaceExport |
+        .ImportSpecifier | .ExportSpecifier => true,
+        .ImportClause => t.name(n).id != 0,
+        .ExportAssignment => t.expression_is_alias(t.expression(n)),
+        .VariableDeclaration | .BindingElement => t.is_variable_declaration_initialized_to_require(n),
+        .BinaryExpression => (t.get_assignment_declaration_kind(n) is .ModuleExports | .ExportsProperty) &&
+            t.expression_is_alias(t.binary_expression_right(n)),
+        _ => false
+    }
+}
+pub fn Tree.get_elements_of_binding_or_assignment_pattern(t: Tree, n: Node) -> List {
+    match t.kind(n) {
+        .ObjectBindingPattern | .ArrayBindingPattern | .ArrayLiteralExpression => t.elements(n),
+        .ObjectLiteralExpression => t.properties(n),
+        _ => List {}
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AccessKind { Read, Write, ReadWrite }
+
+pub fn Tree.is_write_only_access(t: Tree, n: Node) -> bool { t.access_kind(n) is .Write }
+pub fn Tree.is_write_access(t: Tree, n: Node) -> bool { t.access_kind(n) != AccessKind.Read }
+pub fn Tree.is_write_access_for_reference(t: Tree, n: Node) -> bool {
+    let d = t.get_declaration_from_name(n)
+    (d.id != 0 && t.declaration_is_write_access(d)) || t.kind(n) is .DefaultKeyword || t.is_write_access(n)
+}
+
+pub fn Tree.get_declaration_from_name(t: Tree, n: Node) -> Node {
+    let p = t.parent(n)
+    if p.id == 0 { return Node {} }
+    let literal = t.kind(n) is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral
+    if literal && t.is_computed_property_name(p) { return t.parent(p) }
+    if !literal && !t.is_member_name(n) { return Node {} }
+    if t.is_declaration(p) { return if t.name(p) == n { p } else { Node {} } }
+    if t.is_private_identifier(n) { return Node {} }
+    let g = t.parent(p)
+    if t.is_qualified_name(p) { return if t.is_jsdoc_parameter_tag(g) && t.name(g) == p { g } else { Node {} } }
+    if t.is_binary_expression(g) && t.get_assignment_declaration_kind(g) != JSDeclarationKind.None &&
+        (t.symbol(t.binary_expression_left(g)).id != 0 || t.symbol(g).id != 0) && t.get_name_of_declaration(g) == n { return g }
+    Node {}
+}
+
+pub fn Tree.declaration_is_write_access(t: Tree, d: Node) -> bool {
+    if d.id == 0 { return false }
+    if (t.flags(d) & NF_AMBIENT) != 0 { return true }
+    match t.kind(d) {
+        .BinaryExpression | .BindingElement | .ClassDeclaration | .ClassExpression | .DefaultKeyword |
+        .EnumDeclaration | .EnumMember | .ExportSpecifier | .ImportClause | .ImportEqualsDeclaration |
+        .ImportSpecifier | .InterfaceDeclaration | .JSDocCallbackTag | .JSDocTypedefTag | .JsxAttribute |
+        .ModuleDeclaration | .NamespaceExportDeclaration | .NamespaceImport | .NamespaceExport |
+        .Parameter | .ShorthandPropertyAssignment | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .TypeParameter => true,
+        .PropertyAssignment => !t.is_array_literal_or_object_literal_destructuring_pattern(t.parent(d)),
+        .FunctionDeclaration | .FunctionExpression | .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor => t.body(d).id != 0,
+        .VariableDeclaration | .PropertyDeclaration => t.initializer(d).id != 0 || t.is_catch_clause(t.parent(d)),
+        .MethodSignature | .PropertySignature | .JSDocPropertyTag | .JSDocParameterTag => false,
+        _ => { assert false; false }
+    }
+}
+
+pub fn Tree.is_array_literal_or_object_literal_destructuring_pattern(t: Tree, n: Node) -> bool {
+    if !t.is_assignment_pattern(n) { return false }
+    let p = t.parent(n)
+    if t.is_binary_expression(p) && t.binary_expression_left(p) == n && t.get_operator(p) is .EqualsToken { return true }
+    if t.is_for_of_statement(p) && t.initializer(p) == n { return true }
+    t.is_array_literal_or_object_literal_destructuring_pattern(if t.is_property_assignment(p) { t.parent(p) } else { p })
+}
+
+pub fn reverse_access_kind(a: AccessKind) -> AccessKind {
+    match a { .Read => .Write, .Write => .Read, .ReadWrite => .ReadWrite }
+}
+pub fn Tree.access_kind(t: Tree, n: Node) -> AccessKind {
+    let p = t.parent(n)
+    match t.kind(p) {
+        .ParenthesizedExpression | .ArrayLiteralExpression => t.access_kind(p),
+        .PrefixUnaryExpression | .PostfixUnaryExpression =>
+            if t.get_operator(p) is .PlusPlusToken | .MinusMinusToken { .ReadWrite } else { .Read },
+        .BinaryExpression if t.binary_expression_left(p) == n && is_assignment_operator(t.get_operator(p)) =>
+            if t.get_operator(p) is .EqualsToken { .Write } else { .ReadWrite },
+        .PropertyAccessExpression if t.name(p) == n => t.access_kind(p),
+        .PropertyAssignment => {
+            let a = t.access_kind(t.parent(p))
+            if t.name(p) == n { reverse_access_kind(a) } else { a }
+        },
+        .ShorthandPropertyAssignment if n != t.shorthand_property_assignment_object_assignment_initializer(p) => t.access_kind(t.parent(p)),
+        .ForInStatement | .ForOfStatement if t.initializer(p) == n => .Write,
+        _ => .Read
+    }
+}
