@@ -23,6 +23,13 @@ impl AssignmentCallback for NoAssignmentCallback {
     }
 }
 
+/// A module transform needs the same mutable resolver for both callbacks.
+@derive(Copy)
+pub enum FlattenAction {
+    Visit(ast.Node)
+    Assignment { name: ast.Node, value: ast.Node, location: ast.Span }
+}
+
 struct PendingDecl {
     pending_expressions: Vec<ast.Node> = []
     name: ast.Node
@@ -60,13 +67,13 @@ fn create_array_element(mut f: Flattener, mut c: emit.EmitContext, p: ast.Progra
     if f.binding_mode { c.overlay.new_binding_element(NONE, NONE, expr, NONE) } else { expr }
 }
 
-fn emit_assignment<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn emit_assignment(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     let mut_expression = NONE
     if c.reader(p).is_identifier(target) {
-        mut_expression = callback.create_assignment(p, target, value, location)
+        mut_expression = visit(mut c, .Assignment { name: target, value, location })
     }
     if mut_expression.id == 0 {
-        let visited_target = visit(mut c, target)
+        let visited_target = visit(mut c, .Visit(target))
         let assignment = c.new_assignment_expression(visited_target, value)
         c.overlay.set_span(assignment, location)
         mut_expression = assignment
@@ -75,7 +82,7 @@ fn emit_assignment<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitCont
     f.expressions.push(mut_expression)
 }
 
-fn emit_binding<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn emit_binding(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     let bound_value = value
     if f.expressions.len() > 0 {
         let items: Vec<ast.Node> = f.expressions.clone()
@@ -86,11 +93,11 @@ fn emit_binding<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext
     f.declarations.push(PendingDecl { name: target, value: bound_value, location, original })
 }
 
-fn emit_binding_or_assignment<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn emit_binding_or_assignment(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, target: ast.Node, value: ast.Node, location: ast.Span, original: ast.Node, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     if f.binding_mode {
-        emit_binding(mut f, mut c, p, target, value, location, original, mut callback, visit)
+        emit_binding(mut f, mut c, p, target, value, location, original, visit)
     } else {
-        emit_assignment(mut f, mut c, p, target, value, location, original, mut callback, visit)
+        emit_assignment(mut f, mut c, p, target, value, location, original, visit)
     }
 }
 
@@ -98,7 +105,7 @@ fn emit_binding_or_assignment<H: AssignmentCallback>(mut f: Flattener, mut c: em
 // Shared helpers
 //
 
-fn ensure_identifier<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, reuse_identifier_expressions: bool, location: ast.Span, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+fn ensure_identifier(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, reuse_identifier_expressions: bool, location: ast.Span, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
     if reuse_identifier_expressions && c.reader(p).is_identifier(value) { return value }
     let temp = c.new_temp_variable(p)
     if f.hoist_temp_variables {
@@ -107,28 +114,28 @@ fn ensure_identifier<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitCo
         c.overlay.set_span(assignment, location)
         f.expressions.push(assignment)
     } else {
-        emit_binding_or_assignment(mut f, mut c, p, temp, value, location, NONE, mut callback, visit)
+        emit_binding_or_assignment(mut f, mut c, p, temp, value, location, NONE, visit)
     }
     temp
 }
 
-fn create_default_value_check<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, default_value: ast.Node, location: ast.Span, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
-    let value = ensure_identifier(mut f, mut c, p, value, true, location, mut callback, visit)
+fn create_default_value_check(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, default_value: ast.Node, location: ast.Span, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
+    let value = ensure_identifier(mut f, mut c, p, value, true, location, visit)
     let check = c.new_type_check(p, value, "undefined")
     let question = c.overlay.new_token(.QuestionToken)
     let colon = c.overlay.new_token(.ColonToken)
     c.overlay.new_conditional_expression(check, question, default_value, colon, value)
 }
 
-fn create_destructuring_property_access<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, property_name: ast.Node, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+fn create_destructuring_property_access(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, value: ast.Node, property_name: ast.Node, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
     let computed = c.reader(p).is_computed_property_name(property_name)
     let literal_like = c.reader(p).is_string_or_numeric_literal_like(property_name) || c.reader(p).is_big_int_literal(property_name)
     let expression = if computed { c.reader(p).expression(property_name) } else { NONE }
     let location = c.reader(p).span(property_name)
     let text = c.reader(p).text(property_name)
     if computed {
-        let visited = visit(mut c, expression)
-        let argument_expression = ensure_identifier(mut f, mut c, p, visited, false, location, mut callback, visit)
+        let visited = visit(mut c, .Visit(expression))
+        let argument_expression = ensure_identifier(mut f, mut c, p, visited, false, location, visit)
         return c.overlay.new_element_access_expression(value, NONE, argument_expression, ast.NF_NONE)
     }
     if literal_like {
@@ -145,12 +152,21 @@ fn create_destructuring_property_access<H: AssignmentCallback>(mut f: Flattener,
 
 /// Go: FlattenDestructuringAssignment.
 pub fn flatten_destructuring_assignment<H: AssignmentCallback>(mut c: emit.EmitContext, p: ast.Program, node: ast.Node, needs_value: bool, level: FlattenLevel, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
-    let f = new_flattener(level, false)
-    f.hoist_temp_variables = true
-    flatten_destructuring_assignment_worker(mut f, mut c, p, node, needs_value, mut callback, visit)
+    flatten_assignment_with_callback(mut c, p, node, needs_value, level) { mut c, action =>
+        match action {
+            .Visit(child) => visit(mut c, child),
+            .Assignment { name, value, location } => callback.create_assignment(p, name, value, location),
+        }
+    }
 }
 
-fn flatten_destructuring_assignment_worker<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, needs_value: bool, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+pub fn flatten_assignment_with_callback(mut c: emit.EmitContext, p: ast.Program, node: ast.Node, needs_value: bool, level: FlattenLevel, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
+    let f = new_flattener(level, false)
+    f.hoist_temp_variables = true
+    flatten_destructuring_assignment_worker(mut f, mut c, p, node, needs_value, visit)
+}
+
+fn flatten_destructuring_assignment_worker(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, needs_value: bool, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
     let mut_location = c.reader(p).span(node)
     let value = NONE
     let element = node
@@ -162,24 +178,24 @@ fn flatten_destructuring_assignment_worker<H: AssignmentCallback>(mut f: Flatten
                 mut_location = c.reader(p).span(element)
                 value = c.reader(p).binary_expression_right(element)
             } else {
-                return visit(mut c, value)
+                return visit(mut c, .Visit(value))
             }
         }
     }
     let target_element = element
     if value.id != 0 {
-        value = visit(mut c, value)
+        value = visit(mut c, .Visit(value))
         let value_text = c.reader(p).text(value)
         if (c.reader(p).is_identifier(value) && binding_or_assignment_element_assigns_to_name(c.reader(p), target_element, value_text)) ||
             binding_or_assignment_element_contains_non_literal_computed_name(c.reader(p), target_element) {
-            value = ensure_identifier(mut f, mut c, p, value, false, mut_location, mut callback, visit)
+            value = ensure_identifier(mut f, mut c, p, value, false, mut_location, visit)
         } else if needs_value {
-            value = ensure_identifier(mut f, mut c, p, value, true, mut_location, mut callback, visit)
+            value = ensure_identifier(mut f, mut c, p, value, true, mut_location, visit)
         } else if c.reader(p).node_is_synthesized(target_element) {
             mut_location = c.reader(p).span(value)
         }
     }
-    flatten_binding_or_assignment_element(mut f, mut c, p, target_element, value, mut_location, c.reader(p).is_destructuring_assignment(target_element), mut callback, visit)
+    flatten_binding_or_assignment_element(mut f, mut c, p, target_element, value, mut_location, c.reader(p).is_destructuring_assignment(target_element), visit)
     if value.id != 0 && needs_value {
         if f.expressions.len() == 0 { return value }
         f.expressions.push(value)
@@ -193,10 +209,15 @@ fn flatten_destructuring_assignment_worker<H: AssignmentCallback>(mut f: Flatten
 pub fn flatten_destructuring_binding<H: AssignmentCallback>(mut c: emit.EmitContext, p: ast.Program, node: ast.Node, rval: ast.Node, level: FlattenLevel, hoist_temp_variables: bool, skip_initializer: bool, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
     let f = new_flattener(level, true)
     f.hoist_temp_variables = hoist_temp_variables
-    flatten_destructuring_binding_worker(mut f, mut c, p, node, rval, skip_initializer, mut callback, visit)
+    flatten_destructuring_binding_worker(mut f, mut c, p, node, rval, skip_initializer) { mut c, action =>
+        match action {
+            .Visit(child) => visit(mut c, child),
+            .Assignment { name, value, location } => callback.create_assignment(p, name, value, location),
+        }
+    }
 }
 
-fn flatten_destructuring_binding_worker<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, rval: ast.Node, skip_initializer: bool, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) -> ast.Node {
+fn flatten_destructuring_binding_worker(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, node: ast.Node, rval: ast.Node, skip_initializer: bool, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) -> ast.Node {
     let mut_node = node
     if c.reader(p).is_variable_declaration(mut_node) {
         let initializer = get_initializer_of_binding_or_assignment_element(c.reader(p), mut_node)
@@ -205,8 +226,8 @@ fn flatten_destructuring_binding_worker<H: AssignmentCallback>(mut f: Flattener,
             if (c.reader(p).is_identifier(initializer) && binding_or_assignment_element_assigns_to_name(c.reader(p), mut_node, initializer_text)) ||
                 binding_or_assignment_element_contains_non_literal_computed_name(c.reader(p), mut_node) {
                 let initializer_location = c.reader(p).span(initializer)
-                let visited_initializer = visit(mut c, initializer)
-                let new_initializer = ensure_identifier(mut f, mut c, p, visited_initializer, false, initializer_location, mut callback, visit)
+                let visited_initializer = visit(mut c, .Visit(initializer))
+                let new_initializer = ensure_identifier(mut f, mut c, p, visited_initializer, false, initializer_location, visit)
                 let name = c.reader(p).name(mut_node)
                 let updated = c.overlay.new_variable_declaration(name, NONE, NONE, new_initializer)
                 mut_node = c.update(p, updated, mut_node)
@@ -214,13 +235,13 @@ fn flatten_destructuring_binding_worker<H: AssignmentCallback>(mut f: Flattener,
         }
     }
     let node_location = c.reader(p).span(mut_node)
-    flatten_binding_or_assignment_element(mut f, mut c, p, mut_node, rval, node_location, skip_initializer, mut callback, visit)
+    flatten_binding_or_assignment_element(mut f, mut c, p, mut_node, rval, node_location, skip_initializer, visit)
     if f.expressions.len() > 0 {
         let temp = c.new_temp_variable(p)
         if f.hoist_temp_variables {
             let value = c.inline_expressions(p, f.expressions)
             f.expressions = []
-            emit_binding_or_assignment(mut f, mut c, p, temp, value, ast.Span {}, NONE, mut callback, visit)
+            emit_binding_or_assignment(mut f, mut c, p, temp, value, ast.Span {}, NONE, visit)
         } else {
             c.add_variable_declaration(temp)
             let last = f.declarations.len() - 1
@@ -253,19 +274,19 @@ fn flatten_destructuring_binding_worker<H: AssignmentCallback>(mut f: Flattener,
 // Core flattening
 //
 
-fn flatten_binding_or_assignment_element<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, value: ast.Node, location: ast.Span, skip_initializer: bool, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn flatten_binding_or_assignment_element(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, element: ast.Node, value: ast.Node, location: ast.Span, skip_initializer: bool, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     let binding_target = c.reader(p).get_target_of_binding_or_assignment_element(element)
     if binding_target.id == 0 { return }
     let mut_value = value
     if !skip_initializer {
         let old_initializer = get_initializer_of_binding_or_assignment_element(c.reader(p), element)
-        let initializer = if old_initializer.id != 0 { visit(mut c, old_initializer) } else { NONE }
+        let initializer = if old_initializer.id != 0 { visit(mut c, .Visit(old_initializer)) } else { NONE }
         if initializer.id != 0 {
             if mut_value.id != 0 {
-                mut_value = create_default_value_check(mut f, mut c, p, mut_value, initializer, location, mut callback, visit)
+                mut_value = create_default_value_check(mut f, mut c, p, mut_value, initializer, location, visit)
                 let r = c.reader(p)
                 if !is_simple_copiable_expression(r, initializer) && (r.is_binding_pattern(binding_target) || r.is_assignment_pattern(binding_target)) {
-                    mut_value = ensure_identifier(mut f, mut c, p, mut_value, true, location, mut callback, visit)
+                    mut_value = ensure_identifier(mut f, mut c, p, mut_value, true, location, visit)
                 }
             } else {
                 mut_value = initializer
@@ -275,21 +296,21 @@ fn flatten_binding_or_assignment_element<H: AssignmentCallback>(mut f: Flattener
         }
     }
     if is_object_binding_or_assignment_pattern(c.reader(p), binding_target) {
-        flatten_object_binding_or_assignment_pattern(mut f, mut c, p, element, binding_target, mut_value, location, mut callback, visit)
+        flatten_object_binding_or_assignment_pattern(mut f, mut c, p, element, binding_target, mut_value, location, visit)
     } else if is_array_binding_or_assignment_pattern(c.reader(p), binding_target) {
-        flatten_array_binding_or_assignment_pattern(mut f, mut c, p, element, binding_target, mut_value, location, mut callback, visit)
+        flatten_array_binding_or_assignment_pattern(mut f, mut c, p, element, binding_target, mut_value, location, visit)
     } else {
-        emit_binding_or_assignment(mut f, mut c, p, binding_target, mut_value, location, element, mut callback, visit)
+        emit_binding_or_assignment(mut f, mut c, p, binding_target, mut_value, location, element, visit)
     }
 }
 
-fn flatten_object_binding_or_assignment_pattern<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, pattern: ast.Node, value: ast.Node, location: ast.Span, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn flatten_object_binding_or_assignment_pattern(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, pattern: ast.Node, value: ast.Node, location: ast.Span, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     let elements = c.reader(p).get_elements_of_binding_or_assignment_pattern(pattern)
     let num_elements = c.reader(p).list_len(elements)
     let mut_value = value
     if num_elements != 1 {
         let reuse = !c.reader(p).is_declaration_binding_element(parent) || num_elements != 0
-        mut_value = ensure_identifier(mut f, mut c, p, mut_value, reuse, location, mut callback, visit)
+        mut_value = ensure_identifier(mut f, mut c, p, mut_value, reuse, location, visit)
     }
     let binding_elements: Vec<ast.Node> = []
     let computed_temp_variables: Vec<ast.Node> = []
@@ -301,41 +322,41 @@ fn flatten_object_binding_or_assignment_pattern<H: AssignmentCallback>(mut f: Fl
             let facts = ast.SUB_CONTAINS_REST_OR_SPREAD | ast.SUB_CONTAINS_OBJECT_REST_OR_SPREAD
             if f.level >= FlattenLevel.ObjectRest && (c.reader(p).subtree_facts(element) & facts) == 0 &&
                 (c.reader(p).subtree_facts(target) & facts) == 0 && !c.reader(p).is_computed_property_name(property_name) {
-                binding_elements.push(visit(mut c, element))
+                binding_elements.push(visit(mut c, .Visit(element)))
             } else {
                 if binding_elements.len() > 0 {
                     let pattern_node = create_object_pattern(mut f, mut c, p, binding_elements)
-                    emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, mut callback, visit)
+                    emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, visit)
                     binding_elements.clear()
                 }
-                let rhs_value = create_destructuring_property_access(mut f, mut c, p, mut_value, property_name, mut callback, visit)
+                let rhs_value = create_destructuring_property_access(mut f, mut c, p, mut_value, property_name, visit)
                 if c.reader(p).is_computed_property_name(property_name) {
                     computed_temp_variables.push(c.reader(p).element_access_expression_argument_expression(rhs_value))
                 }
-                flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, mut callback, visit)
+                flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, visit)
             }
         } else if i == num_elements - 1 {
             if binding_elements.len() > 0 {
                 let pattern_node = create_object_pattern(mut f, mut c, p, binding_elements)
-                emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, mut callback, visit)
+                emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, visit)
                 binding_elements.clear()
             }
             let items = c.reader(p).list_items(elements)
             let computed = computed_temp_variables.view_of()
             let location_span = c.reader(p).span(pattern)
             let rhs_value = c.new_rest_helper(p, mut_value, items, computed, location_span)
-            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, mut callback, visit)
+            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, visit)
         }
     }
     if binding_elements.len() > 0 {
         let pattern_node = create_object_pattern(mut f, mut c, p, binding_elements)
-        emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, mut callback, visit)
+        emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, visit)
     }
 }
 
 struct RestIdElem { id: ast.Node, element: ast.Node }
 
-fn flatten_array_binding_or_assignment_pattern<H: AssignmentCallback>(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, pattern: ast.Node, value: ast.Node, location: ast.Span, mut callback: H, visit: (mut emit.EmitContext, ast.Node) -> ast.Node) {
+fn flatten_array_binding_or_assignment_pattern(mut f: Flattener, mut c: emit.EmitContext, p: ast.Program, parent: ast.Node, pattern: ast.Node, value: ast.Node, location: ast.Span, visit: (mut emit.EmitContext, FlattenAction) -> ast.Node) {
     let elements = c.reader(p).get_elements_of_binding_or_assignment_pattern(pattern)
     let num_elements = c.reader(p).list_len(elements)
     let all_omitted = {
@@ -347,7 +368,7 @@ fn flatten_array_binding_or_assignment_pattern<H: AssignmentCallback>(mut f: Fla
     let mut_value = value
     if (num_elements != 1 && (f.level < FlattenLevel.ObjectRest || num_elements == 0)) || all_omitted {
         let reuse = !c.reader(p).is_declaration_binding_element(parent) || num_elements != 0
-        mut_value = ensure_identifier(mut f, mut c, p, mut_value, reuse, location, mut callback, visit)
+        mut_value = ensure_identifier(mut f, mut c, p, mut_value, reuse, location, visit)
     }
     let binding_elements: Vec<ast.Node> = []
     let rest_containing: Vec<RestIdElem> = []
@@ -371,20 +392,20 @@ fn flatten_array_binding_or_assignment_pattern<H: AssignmentCallback>(mut f: Fla
             digits.push_u64(i.to_u64())
             let index = c.new_numeric_literal(p, digits.view_of())
             let rhs_value = c.overlay.new_element_access_expression(mut_value, NONE, index, ast.NF_NONE)
-            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, mut callback, visit)
+            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, visit)
         } else if i == num_elements - 1 {
             let rhs_value = c.new_array_slice_call(p, mut_value, i.to_i64())
-            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, mut callback, visit)
+            flatten_binding_or_assignment_element(mut f, mut c, p, element, rhs_value, c.reader(p).span(element), false, visit)
         }
     }
     if binding_elements.len() > 0 {
         let pattern_node = create_array_pattern(mut f, mut c, p, binding_elements)
-        emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, mut callback, visit)
+        emit_binding_or_assignment(mut f, mut c, p, pattern_node, mut_value, location, pattern, visit)
     }
     if rest_containing.len() > 0 {
         for pair in rest_containing {
             let element_span = c.reader(p).span(pair.element)
-            flatten_binding_or_assignment_element(mut f, mut c, p, pair.element, pair.id, element_span, false, mut callback, visit)
+            flatten_binding_or_assignment_element(mut f, mut c, p, pair.element, pair.id, element_span, false, visit)
         }
     }
 }
