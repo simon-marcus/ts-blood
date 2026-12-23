@@ -1,0 +1,73 @@
+name: Linux x86-64
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '31 6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: linux-x64
+  cancel-in-progress: true
+env:
+  BLOOD_THREADS: '4'
+  GOMAXPROCS: '4'
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [baselines, execute, unit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: matrix.suite != 'unit'
+        id: packs
+        with:
+          key: linux-x64-go1.27.3-${{ matrix.suite }}-${{ hashFiles('tools/setup.sh', 'tools/oracle/**', 'tools/execute/pack.py', 'tools/execute/capture.go') }}
+          path: |
+            out/*.pack
+            out/execute/scenarios.pack
+            .ref/bin/oracle
+      - name: Build oracle packs
+        if: matrix.suite == 'baselines' && steps.packs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out
+          tools/oracle/build.sh
+          .ref/bin/oracle cases out/cases.pack
+          .ref/bin/oracle ast --cases out/ast.pack
+          .ref/bin/oracle bind --cases out/bind.pack
+          python3 -B tools/oracle/check.py
+      - name: Capture command-line scenarios
+        if: matrix.suite == 'execute' && steps.packs.outputs.cache-hit != 'true'
+        run: python3 tools/execute/pack.py
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: matrix.suite != 'unit' && steps.packs.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.packs.outputs.cache-primary-key }}
+          path: |
+            out/*.pack
+            out/execute/scenarios.pack
+            .ref/bin/oracle
+      - name: Compare all compiler baselines
+        if: matrix.suite == 'baselines'
+        run: |
+          mkdir -p out/checkcases
+          blood build --release --lto thin checkcases.main -o out/checkcases/worker
+          tools/checkcases/harness all out/cases.pack -j 4 --timeout 120 --progress
+      - name: Build release compiler and replay scenarios
+        if: matrix.suite == 'execute'
+        run: |
+          tools/execute/build.sh
+          out/execute/tsc --version
+          python3 tools/execute/run.py
+      - name: Compare base with Go including math.Pow
+        if: matrix.suite == 'unit'
+        run: tools/base_oracle/run.sh
+      - name: Unit tests
+        if: "!cancelled() && matrix.suite == 'unit'"
+        run: blood test

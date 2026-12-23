@@ -51,7 +51,8 @@ type CompilationResult struct {
     }
     var preErrors []*ast.Diagnostic"""),
 ])
-for path in src.glob("*.go"):
+for name in ("main.go", "bind.go", "cases.go", "dump.go", "pack.go"):
+    path = src / name
     package = "cmd/oracle" if path.name == "main.go" else "internal/testrunner"
     overlay[str(Path(package, "oracle_" + path.name).absolute())] = str(path)
 (tmp / "overlay.json").write_text(json.dumps({"Replace": overlay}))
