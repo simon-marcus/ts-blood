@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare seeded random type sets with Go before global library discovery."""
+import argparse
 import difflib
 import json
 import os
@@ -9,6 +10,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--mixed", action="store_true", help="include mixed unions that need the template relation checker")
+mixed = str(parser.parse_args().mixed).lower()
 here = Path(__file__).resolve().parent
 os.chdir(here.parents[1])
 go = Path(".ref/typescript/tsc").resolve()
@@ -42,7 +46,7 @@ func main() {
     (work / "program.go").write_text("""package checker
 import "github.com/microsoft/TypeScript/tsc/internal/core"
 func RunAlgebra(options *core.CompilerOptions) { NewChecker(&emptyProgram{options: options}, nil) }
-var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\n")
+var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\nconst mixedSpans = " + mixed + "\n")
     overlay = {checker/"checker.go": work/"checker.go", checker/"zz_algebra.go": here/"algebra.go",
                checker/"zz_program.go": work/"program.go",
                checker/"zz_dump.go": here/"go_types.go", go/"zz_algebra/main.go": work/"main.go"}
@@ -52,7 +56,7 @@ var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\n")
     failed = False
     for mode in ("strict", "loose", "exact"):
         expected = subprocess.check_output([work/"go", mode]).splitlines(keepends=True)
-        actual = subprocess.check_output([work/"blood", mode, "--algebra", *names]).splitlines(keepends=True)
+        actual = subprocess.check_output([work/"blood", mode, "--algebra", mixed, *names]).splitlines(keepends=True)
         assert len(expected) == 4096 * 4
         if actual != expected:
             failed = True

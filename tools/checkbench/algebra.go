@@ -21,8 +21,12 @@ func (c *Checker) dumpAlgebra() {
 		pool = append(pool, c.getStringLiteralType(s))
 	}
 
+	spanCount := len(pool)
 	for range 16 {
 		pool = append(pool, c.getUnionType([]*Type{pool[pick(len(pool))], pool[pick(len(pool))]}))
+	}
+	if mixedSpans {
+		spanCount = len(pool)
 	}
 	order := append([]*Type{}, pool...)
 	for i := 0; i < 4096; i++ {
@@ -33,7 +37,7 @@ func (c *Checker) dumpAlgebra() {
 		u := c.getUnionType(ts)
 		x := c.getIntersectionType(ts)
 		texts := []string{algebraNames[pick(len(algebraNames))], "-", ""}
-		t := c.getTemplateLiteralType(texts, []*Type{pool[pick(len(pool))], pool[pick(len(pool))]})
+		t := c.getTemplateLiteralType(texts, []*Type{pool[pick(spanCount)], pool[pick(spanCount)]})
 		for j, r := range []*Type{u, x, t} {
 			fmt.Printf("%d %d %d %d %d", i, j, r.id, r.flags, r.objectFlags)
 			if r.flags&TypeFlagsUnionOrIntersection != 0 {
