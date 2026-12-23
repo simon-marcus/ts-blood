@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Stage 1. globals.sh [es5|default] [scope|declared|members]
+# Member names that encode symbol identity use the symbol's allocation ordinal
+# in both dumps. CHECKBENCH_RAW_SYMBOL_IDS=1 prints Go's process IDs instead.
 # Or: compare.sh members /absolute/path/to/file.d.ts ... (in program order).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

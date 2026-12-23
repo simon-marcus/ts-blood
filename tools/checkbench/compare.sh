@@ -9,8 +9,7 @@ trap 'rm -rf "$work"' EXIT
 here=$PWD/tools/checkbench
 go=$(cd .ref/typescript/tsc && pwd -P)
 # An overlay: nothing is written into .ref, which others use at the same time.
-printf '{"Replace":{"%s/internal/checker/zz_dump.go":"%s/go_types.go","%s/internal/checker/zz_globals.go":"%s/go_globals.go","%s/internal/checker/zz_reads.go":"%s/reads.go","%s/zz_checkbench/main.go":"%s/go_main.go"}}' \
-    "$go" "$here" "$go" "$here" "$go" "$here" "$go" "$here" > "$work/overlay.json"
+python3 "$here/overlay.py" "$go" "$work"
 (cd "$go" && go build -overlay "$work/overlay.json" -o "$work/go_types" ./zz_checkbench)
 if [ "${1:-}" = bench ]; then
     blood build checkbench.main -o "$work/blood_types" > /dev/null
