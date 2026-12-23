@@ -318,8 +318,9 @@ instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was e
 
 ## Notes on building with a profile
 
-`tools/pgo/build.py` does all of this for `tsc`. On the 12 measured projects it takes 17 % off the instructions and 13 % off the cycles on
-a Mac, with 1 and with 4 checkers: a profile knows which small functions of other packages to inline.
+`tools/pgo/build.py` does all of this for `tsc`. On the 12 measured projects it takes 16 to 18 % off the instructions and 11 to 13 % off
+the cycles on a Mac, with 1 and with 4 checkers (two profiles of the same training differ by a point); with emit 9 to 16 % and 3 to 9 %.
+On Linux x86-64 it gives more: from 1.60 to 1.98 times as fast as Go.
 
 - tsc leaves by `_exit`, which skips the handler that writes the counters, so the file stays empty. On macOS `%c` in
   `LLVM_PROFILE_FILE` keeps the counters in the mapped file. On Linux that needs a build option Blood doesn't pass; there a library
