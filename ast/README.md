@@ -51,3 +51,7 @@ Frozen queries read the completed cache and never invoke the parser.
 `o.visit_each_child(p, n) { mut out, role, child => child }` preserves unchanged
 nodes. Return a zero Node for elision or a SyntaxList for expansion. Use
 `visit_each_child_with_lists` to intercept entire lists, including modifiers.
+
+Build name and declaration indexes in the id space where they will be used.
+`t.get_name_table(info, atoms)` and `t.get_declaration_map(root, atoms)` return
+caller-owned indexes. Content mapper file references are zero-based file indices.

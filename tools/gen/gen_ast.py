@@ -313,6 +313,8 @@ def syntax(layouts):
             if owner == "Tree" and (t in ("Sym", "Flow", "Table") or field in ("next_container", "expression", "type_node", "initializer", "modifiers")):
                 setters += [f"pub fn Tree.set_{field}(mut t: Tree, n: Node, v: {t}) {{", "    match t.kind(n) {"]
                 setters += [f"        .{k} => t.set_{fn}(n, v)," for k, fn in cases]
+                if field == "type_node":
+                    setters += [f"        .{k} => t.set_{snake(k)}_type_expression(n, v)," for k in ("JSDocParameterTag", "JSDocPropertyTag")]
                 setters += ['        _ => { assert false }', "    }", "}"]
         write(owner.lower() + "_accessors", getters)
     write("setters", setters)

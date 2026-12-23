@@ -1,0 +1,133 @@
+namespace ast
+
+// Indexes are caller-owned and scoped to one id space. Build from p.tree for
+// queries on a frozen file, or discard before the file's local ids are relocated.
+pub struct NameTable {
+    pub identifiers: Map<Atom, bool>
+    pub positions: Map<Atom, i64>
+}
+pub fn NameTable.has_identifier(table: NameTable, name: Atom) -> bool { table.identifiers.contains(name) }
+
+pub fn Tree.get_name_table(t: Tree, f: FileRec, atoms: Atoms) -> NameTable {
+    let table = NameTable { identifiers: Map.new<Atom, bool>(), positions: Map.new<Atom, i64>() }
+    t.index_names(f, atoms, f.root, mut table, true)
+    table
+}
+priv fn Tree.index_names(t: Tree, f: FileRec, atoms: Atoms, n: Node, mut table: NameTable, syntax: bool) {
+    if syntax && (t.kind(n) is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral) {
+        table.identifiers.insert(t.text(n), true)
+    }
+    if (t.is_identifier(n) && !t.is_tag_name(n) && atoms.text(t.text(n)).len() != 0) ||
+        (t.is_string_or_numeric_literal_like(n) && t.literal_is_name(n)) || t.is_private_identifier(n) {
+        let key = t.text(n)
+        let pos = if table.positions.contains(key) { -1i64 } else { signed_pos(t.span(n).pos) }
+        table.positions.insert(key, pos)
+    }
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { break }
+        t.index_names(f, atoms, child, mut table, syntax)
+    }
+    if n == f.root { return }
+    let docs = t.eager_jsdoc(f, n)
+    for i in 0..t.list_len(docs) {
+        let doc = t.list_at(docs, i)
+        t.index_names(f, atoms, doc, mut table, false)
+    }
+}
+
+pub struct DeclarationMap {
+    priv keys: Map<Atom, u64>
+    priv groups: Vec<Vec<Node>>
+}
+pub fn DeclarationMap.get(d: DeclarationMap, key: Atom) -> [Node] from { d } {
+    if d.keys.get_cloned(key) is .Some(i) { return d.groups[i][0..] }
+    d.groups[0][0..]
+}
+pub fn Tree.get_declaration_name(t: Tree, declaration: Node) -> Atom {
+    let name = t.get_non_assigned_name_of_declaration(declaration)
+    if t.is_computed_property_name(name) {
+        let e = t.expression(name)
+        if t.is_string_or_numeric_literal_like(e) { return t.text(e) }
+        if t.is_property_access_expression(e) { return t.text(t.name(e)) }
+    } else if t.is_property_name(name) { return t.text(name) }
+    Atom {}
+}
+priv fn DeclarationMap.add(mut d: DeclarationMap, t: Tree, atoms: Atoms, n: Node, overload: bool) {
+    let key = t.get_declaration_name(n)
+    if key.id == 0 || atoms.text(key).len() == 0 { return }
+    let i = d.keys.get_cloned(key) ?? 0
+    if i == 0 {
+        i = d.groups.len()
+        d.keys.insert(key, i)
+        d.groups.push([])
+    }
+    let len = d.groups[i].len()
+    if overload && len != 0 {
+        let last = d.groups[i][len-1]
+        if t.parent(n) == t.parent(last) && t.symbol(n) == t.symbol(last) {
+            if t.body(n).id != 0 && t.body(last).id == 0 { d.groups[i][len-1] = n }
+            return
+        }
+    }
+    d.groups[i].push(n)
+}
+pub fn Tree.get_declaration_map(t: Tree, root: Node, atoms: Atoms) -> DeclarationMap {
+    let result = DeclarationMap { keys: Map.new<Atom, u64>(), groups: [[]] }
+    t.index_declaration_children(root, atoms, mut result)
+    result
+}
+priv fn Tree.index_declaration_children(t: Tree, n: Node, atoms: Atoms, mut result: DeclarationMap) {
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { return }
+        t.index_declaration(child, atoms, mut result)
+    }
+}
+priv fn Tree.index_declaration(t: Tree, n: Node, atoms: Atoms, mut result: DeclarationMap) {
+    match t.kind(n) {
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .MethodSignature => result.add(t, atoms, n, true),
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration |
+        .ModuleDeclaration | .ImportEqualsDeclaration | .ImportClause | .NamespaceImport | .GetAccessor | .SetAccessor |
+        .TypeLiteral => result.add(t, atoms, n, false),
+        .ImportSpecifier | .ExportSpecifier => {
+            if t.property_name(n).id != 0 { result.add(t, atoms, n, false) }
+            return
+        },
+        .Parameter | .VariableDeclaration | .BindingElement => {
+            if t.is_parameter_declaration(n) && !t.has_syntactic_modifier(n, MF_PARAMETER_PROPERTY_MODIFIER) { return }
+            let name = t.name(n)
+            if t.is_binding_pattern(name) { t.index_declaration_children(name, atoms, mut result) }
+            else if name.id != 0 {
+                if t.initializer(n).id != 0 { t.index_declaration(t.initializer(n), atoms, mut result) }
+                result.add(t, atoms, n, false)
+            }
+            return
+        },
+        .EnumMember | .PropertyDeclaration | .PropertySignature => { result.add(t, atoms, n, false); return },
+        .ExportDeclaration => {
+            let clause = t.export_declaration_export_clause(n)
+            if t.is_named_exports(clause) { t.index_declaration_children(clause, atoms, mut result) }
+            else if clause.id != 0 { t.index_declaration(t.name(clause), atoms, mut result) }
+            return
+        },
+        .ImportDeclaration => {
+            let clause = t.import_clause(n)
+            if clause.id == 0 { return }
+            if t.name(clause).id != 0 { result.add(t, atoms, t.name(clause), false) }
+            let bindings = t.import_clause_named_bindings(clause)
+            if t.is_namespace_import(bindings) { result.add(t, atoms, bindings, false) }
+            else if bindings.id != 0 { t.index_declaration_children(bindings, atoms, mut result) }
+            return
+        },
+        .BinaryExpression => {
+            if t.get_assignment_declaration_kind(n) is .ExportsProperty | .ThisProperty | .Property {
+                result.add(t, atoms, n, false)
+            }
+        },
+        _ => {}
+    }
+    t.index_declaration_children(n, atoms, mut result)
+}
