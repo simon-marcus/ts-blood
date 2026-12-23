@@ -117,3 +117,9 @@ The script reports patches already present and fails if a patch doesn't apply.
 Once options lands, apply the outstanding patches to the source tree and retire
 the temporary build helper. The same harness executable supports the disk
 comparison, list and explain commands above.
+
+In a worktree with a shared output directory, use `--out out/my-run` and
+`--harness out/my-run/harness` to isolate snapshots and binaries. The script
+resolves config paths through the checkout symlink before invoking either
+compiler. A diagnostic exit from tsc is timed only if it reported the required
+stages. The snapshot comparison still includes the diagnostics.
