@@ -140,33 +140,36 @@ priv fn relocate_file(mut f: File, x: Translation) {
     relocate_flows(mut f.flows, b)
 }
 
-// Rows are borrowed, including empty runs. Only their offsets and the final
-// contiguous array are allocated here. Chunks can cross any number of files.
-priv fn flatten<T: Copy + std.Portable + std.Shareable>(rows: Vec<[T]>, move empty: T, skip: u64, grain: u64) -> Vec<T> needs { std.tasks.Tasks } {
-    let starts: Vec<u64> = Vec.with_capacity(rows.len())
+// Reserve once, then extend the initialized prefix by one file at a time.
+// copy_from_slice grows the length. No thread has to touch the pages twice.
+priv fn flatten<T: Copy>(rows: Vec<[T]>, move empty: T, skip: u64) -> Vec<T> {
     let len = skip + 0
+    for row in rows { len += row.len() - skip }
+    let flat = Vec.with_capacity<T>(len)
+    if skip != 0 { flat.push(move empty) }
     for row in rows {
-        starts.push(len)
-        len += row.len() - skip
-    }
-    let flat = Vec.filled(len, move empty)
-    std.tasks.par_for_chunks_mut(mut flat[skip..], grain) { chunk, mut dst =>
-        let start = skip + chunk * grain
-        let lo: u64 = 0
-        let hi = starts.len()
-        while lo + 1 < hi {
-            let mid = (lo + hi) / 2
-            if starts[mid] <= start { lo = mid } else { hi = mid }
-        }
-        let at: u64 = 0
-        while at < dst.len() {
-            let offset = start + at - starts[lo] + skip
-            let copied = std.slice.copy_from(mut dst[at..], rows[lo][offset..])
-            at += copied
-            lo += 1
-        }
+        let at = flat.len()
+        flat.items.copy_from_slice(at, row, skip, row.len() - skip)
     }
     flat
+}
+
+priv fn copy_flows(files: [File]) -> Flows {
+    Flows {
+        records: flatten([f.flows.records.view_of() for f in files], FlowRec {}, 1),
+        lists: flatten([f.flows.lists.view_of() for f in files], Run {}, 1),
+        items: flatten([f.flows.items.view_of() for f in files], Flow {}, 0)
+    }
+}
+
+priv fn copy_tables(files: [File]) -> Symbols {
+    Symbols {
+        records: [],
+        tables: flatten([f.symbols.tables.view_of() for f in files], TableRec {}, 1),
+        declarations: flatten([f.symbols.declarations.view_of() for f in files], Node {}, 0),
+        entries: flatten([f.symbols.entries.view_of() for f in files], Entry {}, 0),
+        index: flatten([f.symbols.index.view_of() for f in files], 0u32, 0)
+    }
 }
 
 /// Takes sole ownership so workers can translate file arenas in place.
@@ -192,22 +195,29 @@ pub fn Program.freeze(move files: Vec<File>) -> Program needs { std.tasks.Tasks 
         relocate_file(mut chunk[0], xs[i])
     }
 
-    let tree = Tree.new()
-    tree.nodes = flatten([f.tree.nodes.view_of() for f in files], NodeRec {}, 1, 16384)
-    tree.slots = flatten([f.tree.slots.view_of() for f in files], 0u32, 1, 65536)
-    tree.aux = flatten([f.tree.aux.view_of() for f in files], 0u32, 1, 65536)
-    tree.spans = flatten([f.tree.spans.view_of() for f in files], SYNTHETIC, 1, 32768)
-    let symbols = Symbols {
-        records: flatten([f.symbols.records.view_of() for f in files], SymRec {}, 1, 4096),
-        tables: flatten([f.symbols.tables.view_of() for f in files], TableRec {}, 1, 8192),
-        declarations: flatten([f.symbols.declarations.view_of() for f in files], Node {}, 0, 65536),
-        entries: flatten([f.symbols.entries.view_of() for f in files], Entry {}, 0, 32768),
-        index: flatten([f.symbols.index.view_of() for f in files], 0u32, 0, 65536)
+    // Independent columns can allocate and first-touch their own storage.
+    let (nodes, slots, records, spans, aux, symbols, flows) = all {
+        flatten([f.tree.nodes.view_of() for f in files], NodeRec {}, 1),
+        flatten([f.tree.slots.view_of() for f in files], 0u32, 1),
+        flatten([f.symbols.records.view_of() for f in files], SymRec {}, 1),
+        flatten([f.tree.spans.view_of() for f in files], SYNTHETIC, 1),
+        flatten([f.tree.aux.view_of() for f in files], 0u32, 1),
+        copy_tables(files),
+        copy_flows(files)
     }
-    let flows = Flows {
-        records: flatten([f.flows.records.view_of() for f in files], FlowRec {}, 1, 16384),
-        lists: flatten([f.flows.lists.view_of() for f in files], Run {}, 1, 16384),
-        items: flatten([f.flows.items.view_of() for f in files], Flow {}, 0, 65536)
+    let tree = Tree { nodes: move nodes, slots: move slots, spans: move spans, aux: move aux, list_starts: [], atom_list_starts: [] }
+    symbols.records = move records
+    // Release short-lived file arenas on the pool. The source and its
+    // metadata move to the program in file order below.
+    if files.len() >= 64 && std.tasks.Tasks.width() > 1 {
+        std.tasks.par_for_chunks_mut(mut files, 8) { _, mut chunk =>
+            for file in mut chunk {
+                file.tree = Tree { nodes: [], slots: [], spans: [], aux: [], list_starts: [], atom_list_starts: [] }
+                file.symbols = Symbols { records: [], tables: [], declarations: [], entries: [], index: [] }
+                file.flows = Flows { records: [], lists: [], items: [] }
+                file.atoms = Atoms { bytes: [], ends: [], buckets: [] }
+            }
+        }
     }
     let info: Vec<FileRec> = Vec.with_capacity(files.len())
     for file in move files { info.push(move file.info) }
