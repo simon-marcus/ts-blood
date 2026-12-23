@@ -1,0 +1,110 @@
+namespace diag
+
+/// The AST owns the segments. Keep the diagnostic projection independent
+/// of the AST package and avoid copying the map for each diagnostic.
+pub trait Segment {
+    fn bounds(s: Self) -> SegmentBounds
+}
+
+@derive(Copy)
+pub struct SegmentBounds {
+    pub start: u32
+    pub end: u32
+    pub original: u32
+    pub limit: u32
+    pub kind: u32 = 0
+    pub features: u32 = 1048575
+}
+impl Segment for SegmentBounds {
+    fn bounds(s: SegmentBounds) -> SegmentBounds { s }
+}
+
+@derive(Copy, Eq)
+pub enum Fidelity { Exact, Atom, Approximate, None }
+
+@derive(Copy)
+pub struct Projection {
+    pub start: u32
+    pub end: u32
+    pub fidelity: Fidelity
+    pub alias: bool = false
+}
+
+pub fn validate_segments<T: Segment>(segments: [T], virtual: [u8], original: [u8]) -> Option<str> {
+    let previous = 0u32
+    for item in segments {
+        let b = item.bounds()
+        if b.start < previous || b.end < b.start || b.end.to_u64() > virtual.len() {
+            return .Some("content mapper position mappings overlap or are out of order near virtual offset ${b.start}")
+        }
+        previous = b.end
+        if b.limit < b.original || b.limit.to_u64() > original.len() {
+            return .Some("content mapper position mapping points outside the original content at original offset ${b.limit}")
+        }
+        if b.kind > 2 { return .Some("content mapper position mapping has an invalid kind at virtual offset ${b.start}") }
+        if b.kind == 0 && !virtual[b.start.to_u64()..b.end.to_u64()].eq(original[b.original.to_u64()..b.limit.to_u64()]) {
+            return .Some("content mapper verbatim mapping does not match the original content at virtual offset ${b.start}, original offset ${b.original}")
+        }
+        if b.features > 1048575 { return .Some("content mapper position mappings have invalid features near original offset ${b.original}") }
+    }
+    .None
+}
+
+// Return a one-based index of the segment covering the probe, or of
+// the preceding segment in a gap. Only the last segment includes its end.
+priv fn locate<T: Segment>(segments: [T], pos: u32) -> (u64, bool) {
+    let lo = 0u64
+    let hi = segments.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if segments[mid].bounds().start < pos { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < segments.len() && segments[lo].bounds().start == pos { return (lo + 1, true) }
+    if lo == 0 { return (0, false) }
+    let limit = segments[lo-1].bounds().end
+    (lo, pos < limit || (pos == limit && lo == segments.len()))
+}
+
+priv fn boundary<T: Segment>(segments: [T], idx: u64, inside: bool, pos: u32, high: bool) -> u32 {
+    if idx == 0 { return 0 }
+    let b = segments[idx-1].bounds()
+    if !inside || (high && b.kind != 0) { return b.limit }
+    if b.kind != 0 { return b.original }
+    b.original + std.num.min(pos - b.start, b.limit - b.original)
+}
+
+pub fn virtual_to_original_span<T: Segment>(segments: [T], start: u32, end: u32) -> Projection {
+    let (i, inside) = locate(segments, start)
+    let low = boundary(segments, i, inside, start, false)
+    let (j, covered) = if end <= start { (i, inside) } else { locate(segments, end-1) }
+    let high = if end <= start { low } else { std.num.max(low, boundary(segments, j, covered, end, true)) }
+    if i != j || inside != covered { return Projection { start: low, end: high, fidelity: .Approximate } }
+    if !inside { return Projection { start: low, end: low, fidelity: .None } }
+    let b = segments[i-1].bounds()
+    Projection { start: low, end: high, fidelity: if b.kind == 0 { .Exact } else { .Atom },
+        alias: b.kind == 2 && b.start == start && b.end == end }
+}
+
+/// Mapper-provided diagnostics are already in original coordinates.
+pub fn Diagnostics.original_span<T: Segment>(s: Diagnostics, d: Diag, segments: [T]) -> Projection {
+    let pos = s.pos(d)
+    let end = pos + s.len(d)
+    if !s.source_bytes(d).is_empty() { return Projection { start: pos, end, fidelity: .Exact } }
+    virtual_to_original_span(segments, pos, end)
+}
+
+/// Alias substitution is for display only. Keep the canonical arguments
+/// intact for comparisons, code fixes and serialization.
+pub fn Diagnostics.display_message(s: Diagnostics, d: Diag, virtual_name: [u8], original_name: [u8]) -> str {
+    let rec = record(s, d)
+    if rec.extra != 0 && rec.message.is_none() {
+        return std.bytes.to_str(span_bytes(s, extra_of(s, rec).text)) ?? ""
+    }
+    let args: Vec<str> = []
+    for i in 0..s.arg_count(d) {
+        let arg = s.arg_text(d, i.to_u64())
+        let substitute = !virtual_name.is_empty() && s.source_bytes(d).is_empty() && arg.eq(virtual_name)
+        args.push(std.bytes.to_str(if substitute { original_name } else { arg }) ?? "")
+    }
+    rec.message.format(args)
+}
