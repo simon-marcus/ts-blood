@@ -1,0 +1,193 @@
+/// Symbols and symbol tables. The binder's are frozen in the program; the checker makes "transient" ones with ids above
+/// them, and only those can change. Read both kinds with `c.sym_*(p, s)`, write with `c.set_sym_*(s, ...)`, which traps
+/// for a frozen symbol. Tables likewise: `c.table_get(p, t, name)` reads any, `c.table_set` only what `c.new_table` made.
+namespace check
+
+@derive(Copy)
+priv struct MadeSymbol {
+    flags: u32 = 0
+    check_flags: u32 = 0
+    data: u32 = 0           // index in c.symbol_data, or the id of a frozen symbol with SHARED
+}
+priv const SHARED: u32 = 0x80000000
+
+/// Go: ast/symbol.go symbolData. Instantiated symbols share it with the symbol they come from.
+@derive(Copy)
+priv struct SymbolData {
+    name: ast.Atom = ast.Atom {}
+    parent: ast.Sym = ast.Sym {}
+    value_declaration: ast.Node = ast.Node {}
+    export_symbol: ast.Sym = ast.Sym {}
+    declarations: Nodes = Nodes {}
+    members: ast.Table = ast.Table {}
+    exports: ast.Table = ast.Table {}
+}
+
+@inline
+priv fn Checker.made(c: Checker, s: ast.Sym) -> MadeSymbol { c.made_symbols[(s.id - c.symbol_base).to_u64()] }
+
+/// The data of any symbol; all of it but the flags.
+priv fn Checker.symbol_datum(c: Checker, p: ast.Program, s: ast.Sym) -> SymbolData {
+    let frozen = s
+    if s.id > c.symbol_base {
+        let data = c.made(s).data
+        if (data & SHARED) == 0 { return c.symbol_data[data.to_u64()] }
+        frozen = ast.Sym { id: data & ~SHARED }
+    }
+    assert frozen.id != 0
+    let r = p.symbols.records[frozen.id.to_u64()]
+    SymbolData {
+        name: r.name, parent: r.parent, value_declaration: r.value_declaration, export_symbol: r.export_symbol,
+        declarations: declarations_of(r.declarations), members: r.members, exports: r.exports
+    }
+}
+
+@inline
+pub fn Checker.sym_flags(c: Checker, p: ast.Program, s: ast.Sym) -> u32 {
+    assert s.id != 0
+    if s.id <= c.symbol_base { p.symbols.records[s.id.to_u64()].flags } else { c.made(s).flags }
+}
+/// Zero for a symbol of the binder.
+@inline
+pub fn Checker.sym_check_flags(c: Checker, s: ast.Sym) -> u32 {
+    assert s.id != 0
+    if s.id <= c.symbol_base { 0 } else { c.made(s).check_flags }
+}
+pub fn Checker.sym_name(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Atom { c.symbol_datum(p, s).name }
+pub fn Checker.sym_parent(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Sym { c.symbol_datum(p, s).parent }
+pub fn Checker.sym_value_declaration(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Node { c.symbol_datum(p, s).value_declaration }
+pub fn Checker.sym_declarations(c: Checker, p: ast.Program, s: ast.Sym) -> Nodes { c.symbol_datum(p, s).declarations }
+pub fn Checker.sym_members(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Table { c.symbol_datum(p, s).members }
+pub fn Checker.sym_exports(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Table { c.symbol_datum(p, s).exports }
+pub fn Checker.sym_export_symbol(c: Checker, p: ast.Program, s: ast.Sym) -> ast.Sym { c.symbol_datum(p, s).export_symbol }
+
+priv fn Checker.changeable(c: Checker, s: ast.Sym) -> u64 {
+    assert s.id > c.symbol_base
+    (s.id - c.symbol_base).to_u64()
+}
+priv fn Checker.changeable_data(c: Checker, s: ast.Sym) -> u64 {
+    let data = c.made_symbols[c.changeable(s)].data
+    assert (data & SHARED) == 0
+    data.to_u64()
+}
+pub fn Checker.set_sym_flags(mut c: Checker, s: ast.Sym, v: u32) { c.made_symbols[c.changeable(s)].flags = v }
+pub fn Checker.set_sym_check_flags(mut c: Checker, s: ast.Sym, v: u32) { c.made_symbols[c.changeable(s)].check_flags = v }
+pub fn Checker.set_sym_parent(mut c: Checker, s: ast.Sym, v: ast.Sym) { c.symbol_data[c.changeable_data(s)].parent = v }
+pub fn Checker.set_sym_value_declaration(mut c: Checker, s: ast.Sym, v: ast.Node) { c.symbol_data[c.changeable_data(s)].value_declaration = v }
+pub fn Checker.set_sym_declarations(mut c: Checker, s: ast.Sym, v: Nodes) { c.symbol_data[c.changeable_data(s)].declarations = v }
+pub fn Checker.set_sym_members(mut c: Checker, s: ast.Sym, v: ast.Table) { c.symbol_data[c.changeable_data(s)].members = v }
+pub fn Checker.set_sym_exports(mut c: Checker, s: ast.Sym, v: ast.Table) { c.symbol_data[c.changeable_data(s)].exports = v }
+pub fn Checker.set_sym_export_symbol(mut c: Checker, s: ast.Sym, v: ast.Sym) { c.symbol_data[c.changeable_data(s)].export_symbol = v }
+
+pub fn Checker.new_symbol(mut c: Checker, flags: u32, name: ast.Atom) -> ast.Sym {
+    let data = c.symbol_data.len().to_u32()
+    c.symbol_data.push(SymbolData { name })
+    c.add_made_symbol(MadeSymbol { flags: flags | ast.SF_TRANSIENT, data })
+}
+priv fn Checker.add_made_symbol(mut c: Checker, r: MadeSymbol) -> ast.Sym {
+    let id = c.symbol_base + c.made_symbols.len().to_u32()
+    c.made_symbols.push(r)
+    ast.Sym { id }
+}
+/// Go: checker.go newSymbolEx.
+pub fn Checker.new_symbol_ex(mut c: Checker, flags: u32, name: ast.Atom, check_flags: u32) -> ast.Sym {
+    let s = c.new_symbol(flags, name)
+    c.set_sym_check_flags(s, check_flags)
+    s
+}
+/// A symbol with flags and links of its own and the name, declarations and tables of `symbol`.
+pub fn Checker.new_shared_data_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Sym {
+    let data = if symbol.id <= c.symbol_base { symbol.id | SHARED } else { c.made(symbol).data }
+    c.add_made_symbol(MadeSymbol { flags: c.sym_flags(p, symbol) | ast.SF_TRANSIENT, data })
+}
+pub fn Checker.new_parameter(mut c: Checker, name: ast.Atom, t: ast.Ty) -> ast.Sym {
+    let s = c.new_symbol(ast.SF_FUNCTION_SCOPED_VARIABLE, name)
+    c.value_symbol_links.rows[c.value_symbol_links.place(s.id)].resolved_type = t
+    s
+}
+pub fn Checker.new_property(mut c: Checker, name: ast.Atom, t: ast.Ty) -> ast.Sym {
+    let s = c.new_symbol(ast.SF_PROPERTY, name)
+    c.value_symbol_links.rows[c.value_symbol_links.place(s.id)].resolved_type = t
+    s
+}
+/// Go: Checker.SymbolCount.
+pub fn Checker.symbol_count(c: Checker) -> u64 { c.made_symbols.len() - 1 }
+
+// Tables.
+
+priv fn Checker.own_table(c: Checker, t: ast.Table) -> ast.Table {
+    assert t.id > c.table_base
+    ast.Table { id: t.id - c.table_base }
+}
+pub fn Checker.new_table(mut c: Checker) -> ast.Table {
+    let t = c.tables.new_table()
+    ast.Table { id: t.id + c.table_base }
+}
+@inline
+pub fn Checker.table_len(c: Checker, p: ast.Program, t: ast.Table) -> u32 {
+    if t.id <= c.table_base { p.symbols.table_len(t) } else { c.tables.table_len(c.own_table(t)) }
+}
+/// The entry `i` in order of insertion: `key` and `symbol`. The key can differ from the name of the symbol.
+@inline
+pub fn Checker.table_entry(c: Checker, p: ast.Program, t: ast.Table, i: u32) -> ast.Entry {
+    if t.id <= c.table_base { p.symbols.entry_at(t, i) } else { c.tables.entry_at(c.own_table(t), i) }
+}
+/// No symbol if it isn't there, or if there is no table.
+@inline
+pub fn Checker.table_get(c: Checker, p: ast.Program, t: ast.Table, name: ast.Atom) -> ast.Sym {
+    if t.id <= c.table_base { p.symbols.get(t, name) } else { c.tables.get(c.own_table(t), name) }
+}
+/// Go's `Find`: the position, or -1.
+pub fn Checker.table_find(c: Checker, p: ast.Program, t: ast.Table, name: ast.Atom) -> i64 {
+    let i = if t.id <= c.table_base { p.symbols.find(t, name) } else { c.tables.find(c.own_table(t), name) }
+    if i is .Some(at) { at.to_i64() } else { -1 }
+}
+/// Replaces the symbol of a name in its place, or adds it at the end.
+pub fn Checker.table_set(mut c: Checker, t: ast.Table, name: ast.Atom, s: ast.Sym) { c.tables.set(c.own_table(t), name, s) }
+pub fn Checker.table_add_if_absent(mut c: Checker, t: ast.Table, name: ast.Atom, s: ast.Sym) -> bool {
+    c.tables.add_if_absent(c.own_table(t), name, s)
+}
+pub fn Checker.table_delete(mut c: Checker, t: ast.Table, name: ast.Atom) { c.tables.delete(c.own_table(t), name) }
+/// Go's `Clone`: nil stays nil.
+pub fn Checker.table_clone(mut c: Checker, p: ast.Program, t: ast.Table) -> ast.Table {
+    if t.id == 0 { return t }
+    let copy = c.new_table()
+    for i in 0..c.table_len(p, t) {
+        let e = c.table_entry(p, t, i)
+        c.table_set(copy, e.key, e.symbol)
+    }
+    copy
+}
+/// Go: ast.GetMembers, which makes the table if there is none.
+pub fn Checker.get_members(mut c: Checker, s: ast.Sym) -> ast.Table {
+    let at = c.changeable_data(s)
+    if c.symbol_data[at].members.id == 0 { c.symbol_data[at].members = c.new_table() }
+    c.symbol_data[at].members
+}
+/// Go: ast.GetExports.
+pub fn Checker.get_exports(mut c: Checker, s: ast.Sym) -> ast.Table {
+    let at = c.changeable_data(s)
+    if c.symbol_data[at].exports.id == 0 { c.symbol_data[at].exports = c.new_table() }
+    c.symbol_data[at].exports
+}
+
+// Names.
+
+/// The name with these bytes: the program's if it has it, else one of the checker's own.
+pub fn Checker.atom(mut c: Checker, p: ast.Program, bytes: [u8]) -> ast.Atom {
+    let a = p.atoms.lookup(bytes)
+    if a.id != 0 { return a }
+    // Atom tables are born with the well-known names, which the program always has.
+    let own = c.own_atoms.intern(bytes)
+    ast.Atom { id: own.id + c.atom_base }
+}
+/// The name if anybody has used it, else none. Doesn't add it.
+pub fn Checker.find_atom(c: Checker, p: ast.Program, bytes: [u8]) -> ast.Atom {
+    let a = p.atoms.lookup(bytes)
+    if a.id != 0 { return a }
+    let own = c.own_atoms.lookup(bytes)
+    if own.id == 0 { own } else { ast.Atom { id: own.id + c.atom_base } }
+}
+pub fn Checker.atom_text(c: Checker, p: ast.Program, a: ast.Atom) -> [u8] from { c, p } {
+    if a.id <= c.atom_base { p.atoms.text(a) } else { c.own_atoms.text(ast.Atom { id: a.id - c.atom_base }) }
+}

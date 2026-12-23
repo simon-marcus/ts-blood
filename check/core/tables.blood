@@ -1,0 +1,172 @@
+/// The checker's own tables, open addressing with linear probing. Faster than `std.Map` for what the checker does all
+/// day: look up a hash that is already a hash, and hit or miss in one cache line.
+namespace check
+
+/// A Go `map[SomeKey]*T` whose value is a small `Copy` id. A miss gives `none`, like Go's nil.
+pub struct KeyMap<V> {
+    priv keys: Vec<Key>
+    priv values: Vec<V>
+    priv count: u64
+    priv none: V
+}
+
+pub fn KeyMap.new<V>(move none: V) -> KeyMap<V> { KeyMap { keys: [], values: [], count: 0, none } }
+
+@inline
+@overflow(wrap)
+priv fn key_hash(k: Key) -> u64 {
+    let x = (k.lo ^ (k.hi << 40)) * 0x9E3779B97F4A7C15
+    x ^ (x >> 32)
+}
+
+@inline
+pub fn KeyMap.get<V: Copy>(m: KeyMap<V>, k: Key) -> V {
+    if m.count == 0 { return m.none }
+    let mask = m.keys.len() - 1
+    let i = key_hash(k) & mask
+    loop {
+        let have = m.keys[i]
+        if have == k { return m.values[i] }
+        if have.lo == 0 && have.hi == 0 { return m.none }
+        i = (i + 1) & mask
+    }
+}
+
+/// For a value that can itself be the zero value: Go's `v, ok := m[k]`.
+pub fn KeyMap.has<V>(m: KeyMap<V>, k: Key) -> bool {
+    if m.count == 0 { return false }
+    let i = m.place(k)
+    m.keys[i] == k
+}
+
+priv fn KeyMap.place<V>(m: KeyMap<V>, k: Key) -> u64 {
+    let mask = m.keys.len() - 1
+    let i = key_hash(k) & mask
+    loop {
+        let have = m.keys[i]
+        if have == k || (have.lo == 0 && have.hi == 0) { return i }
+        i = (i + 1) & mask
+    }
+}
+
+pub fn KeyMap.set<V: Copy + std.Storable>(mut m: KeyMap<V>, k: Key, v: V) {
+    assert !k.is_zero()
+    if (m.count + 1) * 4 > m.keys.len() * 3 { m.grow() }
+    let i = m.place(k)
+    if m.keys[i] != k {
+        m.keys[i] = k
+        m.count += 1
+    }
+    m.values[i] = v
+}
+
+priv fn KeyMap.grow<V: Copy + std.Storable>(mut m: KeyMap<V>) {
+    let size = if m.keys.len() == 0 { 16 } else { m.keys.len() * 2 }
+    let none = m.none
+    let keys = std.mem.replace(mut m.keys, [Key {} for _ in 0..size])
+    let values = std.mem.replace(mut m.values, [none.clone() for _ in 0..size])
+    for i in 0..keys.len() {
+        if keys[i].is_zero() { continue }
+        let at = m.place(keys[i])
+        m.keys[at] = keys[i]
+        m.values[at] = values[i].clone()
+    }
+}
+
+pub fn KeyMap.len<V>(m: KeyMap<V>) -> u64 { m.count }
+/// Empties the table and keeps its memory. Go: clearablemap.go.
+pub fn KeyMap.clear<V>(mut m: KeyMap<V>) {
+    if m.count == 0 { return }
+    m.count = 0
+    for k in mut m.keys { k = Key {} }
+}
+
+/// A Go `Set[*T]`, or a set of any key.
+pub struct KeySet { priv map: KeyMap<bool> }
+pub fn KeySet.new() -> KeySet { KeySet { map: KeyMap.new(false) } }
+pub fn KeySet.has(s: KeySet, k: Key) -> bool { s.map.get(k) }
+pub fn KeySet.add(mut s: KeySet, k: Key) { s.map.set(k, true) }
+/// Go's `AddIfAbsent`: true if it was new.
+pub fn KeySet.add_if_absent(mut s: KeySet, k: Key) -> bool {
+    if s.map.get(k) { return false }
+    s.map.set(k, true)
+    true
+}
+pub fn KeySet.len(s: KeySet) -> u64 { s.map.len() }
+pub fn KeySet.clear(mut s: KeySet) { s.map.clear() }
+
+/// Go: relater.go Relation. Results of one relation (`REL_*` flags). Nearly every key is a pair of ids and a state: it
+/// fits in one word together with the result, `source 26 | target 26 | state 2 | result 8`, with a mark. Hashes of generic
+/// references and ids above 2^26 go to a map. `size` counts both, since Go's limits are about the count.
+pub struct Relation {
+    priv words: Vec<u64>
+    priv count: u64
+    priv rest: KeyMap<u32>
+}
+
+priv const PACKED: u64 = 1 << 62
+
+pub fn Relation.new() -> Relation { Relation { words: [], count: 0, rest: KeyMap.new(0) } }
+
+/// The key of a pair without generic references. Go: checker.go getRelationKey, the branch 's'.
+@inline
+pub fn simple_relation_key(source: ast.Ty, target: ast.Ty, state: u32) -> Key {
+    pair_key(source.id, target.id, state + 1)
+}
+
+/// The word without its result, or 0 if the key doesn't fit.
+@inline
+priv fn relation_word(k: Key) -> u64 {
+    let source = k.lo >> 32
+    let target = k.lo & 0xFFFFFFFF
+    if k.hi > 4 || k.hi == 0 || (source | target) >= (1 << 26) { return 0 }
+    PACKED | ((source << 26 | target) << 2 | (k.hi - 1)) << 8
+}
+
+@inline
+@overflow(wrap)
+priv fn word_hash(w: u64) -> u64 {
+    let x = (w >> 8) * 0x9E3779B97F4A7C15
+    x ^ (x >> 32)
+}
+
+@inline
+pub fn Relation.get(r: Relation, k: Key) -> u32 {
+    let w = relation_word(k)
+    if w == 0 { return r.rest.get(k) }
+    if r.count == 0 { return 0 }
+    let mask = r.words.len() - 1
+    let i = word_hash(w) & mask
+    loop {
+        let have = r.words[i]
+        if (have ^ w) < 256 { return (have & 255).to_u32() }
+        if have == 0 { return 0 }
+        i = (i + 1) & mask
+    }
+}
+
+pub fn Relation.set(mut r: Relation, k: Key, result: u32) {
+    let w = relation_word(k)
+    if w == 0 { r.rest.set(k, result); return }
+    assert result < 256
+    if (r.count + 1) * 4 > r.words.len() * 3 {
+        let size = if r.words.len() == 0 { 1024 } else { r.words.len() * 2 }
+        let old = std.mem.replace(mut r.words, [0u64 for _ in 0..size])
+        for x in old { if x != 0 { r.words[r.word_place(x & ~255)] = x } }
+    }
+    let i = r.word_place(w)
+    if r.words[i] == 0 { r.count += 1 }
+    r.words[i] = w | result.to_u64()
+}
+
+priv fn Relation.word_place(r: Relation, w: u64) -> u64 {
+    let mask = r.words.len() - 1
+    let i = word_hash(w) & mask
+    loop {
+        let have = r.words[i]
+        if have == 0 || (have ^ w) < 256 { return i }
+        i = (i + 1) & mask
+    }
+}
+
+pub fn Relation.size(r: Relation) -> u64 { r.count + r.rest.len() }

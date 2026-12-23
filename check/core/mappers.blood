@@ -1,0 +1,133 @@
+/// Type mappers (mapper.go): a `Copy` enum in an array of the checker. Go's function mapper has only five functions, so
+/// they are cases; the deferred one has only one kind of target.
+namespace check
+
+@derive(Copy)
+pub enum TypeMapper {
+    None
+    Simple { source: ast.Ty, target: ast.Ty }
+    Array { sources: Tys, targets: Tys }
+    ArrayToSingle { sources: Tys, target: ast.Ty }
+    /// Only in getInferredTypeParameterConstraint: the targets are getEffectiveTypeArgumentAtIndex(node, sources, i).
+    Deferred { sources: Tys, node: ast.Node }
+    Function(MapperFunction)
+    Merged { m1: ast.Mapper, m2: ast.Mapper }
+    Composite { m1: ast.Mapper, m2: ast.Mapper }
+    Inference { context: InferenceContext, fixing: bool }
+}
+/// The functions that Go gives to newFunctionTypeMapper.
+@derive(Copy, Eq)
+pub enum MapperFunction { UniqueLiteral, ReportUnreliable, ReportUnmeasurable, Restrictive, Permissive }
+
+pub fn Checker.new_mapper(mut c: Checker, m: TypeMapper) -> ast.Mapper {
+    let id = c.mappers.len().to_u32()
+    c.mappers.push(m)
+    ast.Mapper { id }
+}
+pub fn Checker.new_type_mapper(mut c: Checker, sources: Tys, targets: Tys) -> ast.Mapper {
+    if sources.len() == 1 { return c.new_simple_type_mapper(sources.at(c, 0), targets.at(c, 0)) }
+    c.new_mapper(.Array { sources, targets })
+}
+pub fn Checker.new_simple_type_mapper(mut c: Checker, source: ast.Ty, target: ast.Ty) -> ast.Mapper {
+    c.new_mapper(.Simple { source, target })
+}
+pub fn Checker.new_array_to_single_type_mapper(mut c: Checker, sources: Tys, target: ast.Ty) -> ast.Mapper {
+    c.new_mapper(.ArrayToSingle { sources, target })
+}
+pub fn Checker.new_function_type_mapper(mut c: Checker, f: MapperFunction) -> ast.Mapper { c.new_mapper(.Function(f)) }
+pub fn Checker.new_merged_type_mapper(mut c: Checker, m1: ast.Mapper, m2: ast.Mapper) -> ast.Mapper {
+    c.new_mapper(.Merged { m1, m2 })
+}
+pub fn Checker.new_composite_type_mapper(mut c: Checker, m1: ast.Mapper, m2: ast.Mapper) -> ast.Mapper {
+    c.new_mapper(.Composite { m1, m2 })
+}
+
+/// Go: mapper.go getMappedType, the entry for everybody outside this file.
+pub fn Checker.get_mapped_type(mut c: Checker, p: ast.Program, t: ast.Ty, m: ast.Mapper) -> ast.Ty {
+    c.map(p, m, c.get_non_distributed_type_parameter(p, t))
+}
+
+/// Go: mapper.go TypeMapper.Map.
+pub fn Checker.map(mut c: Checker, p: ast.Program, m: ast.Mapper, t: ast.Ty) -> ast.Ty {
+    match c.mappers[m.id.to_u64()] {
+        .None => base.todo("check: map with a mapper that is nil"),
+        .Simple { source, target } => if t == source { target } else { t },
+        .Array { sources, targets } => {
+            let i = sources.index_of(c, t)
+            if i < 0 { t } else { targets.at(c, i.to_u32()) }
+        }
+        .ArrayToSingle { sources, target } => if sources.contains(c, t) { target } else { t },
+        .Deferred { sources, node } => {
+            let i = sources.index_of(c, t)
+            if i < 0 { t } else { c.get_effective_type_argument_at_index(p, node, sources, i.to_u32()) }
+        }
+        .Function(f) => match f {
+            .UniqueLiteral => c.get_unique_literal_type_for_type_parameter(p, t),
+            .ReportUnreliable => c.report_unreliable_worker(p, t),
+            .ReportUnmeasurable => c.report_unmeasurable_worker(p, t),
+            .Restrictive => c.restrictive_mapper_worker(p, t),
+            .Permissive => c.permissive_mapper_worker(p, t)
+        },
+        .Merged { m1, m2 } => c.map(p, m2, c.map(p, m1, t)),
+        .Composite { m1, m2 } => {
+            let t1 = c.map(p, m1, t)
+            if t1 != t { c.instantiate_type(p, t1, m2) } else { c.map(p, m2, t) }
+        }
+        .Inference { context, fixing } => c.map_inference(p, context, fixing, t)
+    }
+}
+
+/// Go: mapper.go InferenceTypeMapper.Map.
+priv fn Checker.map_inference(mut c: Checker, p: ast.Program, n: InferenceContext, fixing: bool, t: ast.Ty) -> ast.Ty {
+    let inferences = c.inference_contexts[n.id.to_u64()].inferences
+    for i in 0..inferences.len() {
+        let inference = inferences.at(c, i).id.to_u64()
+        if t == c.inference_info_records[inference].type_parameter {
+            if fixing && !c.inference_info_records[inference].is_fixed {
+                // Before we commit to an inference, and so lock out any further one, infer from the sites collected.
+                c.infer_from_intra_expression_sites(p, n)
+                c.clear_cached_inferences(p, inferences)
+                c.inference_info_records[inference].is_fixed = true
+            }
+            return c.get_inferred_type(p, n, i)
+        }
+    }
+    t
+}
+
+pub fn Checker.maps_this_only(c: Checker, p: ast.Program, m: ast.Mapper) -> bool {
+    match c.mappers[m.id.to_u64()] {
+        .Simple { source, target: _ } => c.is_this_type_parameter(p, source),
+        .Array { sources, targets: _ } => sources.len() == 1 && c.is_this_type_parameter(p, sources.at(c, 0)),
+        .ArrayToSingle { sources, target: _ } => sources.len() == 1 && c.is_this_type_parameter(p, sources.at(c, 0)),
+        .Deferred { sources, node: _ } => sources.len() == 1 && c.is_this_type_parameter(p, sources.at(c, 0)),
+        _ => false
+    }
+}
+pub fn Checker.combine_type_mappers(mut c: Checker, m1: ast.Mapper, m2: ast.Mapper) -> ast.Mapper {
+    if m1.id != 0 { c.new_composite_type_mapper(m1, m2) } else { m2 }
+}
+pub fn Checker.map_type_with_composite_mapper(mut c: Checker, p: ast.Program, t: ast.Ty, m1: ast.Mapper, m2: ast.Mapper) -> ast.Ty {
+    if m1.id == 0 { return c.get_mapped_type(p, t, m2) }
+    let t1 = c.get_mapped_type(p, t, m1)
+    if t1 != t { return c.instantiate_type(p, t1, m2) }
+    c.get_mapped_type(p, t, m2)
+}
+pub fn Checker.merge_type_mappers(mut c: Checker, m1: ast.Mapper, m2: ast.Mapper) -> ast.Mapper {
+    if m1.id != 0 { c.new_merged_type_mapper(m1, m2) } else { m2 }
+}
+pub fn Checker.prepend_type_mapping(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, m: ast.Mapper) -> ast.Mapper {
+    let simple = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(p, source), target)
+    if m.id == 0 { simple } else { c.new_merged_type_mapper(simple, m) }
+}
+pub fn Checker.append_type_mapping(mut c: Checker, p: ast.Program, m: ast.Mapper, source: ast.Ty, target: ast.Ty) -> ast.Mapper {
+    let simple = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(p, source), target)
+    if m.id == 0 { simple } else { c.new_merged_type_mapper(m, simple) }
+}
+/// Maps forward references to later type parameters to `unknown`, for the defaults of type parameters in inference.
+pub fn Checker.new_backreference_mapper(mut c: Checker, context: InferenceContext, index: u32) -> ast.Mapper {
+    let inferences = c.inference_contexts[context.id.to_u64()].inferences
+    let v: Vec<ast.Ty> = []
+    for i in index..inferences.len() { v.push(c.inference_info_records[inferences.at(c, i).id.to_u64()].type_parameter) }
+    c.new_array_to_single_type_mapper(c.tys(v), c.unknown_type)
+}

@@ -1,0 +1,182 @@
+/// The state of the node builder: Go's NodeBuilderImpl, NodeBuilderContext, SymbolTracker and recoveryBoundary.
+/// The nodes go into an overlay that the caller owns and passes along as `mut o` (the emitter's, or a local one for
+/// typeToString). What the builder remembers between two calls lives here and is found by handle, because trackers and
+/// boundaries point at each other in Go.
+namespace check
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct NodeBuilder { pub id: u32 = 0 }
+pub fn NodeBuilder.is_none(x: NodeBuilder) -> bool { x.id == 0 }
+@derive(Copy, Eq, Ord, Hash)
+pub struct SymbolTracker { pub id: u32 = 0 }
+pub fn SymbolTracker.is_none(x: SymbolTracker) -> bool { x.id == 0 }
+@derive(Copy, Eq, Ord, Hash)
+pub struct RecoveryBoundary { pub id: u32 = 0 }
+pub fn RecoveryBoundary.is_none(x: RecoveryBoundary) -> bool { x.id == 0 }
+/// What Go's cleanup functions of a scope capture: a place in `contexts.scopes`. Closed by `c.nb_leave_scope`.
+@derive(Copy, Eq)
+pub struct NodeBuilderScope { pub id: u32 = 0 }
+
+@derive(Copy)
+pub struct TrackedSymbol { pub symbol: ast.Sym, pub enclosing_declaration: ast.Node, pub meaning: u32 }
+
+/// One per caller that keeps an overlay. `ctx` is the last of `contexts`.
+pub struct NodeBuilderRec {
+    pub contexts: Vec<NodeBuilderContextRec> = []
+    /// Go: NodeBuilderLinks.serializedTypes: node, type, flags, internal flags, infer type parameters -> entry.
+    pub serialized_types: KeyMap<u32> = KeyMap.new(0)
+    pub serialized_entries: Vec<SerializedTypeEntry> = [SerializedTypeEntry {}]
+    /// Go: fakeScopeForSignatureDeclaration, by node: "params" or "typeParams".
+    pub fake_scopes: KeyMap<FakeScope> = KeyMap.new(.None)
+    /// Go: idToSymbol, by the node of the identifier.
+    pub id_to_symbol: KeyMap<ast.Sym> = KeyMap.new(ast.Sym {})
+    pub boundaries: Vec<RecoveryBoundaryRec> = [RecoveryBoundaryRec {}]
+}
+@derive(Copy, Eq)
+pub enum FakeScope { None, Params, TypeParams }
+pub struct SerializedTypeEntry {
+    pub node: ast.Node = ast.Node {}
+    pub truncating: bool = false
+    pub added_length: u32 = 0
+    pub tracked_symbols: Vec<TrackedSymbol> = []
+}
+
+pub struct NodeBuilderContextRec {
+    pub tracker: SymbolTracker = SymbolTracker {}
+    pub approximate_length: u32 = 0
+    pub max_truncation_length: u32 = 0
+    pub encountered_error: bool = false
+    pub truncating: bool = false
+    pub reported_diagnostic: bool = false
+    pub flags: u32 = 0                                  // nodebuilder.Flags
+    pub internal_flags: u32 = 0
+    pub depth: u32 = 0
+    pub type_stack: Vec<ast.Ty> = []
+    pub enclosing_declaration: ast.Node = ast.Node {}
+    pub enclosing_file: ast.Node = ast.Node {}
+    pub infer_type_parameters: Tys = Tys {}
+    pub visited_types: KeySet = KeySet.new()
+    pub symbol_depth: KeyMap<u32> = KeyMap.new(0)       // Go: CompositeSymbolIdentity
+    pub tracked_symbols: Vec<TrackedSymbol> = []
+    pub mapper: ast.Mapper = ast.Mapper {}
+    pub reverse_mapped_stack: Vec<ast.Sym> = []
+    pub enclosing_symbol_types: KeyMap<ast.Ty> = KeyMap.new(ast.Ty {})
+    pub suppress_report_inference_fallback: bool = false
+    pub remapped_symbol_references: KeyMap<ast.Sym> = KeyMap.new(ast.Sym {})
+    pub names: TypeParameterNames = TypeParameterNames {}
+    pub scopes: Vec<NodeBuilderScopeRec> = []
+}
+/// Go copies these four on the first write in a scope.
+pub struct TypeParameterNames {
+    pub by_type: KeyMap<ast.Node> = KeyMap.new(ast.Node {})
+    pub by_text: KeySet = KeySet.new()
+    pub next_name_count: KeyMap<u32> = KeyMap.new(0)
+    pub symbols: KeySet = KeySet.new()
+}
+/// What leaving a scope puts back.
+pub struct NodeBuilderScopeRec {
+    pub names: TypeParameterNames = TypeParameterNames {}
+    pub has_names: bool = false
+    pub enclosing_declaration: ast.Node = ast.Node {}
+    pub mapper: ast.Mapper = ast.Mapper {}
+    /// Locals added to a fake scope: the scope, the name, and what was there.
+    pub locals: Vec<LocalsRecord> = []
+    /// Of addSymbolTypeToContext.
+    pub symbol_types: Vec<SymbolTypeRecord> = []
+}
+@derive(Copy)
+pub struct LocalsRecord { pub scope: ast.Node, pub name: ast.Atom, pub old_symbol: ast.Sym }
+@derive(Copy)
+pub struct SymbolTypeRecord { pub symbol: ast.Sym, pub old_type: ast.Ty, pub existed: bool }
+
+/// Go: the interface nodebuilder.SymbolTracker and its three implementations. The tracker of the declaration emitter
+/// can't call back into the package `emit`: it answers what the checker can know (is the symbol accessible) and
+/// records what was reported, in order; the emitter plays the events after the call and makes its diagnostics.
+pub enum SymbolTrackerRec {
+    None
+    /// Go: checker.SymbolTrackerImpl.
+    Context { builder: NodeBuilder, context: u32, inner: SymbolTracker, disable_track_symbol: bool }
+    /// Go: wrappingTracker.
+    Wrapping { wrapped: SymbolTracker, builder: NodeBuilder, bound: RecoveryBoundary }
+    /// Go: declarations.SymbolTrackerImpl.
+    Events(Vec<TrackerEvent>)
+}
+@derive(Copy)
+pub enum TrackerEvent {
+    TrackSymbol { symbol: ast.Sym, enclosing_declaration: ast.Node, meaning: u32 }
+    InaccessibleThisError
+    PrivateInBaseOfClassExpression(ast.Atom)
+    InaccessibleUniqueSymbolError
+    CyclicStructureError
+    LikelyUnsafeImportRequiredError { specifier: ast.Atom, symbol_name: ast.Atom }
+    TruncationError
+    NonlocalAugmentation { containing_file: ast.Node, parent_symbol: ast.Sym, augmenting_symbol: ast.Sym }
+    NonSerializableProperty(ast.Atom)
+    InferenceFallback(ast.Node)
+    PushErrorFallbackNode(ast.Node)
+    PopErrorFallbackNode
+}
+/// Go: recoveryBoundary. The deferred reports are events for the old tracker.
+pub struct RecoveryBoundaryRec {
+    pub had_error: bool = false
+    pub deferred_reports: Vec<TrackerEvent> = []
+    pub old_tracker: SymbolTracker = SymbolTracker {}
+    pub old_tracked_symbols: Vec<TrackedSymbol> = []
+    pub tracked_symbols: Vec<TrackedSymbol> = []
+    pub old_encountered_error: bool = false
+    pub old_approximate_length: u32 = 0
+}
+/// Go: originalRecoveryScopeState.
+@derive(Copy)
+pub struct RecoveryScopeState { pub tracked_symbols_top: u32, pub unreported_errors_top: u32, pub had_error: bool }
+
+/// Go: moduleSpecifierResult.
+@derive(Copy)
+pub struct ModuleSpecifierResult { pub specifier: ast.Atom = ast.Atom {}, pub import_attributes_type: ast.Ty = ast.Ty {} }
+
+/// Go: printer.SymbolAccessibilityResult.
+@derive(Copy)
+pub struct SymbolAccessibilityResult {
+    pub accessibility: SymbolAccessibility = .Accessible
+    pub aliases_to_make_visible: Nodes = Nodes {}
+    pub error_symbol_name: Text = Text {}
+    pub error_node: ast.Node = ast.Node {}
+    pub error_module_name: Text = Text {}
+}
+@derive(Copy, Eq)
+pub enum SymbolAccessibility { Accessible, NotAccessible, CannotBeNamed, NotResolved }
+/// Go: printer.TypeReferenceSerializationKind.
+@derive(Copy, Eq)
+pub enum TypeReferenceSerializationKind {
+    Unknown, TypeWithConstructSignatureAndValue, VoidNullableOrNeverType, NumberLikeType, BigIntLikeType, StringLikeType,
+    BooleanType, ArrayLikeType, ESSymbolType, Promise, TypeWithCallSignature, ObjectType
+}
+/// Go: accessibleSymbolChainContext. `visited` are the keys of the tables seen on the way.
+pub struct AccessibleSymbolChainContext {
+    pub symbol: ast.Sym = ast.Sym {}
+    pub enclosing_declaration: ast.Node = ast.Node {}
+    pub meaning: u32 = 0
+    pub use_only_external_aliasing: bool = false
+    pub visited_symbol_tables: KeySet = KeySet.new()
+}
+/// Go: symbolTableID.
+@derive(Copy, Eq)
+pub enum SymbolTableId { Locals(ast.Node), Exports(ast.Sym), Members(ast.Sym), Globals, ResolvedExports(ast.Sym) }
+
+/// Go: evaluator.Evaluator and printer flags need no record.
+pub fn Checker.new_symbol_tracker(mut c: Checker, move t: SymbolTrackerRec) -> SymbolTracker {
+    let id = c.symbol_trackers.len().to_u32()
+    c.symbol_trackers.push(move t)
+    SymbolTracker { id }
+}
+
+/// Go: SignatureToSignatureDeclarationOptions.
+@derive(Copy)
+pub struct SignatureDeclarationOptions {
+    pub modifiers: Nodes = Nodes {}
+    pub name: ast.Node = ast.Node {}
+    pub question_token: ast.Node = ast.Node {}
+}
+/// The functions that Go gives to visitAndTransformType.
+@derive(Copy, Eq)
+pub enum TypeTransform { ObjectType, TypeNode, ArrayOrTuple, TypeReference, Conditional }

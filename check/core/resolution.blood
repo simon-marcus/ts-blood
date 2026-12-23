@@ -1,0 +1,124 @@
+/// The stack that finds circular definitions, and the small services that belong to nobody's file.
+namespace check
+
+/// False if `target`'s property is being resolved already; then all of the cycle is marked as circular.
+pub fn Checker.push_type_resolution(mut c: Checker, target: TypeSystemEntity, property_name: TypeSystemPropertyName) -> bool {
+    let start = c.find_resolution_cycle_start_index(target, property_name)
+    if start >= 0 {
+        for i in start.to_u64()..c.type_resolutions.len() { c.type_resolutions[i].result = false }
+        return false
+    }
+    c.type_resolutions.push(TypeResolution { target, property_name, result: true })
+    true
+}
+/// False if a cycle was found since the push.
+pub fn Checker.pop_type_resolution(mut c: Checker) -> bool {
+    let last = c.type_resolutions.len() - 1
+    let result = c.type_resolutions[last].result
+    c.type_resolutions.truncate(last)
+    result
+}
+pub fn Checker.find_resolution_cycle_start_index(c: Checker, target: TypeSystemEntity, property_name: TypeSystemPropertyName) -> i64 {
+    let i = c.type_resolutions.len()
+    while i > c.resolution_start.to_u64() {
+        i -= 1
+        let r = c.type_resolutions[i]
+        if c.type_resolution_has_property(r) { return -1 }
+        if r.target == target && r.property_name == property_name { return i.to_i64() }
+    }
+    -1
+}
+priv fn Checker.type_resolution_has_property(c: Checker, r: TypeResolution) -> bool {
+    match r.target {
+        .Symbol(s) => match r.property_name {
+            .Type => c.value_symbol_links.get(s.id).resolved_type.id != 0,
+            .DeclaredType => c.type_alias_links.get(s.id).declared_type.id != 0,
+            .WriteType => c.value_symbol_extra.get(s.id).write_type.id != 0,
+            .AliasTarget => c.alias_symbol_links.get(s.id).alias_target.id != 0,
+            _ => base.todo("check: a property that symbols don't have")
+        },
+        .Type(t) => match r.property_name {
+            .ResolvedTypeArguments => !c.object(t).resolved_type_arguments.is_nil(),
+            .ResolvedBaseTypes => c.interface(t).base_types_resolved,
+            .ResolvedBaseConstructorType => c.interface(t).resolved_base_constructor_type.id != 0,
+            .ResolvedBaseConstraint => c.resolved_base_constraint.get(t.id).id != 0,
+            _ => base.todo("check: a property that types don't have")
+        },
+        .Signature(s) => c.signature(s).resolved_return_type.id != 0,
+        .Node(n) => (c.node_links.get(n.id).flags & ast.NCF_INITIALIZER_IS_UNDEFINED_COMPUTED) != 0
+    }
+}
+
+/// Go: getRelater and putRelater. The records are used again; a relater is dead after `put_relater`.
+pub fn Checker.get_relater(mut c: Checker) -> Relater {
+    if c.free_relaters.len() != 0 { return c.free_relaters.pop() ?? Relater {} }
+    c.relaters.push(RelaterRec {})
+    Relater { id: (c.relaters.len() - 1).to_u32() }
+}
+pub fn Checker.put_relater(mut c: Checker, r: Relater) {
+    let at = r.id.to_u64()
+    c.relaters[at].relation = .Assignable
+    c.relaters[at].error_node = ast.Node {}
+    c.relaters[at].error_chain = 0
+    c.relaters[at].related_info = Diagnostics {}
+    c.relaters[at].maybe_keys.clear()
+    c.relaters[at].maybe_keys_set.clear()
+    c.relaters[at].source_stack.clear()
+    c.relaters[at].target_stack.clear()
+    c.relaters[at].maybe_count = 0
+    c.relaters[at].source_depth = 0
+    c.relaters[at].target_depth = 0
+    c.relaters[at].expanding_flags = 0
+    c.relaters[at].overflow = false
+    c.relaters[at].relation_count = 0
+    c.free_relaters.push(r)
+}
+pub fn Checker.get_inference_state(mut c: Checker) -> InferenceState {
+    if c.free_inference_states.len() != 0 { return c.free_inference_states.pop() ?? InferenceState {} }
+    c.inference_states.push(InferenceStateRec {})
+    InferenceState { id: (c.inference_states.len() - 1).to_u32() }
+}
+pub fn Checker.put_inference_state(mut c: Checker, n: InferenceState) {
+    let at = n.id.to_u64()
+    let visited = std.mem.replace(mut c.inference_states[at].visited, KeyMap.new(0))
+    visited.clear()
+    let source_stack = std.mem.replace(mut c.inference_states[at].source_stack, [])
+    let target_stack = std.mem.replace(mut c.inference_states[at].target_stack, [])
+    source_stack.clear()
+    target_stack.clear()
+    c.inference_states[at] = InferenceStateRec { visited: move visited, source_stack: move source_stack, target_stack: move target_stack }
+    c.free_inference_states.push(n)
+}
+pub fn Checker.get_flow_state(mut c: Checker) -> FlowState {
+    if c.free_flow_states.len() != 0 { return c.free_flow_states.pop() ?? FlowState {} }
+    c.flow_states.push(FlowStateRec {})
+    FlowState { id: (c.flow_states.len() - 1).to_u32() }
+}
+pub fn Checker.put_flow_state(mut c: Checker, f: FlowState) {
+    let at = f.id.to_u64()
+    let labels = std.mem.replace(mut c.flow_states[at].reduce_labels, [])
+    labels.clear()
+    c.flow_states[at] = FlowStateRec { reduce_labels: move labels }
+    c.free_flow_states.push(f)
+}
+
+/// Calls a stored `TypeComparer`.
+pub fn Checker.compare_types(mut c: Checker, p: ast.Program, f: TypeComparer, source: ast.Ty, target: ast.Ty, report_errors: bool) -> Ternary {
+    match f {
+        .Assignable => c.compare_types_assignable_worker(p, source, target, report_errors),
+        .Identical => c.compare_types_identical(p, source, target),
+        .Subtype => c.compare_types_subtype_of(p, source, target),
+        .Equal => if source == target { TERNARY_TRUE } else { TERNARY_FALSE },
+        .Relater(r) => c.relater_is_related_to_worker(p, r, source, target, report_errors)
+    }
+}
+
+/// Go: checker.go getArrayVariances' constant: an array is covariant.
+pub fn Checker.array_variances(mut c: Checker) -> Variances {
+    if c.variances.len() == 1 { c.variances.push(ast.VAR_COVARIANT) }
+    Variances { first: 1, count: 1 }
+}
+pub fn Variances.at(v: Variances, c: Checker, i: u32) -> u32 {
+    assert i < v.count
+    c.variances[(v.first + i).to_u64()]
+}

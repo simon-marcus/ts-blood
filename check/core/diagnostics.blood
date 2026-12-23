@@ -1,0 +1,271 @@
+/// Diagnostics as Go's checker makes them (ast/diagnostic.go): records that can still get related information after
+/// they are reported, a collection that drops duplicates on the way in, and Go's order on the way out.
+namespace check
+
+/// An argument of a message. A printed type or symbol is a `Text`, a name an `Atom`.
+@derive(Copy)
+pub enum Arg { Text(Text), Atom(ast.Atom), Int(i64) }
+
+@derive(Copy)
+pub struct DiagnosticRec {
+    pub file: ast.Node = ast.Node {}            // the root of the file, or none
+    pub span: ast.Span = ast.Span {}
+    pub message: diag.Message = diag.Message.none()
+    pub category: diag.Category = .Error
+    pub args: Args = Args {}
+    pub message_chain: Diagnostics = Diagnostics {}
+    pub related_information: Diagnostics = Diagnostics {}
+    pub skipped_on_no_emit: bool = false
+}
+
+/// Go: ast.DiagnosticsCollection.
+pub struct DiagnosticsCollection {
+    pub all: Vec<Diagnostic> = []               // in the order they were added
+    priv index: KeyMap<u32> = KeyMap.new(0)     // by file, span and code: place in `all` + 1 of the last with that key
+    priv previous: Vec<u32> = []                // the one before with the same key
+}
+
+pub fn Checker.diagnostic(c: Checker, d: Diagnostic) -> DiagnosticRec { c.diagnostic_records[d.id.to_u64()] }
+
+/// Go: ast.NewDiagnostic.
+pub fn Checker.new_diagnostic(mut c: Checker, file: ast.Node, span: ast.Span, message: diag.Message, args: [Arg]) -> Diagnostic {
+    let id = c.diagnostic_records.len().to_u32()
+    let kept = c.args(args)
+    c.diagnostic_records.push(DiagnosticRec { file, span, message, category: message.category(), args: kept })
+    Diagnostic { id }
+}
+/// Go: utilities.go NewDiagnosticForNode.
+pub fn Checker.new_diagnostic_for_node(mut c: Checker, p: ast.Program, node: ast.Node, message: diag.Message, args: [Arg]) -> Diagnostic {
+    if node.id == 0 { return c.new_diagnostic(node, ast.Span {}, message, args) }
+    // A node the checker made stands where its parent stands.
+    let at = node
+    while c.is_made(at) { at = c.read(p).parent(at) }
+    let span = if at == node { get_error_range_for_node(p, node) } else {
+        // Those that get errors are SyntheticExpressions: no kind that the scanner treats in a special way.
+        let own = c.read(p).span(node)
+        if own.pos == own.end { own } else { ast.Span { pos: syntax.scan.skip_trivia(p.file_of(at).text, own.pos), end: own.end } }
+    }
+    c.new_diagnostic(p.get_source_file_of_node(at), span, message, args)
+}
+/// Where an error at the node is shown. Go: scanner.go GetErrorRangeForNode.
+pub fn get_error_range_for_node(p: ast.Program, node: ast.Node) -> ast.Span {
+    let f = p.file_of(node)
+    let variant = if f.options.language_variant == 1 { syntax.scan.LanguageVariant.JSX } else { syntax.scan.LanguageVariant.Standard }
+    let r = syntax.scan.get_error_range_for_node(p.tree, f.text, f.line_starts, variant, node)
+    ast.Span { pos: r.pos, end: r.end }
+}
+/// Go: ast.NewDiagnosticChain.
+pub fn Checker.new_diagnostic_chain(mut c: Checker, chain: Diagnostic, message: diag.Message, args: [Arg]) -> Diagnostic {
+    if chain.id == 0 { return c.new_diagnostic(ast.Node {}, ast.Span {}, message, args) }
+    let r = c.diagnostic(chain)
+    let d = c.new_diagnostic(r.file, r.span, message, args)
+    c.add_message_chain(d, chain)
+    c.diagnostic_records[d.id.to_u64()].related_information = r.related_information
+    d
+}
+/// Go: utilities.go NewDiagnosticChainForNode.
+pub fn Checker.new_diagnostic_chain_for_node(mut c: Checker, p: ast.Program, chain: Diagnostic, node: ast.Node, message: diag.Message, args: [Arg]) -> Diagnostic {
+    if chain.id != 0 { c.new_diagnostic_chain(chain, message, args) } else { c.new_diagnostic_for_node(p, node, message, args) }
+}
+pub fn Checker.add_message_chain(mut c: Checker, d: Diagnostic, chain: Diagnostic) {
+    if chain.id == 0 { return }
+    c.diagnostic_records[d.id.to_u64()].message_chain = c.append_diagnostics(c.diagnostic(d).message_chain, chain)
+}
+pub fn Checker.add_related_info(mut c: Checker, d: Diagnostic, related: Diagnostic) {
+    if related.id == 0 { return }
+    c.diagnostic_records[d.id.to_u64()].related_information = c.append_diagnostics(c.diagnostic(d).related_information, related)
+}
+
+pub fn Checker.add_diagnostic(mut c: Checker, p: ast.Program, d: Diagnostic) -> Diagnostic {
+    assert c.diagnostic(d).category != diag.Category.Message
+    // Diagnostics made while a printed type is being printed inside another one are dropped.
+    if c.serialization_level < MAX_SERIALIZATION_LEVEL { c.collect(p, d, false) } else { d }
+}
+pub fn Checker.add_suggestion_diagnostic(mut c: Checker, p: ast.Program, d: Diagnostic) -> Diagnostic {
+    if c.serialization_level < MAX_SERIALIZATION_LEVEL { c.collect(p, d, true) } else { d }
+}
+/// Go: `c.error(node, message, args...)`. Pass a list of `Arg`: `c.error(p, n, M, [.Atom(name), .Text(text)])`.
+pub fn Checker.error(mut c: Checker, p: ast.Program, location: ast.Node, message: diag.Message, args: [Arg]) -> Diagnostic {
+    c.add_diagnostic(p, c.new_diagnostic_for_node(p, location, message, args))
+}
+pub fn Checker.error_skipped_on_no_emit(mut c: Checker, p: ast.Program, location: ast.Node, message: diag.Message, args: [Arg]) -> Diagnostic {
+    let d = c.error(p, location, message, args)
+    c.diagnostic_records[d.id.to_u64()].skipped_on_no_emit = true
+    d
+}
+pub fn Checker.error_or_suggestion(mut c: Checker, p: ast.Program, is_error: bool, location: ast.Node, message: diag.Message, args: [Arg]) {
+    c.add_error_or_suggestion(p, is_error, c.new_diagnostic_for_node(p, location, message, args))
+}
+pub fn Checker.add_error_or_suggestion(mut c: Checker, p: ast.Program, is_error: bool, d: Diagnostic) {
+    if is_error { let _ = c.add_diagnostic(p, d); return }
+    let r = c.diagnostic(d)
+    r.category = .Suggestion
+    let id = c.diagnostic_records.len().to_u32()
+    c.diagnostic_records.push(r)
+    let _ = c.add_suggestion_diagnostic(p, Diagnostic { id })
+}
+
+/// Go: DiagnosticsCollection.Add: gives the equal one if there is one already.
+priv fn Checker.collect(mut c: Checker, p: ast.Program, d: Diagnostic, suggestion: bool) -> Diagnostic {
+    let r = c.diagnostic(d)
+    let b = KeyBuilder {}
+    b.write_node(r.file)
+    b.write_uint32(r.span.pos)
+    b.write_uint32(r.span.end)
+    b.write_int(r.message.code().to_i64())
+    let key = b.hash()
+    let last = if suggestion { c.suggestion_diagnostics.index.get(key) } else { c.diagnostics_found.index.get(key) }
+    let i = last
+    while i != 0 {
+        let other = if suggestion { c.suggestion_diagnostics.all[i.to_u64() - 1] } else { c.diagnostics_found.all[i.to_u64() - 1] }
+        if c.equal_diagnostics(p, other, d) { return other }
+        i = if suggestion { c.suggestion_diagnostics.previous[i.to_u64() - 1] } else { c.diagnostics_found.previous[i.to_u64() - 1] }
+    }
+    if suggestion { c.suggestion_diagnostics.add(key, last, d) } else { c.diagnostics_found.add(key, last, d) }
+    d
+}
+priv fn DiagnosticsCollection.add(mut x: DiagnosticsCollection, key: Key, last: u32, d: Diagnostic) {
+    x.all.push(d)
+    x.previous.push(last)
+    x.index.set(key, x.all.len().to_u32())
+}
+
+/// The diagnostics of a file (none: those without a file) in Go's order. Go: GetDiagnosticsForFile.
+pub fn Checker.sorted_diagnostics(c: Checker, p: ast.Program, file: ast.Node, suggestions: bool) -> Vec<Diagnostic> {
+    let v: Vec<Diagnostic> = []
+    let all = if suggestions { c.suggestion_diagnostics.all.view_of() } else { c.diagnostics_found.all.view_of() }
+    for d in all { if c.diagnostic(d).file == file { v.push(d) } }
+    v.sort_by { a, b => c.compare_diagnostics(p, a, b) }
+    v
+}
+
+/// The text of an argument, as `StringifyArgs` gives it.
+pub fn Checker.push_arg(c: Checker, p: ast.Program, a: Arg, mut out: Vec<u8>) {
+    match a {
+        .Text(x) => for b in x.view_of(c) { out.push(b) },
+        .Atom(x) => for b in c.atom_text(p, x) { out.push(b) },
+        .Int(x) => {
+            let b = std.bytes.Bytes.with_capacity(20)
+            b.push_i64(x)
+            for y in std.bytes.Bytes.into_vec(move b) { out.push(y) }
+        }
+    }
+}
+priv fn Checker.compare_args(c: Checker, p: ast.Program, a: Args, b: Args) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x: Vec<u8> = []
+        let y: Vec<u8> = []
+        c.push_arg(p, a.at(c, i), mut x)
+        c.push_arg(p, b.at(c, i), mut y)
+        let o = compare_bytes(x, y)
+        if o != Ordering.Equal { return o }
+    }
+    a.len().cmp(b.len())
+}
+/// Go's strings.Compare.
+pub fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+priv fn Checker.compare_chain_size(c: Checker, a: Diagnostics, b: Diagnostics) -> Ordering {
+    if a.len() != b.len() { return b.len().cmp(a.len()) }
+    for i in 0..a.len() {
+        let o = c.compare_chain_size(c.diagnostic(a.at(c, i)).message_chain, c.diagnostic(b.at(c, i)).message_chain)
+        if o != Ordering.Equal { return o }
+    }
+    .Equal
+}
+priv fn Checker.compare_chain_content(c: Checker, p: ast.Program, a: Diagnostics, b: Diagnostics) -> Ordering {
+    for i in 0..a.len() {
+        let x = c.diagnostic(a.at(c, i))
+        let y = c.diagnostic(b.at(c, i))
+        let o = c.compare_args(p, x.args, y.args)
+        if o != Ordering.Equal { return o }
+        o = c.compare_chain_content(p, x.message_chain, y.message_chain)
+        if o != Ordering.Equal { return o }
+    }
+    .Equal
+}
+/// Go: ast.EqualDiagnostics. Not the same as comparing equal: only here the codes of a chain count.
+pub fn Checker.equal_diagnostics(c: Checker, p: ast.Program, d1: Diagnostic, d2: Diagnostic) -> bool {
+    if d1 == d2 { return true }
+    let a = c.diagnostic(d1)
+    let b = c.diagnostic(d2)
+    if a.file != b.file || a.span != b.span || a.message != b.message || a.category != b.category { return false }
+    if c.compare_args(p, a.args, b.args) != Ordering.Equal || !c.equal_message_chains(p, a.message_chain, b.message_chain) { return false }
+    if a.related_information.len() != b.related_information.len() { return false }
+    for i in 0..a.related_information.len() {
+        if !c.equal_diagnostics(p, a.related_information.at(c, i), b.related_information.at(c, i)) { return false }
+    }
+    true
+}
+priv fn Checker.equal_message_chains(c: Checker, p: ast.Program, a: Diagnostics, b: Diagnostics) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = c.diagnostic(a.at(c, i))
+        let y = c.diagnostic(b.at(c, i))
+        if x.message.code() != y.message.code() || c.compare_args(p, x.args, y.args) != Ordering.Equal { return false }
+        if !c.equal_message_chains(p, x.message_chain, y.message_chain) { return false }
+    }
+    true
+}
+priv fn category_order(x: diag.Category) -> u32 {
+    match x { .Warning => 0, .Error => 1, .Suggestion => 2, .Message => 3 }
+}
+/// Go: ast.CompareDiagnostics.
+pub fn Checker.compare_diagnostics(c: Checker, p: ast.Program, d1: Diagnostic, d2: Diagnostic) -> Ordering {
+    if d1 == d2 { return .Equal }
+    let a = c.diagnostic(d1)
+    let b = c.diagnostic(d2)
+    if a.file != b.file {
+        if a.file.id == 0 { return .Less }
+        if b.file.id == 0 { return .Greater }
+        return compare_bytes(p.file_of(a.file).file_name, p.file_of(b.file).file_name)
+    }
+    if a.span.pos != b.span.pos { return a.span.pos.cmp(b.span.pos) }
+    if a.span.end != b.span.end { return a.span.end.cmp(b.span.end) }
+    if a.message.code() != b.message.code() { return a.message.code().cmp(b.message.code()) }
+    if a.category != b.category { return category_order(a.category).cmp(category_order(b.category)) }
+    if a.message.id != b.message.id { return compare_bytes(a.message.key(), b.message.key()) }
+    let o = c.compare_args(p, a.args, b.args)
+    if o != Ordering.Equal { return o }
+    o = c.compare_chain_size(a.message_chain, b.message_chain)
+    if o != Ordering.Equal { return o }
+    o = c.compare_chain_content(p, a.message_chain, b.message_chain)
+    if o != Ordering.Equal { return o }
+    if a.related_information.len() != b.related_information.len() {
+        return b.related_information.len().cmp(a.related_information.len())
+    }
+    for i in 0..a.related_information.len() {
+        o = c.compare_diagnostics(p, a.related_information.at(c, i), b.related_information.at(c, i))
+        if o != Ordering.Equal { return o }
+    }
+    .Equal
+}
+
+/// Go: addDeferredDiagnostic(func() {...}): the four functions that are deferred, with what they capture.
+@derive(Copy)
+pub enum DeferredDiagnostic {
+    /// reportTypeNotIterableError, then AddRelatedInfo of each of `related`.
+    TypeNotIterable { node: ast.Node, t: ast.Ty, allow_async_iterables: bool, related: Diagnostics }
+    WeakMapSetCollision(ast.Node)
+    ReflectCollision(ast.Node)
+    NonexistentProperty { prop_node: ast.Node, containing_type: ast.Ty, is_unchecked_js: bool }
+}
+pub fn Checker.add_deferred_diagnostic(mut c: Checker, d: DeferredDiagnostic) { c.deferred_diagnostics.push(d) }
+/// Those added while it runs are dropped, as in Go.
+pub fn Checker.produce_deferred_diagnostics(mut c: Checker, p: ast.Program) {
+    for i in 0..c.deferred_diagnostics.len() {
+        match c.deferred_diagnostics[i] {
+            .TypeNotIterable { node, t, allow_async_iterables, related } => {
+                let d = c.report_type_not_iterable_error(p, node, t, allow_async_iterables)
+                for j in 0..related.len() { c.add_related_info(d, related.at(c, j)) }
+            }
+            .WeakMapSetCollision(n) => c.check_weak_map_set_collision(p, n),
+            .ReflectCollision(n) => c.check_reflect_collision(p, n),
+            .NonexistentProperty { prop_node, containing_type, is_unchecked_js } =>
+                c.report_nonexistent_property(p, prop_node, containing_type, is_unchecked_js)
+        }
+    }
+    c.deferred_diagnostics.clear()
+}

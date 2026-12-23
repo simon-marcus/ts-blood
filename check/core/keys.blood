@@ -1,0 +1,173 @@
+/// Keys of caches. Go hashes a stream of bytes to 128 bits and compares only the hash (`CacheHashKey`), so two
+/// streams are the same key exactly when the hashes are. We feed the same stream, one word per write and each kind
+/// of write with its own tag, to a 128-bit hash of our own: only equality can be seen, never the value.
+namespace check
+
+/// Go: checker.go CacheHashKey.
+@derive(Copy, Eq, Hash)
+pub struct Key { pub lo: u64 = 0, pub hi: u64 = 0 }
+pub fn Key.is_zero(k: Key) -> bool { k.lo == 0 && k.hi == 0 }
+
+/// Go: checker.go keyBuilder. A local value: `let b = KeyBuilder {}`, `b.write_types(c, ts)`, `b.hash()`.
+@derive(Copy)
+pub struct KeyBuilder {
+    lo: u64 = 0x9E3779B97F4A7C15
+    hi: u64 = 0xC2B2AE3D27D4EB4F
+    count: u64 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn fold(a: u64, b: u64) -> u64 { std.u64.mul_hi(a, b) ^ (a * b) }
+
+@inline
+@overflow(wrap)
+fn KeyBuilder.word(mut b: KeyBuilder, w: u64) {
+    b.lo = fold(b.lo ^ w, 0xA0761D6478BD642F)
+    b.hi = fold(b.hi + w, 0xE7037ED1A0B428DB) ^ b.lo
+    b.count += 1
+}
+
+priv const TAG_BYTE: u64 = 1 << 60
+priv const TAG_U32: u64 = 2 << 60
+priv const TAG_ATOM: u64 = 3 << 60
+priv const TAG_SYMBOL: u64 = 4 << 60
+priv const TAG_NODE: u64 = 5 << 60
+
+pub fn KeyBuilder.write_byte(mut b: KeyBuilder, x: u8) { b.word(TAG_BYTE | x.to_u64()) }
+pub fn KeyBuilder.write_uint32(mut b: KeyBuilder, x: u32) { b.word(TAG_U32 | x.to_u64()) }
+pub fn KeyBuilder.write_int(mut b: KeyBuilder, x: i64) { b.word((x & 0x7FFF_FFFF_FFFF_FFFF).to_u64() | if x < 0 { 0x8000_0000_0000_0000 } else { 0 }) }
+/// Go writes the bytes of a string. An atom is as good: one text, one atom.
+pub fn KeyBuilder.write_string(mut b: KeyBuilder, x: ast.Atom) { b.word(TAG_ATOM | x.id.to_u64()) }
+pub fn KeyBuilder.write_symbol(mut b: KeyBuilder, s: ast.Sym) { b.word(TAG_SYMBOL | s.id.to_u64()) }
+pub fn KeyBuilder.write_type(mut b: KeyBuilder, t: ast.Ty) { b.word(TAG_U32 | t.id.to_u64()) }
+pub fn KeyBuilder.write_key(mut b: KeyBuilder, k: Key) { b.word(k.lo); b.word(k.hi) }
+/// Writes nothing for no node, as Go.
+pub fn KeyBuilder.write_node(mut b: KeyBuilder, n: ast.Node) { if n.id != 0 { b.word(TAG_NODE | n.id.to_u64()) } }
+pub fn KeyBuilder.write_types(mut b: KeyBuilder, c: Checker, ts: Tys) { b.write_type_ids(ts.view_of(c)) }
+/// For a list that is still in a local `Vec`.
+pub fn KeyBuilder.write_type_ids(mut b: KeyBuilder, ts: [ast.Ty]) {
+    b.word(ts.len())
+    for t in ts { b.write_type(t) }
+}
+pub fn KeyBuilder.write_alias(mut b: KeyBuilder, c: Checker, a: TypeAlias) {
+    if a.id == 0 { b.write_byte(0); return }
+    let r = c.alias(a)
+    b.write_byte(1)
+    b.write_symbol(r.symbol)
+    b.write_types(c, r.type_arguments)
+}
+@overflow(wrap)
+pub fn KeyBuilder.hash(b: KeyBuilder) -> Key {
+    let lo = fold(b.lo ^ b.count, 0x8EBC6AF09C88C6E3)
+    let hi = fold(b.hi ^ lo, 0x589965CC75374CC3)
+    // 0, 0 marks an empty place in the tables.
+    if lo == 0 && hi == 0 { Key { lo: 1, hi: 0 } } else { Key { lo, hi } }
+}
+
+/// Keys of two or three small numbers need no hash: they are the key. `kind` keeps the caches that share a table apart.
+@inline
+pub fn pair_key(a: u32, b: u32, kind: u32) -> Key {
+    Key { lo: (a.to_u64() << 32) | b.to_u64(), hi: kind.to_u64() }
+}
+
+/// Go: checker.go getTypeListKey.
+pub fn get_type_list_key(c: Checker, types: Tys) -> Key {
+    let b = KeyBuilder {}
+    b.write_types(c, types)
+    b.hash()
+}
+/// Go: checker.go getAliasKey.
+pub fn get_alias_key(c: Checker, alias: TypeAlias) -> Key {
+    let b = KeyBuilder {}
+    b.write_alias(c, alias)
+    b.hash()
+}
+/// Go: checker.go getUnionKey.
+pub fn get_union_key(c: Checker, types: [ast.Ty], origin: ast.Ty, alias: TypeAlias) -> Key {
+    let b = KeyBuilder {}
+    if origin.id == 0 { b.write_type_ids(types) }
+    else if (c.flags(origin) & ast.TF_UNION) != 0 {
+        b.write_byte('|')
+        b.write_types(c, c.types_of(origin))
+    } else if (c.flags(origin) & ast.TF_INTERSECTION) != 0 {
+        b.write_byte('&')
+        b.write_types(c, c.types_of(origin))
+    } else {
+        // The id of the origin isn't enough: `keyof x` can have several values while `x` is being resolved.
+        assert (c.flags(origin) & ast.TF_INDEX) != 0
+        b.write_byte('#')
+        b.write_type(origin)
+        b.write_byte('|')
+        b.write_type_ids(types)
+    }
+    b.write_alias(c, alias)
+    b.hash()
+}
+/// Go: checker.go getIntersectionKey.
+pub fn get_intersection_key(c: Checker, types: [ast.Ty], flags: u32, alias: TypeAlias) -> Key {
+    let b = KeyBuilder {}
+    b.write_type_ids(types)
+    if (flags & ast.INTER_NO_CONSTRAINT_REDUCTION) == 0 { b.write_alias(c, alias) } else { b.write_byte('*') }
+    b.hash()
+}
+/// Go: checker.go getTupleKey.
+pub fn get_tuple_key(element_infos: [TupleElementInfo], readonly_: bool) -> Key {
+    let b = KeyBuilder {}
+    for e in element_infos {
+        b.write_byte(if (e.flags & ast.EF_REQUIRED) != 0 { '#' }
+            else if (e.flags & ast.EF_OPTIONAL) != 0 { '?' }
+            else if (e.flags & ast.EF_REST) != 0 { '.' }
+            else { '*' })
+        b.write_node(e.labeled_declaration)
+    }
+    if readonly_ { b.write_byte('!') }
+    b.hash()
+}
+/// Go: checker.go getTypeAliasInstantiationKey.
+pub fn get_type_alias_instantiation_key(c: Checker, type_arguments: Tys, alias: TypeAlias) -> Key {
+    get_type_instantiation_key(c, type_arguments, alias, false)
+}
+/// Go: checker.go getTypeInstantiationKey.
+pub fn get_type_instantiation_key(c: Checker, type_arguments: Tys, alias: TypeAlias, single_signature: bool) -> Key {
+    let b = KeyBuilder {}
+    b.write_types(c, type_arguments)
+    b.write_alias(c, alias)
+    if single_signature { b.write_byte('!') }
+    b.hash()
+}
+/// Go: checker.go getIndexedAccessKey.
+pub fn get_indexed_access_key(c: Checker, object_type: ast.Ty, index_type: ast.Ty, access_flags: u32, alias: TypeAlias) -> Key {
+    let b = KeyBuilder {}
+    b.write_type(object_type)
+    b.write_type(index_type)
+    b.write_uint32(access_flags)
+    b.write_alias(c, alias)
+    b.hash()
+}
+/// Go: checker.go getTemplateTypeKey. Atoms make Go's lengths unnecessary.
+pub fn get_template_type_key(texts: [ast.Atom], types: [ast.Ty]) -> Key {
+    let b = KeyBuilder {}
+    b.write_type_ids(types)
+    b.write_byte('|')
+    for s in texts { b.write_string(s) }
+    b.hash()
+}
+/// Go: checker.go getConditionalTypeKey.
+pub fn get_conditional_type_key(c: Checker, type_arguments: Tys, alias: TypeAlias, for_constraint: bool) -> Key {
+    get_type_instantiation_key(c, type_arguments, alias, for_constraint)
+}
+/// Go: checker.go getNodeListKey.
+pub fn get_node_list_key(c: Checker, p: ast.Program, nodes: Nodes) -> Key {
+    let b = KeyBuilder {}
+    b.write_int(nodes.len().to_i64())
+    for i in 0..nodes.len() { b.write_node(nodes.at(c, p, i)) }
+    b.hash()
+}
+
+/// `SignatureKeyErased` and its siblings in checker.go: keys that no list of types can have.
+pub const SIGNATURE_KEY_ERASED: Key = Key { lo: 1, hi: 0 }
+pub const SIGNATURE_KEY_CANONICAL: Key = Key { lo: 2, hi: 0 }
+pub const SIGNATURE_KEY_BASE: Key = Key { lo: 3, hi: 0 }
+pub const SIGNATURE_KEY_INNER: Key = Key { lo: 4, hi: 0 }
+pub const SIGNATURE_KEY_OUTER: Key = Key { lo: 5, hi: 0 }
