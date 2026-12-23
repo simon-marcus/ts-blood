@@ -64,7 +64,7 @@ priv fn declaration_errors(mut c: CaseInput, mut cache: program.CaseCache, mappe
             let f = p.syntax.files[index.to_u64()]
             if !base.path.has_ts_file_extension(name) && !(base.path.has_js_file_extension(name) && c.cfg.resolution.get_allow_js()) && f.content_mapper() == "" { continue }
             let path = mapped_output(p, f.file_name, c.cfg.resolution.out_dir)
-            name = emit.sourcemap.change_to_declaration_extension(path, p.graph)
+            name = emit.sourcemap.change_to_declaration_extension(path, program.EmitHost { p, cfg: c.cfg })
             if seen.contains(name) { continue }
             let found = for output in outputs {
                 if output.unit_name == name {
@@ -107,7 +107,7 @@ priv fn file_output(mut out: std.bytes.Bytes, f: CaseUnit, full: bool) {
     out.push_bytes(f.content)
 }
 
-priv fn js_baseline(fixture: BaselineCase, files: [CaseUnit], outputs: [CaseUnit]) -> std.bytes.Bytes {
+priv fn js_baseline(fixture: BaselineCase, files: [CaseUnit], outputs: [CaseUnit], unchecked: [CaseUnit]) -> std.bytes.Bytes {
     let code = std.bytes.Bytes.new()
     for f in outputs {
         if base.path.is_declaration_file_name(f.unit_name) || f.unit_name.ends_with(".map") { continue }
@@ -119,6 +119,14 @@ priv fn js_baseline(fixture: BaselineCase, files: [CaseUnit], outputs: [CaseUnit
         if !base.path.is_declaration_file_name(f.unit_name) { continue }
         if first { code.push_str("\r\n\r\n"); first = false }
         file_output(mut code, f, fixture.full_paths)
+    }
+    for dts in [true,false] {
+        for f in unchecked {
+            if f.unit_name.ends_with(".map") || base.path.is_declaration_file_name(f.unit_name) != dts { continue }
+            let name = remove_test_path_prefixes(f.unit_name)
+            code.push_str("\r\n\r\n!!!! File $name missing from original emit, but present in noCheck emit\r\n")
+            file_output(mut code, f, fixture.full_paths)
+        }
     }
     if code.len() == 0 { return code }
     let out = std.bytes.Bytes.new()
@@ -198,15 +206,30 @@ priv fn source_map_record(p: program.Program, result: program.EmitResult, output
     remove_test_path_prefixes(out)
 }
 
+/// When semantic errors blocked all writes, Go repeats with noCheck and
+/// reports each newly emitted declaration and script in the js baseline.
+priv fn unchecked_outputs(mut c: CaseInput, p: program.Program, fixture: BaselineCase, ds: program.Diagnostics) -> Vec<CaseUnit> needs { std.tasks.Tasks, base.vfs.Files } {
+    if c.cfg.no_check || c.cfg.no_emit.is_true() || !ds.config.is_empty() || !ds.program_errors.is_empty() ||
+        !ds.syntactic.is_empty() || !ds.include.is_empty() { return [] }
+    c.cfg.no_check = true
+    let workers = p.create_checkers(c.cfg)
+    let files_out = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new())
+    let writer = OutputWriter { files: files_out }
+    let _ = p.emit_files(c.cfg, ds.blocked, fixture.emit_options, mut workers, writer)
+    c.cfg.no_check = false
+    collect_outputs(p, c.cfg, std.sync.Mutex.into_inner(move files_out))
+}
+
 fn emit_baselines(mut c: CaseInput, mut declarations: program.CaseCache, mappers: MapperFixtures, p: program.Program, mut workers: Vec<check.Checker>, fixture: BaselineCase,
-    stages: Vec<str>, files: [CaseUnit], blocked: Map<str, bool>, errors: bool) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
+    stages: Vec<str>, files: [CaseUnit], ds: program.Diagnostics, errors: bool) needs { std.sys.Stdio, base.vfs.Files, std.tasks.Tasks } fails { std.sys.IoError } {
     let files_out = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new())
     let writer = OutputWriter { files: files_out }
     let result = if fixture.no_emit_on_error && errors { program.EmitResult { emit_skipped: true } }
-        else { p.emit_files(c.cfg, blocked, fixture.emit_options, mut workers, writer) }
+        else { p.emit_files(c.cfg, ds.blocked, fixture.emit_options, mut workers, writer) }
     let outputs = collect_outputs(p, c.cfg, std.sync.Mutex.into_inner(move files_out))
     if stages.contains("js") {
-        let js = js_baseline(fixture, files, outputs)
+        let unchecked = if fixture.no_emit_on_error && errors { unchecked_outputs(mut c, p, fixture, ds) } else { [] }
+        let js = js_baseline(fixture, files, outputs, unchecked)
         let has_declarations = for f in outputs {
             if base.path.is_declaration_file_name(f.unit_name) { break true }
         } else { false }
