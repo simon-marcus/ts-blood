@@ -3,67 +3,359 @@ namespace check
 
 // checker.go:13427
 pub fn Checker.check_object_literal(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: checkObjectLiteral")
+    let props = p.object_literal_expression_properties(node)
+    let symbol = p.symbol(node)
+    if p.list_len(props) == 0 && symbol.id != 0 && c.table_len(p, c.sym_exports(p, symbol)) != 0 {
+        let result = c.new_anonymous_type(p, symbol, c.sym_exports(p, symbol), Sigs {}, Sigs {}, IndexInfos {})
+        if p.tree.is_in_js_file(node) && !p.tree.is_in_json_file(node) { c.set_object_flags(result, c.object_flags(result) | ast.OF_JS_LITERAL) }
+        return result
+    }
+    c.check_node_deferred(p, node)
+    let destructuring = p.tree.is_assignment_target(node)
+    let _ = c.check_grammar_object_literal_expression(p, node, destructuring)
+    let all = if c.strict_null_checks { c.new_table() } else { ast.Table {} }
+    let group = ObjectLiteralGroup { table: c.new_table(), node, destructuring }
+    let spread = c.empty_object_type
+    c.push_cached_contextual_type(p, node)
+    let context = c.get_apparent_type_of_contextual_type(p, node, ast.CTX_NONE)
+    group.context = context
+    let pattern = if context.id != 0 { c.pattern_for_type.get(id_key(context.id)) } else { ast.Node {} }
+    let has_pattern = pattern.id != 0 && (p.kind(pattern) is .ObjectBindingPattern | .ObjectLiteralExpression)
+    let constant = c.is_const_context(p, node)
+    let check_flags = if constant { ast.CF_READONLY } else { 0 }
+    for i in 0..p.list_len(props) {
+        let name = p.tree.name(p.list_at(props, i))
+        if name.id != 0 && p.kind(name) == .ComputedPropertyName { let _ = c.check_computed_property_name(p, name) }
+    }
+    for i in 0..p.list_len(props) {
+        let decl = p.list_at(props, i)
+        let member = c.get_symbol_of_declaration(p, decl)
+        let name = p.tree.name(decl)
+        let computed = if name.id != 0 && p.kind(name) == .ComputedPropertyName { c.check_computed_property_name(p, name) } else { ast.Ty {} }
+        if (p.kind(decl) is .PropertyAssignment | .ShorthandPropertyAssignment) || p.tree.is_object_literal_method(decl) {
+            let t = match p.kind(decl) {
+                .PropertyAssignment => c.check_property_assignment(p, decl, check_mode),
+                .ShorthandPropertyAssignment => c.check_shorthand_property_assignment(p, decl, destructuring, check_mode),
+                _ => c.check_object_literal_method(p, decl, check_mode)
+            }
+            group.flags |= c.object_flags(t) & ast.OF_PROPAGATING_FLAGS
+            let late = computed.id != 0 && c.is_type_usable_as_property_name(p, computed)
+            let flags = ast.SF_PROPERTY | c.sym_flags(p, member)
+            let prop = if late {
+                c.new_symbol_ex(flags, c.get_property_name_from_type(p, computed), check_flags | ast.CF_LATE)
+            } else { c.new_symbol_ex(flags, c.sym_name(p, member), check_flags) }
+            if late { c.set_name_type(prop, computed) }
+            if destructuring && c.has_default_value(p, decl) {
+                c.set_sym_flags(prop, c.sym_flags(p, prop) | ast.SF_OPTIONAL)
+            } else if has_pattern && (c.object_flags(context) & ast.OF_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES) == 0 {
+                let implied = c.get_property_of_type(p, context, c.sym_name(p, member))
+                if implied.id != 0 {
+                    c.set_sym_flags(prop, c.sym_flags(p, prop) | (c.sym_flags(p, implied) & ast.SF_OPTIONAL))
+                } else if c.get_index_info_of_type(p, context, c.string_type).id == 0 {
+                    let _ = c.error(p, name, diag.OBJECT_LITERAL_MAY_ONLY_SPECIFY_KNOWN_PROPERTIES_AND_0_DOES_NOT_EXIST_IN_TYPE_1, [.Text(c.symbol_to_string(p, member)), .Text(c.type_to_string(p, context, ast.Node {}))])
+                }
+            }
+            c.set_sym_declarations(prop, c.sym_declarations(p, member))
+            c.set_sym_parent(prop, c.sym_parent(p, member))
+            c.set_sym_value_declaration(prop, c.sym_value_declaration(p, member))
+            let at = c.value_symbol_links.place(prop.id)
+            c.value_symbol_links.rows[at].resolved_type = t
+            c.value_symbol_links.rows[at].target = member
+            member = prop
+            if all.id != 0 { c.table_set(all, c.sym_name(p, prop), prop) }
+            if context.id != 0 && (check_mode & ast.MODE_INFERENTIAL) != 0 && (check_mode & ast.MODE_SKIP_CONTEXT_SENSITIVE) == 0 &&
+                (p.kind(decl) is .PropertyAssignment | .MethodDeclaration) && c.is_context_sensitive(p, decl) {
+                let inference = c.get_inference_context(p, node)
+                let site = if p.kind(decl) == .PropertyAssignment { p.tree.initializer(decl) } else { decl }
+                c.add_intra_expression_inference_site(p, inference, site, t)
+            }
+        } else if p.kind(decl) == .SpreadAssignment {
+            if group.properties.len() != 0 {
+                let literal = c.object_literal_group_type(p, group)
+                spread = c.get_spread_type(p, spread, literal, symbol, group.flags, constant)
+                group.properties.clear()
+                group.table = c.new_table()
+                group.string_index = false
+                group.number_index = false
+                group.symbol_index = false
+            }
+            let t = c.get_reduced_type(p, c.check_expression_ex(p, p.tree.expression(decl), check_mode & ast.MODE_INFERENTIAL))
+            if c.is_valid_spread_type(p, t) {
+                let merged = c.try_merge_union_of_object_type_and_empty_object(p, t, constant)
+                if all.id != 0 { c.check_spread_prop_overrides(p, merged, all, decl) }
+                if c.is_error_type(p, spread) { continue }
+                spread = c.get_spread_type(p, spread, merged, symbol, group.flags, constant)
+            } else {
+                let _ = c.error(p, decl, diag.SPREAD_TYPES_MAY_ONLY_BE_CREATED_FROM_OBJECT_TYPES, [])
+                spread = c.error_type
+            }
+            continue
+        } else {
+            assert p.kind(decl) is .GetAccessor | .SetAccessor
+            c.check_node_deferred(p, decl)
+        }
+        if computed.id != 0 && (c.flags(computed) & ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE) == 0 {
+            if c.is_type_assignable_to(p, computed, c.string_number_symbol_type) {
+                if c.is_type_assignable_to(p, computed, c.number_type) { group.number_index = true }
+                else if c.is_type_assignable_to(p, computed, c.es_symbol_type) { group.symbol_index = true }
+                else { group.string_index = true }
+                if destructuring { group.computed_pattern = true }
+            }
+        } else { c.table_set(group.table, c.sym_name(p, member), member) }
+        group.properties.push(member)
+    }
+    c.pop_contextual_type(p)
+    if c.is_error_type(p, spread) { return c.error_type }
+    if spread != c.empty_object_type {
+        if group.properties.len() != 0 {
+            let literal = c.object_literal_group_type(p, group)
+            spread = c.get_spread_type(p, spread, literal, symbol, group.flags, constant)
+            group.properties.clear()
+            group.table = c.new_table()
+            group.string_index = false
+            group.number_index = false
+        }
+        return c.map_type(p, spread, { c, p, t =>
+            if t == c.empty_object_type { c.object_literal_group_type(p, group) } else { t }
+        })
+    }
+    c.object_literal_group_type(p, group)
 }
 
 // checker.go:13639
 pub fn Checker.check_contextual_deprecations(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: checkContextualDeprecations")
+    let context = c.get_apparent_type_of_contextual_type(p, node, ast.CTX_NONE)
+    let props = p.object_literal_expression_properties(node)
+    for i in 0..p.list_len(props) {
+        if c.is_canceled(p) { return }
+        let name = p.tree.name(p.list_at(props, i))
+        if name.id != 0 && p.kind(name) != .ComputedPropertyName { c.check_deprecated_property(p, name, context) }
+    }
 }
 
 // checker.go:13651
 pub fn Checker.check_deprecated_property(mut c: Checker, p: ast.Program, name: ast.Node, contextual_type: ast.Ty) {
-    base.todo("check: checkDeprecatedProperty")
+    if contextual_type.id == 0 { return }
+    let prop = c.get_property_of_type(p, contextual_type, p.tree.text(name))
+    if prop.id == 0 || c.sym_declarations(p, prop).len() == 0 { return }
+    if c.is_deprecated_symbol(p, prop) {
+        let _ = c.add_deprecated_suggestion(p, name, c.sym_declarations(p, prop), p.tree.text(name))
+    }
 }
 
 // checker.go:13664
 pub fn Checker.check_spread_prop_overrides(mut c: Checker, p: ast.Program, t: ast.Ty, props: ast.Table, spread: ast.Node) {
-    base.todo("check: checkSpreadPropOverrides")
+    let properties = c.get_properties_of_type(p, t)
+    for i in 0..properties.len() {
+        let right = properties.at(c, i)
+        if (c.sym_flags(p, right) & ast.SF_OPTIONAL) == 0 && (c.sym_check_flags(right) & ast.CF_PARTIAL) == 0 {
+            let left = c.table_get(p, props, c.sym_name(p, right))
+            if left.id != 0 {
+                let d = c.error(p, c.sym_value_declaration(p, left), diag.X_0_IS_SPECIFIED_MORE_THAN_ONCE_SO_THIS_USAGE_WILL_BE_OVERWRITTEN, [.Atom(c.sym_name(p, left))])
+                c.add_related_info(d, c.new_diagnostic_for_node(p, spread, diag.THIS_SPREAD_ALWAYS_OVERWRITES_THIS_PROPERTY, []))
+            }
+        }
+    }
 }
 
 // checker.go:13680
 pub fn Checker.get_spread_type(mut c: Checker, p: ast.Program, left: ast.Ty, right: ast.Ty, symbol: ast.Sym, object_flags: u32, readonly: bool) -> ast.Ty {
-    base.todo("check: getSpreadType")
+    if ((c.flags(left) | c.flags(right)) & ast.TF_ANY) != 0 { return c.any_type }
+    if ((c.flags(left) | c.flags(right)) & ast.TF_UNKNOWN) != 0 { return c.unknown_type }
+    if (c.flags(left) & ast.TF_NEVER) != 0 { return right }
+    if (c.flags(right) & ast.TF_NEVER) != 0 { return left }
+    let l = c.try_merge_union_of_object_type_and_empty_object(p, left, readonly)
+    if (c.flags(l) & ast.TF_UNION) != 0 {
+        if !c.check_cross_product_union(p, [l, right]) { return c.error_type }
+        return c.map_type(p, l, { c, p, t => c.get_spread_type(p, t, right, symbol, object_flags, readonly) })
+    }
+    let r = c.try_merge_union_of_object_type_and_empty_object(p, right, readonly)
+    if (c.flags(r) & ast.TF_UNION) != 0 {
+        if !c.check_cross_product_union(p, [l, r]) { return c.error_type }
+        return c.map_type(p, r, { c, p, t => c.get_spread_type(p, l, t, symbol, object_flags, readonly) })
+    }
+    if (c.flags(r) & EMPTY_SPREAD_FLAGS) != 0 { return l }
+    if c.is_generic_object_type(p, l) || c.is_generic_object_type(p, r) {
+        if c.is_empty_object_type(p, l) { return r }
+        if (c.flags(l) & ast.TF_INTERSECTION) != 0 {
+            let parts = c.types_of(l)
+            let last = parts.at(c, parts.len() - 1)
+            if c.is_non_generic_object_type(p, last) && c.is_non_generic_object_type(p, r) {
+                let types = parts.to_vec(c)
+                types[types.len() - 1] = c.get_spread_type(p, last, r, symbol, object_flags, readonly)
+                return c.get_intersection_type(p, types)
+            }
+        }
+        return c.get_intersection_type(p, [l, r])
+    }
+    let members = c.new_table()
+    let private_names: Set<u32> = Set.new()
+    let indexes = if l == c.empty_object_type { c.get_index_infos_of_type(p, r) } else { c.get_union_index_infos(p, c.tys([l, r])) }
+    let right_props = c.get_properties_of_type(p, r)
+    for i in 0..right_props.len() {
+        let prop = right_props.at(c, i)
+        let name = c.sym_name(p, prop)
+        if (c.get_declaration_modifier_flags_from_symbol(p, prop) & (ast.MF_PRIVATE | ast.MF_PROTECTED)) != 0 {
+            let _ = private_names.insert(name.id)
+        } else if c.is_spreadable_property(p, prop) {
+            c.table_set(members, name, c.get_spread_symbol(p, prop, readonly))
+        }
+    }
+    let left_props = c.get_properties_of_type(p, l)
+    for i in 0..left_props.len() {
+        let prop = left_props.at(c, i)
+        let name = c.sym_name(p, prop)
+        if private_names.contains(name.id) || !c.is_spreadable_property(p, prop) { continue }
+        let other = c.table_get(p, members, name)
+        if other.id == 0 {
+            c.table_set(members, name, c.get_spread_symbol(p, prop, readonly))
+            continue
+        }
+        let right_type = c.get_type_of_symbol(p, other)
+        if (c.sym_flags(p, other) & ast.SF_OPTIONAL) != 0 {
+            let declarations = c.concat_declarations(p, c.sym_declarations(p, prop), c.sym_declarations(p, other))
+            let result = c.new_symbol(ast.SF_PROPERTY | (c.sym_flags(p, prop) & ast.SF_OPTIONAL), name)
+            let left_type = c.get_type_of_symbol(p, prop)
+            let l_defined = c.remove_missing_or_undefined_type(p, left_type)
+            let r_defined = c.remove_missing_or_undefined_type(p, right_type)
+            let t = if l_defined == r_defined { left_type }
+                else { c.get_union_type_ex(p, [left_type, r_defined], .Subtype, TypeAlias {}, ast.Ty {}) }
+            c.value_symbol_links.rows[c.value_symbol_links.place(result.id)].resolved_type = t
+            c.spread_links.set(result.id, SpreadLinks { left_spread: prop, right_spread: other })
+            c.set_sym_declarations(result, declarations)
+            c.set_name_type(result, c.value_symbol_extra.get(prop.id).name_type)
+            c.table_set(members, name, result)
+        }
+    }
+    let mapped: Vec<IndexInfo> = []
+    for i in 0..indexes.len() {
+        let info = indexes.at(c, i)
+        let next = c.get_index_info_with_readonly(p, info, readonly)
+        if next != info && mapped.len() == 0 { mapped = indexes.slice(0, i).to_vec(c) }
+        if next != info || mapped.len() != 0 { mapped.push(next) }
+    }
+    let infos = if mapped.len() != 0 { c.index_infos(mapped) } else { indexes }
+    let spread = c.new_anonymous_type(p, symbol, members, Sigs {}, Sigs {}, infos)
+    c.set_object_flags(spread, c.object_flags(spread) | ast.OF_OBJECT_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL | ast.OF_CONTAINS_SPREAD | object_flags)
+    spread
 }
 
 // checker.go:13790
 pub fn Checker.get_index_info_with_readonly(mut c: Checker, p: ast.Program, info: IndexInfo, readonly: bool) -> IndexInfo {
-    base.todo("check: getIndexInfoWithReadonly")
+    let record = c.index_info(info)
+    if record.is_readonly == readonly { return info }
+    c.new_index_info(record.key_type, record.value_type, readonly, record.declaration, record.components)
 }
 
 // checker.go:13797
 pub fn Checker.is_valid_spread_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isValidSpreadType")
+    let s = c.remove_definitely_falsy_types(p, c.map_type(p, t, { c, p, u => c.get_base_constraint_or_type(p, u) }))
+    if (c.flags(s) & (ast.TF_ANY | ast.TF_NON_PRIMITIVE | ast.TF_OBJECT | ast.TF_INSTANTIABLE_NON_PRIMITIVE)) != 0 { return true }
+    if (c.flags(s) & ast.TF_UNION_OR_INTERSECTION) == 0 { return false }
+    let types = c.types_of(s)
+    for i in 0..types.len() {
+        if !c.is_valid_spread_type(p, types.at(c, i)) { return false }
+    }
+    true
 }
 
 // checker.go:13803
 pub fn Checker.get_union_index_infos(mut c: Checker, p: ast.Program, types: Tys) -> IndexInfos {
-    base.todo("check: getUnionIndexInfos")
+    let source = c.get_index_infos_of_type(p, types.at(c, 0))
+    let result: Vec<IndexInfo> = []
+    for i in 0..source.len() {
+        let key = c.index_info(source.at(c, i)).key_type
+        let common = true
+        for j in 0..types.len() {
+            if c.get_index_info_of_type(p, types.at(c, j), key).id == 0 { common = false; break }
+        }
+        if !common { continue }
+        let values: Vec<ast.Ty> = Vec.with_capacity(types.len().to_u64())
+        for j in 0..types.len() { values.push(c.get_index_type_of_type(p, types.at(c, j), key)) }
+        let value = c.get_union_type(p, values)
+        let readonly = false
+        for j in 0..types.len() {
+            let info = c.get_index_info_of_type(p, types.at(c, j), key)
+            if c.index_info(info).is_readonly { readonly = true; break }
+        }
+        result.push(c.new_index_info(key, value, readonly, ast.Node {}, Nodes {}))
+    }
+    if result.len() == 0 { return IndexInfos {} }
+    c.index_infos(result)
 }
 
 // checker.go:13819
 pub fn Checker.is_non_generic_object_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isNonGenericObjectType")
+    (c.flags(t) & ast.TF_OBJECT) != 0 && !c.is_generic_mapped_type(p, t)
 }
 
 // checker.go:13823
 pub fn Checker.try_merge_union_of_object_type_and_empty_object(mut c: Checker, p: ast.Program, t: ast.Ty, readonly: bool) -> ast.Ty {
-    base.todo("check: tryMergeUnionOfObjectTypeAndEmptyObject")
+    if (c.flags(t) & ast.TF_UNION) == 0 { return t }
+    let types = c.types_of(t)
+    let all_empty = true
+    for i in 0..types.len() {
+        if !c.is_empty_object_type_or_spreads_into_empty_object(p, types.at(c, i)) { all_empty = false; break }
+    }
+    if all_empty {
+        for i in 0..types.len() {
+            let u = types.at(c, i)
+            if c.is_empty_object_type(p, u) { return u }
+        }
+        return c.empty_object_type
+    }
+    let first = ast.Ty {}
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        if !c.is_empty_object_type_or_spreads_into_empty_object(p, u) { first = u; break }
+    }
+    if first.id == 0 { return t }
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        if u != first && !c.is_empty_object_type_or_spreads_into_empty_object(p, u) { return t }
+    }
+    let members = c.new_table()
+    let props = c.get_properties_of_type(p, first)
+    for i in 0..props.len() {
+        let prop = props.at(c, i)
+        if (c.get_declaration_modifier_flags_from_symbol(p, prop) & (ast.MF_PRIVATE | ast.MF_PROTECTED)) != 0 { continue }
+        if c.is_spreadable_property(p, prop) {
+            let result = c.copy_spread_property(p, prop, readonly, true)
+            c.table_set(members, c.sym_name(p, prop), result)
+        }
+    }
+    let infos = c.get_index_infos_of_type(p, first)
+    let spread = c.new_anonymous_type(p, c.type_symbol(first), members, Sigs {}, Sigs {}, infos)
+    c.set_object_flags(spread, c.object_flags(spread) | ast.OF_OBJECT_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    spread
 }
 
 // checker.go:13873
 pub fn Checker.is_spreadable_property(c: Checker, p: ast.Program, prop: ast.Sym) -> bool {
-    base.todo("check: isSpreadableProperty")
+    let decls = c.sym_declarations(p, prop)
+    let private_name = false
+    for i in 0..decls.len() {
+        if p.tree.is_private_identifier_class_element_declaration(decls.at(c, p, i)) { private_name = true; break }
+    }
+    if !private_name && (c.sym_flags(p, prop) & (ast.SF_METHOD | ast.SF_GET_ACCESSOR | ast.SF_SET_ACCESSOR)) == 0 { return true }
+    for i in 0..decls.len() {
+        let parent = p.parent(decls.at(c, p, i))
+        if parent.id != 0 && p.tree.is_class_like(parent) { return false }
+    }
+    true
 }
 
 // checker.go:13878
 pub fn Checker.get_spread_symbol(mut c: Checker, p: ast.Program, prop: ast.Sym, readonly: bool) -> ast.Sym {
-    base.todo("check: getSpreadSymbol")
+    let flags = c.sym_flags(p, prop)
+    let setter = (flags & ast.SF_SET_ACCESSOR) != 0 && (flags & ast.SF_GET_ACCESSOR) == 0
+    if !setter && readonly == c.is_readonly_symbol(p, prop) { return prop }
+    c.copy_spread_property(p, prop, readonly, false)
 }
 
 // checker.go:13897
 pub fn Checker.is_empty_object_type_or_spreads_into_empty_object(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isEmptyObjectTypeOrSpreadsIntoEmptyObject")
+    c.is_empty_object_type(p, t) || (c.flags(t) & (ast.TF_NULL | ast.TF_UNDEFINED | EMPTY_SPREAD_FLAGS)) != 0
 }
 
 // checker.go:13901
@@ -348,4 +640,56 @@ pub fn Checker.get_cannot_find_name_diagnostic_for_name(c: Checker, p: ast.Progr
     if name.eq("await") && parent == .CallExpression { return diag.CANNOT_FIND_NAME_0_DID_YOU_MEAN_TO_WRITE_THIS_IN_AN_ASYNC_FUNCTION }
     if parent == .ShorthandPropertyAssignment { return diag.NO_VALUE_EXISTS_IN_SCOPE_FOR_THE_SHORTHAND_PROPERTY_0_EITHER_DECLARE_ONE_OR_PROVIDE_AN_INITIALIZER }
     diag.CANNOT_FIND_NAME_0
+}
+
+// Properties since the last spread, plus the flags accumulated over the whole literal.
+priv struct ObjectLiteralGroup {
+    node: ast.Node
+    destructuring: bool
+    context: ast.Ty = ast.Ty {}
+    table: ast.Table
+    properties: Vec<ast.Sym> = []
+    flags: u32 = ast.OF_FRESH_LITERAL
+    computed_pattern: bool = false
+    string_index: bool = false
+    number_index: bool = false
+    symbol_index: bool = false
+}
+
+priv fn Checker.object_literal_group_type(mut c: Checker, p: ast.Program, group: ObjectLiteralGroup) -> ast.Ty {
+    let node = group.node
+    let readonly = c.is_const_context(p, node)
+    let infos: Vec<IndexInfo> = []
+    if group.string_index || group.number_index || group.symbol_index {
+        let props = c.syms(group.properties)
+        if group.string_index { infos.push(c.get_object_literal_index_info(p, readonly, props, c.string_type)) }
+        if group.number_index { infos.push(c.get_object_literal_index_info(p, readonly, props, c.number_type)) }
+        if group.symbol_index { infos.push(c.get_object_literal_index_info(p, readonly, props, c.es_symbol_type)) }
+    }
+    let indexes = if infos.len() == 0 { IndexInfos {} } else { c.index_infos(infos) }
+    let result = c.new_anonymous_type(p, p.symbol(node), group.table, Sigs {}, Sigs {}, indexes)
+    let flags = c.object_flags(result) | group.flags | ast.OF_OBJECT_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL
+    if group.context.id == 0 && p.tree.is_in_js_file(node) && !p.tree.is_in_json_file(node) { flags |= ast.OF_JS_LITERAL }
+    if group.computed_pattern { flags |= ast.OF_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES }
+    c.set_object_flags(result, flags)
+    if group.destructuring { c.pattern_for_type.set(id_key(result.id), node) }
+    result
+}
+
+priv const EMPTY_SPREAD_FLAGS: u32 = ast.TF_BOOLEAN_LIKE | ast.TF_NUMBER_LIKE | ast.TF_BIG_INT_LIKE |
+    ast.TF_STRING_LIKE | ast.TF_ENUM_LIKE | ast.TF_NON_PRIMITIVE | ast.TF_INDEX
+
+priv fn Checker.copy_spread_property(mut c: Checker, p: ast.Program, prop: ast.Sym, readonly: bool, optional: bool) -> ast.Sym {
+    let flags = c.sym_flags(p, prop)
+    let setter = (flags & ast.SF_SET_ACCESSOR) != 0 && (flags & ast.SF_GET_ACCESSOR) == 0
+    let property_flags = ast.SF_PROPERTY | (if optional { ast.SF_OPTIONAL } else { flags & ast.SF_OPTIONAL })
+    let checks = (c.sym_check_flags(prop) & ast.CF_LATE) | (if readonly { ast.CF_READONLY } else { 0 })
+    let result = c.new_symbol_ex(property_flags, c.sym_name(p, prop), checks)
+    let t = if setter { c.undefined_type } else if optional { c.add_optionality_ex(p, c.get_type_of_symbol(p, prop), true, true) }
+        else { c.get_type_of_symbol(p, prop) }
+    c.value_symbol_links.rows[c.value_symbol_links.place(result.id)].resolved_type = t
+    c.set_sym_declarations(result, c.sym_declarations(p, prop))
+    c.set_name_type(result, c.value_symbol_extra.get(prop.id).name_type)
+    c.mapped_symbol_links.rows[c.mapped_symbol_links.place(result.id)].synthetic_origin = prop
+    result
 }
