@@ -3,67 +3,235 @@ namespace check
 
 // inference.go:960
 pub fn Checker.infer_to_mapped_type(mut c: Checker, p: ast.Program, n: InferenceState, source: ast.Ty, target: ast.Ty, constraint_type: ast.Ty) -> bool {
-    base.todo("check: inferToMappedType")
+    if (c.flags(constraint_type) & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let result = false
+        let parts = c.types_of(constraint_type)
+        for i in 0..parts.len() { result = c.infer_to_mapped_type(p, n, source, target, parts.at(c, i)) || result }
+        return result
+    }
+    if (c.flags(constraint_type) & ast.TF_INDEX) != 0 {
+        let info = c.get_inference_info_for_type(p, n, c.index_type(constraint_type).target)
+        if info.id != 0 && !c.inference_info_records[info.id.to_u64()].is_fixed && !c.is_from_inference_blocked_source(p, source) {
+            let inferred = c.infer_type_for_homomorphic_mapped_type(p, source, target, constraint_type)
+            if inferred.id != 0 {
+                let priority = if (c.object_flags(source) & ast.OF_NON_INFERRABLE_TYPE) != 0 { ast.PRIORITY_PARTIAL_HOMOMORPHIC_MAPPED_TYPE } else { ast.PRIORITY_HOMOMORPHIC_MAPPED_TYPE }
+                let tp = c.inference_info_records[info.id.to_u64()].type_parameter
+                c.infer_with_priority(p, n, inferred, tp, priority)
+            }
+        }
+        return true
+    }
+    if (c.flags(constraint_type) & ast.TF_TYPE_PARAMETER) != 0 {
+        let flags = if c.pattern_for_type.get(id_key(source.id)).id != 0 { ast.INDEX_NO_INDEX_SIGNATURES } else { ast.INDEX_NONE }
+        c.infer_with_priority(p, n, c.get_index_type_ex(p, source, flags), constraint_type, ast.PRIORITY_MAPPED_TYPE_CONSTRAINT)
+        let extended = c.get_constraint_of_type(p, constraint_type)
+        if extended.id != 0 && c.infer_to_mapped_type(p, n, source, target, extended) { return true }
+        let types: Vec<ast.Ty> = []
+        let props = c.get_properties_of_type(p, source)
+        for i in 0..props.len() { types.push(c.get_type_of_symbol(p, props.at(c, i))) }
+        let indices = c.get_index_infos_of_type(p, source)
+        for i in 0..indices.len() {
+            let info = indices.at(c, i)
+            types.push(if info != c.enum_number_index_info { c.index_info(info).value_type } else { c.never_type })
+        }
+        let union = c.get_union_type(p, types)
+        c.infer_from_types(p, n, union, c.get_template_type_from_mapped_type(p, target))
+        return true
+    }
+    false
 }
 
 // inference.go:1016
 pub fn Checker.infer_type_for_homomorphic_mapped_type(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: inferTypeForHomomorphicMappedType")
+    let key = reverse_inference_key(source, target, constraint)
+    let cached = c.reverse_homomorphic_mapped_cache.get(key)
+    if cached.id != 0 { return cached }
+    let t = c.create_reverse_mapped_type(p, source, target, constraint)
+    c.reverse_homomorphic_mapped_cache.set(key, t)
+    t
 }
 
 // inference.go:1026
 pub fn Checker.create_reverse_mapped_type(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: createReverseMappedType")
+    if !(c.get_index_info_of_type(p, source, c.string_type).id != 0 || (c.get_properties_of_type(p, source).len() != 0 && c.is_partially_inferable_type(p, source))) { return ast.Ty {} }
+    if c.is_array_type(p, source) {
+        let t = c.infer_reverse_mapped_type(p, c.get_type_arguments(p, source).at(c, 0), target, constraint)
+        if t.id == 0 { return t }
+        return c.create_array_type_ex(p, t, c.is_readonly_array_type(p, source))
+    }
+    if c.is_tuple_type(p, source) {
+        let elements = c.get_element_types(p, source)
+        let types: Vec<ast.Ty> = []
+        for i in 0..elements.len() { types.push(c.infer_reverse_mapped_type(p, elements.at(c, i), target, constraint)) }
+        if types.contains(ast.Ty {}) { return ast.Ty {} }
+        let tuple = c.target_tuple(source)
+        let optional = (c.get_mapped_type_modifiers(p, target) & ast.MAPPED_INCLUDE_OPTIONAL) != 0
+        let infos: Vec<TupleElementInfo> = []
+        for i in 0..tuple.element_count {
+            let info = c.tuple_element_info(tuple, i)
+            if optional && (info.flags & ast.EF_OPTIONAL) != 0 { info.flags = ast.EF_REQUIRED }
+            infos.push(info)
+        }
+        return c.create_tuple_type_ex(p, c.tys(types), infos, tuple.is_readonly)
+    }
+    let t = c.new_object_type(ast.OF_REVERSE_MAPPED | ast.OF_ANONYMOUS, ast.Sym {})
+    c.reverse_mapped_types[c.as_reverse_mapped(t)] = ReverseMappedType { source, mapped_type: target, constraint_type: constraint }
+    t
 }
 
 // inference.go:1072
 pub fn Checker.is_partially_inferable_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isPartiallyInferableType")
+    if (c.object_flags(t) & ast.OF_NON_INFERRABLE_TYPE) == 0 { return true }
+    if c.is_object_literal_type(p, t) {
+        let props = c.get_properties_of_type(p, t)
+        for i in 0..props.len() { if c.is_partially_inferable_type(p, c.get_type_of_symbol(p, props.at(c, i))) { return true } }
+    }
+    if c.is_tuple_type(p, t) {
+        let types = c.get_element_types(p, t)
+        for i in 0..types.len() { if c.is_partially_inferable_type(p, types.at(c, i)) { return true } }
+    }
+    false
 }
 
 // inference.go:1078
 pub fn Checker.infer_reverse_mapped_type(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: inferReverseMappedType")
+    let key = reverse_inference_key(source, target, constraint)
+    if c.reverse_mapped_cache.has(key) {
+        let cached = c.reverse_mapped_cache.get(key)
+        return if cached.id != 0 { cached } else { c.unknown_type }
+    }
+    c.reverse_mapped_source_stack.push(source)
+    c.reverse_mapped_target_stack.push(target)
+    let saved = c.reverse_expanding_flags
+    if c.is_deeply_nested_type(p, source, .ReverseMappedSource, 2) { c.reverse_expanding_flags |= ast.EXP_SOURCE }
+    if c.is_deeply_nested_type(p, target, .ReverseMappedTarget, 2) { c.reverse_expanding_flags |= ast.EXP_TARGET }
+    let t = if c.reverse_expanding_flags != ast.EXP_BOTH { c.infer_reverse_mapped_type_worker(p, source, target, constraint) } else { ast.Ty {} }
+    c.reverse_mapped_source_stack.truncate(c.reverse_mapped_source_stack.len() - 1)
+    c.reverse_mapped_target_stack.truncate(c.reverse_mapped_target_stack.len() - 1)
+    c.reverse_expanding_flags = saved
+    c.reverse_mapped_cache.set(key, t)
+    t
 }
 
 // inference.go:1103
 pub fn Checker.infer_reverse_mapped_type_worker(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, constraint: ast.Ty) -> ast.Ty {
-    base.todo("check: inferReverseMappedTypeWorker")
+    let tp = c.get_indexed_access_type(p, c.index_type(constraint).target, c.get_type_parameter_from_mapped_type(p, target))
+    let template = c.get_template_type_from_mapped_type(p, target)
+    let info = c.new_inference_info(p, tp)
+    let infos = c.inference_infos([info])
+    c.infer_types(p, infos, source, template, ast.PRIORITY_NONE, false)
+    let t = c.get_type_from_inference(p, info)
+    c.get_widened_type(p, if t.id != 0 { t } else { c.unknown_type })
 }
 
 // inference.go:1111
 pub fn Checker.resolve_reverse_mapped_type_members(mut c: Checker, p: ast.Program, t: ast.Ty) {
-    base.todo("check: resolveReverseMappedTypeMembers")
+    let r = c.reverse_mapped(t)
+    let index = c.get_index_info_of_type(p, r.source, c.string_type)
+    let modifiers = c.get_mapped_type_modifiers(p, r.mapped_type)
+    let readonly = (modifiers & ast.MAPPED_INCLUDE_READONLY) == 0
+    let optional = if (modifiers & ast.MAPPED_INCLUDE_OPTIONAL) != 0 { 0 } else { ast.SF_OPTIONAL }
+    let indices = IndexInfos {}
+    if index.id != 0 {
+        let info = c.index_info(index)
+        let value = c.infer_reverse_mapped_type(p, info.value_type, r.mapped_type, r.constraint_type)
+        let inferred = c.new_index_info(c.string_type, if value.id != 0 { value } else { c.unknown_type }, readonly && info.is_readonly, ast.Node {}, Nodes {})
+        indices = c.index_infos([inferred])
+    }
+    let members = c.new_table()
+    let limited = c.get_limited_constraint(p, t)
+    let props = c.get_properties_of_type(p, r.source)
+    for i in 0..props.len() {
+        let prop = props.at(c, i)
+        if (c.get_declaration_modifier_flags_from_symbol(p, prop) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER) != 0 { continue }
+        if limited.id != 0 {
+            let name = c.get_literal_type_from_property(p, prop, ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false)
+            if !c.is_type_assignable_to(p, name, limited) { continue }
+        }
+        let flags = ast.CF_REVERSE_MAPPED
+        if readonly && c.is_readonly_symbol(p, prop) { flags |= ast.CF_READONLY }
+        let inferred = c.new_symbol_ex(ast.SF_PROPERTY | (c.sym_flags(p, prop) & optional), c.sym_name(p, prop), flags)
+        c.set_sym_declarations(inferred, c.sym_declarations(p, prop))
+        c.set_name_type(inferred, c.value_symbol_extra.get(prop.id).name_type)
+        let at = c.reverse_mapped_symbol_links.place(inferred.id)
+        c.reverse_mapped_symbol_links.rows[at].property_type = c.get_type_of_symbol(p, prop)
+        let ct = c.index_type(r.constraint_type).target
+        if (c.flags(ct) & ast.TF_INDEXED_ACCESS) != 0 && (c.flags(c.indexed_access(ct).object_type) & c.flags(c.indexed_access(ct).index_type) & ast.TF_TYPE_PARAMETER) != 0 {
+            let param = c.indexed_access(ct).object_type
+            let mapped = c.replace_indexed_access(p, r.mapped_type, ct, param)
+            c.reverse_mapped_symbol_links.rows[at].mapped_type = mapped
+            c.reverse_mapped_symbol_links.rows[at].constraint_type = c.get_index_type(p, param)
+        } else {
+            c.reverse_mapped_symbol_links.rows[at].mapped_type = r.mapped_type
+            c.reverse_mapped_symbol_links.rows[at].constraint_type = r.constraint_type
+        }
+        c.table_set(members, c.sym_name(p, prop), inferred)
+    }
+    c.set_structured_type_members(p, t, members, Sigs {}, Sigs {}, indices)
 }
 
 // inference.go:1162
 pub fn Checker.get_type_of_reverse_mapped_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getTypeOfReverseMappedSymbol")
+    let cached = c.value_symbol_links.get(symbol.id).resolved_type
+    if cached.id != 0 { return cached }
+    let links = c.reverse_mapped_symbol_links.get(symbol.id)
+    let inferred = c.infer_reverse_mapped_type(p, links.property_type, links.mapped_type, links.constraint_type)
+    let result = if inferred.id != 0 { inferred } else { c.unknown_type }
+    c.value_symbol_links.rows[c.value_symbol_links.place(symbol.id)].resolved_type = result
+    result
 }
 
 // inference.go:1175
 pub fn Checker.get_limited_constraint(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    base.todo("check: getLimitedConstraint")
+    let r = c.reverse_mapped(t)
+    let constraint = c.get_constraint_type_from_mapped_type(p, r.mapped_type)
+    if (c.flags(constraint) & ast.TF_UNION_OR_INTERSECTION) == 0 { return ast.Ty {} }
+    let origin = if (c.flags(constraint) & ast.TF_UNION) != 0 { c.union(constraint).origin } else { constraint }
+    if origin.id == 0 || (c.flags(origin) & ast.TF_INTERSECTION) == 0 { return ast.Ty {} }
+    let types = c.types_of(origin)
+    let filtered: Vec<ast.Ty> = []
+    for i in 0..types.len() {
+        let u = types.at(c, i)
+        if u != r.constraint_type { filtered.push(u) }
+    }
+    let limited = c.get_intersection_type(p, filtered)
+    if limited != c.never_type { return limited }
+    ast.Ty {}
 }
 
 // inference.go:1195
 pub fn Checker.replace_indexed_access(mut c: Checker, p: ast.Program, instantiable: ast.Ty, t: ast.Ty, replacement: ast.Ty) -> ast.Ty {
-    base.todo("check: replaceIndexedAccess")
+    let access = c.indexed_access(t)
+    let sources = c.tys([access.index_type, access.object_type])
+    let zero = c.get_number_literal_type(0.0)
+    let tuple = c.create_tuple_type(p, c.tys([replacement]))
+    let targets = c.tys([zero, tuple])
+    c.instantiate_type(p, instantiable, c.new_type_mapper(sources, targets))
 }
 
 // inference.go:1202
 pub fn Checker.types_definitely_unrelated(mut c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: typesDefinitelyUnrelated")
+    if c.is_tuple_type(p, source) && c.is_tuple_type(p, target) { return c.tuple_types_definitely_unrelated(p, source, target) }
+    c.get_unmatched_property(p, source, target, false, true).id != 0 && c.get_unmatched_property(p, target, source, false, false).id != 0
 }
 
 // inference.go:1212
 pub fn Checker.tuple_types_definitely_unrelated(c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: tupleTypesDefinitelyUnrelated")
+    let s = c.target_tuple(source)
+    let t = c.target_tuple(target)
+    ((t.combined_flags & ast.EF_VARIADIC) == 0 && t.min_length > s.min_length) ||
+        ((t.combined_flags & ast.EF_VARIABLE) == 0 && ((s.combined_flags & ast.EF_VARIABLE) != 0 || t.fixed_length < s.fixed_length))
 }
 
 // inference.go:1219
 pub fn Checker.is_tuple_type_structure_matching(c: Checker, p: ast.Program, t1: ast.Ty, t2: ast.Ty) -> bool {
-    base.todo("check: isTupleTypeStructureMatching")
+    if c.get_type_reference_arity(p, t1) != c.get_type_reference_arity(p, t2) { return false }
+    let a = c.target_tuple(t1)
+    let b = c.target_tuple(t2)
+    for i in 0..a.element_count {
+        if (c.tuple_element_info(a, i).flags & ast.EF_VARIABLE) != (c.tuple_element_info(b, i).flags & ast.EF_VARIABLE) { return false }
+    }
+    true
 }
 
 // inference.go:1231
@@ -432,4 +600,8 @@ priv fn Checker.prefer_covariant_inference(mut c: Checker, p: ast.Program, infos
         }
     }
     true
+}
+
+priv fn reverse_inference_key(source: ast.Ty, target: ast.Ty, constraint: ast.Ty) -> Key {
+    Key { lo: (source.id.to_u64() << 32) | target.id.to_u64(), hi: constraint.id.to_u64() }
 }
