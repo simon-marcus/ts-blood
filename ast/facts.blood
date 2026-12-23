@@ -1,0 +1,109 @@
+namespace ast
+
+pub const ATOM_THIS: Atom = Atom { id: 1 }
+pub const ATOM_DEFER: Atom = Atom { id: 2 }
+pub const ATOM_SOURCE: Atom = Atom { id: 3 }
+
+pub fn Tree.is_this_identifier(t: Tree, n: Node) -> bool {
+    t.kind(n) is .Identifier && t.identifier_text(n) == ATOM_THIS
+}
+pub fn Tree.is_import_call(t: Tree, n: Node) -> bool {
+    if t.kind(n) != Kind.CallExpression { return false }
+    let e = t.call_expression_expression(n)
+    if t.kind(e) is .ImportKeyword { return true }
+    if t.kind(e) != Kind.MetaProperty || t.meta_property_keyword_token(e) != Kind.ImportKeyword { return false }
+    let name = t.text(t.meta_property_name(e))
+    name == ATOM_DEFER || name == ATOM_SOURCE
+}
+
+priv fn when(condition: bool, fact: u32) -> u32 { if condition { fact } else { 0 } }
+priv fn erased(id: u32) -> u32 { when(id != 0, SUB_CONTAINS_TYPE_SCRIPT) }
+priv fn async_facts(t: Tree, n: Node) -> u32 {
+    if !t.has_syntactic_modifier(n, MF_ASYNC) { return 0 }
+    if t.asterisk_token(n).id != 0 { SUB_CONTAINS_FOR_AWAIT_OR_ASYNC_GENERATOR } else { SUB_CONTAINS_ANY_AWAIT }
+}
+
+priv fn propagated(t: Tree, n: Node) -> u32 {
+    let f = t.subtree_facts(n)
+    match t.kind(n) {
+        .CatchClause => f & ~SUB_EXCLUSIONS_CATCH_CLAUSE,
+        .VariableDeclarationList => f & ~SUB_EXCLUSIONS_VARIABLE_DECLARATION_LIST,
+        .ObjectBindingPattern | .ArrayBindingPattern => f & ~SUB_EXCLUSIONS_BINDING_PATTERN,
+        .FunctionDeclaration | .FunctionExpression | .Constructor => f & ~SUB_EXCLUSIONS_FUNCTION,
+        .MethodDeclaration | .GetAccessor | .SetAccessor => (f & ~SUB_EXCLUSIONS_METHOD) | propagated(t, t.name(n)),
+        .PropertyDeclaration => (f & ~SUB_EXCLUSIONS_PROPERTY) | propagated(t, t.name(n)),
+        .ModuleDeclaration => f & ~SUB_EXCLUSIONS_MODULE,
+        .ArrowFunction => f & ~SUB_EXCLUSIONS_ARROW_FUNCTION,
+        .ObjectLiteralExpression => f & ~SUB_EXCLUSIONS_OBJECT_LITERAL,
+        _ => f
+    }
+}
+
+priv fn list_facts(t: Tree, l: List) -> u32 {
+    let f: u32 = 0
+    for i in 0..t.list_len(l) { f |= propagated(t, t.list_at(l, i)) }
+    f
+}
+priv fn binding_facts(t: Tree, l: List, object: bool) -> u32 {
+    let f = list_facts(t, l)
+    if object && (f & SUB_CONTAINS_REST_OR_SPREAD) != 0 {
+        f |= SUB_CONTAINS_OBJECT_REST_OR_SPREAD | SUB_CONTAINS_ES_OBJECT_REST_OR_SPREAD
+    }
+    f & ~SUB_CONTAINS_REST_OR_SPREAD
+}
+pub fn Tree.get_target_of_binding_or_assignment_element(t: Tree, n: Node) -> Node {
+    match t.kind(n) {
+        .Parameter | .VariableDeclaration | .BindingElement | .ShorthandPropertyAssignment => t.name(n),
+        .PropertyAssignment => t.get_target_of_binding_or_assignment_element(t.initializer(n)),
+        .SpreadAssignment | .SpreadElement => t.get_target_of_binding_or_assignment_element(t.expression(n)),
+        .MethodDeclaration | .GetAccessor | .SetAccessor => Node {},
+        .BinaryExpression if t.kind(t.binary_expression_operator_token(n)) is .EqualsToken =>
+            t.get_target_of_binding_or_assignment_element(t.binary_expression_left(n)),
+        _ => n
+    }
+}
+pub fn Tree.contains_object_rest_or_spread(t: Tree, n: Node) -> bool {
+    let facts = t.subtree_facts(n)
+    if (facts & SUB_CONTAINS_OBJECT_REST_OR_SPREAD) != 0 { return true }
+    if (facts & SUB_CONTAINS_ES_OBJECT_REST_OR_SPREAD) == 0 { return false }
+    let l = if t.kind(n) is .ObjectLiteralExpression { t.object_literal_expression_properties(n) } else { t.elements(n) }
+    for i in 0..t.list_len(l) {
+        let target = t.get_target_of_binding_or_assignment_element(t.list_at(l, i))
+        if (t.kind(target) is .ArrayLiteralExpression | .ObjectLiteralExpression) && t.contains_object_rest_or_spread(target) { return true }
+    }
+    false
+}
+priv fn binary_facts(t: Tree, n: Node) -> u32 {
+    let left = t.binary_expression_left(n)
+    let op = t.kind(t.binary_expression_operator_token(n))
+    if op is .InKeyword && t.kind(left) is .PrivateIdentifier {
+        return SUB_CONTAINS_CLASS_FIELDS | SUB_CONTAINS_PRIVATE_IDENTIFIER_IN_EXPRESSION
+    }
+    if op is .EqualsToken && (t.kind(left) is .ArrayLiteralExpression | .ObjectLiteralExpression) && t.contains_object_rest_or_spread(left) {
+        return SUB_CONTAINS_OBJECT_REST_OR_SPREAD
+    }
+    0
+}
+
+/// During construction this can compute on demand. Cache bottom-up once the parser is done editing.
+pub fn Tree.subtree_facts(t: Tree, n: Node) -> u32 {
+    if n.id == 0 { return 0 }
+    if t.kind(n) is .Identifier { return SUB_CONTAINS_IDENTIFIER }
+    let f = t.aux[n.id.to_u64()]
+    if (f & SUB_FACTS_COMPUTED) != 0 { f & ~SUB_FACTS_COMPUTED } else { compute_facts(t, n) }
+}
+
+pub fn Tree.aggregate_subtree_facts(mut t: Tree, n: Node) -> u32 {
+    if n.id == 0 { return 0 }
+    if t.kind(n) is .Identifier { return SUB_CONTAINS_IDENTIFIER }
+    let c = t.children(n)
+    loop {
+        let child = t.next_child(mut c)
+        if child.id == 0 { break }
+        let _ = t.aggregate_subtree_facts(child)
+    }
+    let f = compute_facts(t, n)
+    t.aux[n.id.to_u64()] = f | SUB_FACTS_COMPUTED
+    f
+}
+pub fn Program.subtree_facts(p: Program, n: Node) -> u32 { p.tree.subtree_facts(n) }

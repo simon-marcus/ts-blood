@@ -281,7 +281,87 @@ def syntax(layouts):
     write("setters", setters)
 
 
+
+def facts(layouts):
+    # Keep the exact Go choice of propagated vs erased vs ignored children.
+    methods = dict(re.findall(r"(?ms)^func \(node \*(\w+)\) computeSubtreeFacts\(\) SubtreeFacts \{\n(.*?)^}", SOURCE))
+    out = ["priv fn compute_facts(t: Tree, n: Node) -> u32 {", "    match t.kind(n) {"]
+    for cases, flag in re.findall(r"case ([\w,\s]+):\s+return SubtreeContains(\w+)", methods["Token"]):
+        keys = re.findall(r"Kind(\w+)", cases)
+        out.append("        " + " | ".join("." + k for k in keys) + " => SUB_CONTAINS_" + snake(flag).upper() + ",")
+    out.append("        .IntrinsicKeyword => SUB_CONTAINS_TYPE_SCRIPT,")
+    for k, (name, args, members, children, masks) in layouts.items():
+        if name not in DEFS or name == "KeywordExpression":
+            continue
+        bases = list(inherited(DEFS[name]))
+        if "TypeSyntaxBase" in bases:
+            out.append(f"        .{k} => SUB_CONTAINS_TYPE_SCRIPT,")
+            continue
+        worker = next((b for b in [name] + bases if b in methods), None)
+        if not worker:
+            continue
+        assert worker != "CompositeBase"
+        body = methods[worker]
+        terms = []
+        for mode, f in re.findall(r"propagate(\w*?)SubtreeFacts\(node\.(\w+)", body):
+            prefix = "constructor_declaration" if k == "Constructor" else snake(k)
+            arg = f"t.{prefix}_{snake(f)}(n)"
+            if mode.startswith("Eraseable"):
+                terms.append(f"erased({arg}.id)")
+            elif args[f] == "List":
+                terms.append(f"list_facts(t, {arg})")
+            else:
+                terms.append(f"propagated(t, {arg})")
+        out.append(f"        .{k} => {{")
+        if "ModifierFlagsAmbient" in body:
+            out.append("            if (t.modifier_flags(n) & MF_AMBIENT) != 0 { return SUB_CONTAINS_TYPE_SCRIPT }")
+        if "node.Body == nil" in body:
+            out.append("            if t.body(n).id == 0 { return SUB_CONTAINS_TYPE_SCRIPT }")
+        if k == "Parameter":
+            out.append("            if t.is_this_identifier(t.name(n)) { return SUB_CONTAINS_TYPE_SCRIPT }")
+        if name in ("ImportSpecifier", "ExportSpecifier", "ImportEqualsDeclaration", "ImportClause"):
+            test = f"t.{snake(k)}_is_type_only(n)"
+            if name == "ImportClause":
+                test = "t.import_clause_phase_modifier(n) is .TypeKeyword"
+            if name == "ImportEqualsDeclaration":
+                test += " || t.kind(t.import_equals_declaration_module_reference(n)) != Kind.ExternalModuleReference"
+            out.append(f"            if {test} {{ return SUB_CONTAINS_TYPE_SCRIPT }}")
+        if name == "HeritageClause":
+            out += ["            let token = t.heritage_clause_token(n)",
+                    "            if token is .ImplementsKeyword { return SUB_CONTAINS_TYPE_SCRIPT }",
+                    "            if token != Kind.ExtendsKeyword { return 0 }"]
+        extra = {
+            "ForInOrOfStatement": f"when(t.{snake(k)}_await_modifier(n).id != 0, SUB_CONTAINS_FOR_AWAIT_OR_ASYNC_GENERATOR)",
+            "CatchClause": "when(t.catch_clause_variable_declaration(n).id == 0, SUB_CONTAINS_MISSING_CATCH_CLAUSE_VARIABLE)",
+            "VariableDeclarationList": "when((t.flags(n) & NF_USING) != 0, SUB_CONTAINS_USING)",
+            "BindingElement": "when(t.binding_element_dot_dot_dot_token(n).id != 0, SUB_CONTAINS_REST_OR_SPREAD)",
+            "ExportAssignment": "when(t.export_assignment_is_export_equals(n), SUB_CONTAINS_TYPE_SCRIPT)",
+            "ExportDeclaration": "when(t.export_declaration_is_type_only(n), SUB_CONTAINS_TYPE_SCRIPT)",
+            "BinaryExpression": "binary_facts(t, n)",
+            "PropertyAccessExpression": "when(t.kind(t.name(n)) != Kind.Identifier, SUB_CONTAINS_PRIVATE_IDENTIFIER_IN_EXPRESSION)",
+            "CallExpression": "when(t.is_import_call(n), SUB_CONTAINS_DYNAMIC_IMPORT)",
+        }.get(name)
+        if "ModifierFlagsAsync" in body:
+            extra = "async_facts(t, n)"
+        if "TokenFlagsContainsInvalidEscape" in body:
+            extra = "when((t.template_flags(n) & TOK_CONTAINS_INVALID_ESCAPE) != 0, SUB_CONTAINS_INVALID_TEMPLATE_ESCAPE)"
+        if extra:
+            terms.append(extra)
+        elif name == "BindingPattern":
+            terms = [f"binding_facts(t, t.elements(n), {str(k == 'ObjectBindingPattern').lower()})"]
+        elif name == "MetaProperty":
+            terms[0] += " & ~SUB_CONTAINS_IDENTIFIER"
+        elif "if " not in body or name in ("EnumDeclaration", "ModuleDeclaration"):
+            terms.extend(dict.fromkeys("SUB_CONTAINS_" + snake(f).upper()
+                                       for f in re.findall(r"SubtreeContains(\w+)", body)))
+        out += ["            " + " |\n                ".join(terms or ["0"]), "        },"]
+    out += ["        _ => 0", "    }", "}"]
+    write("compute_facts", out)
+
+
 if __name__ == "__main__":
     kinds()
     flags()
-    syntax(layout())
+    layouts = layout()
+    syntax(layouts)
+    facts(layouts)
