@@ -98,26 +98,34 @@ priv fn visit_constants(mut worker: check.Checker, p: ast.Program, n: ast.Node, 
     }
 }
 
-/// The baseline is taken from Go's post-emit program. Import elision
-/// visits uses before semantic checking, which can change the origin of
-/// a circularity. Run that resolver walk even in checker-only runs.
-priv fn mark_emit_references(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut workers: Vec<check.Checker>) {
+/// The baseline is taken from Go's post-emit program. Import elision and
+/// declaration emit visit uses before semantic checking, which can change
+/// the origin of a circularity and which copy of a type comes first. Run
+/// those walks of the resolver even in checker-only runs.
+priv fn mark_emit_references(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut workers: Vec<check.Checker>) needs { base.vfs.Files } {
     let opts = c.cfg.resolution
-    if c.cfg.no_emit.is_true() || fixture.no_emit_on_error || opts.emit_declaration_only.is_true() ||
-        opts.verbatim_module_syntax.is_true() || fixture.order == "isolated" { return }
+    if c.cfg.no_emit.is_true() || fixture.no_emit_on_error || fixture.order == "isolated" { return }
+    let host = program.EmitHost { p, cfg: c.cfg }
     let files = p.get_source_files_to_emit(c.cfg, fixture.emit_options)
     for j in 0..files.len() {
         let i = files[files.len()-1-j].to_u64()
-        let f = p.syntax.files[i]
-        if p.syntax.tree.is_in_js_file(f.root) || f.is_json_source_file() { continue }
-        if !blocked.is_empty() {
-            let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), c.cfg.output_options(), p.graph, fixture.emit_options.force_paths())
-            if blocked.contains(p.graph.cs.canonicalize(paths.js_file_path)) { continue }
-        }
         let index = p.assignment.checker[i].to_u64()
-        workers[index].resolver_mark_linked_references_recursively(p.syntax, f.root)
-        if !opts.get_isolated_modules() { visit_constants(mut workers[index], p.syntax, f.root, opts.get_emit_script_target() < .ES2022) }
+        visit_script(c, p, fixture, blocked, mut workers[index], i)
+        if opts.get_emit_declarations() { let _ = host.get_declaration_diagnostics(mut workers[index], i.to_u32(), fixture.emit_options) }
     }
+}
+
+priv fn visit_script(c: CaseInput, p: program.Program, fixture: BaselineCase, blocked: Map<str, bool>, mut worker: check.Checker, i: u64) {
+    let opts = c.cfg.resolution
+    if opts.emit_declaration_only.is_true() || opts.verbatim_module_syntax.is_true() { return }
+    let f = p.syntax.files[i]
+    if p.syntax.tree.is_in_js_file(f.root) || f.is_json_source_file() { return }
+    if !blocked.is_empty() {
+        let paths = emit.sourcemap.get_output_paths_for(f.file_name, false, f.content_mapper(), c.cfg.output_options(), p.graph, fixture.emit_options.force_paths())
+        if blocked.contains(p.graph.cs.canonicalize(paths.js_file_path)) { return }
+    }
+    worker.resolver_mark_linked_references_recursively(p.syntax, f.root)
+    if !opts.get_isolated_modules() { visit_constants(mut worker, p.syntax, f.root, opts.get_emit_script_target() < .ES2022) }
 }
 
 fn case_diagnostics(c: CaseInput, p: program.Program, fixture: BaselineCase, mut ds: program.Diagnostics,
@@ -147,7 +155,9 @@ fn case_diagnostics(c: CaseInput, p: program.Program, fixture: BaselineCase, mut
     }
     if c.cfg.resolution.get_emit_declarations() {
         let host = program.EmitHost { p, cfg: c.cfg }
-        for i in 0..p.syntax.files.len() {
+        // Go's work group of a single thread runs the last file first.
+        for j in 0..p.syntax.files.len() {
+            let i = p.syntax.files.len()-1-j
             let index = p.assignment.checker[i].to_u64()
             let diags = host.get_declaration_diagnostics(mut workers[index], i.to_u32(), fixture.emit_options)
             ds.append_file_check(mut ids, i.to_u32()+1, diags)
