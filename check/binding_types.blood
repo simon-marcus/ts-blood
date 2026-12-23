@@ -25,60 +25,275 @@ pub fn Checker.is_null_or_undefined(mut c: Checker, p: ast.Program, node: ast.No
 
 // checker.go:18227
 pub fn Checker.check_right_hand_side_of_for_of(mut c: Checker, p: ast.Program, statement: ast.Node) -> ast.Ty {
-    base.todo("check: checkRightHandSideOfForOf")
+    let use_ = if p.for_of_statement_await_modifier(statement).id != 0 { ast.ITER_FOR_AWAIT_OF } else { ast.ITER_FOR_OF }
+    let expr = p.tree.expression(statement)
+    let input = c.check_non_null_expression(p, expr)
+    let sent = c.undefined_type
+    c.check_iterated_type_or_element_type(p, use_, input, sent, expr)
 }
 
 // checker.go:18233
 pub fn Checker.get_type_for_binding_element(mut c: Checker, p: ast.Program, declaration: ast.Node) -> ast.Ty {
-    base.todo("check: getTypeForBindingElement")
+    let mode = if has_dot_dot_dot_token(p, declaration) { ast.MODE_REST_BINDING_ELEMENT } else { ast.MODE_NORMAL }
+    let parent = c.get_type_for_binding_element_parent(p, p.parent(p.parent(declaration)), mode)
+    if parent.id != 0 { c.get_binding_element_type_from_parent_type(p, declaration, parent, false) } else { ast.Ty {} }
 }
 
 // checker.go:18244
 pub fn Checker.get_type_for_binding_element_parent(mut c: Checker, p: ast.Program, node: ast.Node, check_mode: u32) -> ast.Ty {
-    base.todo("check: getTypeForBindingElementParent")
+    if check_mode == ast.MODE_NORMAL {
+        let symbol = c.get_symbol_of_declaration(p, node)
+        if symbol.id != 0 {
+            let resolved = c.value_symbol_links.get(symbol.id).resolved_type
+            if resolved.id != 0 && !(c.strict_null_checks && is_optional_declaration(p, node)) { return resolved }
+        }
+    }
+    c.get_type_for_variable_like_declaration(p, node, false, check_mode)
 }
 
 // checker.go:18256
 pub fn Checker.get_binding_element_type_from_parent_type(mut c: Checker, p: ast.Program, declaration: ast.Node, parent_type: ast.Ty, no_tuple_bounds_check: bool) -> ast.Ty {
-    base.todo("check: getBindingElementTypeFromParentType")
+    if c.is_type_any(p, parent_type) { return parent_type }
+    let pattern = p.parent(declaration)
+    let parent = parent_type
+    if c.strict_null_checks && (p.flags(declaration) & ast.NF_AMBIENT) != 0 && p.tree.is_part_of_parameter_declaration(declaration) {
+        parent = c.get_non_nullable_type(p, parent)
+    } else if c.strict_null_checks {
+        let init = p.tree.initializer(p.parent(pattern))
+        if init.id != 0 && !c.has_type_facts(p, c.get_type_of_initializer(p, init), ast.FACT_EQ_UNDEFINED) {
+            parent = c.get_type_with_facts(p, parent, ast.FACT_NE_UNDEFINED)
+        }
+    }
+    let flags = ast.ACCESS_EXPRESSION_POSITION
+    if no_tuple_bounds_check || c.has_default_value(p, declaration) { flags |= ast.ACCESS_ALLOW_MISSING }
+    let t = ast.Ty {}
+    let rest = has_dot_dot_dot_token(p, declaration)
+    let elements = p.tree.elements(pattern)
+    if p.kind(pattern) == .ObjectBindingPattern {
+        if rest {
+            parent = c.get_reduced_type(p, parent)
+            if (c.flags(parent) & ast.TF_UNKNOWN) != 0 || !c.is_valid_spread_type(p, parent) {
+                let _ = c.error(p, declaration, diag.REST_TYPES_MAY_ONLY_BE_CREATED_FROM_OBJECT_TYPES, [])
+                return c.error_type
+            }
+            let names = Vec.with_capacity<ast.Node>(p.list_len(elements).to_u64())
+            for i in 0..p.list_len(elements) {
+                let e = p.list_at(elements, i)
+                if !has_dot_dot_dot_token(p, e) { names.push(p.tree.property_name_or_name(e)) }
+            }
+            t = c.get_rest_type(p, parent, c.nodes(names), p.symbol(declaration))
+        } else {
+            let name = p.tree.property_name_or_name(declaration)
+            let index = c.get_literal_type_from_property_name(p, name)
+            let declared_type = c.get_indexed_access_type_ex(p, parent, index, flags, name, TypeAlias {})
+            t = c.get_flow_type_of_destructuring(p, declaration, declared_type)
+        }
+    } else {
+        assert p.kind(pattern) == .ArrayBindingPattern
+        let use_ = ast.ITER_DESTRUCTURING | (if rest { 0 } else { ast.ITER_POSSIBLY_OUT_OF_BOUNDS })
+        let sent = c.undefined_type
+        let element = c.check_iterated_type_or_element_type(p, use_, parent, sent, pattern)
+        let index: u32 = 0
+        while index < p.list_len(elements) && p.list_at(elements, index) != declaration { index += 1 }
+        assert index < p.list_len(elements)
+        if rest {
+            let constraint = c.map_type(p, parent, { c, p, u =>
+                if (c.flags(u) & ast.TF_INSTANTIABLE_NON_PRIMITIVE) != 0 { c.get_base_constraint_or_type(p, u) } else { u }
+            })
+            if c.every_type(p, constraint, { c, p, u => c.is_tuple_type(p, u) }) {
+                t = c.map_type(p, constraint, { c, p, u => c.slice_tuple_type(p, u, index, 0) })
+            } else { t = c.create_array_type(p, element) }
+        } else if c.is_array_like_type(p, parent) {
+            let key = c.get_number_literal_type(index.to_f64())
+            let declared_type = c.get_indexed_access_type_or_undefined(p, parent, key, flags, p.tree.name(declaration), TypeAlias {})
+            t = c.get_flow_type_of_destructuring(p, declaration, if declared_type.id == 0 { c.error_type } else { declared_type })
+        } else { t = element }
+    }
+    if p.tree.initializer(declaration).id == 0 { return t }
+    if p.tree.type_node(p.tree.walk_up_binding_elements_and_patterns(declaration)).id != 0 {
+        if c.strict_null_checks && !c.has_type_facts(p, c.check_declaration_initializer(p, declaration, ast.MODE_NORMAL, ast.Ty {}), ast.FACT_IS_UNDEFINED) {
+            return c.get_non_undefined_type(p, t)
+        }
+        return t
+    }
+    let defined = c.get_non_undefined_type(p, t)
+    let init = c.check_declaration_initializer(p, declaration, ast.MODE_NORMAL, ast.Ty {})
+    c.widen_type_inferred_from_initializer(p, declaration, c.get_union_type_ex(p, [defined, init], .Subtype, TypeAlias {}, ast.Ty {}))
 }
 
 // checker.go:18341
 pub fn Checker.get_rest_type(mut c: Checker, p: ast.Program, source: ast.Ty, properties: Nodes, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getRestType")
+    let t = c.filter_type(p, source, { c, p, u => (c.flags(u) & ast.TF_NULLABLE) == 0 })
+    if (c.flags(t) & ast.TF_NEVER) != 0 { return c.empty_object_type }
+    if (c.flags(t) & ast.TF_UNION) != 0 {
+        return c.map_type(p, t, { c, p, u => c.get_rest_type(p, u, properties, symbol) })
+    }
+    let keys = Vec.with_capacity<ast.Ty>(properties.len().to_u64())
+    for i in 0..properties.len() { keys.push(c.get_literal_type_from_property_name(p, properties.at(c, p, i))) }
+    let omitted = c.get_union_type(p, keys)
+    let spreadable: Vec<ast.Sym> = []
+    let excluded: Vec<ast.Ty> = []
+    let props = c.get_properties_of_type(p, t)
+    for i in 0..props.len() {
+        let prop = props.at(c, i)
+        let key = c.get_literal_type_from_property(p, prop, ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false)
+        if !c.is_type_assignable_to(p, key, omitted) && (c.get_declaration_modifier_flags_from_symbol(p, prop) & (ast.MF_PRIVATE | ast.MF_PROTECTED)) == 0 &&
+            c.is_spreadable_property(p, prop) { spreadable.push(prop) }
+        else { excluded.push(key) }
+    }
+    if c.is_generic_object_type(p, t) || c.is_generic_index_type(p, omitted) {
+        if !excluded.is_empty() {
+            let all = Vec.with_capacity<ast.Ty>(excluded.len() + 1)
+            all.push(omitted)
+            for u in excluded { all.push(u) }
+            omitted = c.get_union_type(p, all)
+        }
+        if (c.flags(omitted) & ast.TF_NEVER) != 0 { return t }
+        let alias = c.global_symbol(p, .Omit)
+        if alias.id == 0 { return c.error_type }
+        return c.get_type_alias_instantiation(p, alias, c.tys([t, omitted]), TypeAlias {})
+    }
+    let members = c.new_table()
+    for prop in spreadable { c.table_set(members, c.sym_name(p, prop), c.get_spread_symbol(p, prop, false)) }
+    let result = c.new_anonymous_type(p, symbol, members, Sigs {}, Sigs {}, c.get_index_infos_of_type(p, t))
+    c.set_object_flags(result, c.object_flags(result) | ast.OF_OBJECT_REST_TYPE)
+    result
 }
 
 // checker.go:18398
 pub fn Checker.get_flow_type_of_destructuring(mut c: Checker, p: ast.Program, node: ast.Node, declared_type: ast.Ty) -> ast.Ty {
-    base.todo("check: getFlowTypeOfDestructuring")
+    let reference = c.get_synthetic_element_access(p, node)
+    if reference.id != 0 { c.get_flow_type_of_reference(p, reference, declared_type) } else { declared_type }
 }
 
 // checker.go:18406
 pub fn Checker.get_synthetic_element_access(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getSyntheticElementAccess")
+    let parent = c.get_parent_element_access(p, node)
+    if parent.id == 0 || c.get_flow_node_of_node(p, parent).id == 0 { return ast.Node {} }
+    let (name, ok) = c.get_destructuring_property_name(p, node)
+    if !ok { return ast.Node {} }
+    let literal = c.made_nodes.new_string_literal(name, 0)
+    c.made_nodes.set_span(literal, p.span(node))
+    let lhs = parent
+    if !c.read(p).is_left_hand_side_expression(parent) {
+        lhs = c.made_nodes.new_parenthesized_expression(parent)
+        c.made_nodes.set_span(lhs, p.span(node))
+    }
+    let result = c.made_nodes.new_element_access_expression(lhs, ast.Node {}, literal, 0)
+    c.made_nodes.set_span(result, p.span(node))
+    c.made_nodes.set_parent(literal, result)
+    c.made_nodes.set_parent(result, node)
+    if lhs != parent { c.made_nodes.set_parent(lhs, result) }
+    let flow = c.get_flow_node_of_node(p, parent)
+    c.made_nodes.set_flow_node(result, flow)
+    result
 }
 
 // checker.go:18431
 pub fn Checker.get_parent_element_access(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getParentElementAccess")
+    let ancestor = p.parent(p.parent(node))
+    match p.kind(ancestor) {
+        .BindingElement | .PropertyAssignment => c.get_synthetic_element_access(p, ancestor),
+        .ArrayLiteralExpression => c.get_synthetic_element_access(p, p.parent(node)),
+        .VariableDeclaration => p.tree.initializer(ancestor),
+        .BinaryExpression => p.binary_expression_right(ancestor),
+        _ => ast.Node {}
+    }
 }
 
 // checker.go:18453
 pub fn Checker.get_type_from_binding_pattern(mut c: Checker, p: ast.Program, pattern: ast.Node, include_pattern_in_type: bool, report_errors: bool) -> ast.Ty {
-    base.todo("check: getTypeFromBindingPattern")
+    if include_pattern_in_type { c.contextual_binding_patterns.push(pattern) }
+    let result = if p.kind(pattern) == .ObjectBindingPattern {
+        c.get_type_from_object_binding_pattern(p, pattern, include_pattern_in_type, report_errors)
+    } else { c.get_type_from_array_binding_pattern(p, pattern, include_pattern_in_type, report_errors) }
+    if include_pattern_in_type { c.contextual_binding_patterns.truncate(c.contextual_binding_patterns.len() - 1) }
+    result
 }
 
 // checker.go:18470
 pub fn Checker.get_type_from_object_binding_pattern(mut c: Checker, p: ast.Program, pattern: ast.Node, include_pattern_in_type: bool, report_errors: bool) -> ast.Ty {
-    base.todo("check: getTypeFromObjectBindingPattern")
+    let members = c.new_table()
+    let index = IndexInfo {}
+    let flags = ast.OF_OBJECT_LITERAL | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL
+    let elements = p.tree.elements(pattern)
+    for i in 0..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        let name = p.tree.property_name_or_name(e)
+        if has_dot_dot_dot_token(p, e) {
+            index = c.new_index_info(c.string_type, c.any_type, false, ast.Node {}, Nodes {})
+            continue
+        }
+        let t = c.get_literal_type_from_property_name(p, name)
+        if !c.is_type_usable_as_property_name(p, t) {
+            flags |= ast.OF_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES
+            continue
+        }
+        let text = c.get_property_name_from_type(p, t)
+        let sym_flags = ast.SF_PROPERTY | (if p.tree.initializer(e).id != 0 { ast.SF_OPTIONAL } else { 0 })
+        let s = c.new_symbol(sym_flags, text)
+        let at = c.value_symbol_links.place(s.id)
+        c.value_symbol_links.rows[at].resolved_type = c.get_type_from_binding_element(p, e, include_pattern_in_type, report_errors)
+        c.table_set(members, c.sym_name(p, s), s)
+    }
+    let infos = if index.id == 0 { IndexInfos {} } else { c.index_infos([index]) }
+    let result = c.new_anonymous_type(p, ast.Sym {}, members, Sigs {}, Sigs {}, infos)
+    c.set_object_flags(result, c.object_flags(result) | flags)
+    if include_pattern_in_type {
+        c.pattern_for_type.set(id_key(result.id), pattern)
+        c.set_object_flags(result, c.object_flags(result) | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    }
+    result
 }
 
 // checker.go:18506
 pub fn Checker.get_type_from_array_binding_pattern(mut c: Checker, p: ast.Program, pattern: ast.Node, include_pattern_in_type: bool, report_errors: bool) -> ast.Ty {
-    base.todo("check: getTypeFromArrayBindingPattern")
+    let elements = p.tree.elements(pattern)
+    let count = p.list_len(elements)
+    let rest = ast.Node {}
+    if count != 0 {
+        let last = p.list_at(elements, count - 1)
+        if p.kind(last) == .BindingElement && has_dot_dot_dot_token(p, last) { rest = last }
+    }
+    if count == 0 || (count == 1 && rest.id != 0) {
+        if c.language_version >= .ES2015 { return c.create_iterable_type(p, c.any_type) }
+        return c.any_array_type
+    }
+    let minimum = count
+    while minimum != 0 {
+        let e = p.list_at(elements, minimum - 1)
+        if e != rest && p.tree.name(e).id != 0 && !c.has_default_value(p, e) { break }
+        minimum -= 1
+    }
+    let types = Vec.with_capacity<ast.Ty>(count.to_u64())
+    let infos = Vec.with_capacity<TupleElementInfo>(count.to_u64())
+    for i in 0..count {
+        let e = p.list_at(elements, i)
+        let t = if p.tree.name(e).id == 0 { c.any_type } else { c.get_type_from_binding_element(p, e, include_pattern_in_type, report_errors) }
+        let flags = if e == rest { ast.EF_REST } else if i >= minimum { ast.EF_OPTIONAL } else { ast.EF_REQUIRED }
+        types.push(t)
+        infos.push(TupleElementInfo { flags })
+    }
+    let result = c.create_tuple_type_ex(p, c.tys(types), infos, false)
+    if include_pattern_in_type {
+        result = c.clone_type_reference(result)
+        c.pattern_for_type.set(id_key(result.id), pattern)
+        c.set_object_flags(result, c.object_flags(result) | ast.OF_CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    }
+    result
 }
 
 // checker.go:18555
 pub fn Checker.get_type_from_binding_element(mut c: Checker, p: ast.Program, element: ast.Node, include_pattern_in_type: bool, report_errors: bool) -> ast.Ty {
-    base.todo("check: getTypeFromBindingElement")
+    let name = p.tree.name(element)
+    if p.tree.initializer(element).id != 0 {
+        let context = if p.tree.is_binding_pattern(name) { c.get_type_from_binding_pattern(p, name, true, false) } else { c.unknown_type }
+        let t = c.check_declaration_initializer(p, element, ast.MODE_NORMAL, context)
+        return c.add_optionality(p, c.get_widened_literal_type_for_initializer(p, element, t))
+    }
+    if p.tree.is_binding_pattern(name) { return c.get_type_from_binding_pattern(p, name, include_pattern_in_type, report_errors) }
+    if report_errors && !c.declaration_belongs_to_private_ambient_member(p, element) {
+        c.report_implicit_any(p, element, c.any_type, .Normal)
+    }
+    if include_pattern_in_type { c.non_inferrable_any_type } else { c.any_type }
 }
