@@ -72,9 +72,8 @@ python3 -B tools/checkcases/test_runner.py
 ```
 
 `check` runs errors, types and symbols in order. `emit` selects js, map
-and sourcemap, and `all` selects both groups. The script and declaration
-passes trap until the transformer pipelines are connected. Declaration
-diagnostics also require the declaration pipeline. Editor-first cases
+and sourcemap, and `all` selects both groups. The program runs script and declaration
+transforms with the assigned checkers. Unfinished passes trap. Editor-first cases
 require the language service. A trap applies to all pending stages of a
 case. Earlier completed stages keep their own results.
 
