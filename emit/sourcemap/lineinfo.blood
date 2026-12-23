@@ -1,0 +1,202 @@
+/// Line information and sourceMappingURL utility, ported from
+/// internal/sourcemap/lineinfo.go, util.go and source.go.
+namespace emit.sourcemap
+
+/// Go: sourcemap.ECMALineInfo.
+pub struct EcmaLineInfo {
+    pub text: Vec<u8>
+    pub line_starts: Vec<u32>
+}
+
+pub fn create_ecma_line_info(text: [u8], move line_starts: Vec<u32>) -> EcmaLineInfo {
+    EcmaLineInfo {
+        text: text.to_vec(),
+        line_starts: move line_starts,
+    }
+}
+
+pub fn EcmaLineInfo.from_str(s: view str) -> EcmaLineInfo {
+    let line_starts = base.text.compute_ecma_line_starts(s)
+    let bytes: [u8] = s
+    create_ecma_line_info(bytes, move line_starts)
+}
+
+pub fn EcmaLineInfo.line_count(li: EcmaLineInfo) -> u64 {
+    li.line_starts.len()
+}
+
+pub fn EcmaLineInfo.line_text(li: EcmaLineInfo, line: u64) -> [u8] from { li } {
+    let pos = li.line_starts[line].to_u64()
+    let end = if line + 1 < li.line_starts.len() {
+        li.line_starts[line + 1].to_u64()
+    } else {
+        li.text.len()
+    }
+    li.text.view_of()[pos..end]
+}
+
+/// Go's unicode.IsSpace: White_Space plus the Latin-1 control spaces.
+pub fn is_go_unicode_space(ch: u32) -> bool {
+    if ch <= 0xFFu32 {
+        return ch == '\t' || ch == '\n' || ch == 0x0Bu32 || ch == 0x0Cu32
+            || ch == '\r' || ch == ' ' || ch == 0x85u32 || ch == 0xA0u32
+    }
+    ch == 0x1680u32
+        || (ch >= 0x2000u32 && ch <= 0x200Au32)
+        || ch == 0x2028u32
+        || ch == 0x2029u32
+        || ch == 0x202Fu32
+        || ch == 0x205Fu32
+        || ch == 0x3000u32
+}
+
+priv fn trim_left_unicode_space(s: [u8]) -> [u8] from { s } {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = base.text.decode_rune(s, i)
+        if !is_go_unicode_space(d.ch) {
+            break
+        }
+        i += d.size
+    }
+    s[i..s.len()]
+}
+
+priv fn trim_right_unicode_space(s: [u8]) -> [u8] from { s } {
+    let end: u64 = s.len()
+    while end > 0 {
+        let d = base.text.decode_last_rune(s[0..end])
+        if !is_go_unicode_space(d.ch) {
+            break
+        }
+        end -= d.size
+    }
+    s[0..end]
+}
+
+priv fn trim_right_line_break(s: [u8]) -> [u8] from { s } {
+    let end: u64 = s.len()
+    while end > 0 {
+        let d = base.text.decode_last_rune(s[0..end])
+        if !base.text.is_line_break(d.ch) {
+            break
+        }
+        end -= d.size
+    }
+    s[0..end]
+}
+
+/// Tries to find the sourceMappingURL comment at the end of a file.
+/// Go: sourcemap.TryGetSourceMappingURL.
+pub fn try_get_source_mapping_url(line_info: EcmaLineInfo) -> str {
+    let count = line_info.line_count()
+    if count == 0 {
+        return ""
+    }
+    let idx: i64 = count.to_i64() - 1
+    while idx >= 0 {
+        let raw = line_info.line_text(idx.to_u64())
+        let left = trim_left_unicode_space(raw)
+        let line = trim_right_line_break(left)
+        if line.len() == 0 {
+            idx -= 1
+            continue
+        }
+        if line.len() < 4 || line[0] != '/' || line[1] != '/'
+            || (line[2] != '#' && line[2] != '@') || line[3] != ' '
+        {
+            break
+        }
+        let rest = line[4..line.len()]
+        let prefix: [u8] = "sourceMappingURL="
+        let has_prefix: bool = rest.len() >= prefix.len()
+        if has_prefix {
+            let i: u64 = 0
+            while i < prefix.len() {
+                if rest[i] != prefix[i] {
+                    has_prefix = false
+                    break
+                }
+                i += 1
+            }
+        }
+        if has_prefix {
+            let url = trim_right_unicode_space(rest[prefix.len()..rest.len()])
+            return std.text.from_utf8_slice(url) ?? ""
+        }
+        idx -= 1
+    }
+    ""
+}
+
+/// Decodes RFC 4648 standard base64 like Go's `base64.StdEncoding.DecodeString`.
+pub fn base64_decode(input: [u8]) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = Vec.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input[i]
+        if b != '\r' && b != '\n' {
+            clean.push(b)
+        }
+    }
+    let n = clean.len()
+    if n % 4 != 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let c0 = clean[i]
+        let c1 = clean[i + 1]
+        let c2 = clean[i + 2]
+        let c3 = clean[i + 3]
+        let v0 = base64_value(c0)
+        let v1 = base64_value(c1)
+        if v0 < 0 || v1 < 0 {
+            return .None
+        }
+        if c2 == '=' {
+            if c3 != '=' || i + 4 != n {
+                return .None
+            }
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+        } else if c3 == '=' {
+            if i + 4 != n {
+                return .None
+            }
+            let v2 = base64_value(c2)
+            if v2 < 0 {
+                return .None
+            }
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push_byte((((v1 & 0xF) << 4) | (v2 >> 2)).to_u8())
+        } else {
+            let v2 = base64_value(c2)
+            let v3 = base64_value(c3)
+            if v2 < 0 || v3 < 0 {
+                return .None
+            }
+            out.push_byte(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push_byte((((v1 & 0xF) << 4) | (v2 >> 2)).to_u8())
+            out.push_byte((((v2 & 0x3) << 6) | v3).to_u8())
+        }
+        i += 4
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn base64_value(ch: u8) -> i32 {
+    if ch >= 'A' && ch <= 'Z' { return (ch - 'A').to_i32() }
+    if ch >= 'a' && ch <= 'z' { return (ch - 'a' + 26).to_i32() }
+    if ch >= '0' && ch <= '9' { return (ch - '0' + 52).to_i32() }
+    if ch == '+' { return 62 }
+    if ch == '/' { return 63 }
+    -1
+}
+
+/// Go: internal/sourcemap/source.go Source interface. The emitter's source
+/// file satisfies this shape: raw bytes, file name and ECMA line starts.
+pub trait Source {
+    fn text(s: Self) -> [u8]
+    fn file_name(s: Self) -> view str
+    fn ecma_line_map(s: Self) -> [u32]
+}

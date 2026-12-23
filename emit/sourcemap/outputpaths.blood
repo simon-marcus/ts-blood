@@ -1,0 +1,450 @@
+/// Output file names, ported from internal/outputpaths.
+namespace emit.sourcemap
+
+@derive(Copy, Eq)
+pub enum Tristate {
+    Unknown
+    False
+    True
+}
+
+pub fn Tristate.is_true(t: Tristate) -> bool { t is .True }
+pub fn Tristate.is_false(t: Tristate) -> bool { t is .False }
+
+@derive(Copy, Eq)
+pub enum JsxEmit {
+    None
+    Preserve
+    React
+    ReactNative
+    ReactJSX
+    ReactJSXDev
+}
+
+/// The subset of Go's core.CompilerOptions used by output file naming.
+pub struct OutputPathsOptions {
+    pub root_dir: str = ""
+    pub out_dir: str = ""
+    pub declaration_dir: str = ""
+    pub config_file_path: str = ""
+    pub ts_build_info_file: str = ""
+    pub jsx: JsxEmit = .None
+    pub emit_declaration_only: Tristate = .Unknown
+    pub declaration: Tristate = .Unknown
+    pub composite: Tristate = .Unknown
+    pub declaration_map: Tristate = .Unknown
+    pub source_map: Tristate = .Unknown
+    pub inline_source_map: Tristate = .Unknown
+    pub incremental: Tristate = .Unknown
+    pub build: Tristate = .Unknown
+}
+
+pub fn OutputPathsOptions.get_emit_declarations(o: OutputPathsOptions) -> bool {
+    o.declaration.is_true() || o.composite.is_true()
+}
+
+pub fn OutputPathsOptions.get_are_declaration_maps_enabled(o: OutputPathsOptions) -> bool {
+    o.declaration_map.is_true() && o.get_emit_declarations()
+}
+
+pub fn OutputPathsOptions.is_incremental(o: OutputPathsOptions) -> bool {
+    o.incremental.is_true() || o.composite.is_true()
+}
+
+pub trait OutputPathsHost {
+    fn common_source_directory(h: Self) -> str
+    fn content_mapper_extension_for_file_name(h: Self, file_name: view str) -> str
+    fn content_mapper_extension_rewrites(h: Self) -> [base.path.ExtensionRewrite]
+    fn case_sensitivity(h: Self) -> base.path.CaseSensitivity
+}
+
+@derive(Eq)
+pub struct OutputPaths {
+    pub js_file_path: str = ""
+    pub source_map_file_path: str = ""
+    pub declaration_file_path: str = ""
+    pub declaration_map_path: str = ""
+    pub external_output_file_path: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct ForceEmitPaths {
+    pub dts: bool = false
+    pub js: bool = false
+    pub declaration_map: bool = false
+}
+
+/// Go: contentmapper.FilterExtensionRewrites.
+pub fn filter_extension_rewrites(
+    rewrites: [base.path.ExtensionRewrite],
+    extension: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> Vec<base.path.ExtensionRewrite> {
+    if !extension.is_empty() {
+        let canonical_extension = case_sensitivity.canonicalize(extension)
+        for i in 0..rewrites.len() {
+            if case_sensitivity.canonicalize(rewrites[i].source) == canonical_extension {
+                return [rewrites[i].clone()]
+            }
+        }
+    }
+    []
+}
+
+/// Go: outputpaths.GetComputedCommonSourceDirectory.
+pub fn get_computed_common_source_directory(
+    emitted_files: [str],
+    current_directory: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    if emitted_files.len() == 0 {
+        return current_directory.to_owned()
+    }
+    case_sensitivity.common_directory_of_files(emitted_files)
+}
+
+/// Go: outputpaths.GetCommonSourceDirectory with a nil check callback.
+pub fn get_common_source_directory(
+    options: OutputPathsOptions,
+    files: () -> Vec<str>,
+    current_directory: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    if !options.root_dir.is_empty() {
+        return options.root_dir.clone()
+    }
+    if !options.config_file_path.is_empty() {
+        return base.path.rooted_file_path_directory(options.config_file_path)
+    }
+    let file_names = files()
+    get_computed_common_source_directory(file_names.view_of(), current_directory, case_sensitivity)
+}
+
+/// Go: outputpaths.GetCommonSourceDirectory with a non-nil check callback.
+pub fn get_common_source_directory_checked(
+    options: OutputPathsOptions,
+    files: () -> Vec<str>,
+    current_directory: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+    check_source_files_belong_to_path: (Vec<str>, view str) -> bool,
+) -> str {
+    if !options.root_dir.is_empty() {
+        let directory = options.root_dir.clone()
+        let check = check_source_files_belong_to_path(files(), directory)
+        let _ = check
+        return directory
+    }
+    if !options.config_file_path.is_empty() {
+        let directory = base.path.rooted_file_path_directory(options.config_file_path)
+        let check = check_source_files_belong_to_path(files(), directory)
+        let _ = check
+        return directory
+    }
+    let file_names = files()
+    get_computed_common_source_directory(file_names.view_of(), current_directory, case_sensitivity)
+}
+
+/// Adapted Go: outputpaths.GetOutputPathsFor. Callers provide the SourceFile's
+/// file name, IsJsonSourceFile and ContentMapper explicitly.
+pub fn get_output_paths_for<H: OutputPathsHost>(
+    file_name: view str,
+    is_json_file: bool,
+    content_mapper: view str,
+    options: OutputPathsOptions,
+    host: H,
+    force: ForceEmitPaths,
+) -> OutputPaths {
+    let own_output_file_path = get_own_emit_output_file_path_for_file_name(
+        file_name,
+        options,
+        host,
+        get_output_extension(file_name, options.jsx),
+    )
+    let is_json_emitted_to_same_location = is_json_file
+        && host.case_sensitivity().compare_file_paths(file_name, own_output_file_path) == 0
+    let paths = OutputPaths {}
+    if !content_mapper.is_empty() {
+        paths.external_output_file_path = get_external_output_file_name(file_name, options, host)
+    }
+    if content_mapper.is_empty()
+        && (force.js || !options.emit_declaration_only.is_true())
+        && !is_json_emitted_to_same_location
+    {
+        paths.js_file_path = own_output_file_path
+        if !is_json_file {
+            paths.source_map_file_path = get_source_map_file_path(paths.js_file_path, options)
+        }
+    }
+    if force.dts || (options.get_emit_declarations() && !is_json_file) {
+        paths.declaration_file_path = get_declaration_emit_output_file_path_for_file_name(file_name, options, host)
+        if options.get_are_declaration_maps_enabled()
+            || (force.declaration_map && options.declaration_map.is_true())
+        {
+            paths.declaration_map_path = base.path.rooted_file_path_append_suffix(paths.declaration_file_path, ".map")
+        }
+    }
+    paths
+}
+
+/// Go: outputpaths.GetOutputJSFileName.
+pub fn get_output_js_file_name<H: OutputPathsHost>(
+    input_file_name: view str,
+    options: OutputPathsOptions,
+    host: H,
+) -> str {
+    if options.emit_declaration_only.is_true()
+        || !host.content_mapper_extension_for_file_name(input_file_name).is_empty()
+    {
+        return ""
+    }
+    let output_file_name = get_output_js_file_name_worker(input_file_name, options, host)
+    if !base.path.rooted_file_path_extension_is(output_file_name, base.path.EXTENSION_JSON)
+        || host.case_sensitivity().compare_file_paths(input_file_name, output_file_name) != 0
+    {
+        return output_file_name
+    }
+    ""
+}
+
+/// Go: outputpaths.GetOutputJSFileNameWorker.
+pub fn get_output_js_file_name_worker<H: OutputPathsHost>(
+    input_file_name: view str,
+    options: OutputPathsOptions,
+    host: H,
+) -> str {
+    let base_out = get_output_file_name_without_changing_extension(input_file_name, options.out_dir, host)
+    base.path.rooted_file_path_change_extension(base_out, get_output_extension(input_file_name, options.jsx))
+}
+
+/// Go: outputpaths.GetOutputDeclarationFileNameWorker.
+pub fn get_output_declaration_file_name_worker<H: OutputPathsHost>(
+    input_file_name: view str,
+    options: OutputPathsOptions,
+    host: H,
+) -> str {
+    let directory: view str = if !options.declaration_dir.is_empty() {
+        options.declaration_dir
+    } else {
+        options.out_dir
+    }
+    let path = get_output_file_name_without_changing_extension(input_file_name, directory, host)
+    change_to_declaration_extension_for_source(path, input_file_name, host)
+}
+
+/// Go: outputpaths.GetExternalOutputFileName.
+pub fn get_external_output_file_name<H: OutputPathsHost>(
+    input_file_name: view str,
+    options: OutputPathsOptions,
+    host: H,
+) -> str {
+    let extension = host.content_mapper_extension_for_file_name(input_file_name)
+    if extension.is_empty() {
+        return ""
+    }
+    let output_path = get_output_file_name_without_changing_extension(input_file_name, options.out_dir, host)
+    match rewrite_content_mapper_extension(output_path, extension, host) {
+        .Some(rewritten) => rewritten,
+        .None => "",
+    }
+}
+
+/// Go: outputpaths.GetOutputExtension.
+pub fn get_output_extension(file_name: view str, jsx: JsxEmit) -> str {
+    if base.path.file_extension_is(file_name, base.path.EXTENSION_JSON) {
+        return base.path.EXTENSION_JSON.clone()
+    }
+    if jsx == JsxEmit.Preserve
+        && (base.path.file_extension_is(file_name, base.path.EXTENSION_JSX)
+            || base.path.file_extension_is(file_name, base.path.EXTENSION_TSX))
+    {
+        return base.path.EXTENSION_JSX.clone()
+    }
+    if base.path.file_extension_is(file_name, base.path.EXTENSION_MTS)
+        || base.path.file_extension_is(file_name, base.path.EXTENSION_MJS)
+    {
+        return base.path.EXTENSION_MJS.clone()
+    }
+    if base.path.file_extension_is(file_name, base.path.EXTENSION_CTS)
+        || base.path.file_extension_is(file_name, base.path.EXTENSION_CJS)
+    {
+        return base.path.EXTENSION_CJS.clone()
+    }
+    base.path.EXTENSION_JS.clone()
+}
+
+/// Go: outputpaths.GetOutputExtensionForFileName.
+pub fn get_output_extension_for_file_name(file_name: view str, jsx: JsxEmit) -> str {
+    get_output_extension(file_name, jsx)
+}
+
+priv fn get_declaration_emit_output_file_path_for_file_name<H: OutputPathsHost>(
+    file: view str,
+    options: OutputPathsOptions,
+    host: H,
+) -> str {
+    let output_dir: view str = if !options.declaration_dir.is_empty() {
+        options.declaration_dir
+    } else if !options.out_dir.is_empty() {
+        options.out_dir
+    } else {
+        ""
+    }
+    if !output_dir.is_empty() {
+        let file_name = get_source_file_name_in_new_dir(
+            file,
+            output_dir,
+            host.common_source_directory(),
+            host.case_sensitivity(),
+        )
+        return change_to_declaration_extension_for_source(file_name, file, host)
+    }
+    change_to_declaration_extension_for_source(file, file, host)
+}
+
+/// Go: outputpaths.ChangeToDeclarationExtension.
+pub fn change_to_declaration_extension<H: OutputPathsHost>(path: view str, host: H) -> str {
+    change_to_declaration_extension_for_source(path, path, host)
+}
+
+priv fn rewrite_content_mapper_extension<H: OutputPathsHost>(
+    path: view str,
+    extension: view str,
+    host: H,
+) -> Option<str> {
+    let rewrites = host.content_mapper_extension_rewrites()
+    let filtered = filter_extension_rewrites(rewrites, extension, host.case_sensitivity())
+    base.path.rooted_file_path_rewrite_extension(path, filtered.view_of(), host.case_sensitivity())
+}
+
+priv fn change_to_declaration_extension_for_source<H: OutputPathsHost>(
+    path: view str,
+    source: view str,
+    host: H,
+) -> str {
+    let extension = host.content_mapper_extension_for_file_name(source)
+    if extension.is_empty() {
+        return change_to_declaration_extension_plain(path)
+    }
+    if rewrite_content_mapper_extension(path, extension, host) is .Some(rewritten) {
+        return change_to_declaration_extension_plain(rewritten)
+    }
+    let stem = base.path.rooted_file_path_remove_extension(path, extension)
+    let suffix: str = ".d"
+    suffix.push(extension)
+    suffix.push(".ts")
+    base.path.file_name_stem_append_suffix(stem, suffix)
+}
+
+priv fn change_to_declaration_extension_plain(path: view str) -> str {
+    let stem: view str = base.path.rooted_file_path_remove_file_extension(path)
+    let final_stem: view str = if stem == path {
+        let empty: [str] = []
+        let extension = base.path.rooted_file_path_any_extension(
+            path,
+            empty,
+            base.path.CaseSensitivity.CaseSensitive,
+        )
+        if !extension.is_empty() {
+            base.path.rooted_file_path_remove_extension(path, extension)
+        } else {
+            stem
+        }
+    } else {
+        stem
+    }
+    let declaration_extension = base.path.rooted_file_path_declaration_emit_extension(path)
+    base.path.file_name_stem_append_suffix(final_stem, declaration_extension)
+}
+
+priv fn get_output_file_name_without_changing_extension<H: OutputPathsHost>(
+    input_file_name: view str,
+    output_directory: view str,
+    host: H,
+) -> str {
+    if !output_directory.is_empty() {
+        let common_source_directory = host.common_source_directory()
+        if host.case_sensitivity().relative_path_from_directory(common_source_directory, input_file_name) is .Some(relative) {
+            return base.path.rooted_directory_path_resolve_relative_file(output_directory, relative)
+        }
+        return input_file_name.to_owned()
+    }
+    input_file_name.to_owned()
+}
+
+/// Go: outputpaths.GetSourceFileNameInNewDir.
+pub fn get_source_file_name_in_new_dir(
+    file_name: view str,
+    new_dir_path: view str,
+    common_source_directory: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    if file_name == common_source_directory {
+        return file_name.to_owned()
+    }
+    if case_sensitivity.relative_file_path_from_directory(common_source_directory, file_name) is .Some(relative) {
+        return base.path.rooted_directory_path_resolve_relative_file(new_dir_path, relative)
+    }
+    file_name.to_owned()
+}
+
+priv fn get_own_emit_output_file_path_for_file_name<H: OutputPathsHost>(
+    file_name: view str,
+    options: OutputPathsOptions,
+    host: H,
+    extension: view str,
+) -> str {
+    let emit_output_file_path: str = if !options.out_dir.is_empty() {
+        let common_source_directory = host.common_source_directory()
+        get_source_file_name_in_new_dir(
+            file_name,
+            options.out_dir,
+            common_source_directory,
+            host.case_sensitivity(),
+        )
+    } else {
+        file_name.to_owned()
+    }
+    let stem = base.path.rooted_file_path_remove_file_extension(emit_output_file_path)
+    base.path.file_name_stem_append_suffix(stem, extension)
+}
+
+/// Go: outputpaths.GetSourceMapFilePath.
+pub fn get_source_map_file_path(js_file_path: view str, options: OutputPathsOptions) -> str {
+    if options.source_map.is_true() && !options.inline_source_map.is_true() {
+        return base.path.rooted_file_path_append_suffix(js_file_path, ".map")
+    }
+    ""
+}
+
+/// Go: outputpaths.GetBuildInfoFileName.
+pub fn get_build_info_file_name(
+    options: OutputPathsOptions,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> str {
+    if !options.is_incremental() && !options.build.is_true() {
+        return ""
+    }
+    if !options.ts_build_info_file.is_empty() {
+        return options.ts_build_info_file.clone()
+    }
+    if options.config_file_path.is_empty() {
+        return ""
+    }
+    let config_file_name: view str = options.config_file_path
+    let build_info_file_name: str = if !options.out_dir.is_empty() {
+        if !options.root_dir.is_empty() {
+            if case_sensitivity.relative_path_from_directory(options.root_dir, config_file_name) is .Some(relative) {
+                base.path.rooted_directory_path_resolve_relative_file(options.out_dir, relative)
+            } else {
+                config_file_name.to_owned()
+            }
+        } else {
+            let base_name = base.path.rooted_file_path_base_name(config_file_name)
+            base.path.rooted_directory_path_resolve_file(options.out_dir, base_name)
+        }
+    } else {
+        config_file_name.to_owned()
+    }
+    let stem = base.path.rooted_file_path_remove_file_extension(build_info_file_name)
+    base.path.file_name_stem_append_suffix(stem, base.path.EXTENSION_TSBUILDINFO)
+}

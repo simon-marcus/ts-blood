@@ -1,0 +1,214 @@
+namespace emit.sourcemap
+
+pub const MISSING_SOURCE: i64 = -1
+pub const MISSING_NAME: i64 = -1
+pub const MISSING_LINE_OR_COLUMN: i64 = -1
+pub const MISSING_UTF16_COLUMN: i64 = -1
+
+/// Go: sourcemap.Mapping. All line, column and index fields are Go ints.
+@derive(Copy, Eq)
+pub struct Mapping {
+    pub generated_line: i64 = 0
+    pub generated_character: i64 = 0
+    pub source_index: i64 = MISSING_SOURCE
+    pub source_line: i64 = MISSING_LINE_OR_COLUMN
+    pub source_character: i64 = MISSING_UTF16_COLUMN
+    pub name_index: i64 = MISSING_NAME
+}
+
+pub fn Mapping.is_source_mapping(m: Mapping) -> bool {
+    m.source_index != MISSING_SOURCE
+        && m.source_line != MISSING_LINE_OR_COLUMN
+        && m.source_character != MISSING_UTF16_COLUMN
+}
+
+/// Go: sourcemap.MappingsDecoder. Ported one call per generated mapping, in order.
+pub struct MappingsDecoder {
+    priv mappings: str
+    priv done: bool = false
+    priv pos: u64 = 0
+    priv generated_line: i64 = 0
+    priv generated_character: i64 = 0
+    priv source_index: i64 = 0
+    priv source_line: i64 = 0
+    priv source_character: i64 = 0
+    priv name_index: i64 = 0
+    priv error: Option<str> = .None
+}
+
+pub fn decode_mappings(move mappings: str) -> MappingsDecoder {
+    MappingsDecoder { mappings: move mappings }
+}
+
+pub fn MappingsDecoder.mappings_string(d: MappingsDecoder) -> view str from { d } {
+    d.mappings
+}
+
+pub fn MappingsDecoder.pos(d: MappingsDecoder) -> u64 {
+    d.pos
+}
+
+pub fn MappingsDecoder.error(d: MappingsDecoder) -> Option<view str> from { d } {
+    match d.error {
+        .Some(e) => .Some(e),
+        .None => .None,
+    }
+}
+
+pub fn MappingsDecoder.state(d: MappingsDecoder) -> Mapping {
+    capture_mapping(d, true, true)
+}
+
+priv fn capture_mapping(d: MappingsDecoder, has_source: bool, has_name: bool) -> Mapping {
+    Mapping {
+        generated_line: d.generated_line,
+        generated_character: d.generated_character,
+        source_index: if has_source { d.source_index } else { MISSING_SOURCE },
+        source_line: if has_source { d.source_line } else { MISSING_LINE_OR_COLUMN },
+        source_character: if has_source { d.source_character } else { MISSING_UTF16_COLUMN },
+        name_index: if has_name { d.name_index } else { MISSING_NAME },
+    }
+}
+
+priv fn stop_iterating(mut d: MappingsDecoder) -> Option<Mapping> {
+    d.done = true
+    .None
+}
+
+priv fn set_error(mut d: MappingsDecoder, msg: view str) {
+    d.error = .Some(msg.to_owned())
+}
+
+priv fn set_error_and_stop(mut d: MappingsDecoder, msg: view str) -> Option<Mapping> {
+    set_error(mut d, msg)
+    stop_iterating(mut d)
+}
+
+priv fn has_reported_error(d: MappingsDecoder) -> bool {
+    d.error.is_some()
+}
+
+priv fn is_segment_end(d: MappingsDecoder) -> bool {
+    d.pos == d.mappings.len() || d.mappings.byte(d.pos) == ',' || d.mappings.byte(d.pos) == ';'
+}
+
+priv fn base64_vlq_format_decode(mut d: MappingsDecoder) -> i64 {
+    let more_digits: bool = true
+    let shift_count: u64 = 0
+    let value: u64 = 0
+    while more_digits {
+        if d.pos >= d.mappings.len() {
+            set_error(mut d, "Error in decoding base64VLQFormatDecode, past the mapping string")
+            return -1
+        }
+        let ch = d.mappings.byte(d.pos)
+        let current_byte = base64_val(ch)
+        if current_byte == -1 {
+            set_error(mut d, "Invalid character in VLQ")
+            return -1
+        }
+        d.pos += 1
+        more_digits = (current_byte & 32) != 0
+        if shift_count < 64 {
+            value = value | ((current_byte & 31).to_u64() << shift_count)
+        }
+        shift_count += 5
+    }
+    let signed: i64 = value.cast_signed()
+    if (signed & 1) == 0 {
+        return signed >> 1
+    }
+    -(signed >> 1)
+}
+
+/// Go: MappingsDecoder.Next. Returns None once the iterator is done or an error was reported.
+pub fn MappingsDecoder.next(mut d: MappingsDecoder) -> Option<Mapping> {
+    while !d.done && d.pos < d.mappings.len() {
+        let ch = d.mappings.byte(d.pos)
+        if ch == ';' {
+            // new line
+            d.generated_line = d.generated_line.wrapping_add(1)
+            d.generated_character = 0
+            d.pos += 1
+            continue
+        }
+        if ch == ',' {
+            // Next entry is on same line - no action needed
+            d.pos += 1
+            continue
+        }
+        let has_source: bool = false
+        let has_name: bool = false
+        let delta_gc = base64_vlq_format_decode(mut d)
+        d.generated_character = d.generated_character.wrapping_add(delta_gc)
+        if has_reported_error(d) {
+            return stop_iterating(mut d)
+        }
+        if d.generated_character < 0 {
+            return set_error_and_stop(mut d, "Invalid generatedCharacter found")
+        }
+
+        if !is_segment_end(d) {
+            has_source = true
+            let delta_si = base64_vlq_format_decode(mut d)
+            d.source_index = d.source_index.wrapping_add(delta_si)
+            if has_reported_error(d) {
+                return stop_iterating(mut d)
+            }
+            if d.source_index < 0 {
+                return set_error_and_stop(mut d, "Invalid sourceIndex found")
+            }
+            if is_segment_end(d) {
+                return set_error_and_stop(mut d, "Unsupported Format: No entries after sourceIndex")
+            }
+
+            let delta_sl = base64_vlq_format_decode(mut d)
+            d.source_line = d.source_line.wrapping_add(delta_sl)
+            if has_reported_error(d) {
+                return stop_iterating(mut d)
+            }
+            if d.source_line < 0 {
+                return set_error_and_stop(mut d, "Invalid sourceLine found")
+            }
+            if is_segment_end(d) {
+                return set_error_and_stop(mut d, "Unsupported Format: No entries after sourceLine")
+            }
+
+            let delta_sc = base64_vlq_format_decode(mut d)
+            d.source_character = d.source_character.wrapping_add(delta_sc)
+            if has_reported_error(d) {
+                return stop_iterating(mut d)
+            }
+            if d.source_character < 0 {
+                return set_error_and_stop(mut d, "Invalid sourceCharacter found")
+            }
+
+            if !is_segment_end(d) {
+                has_name = true
+                let delta_ni = base64_vlq_format_decode(mut d)
+                d.name_index = d.name_index.wrapping_add(delta_ni)
+                if has_reported_error(d) {
+                    return stop_iterating(mut d)
+                }
+                if d.name_index < 0 {
+                    return set_error_and_stop(mut d, "Invalid nameIndex found")
+                }
+                if !is_segment_end(d) {
+                    return set_error_and_stop(mut d, "Unsupported Error Format: Entries after nameIndex")
+                }
+            }
+        }
+
+        return .Some(capture_mapping(d, has_source, has_name))
+    }
+    stop_iterating(mut d)
+}
+
+priv fn base64_val(ch: u8) -> i32 {
+    if ch >= 'A' && ch <= 'Z' { return (ch - 'A').to_i32() }
+    if ch >= 'a' && ch <= 'z' { return (ch - 'a' + 26).to_i32() }
+    if ch >= '0' && ch <= '9' { return (ch - '0' + 52).to_i32() }
+    if ch == '+' { return 62 }
+    if ch == '/' { return 63 }
+    -1
+}

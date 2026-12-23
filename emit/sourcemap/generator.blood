@@ -1,0 +1,473 @@
+/// Source map VLQ generator, ported from internal/sourcemap/generator.go.
+/// Mappings are appended directly to one `std.bytes.Bytes`; no per-mapping allocation.
+namespace emit.sourcemap
+
+pub const SOURCE_INDEX_NOT_SET: i64 = -1
+pub const NAME_INDEX_NOT_SET: i64 = -1
+pub const NOT_SET: i64 = -1
+
+@derive(Eq, Show)
+pub struct SourceMapError {
+    pub message: str
+}
+
+/// Go: sourcemap.RawSourceMap. Field order is the JSON field order.
+@derive(Eq)
+pub struct RawSourceMap {
+    pub version: i64 = 3
+    pub file: str = ""
+    pub source_root: str = ""
+    pub sources: Vec<str> = []
+    pub names: Vec<str> = []
+    pub mappings: str = ""
+    pub sources_content: Vec<Option<str>> = []
+}
+
+/// Go: sourcemap.Generator.
+pub struct Generator {
+    priv case_sensitivity: base.path.CaseSensitivity
+    priv file: str
+    priv source_root: str
+    priv sources_directory_path: str
+    priv raw_sources: Vec<str>
+    priv sources: Vec<str>
+    priv source_to_source_index_map: Map<str, i64>
+    priv sources_content: Vec<Option<str>>
+    priv names: Vec<str>
+    priv name_to_name_index_map: Map<str, i64>
+    priv mappings: std.bytes.Bytes
+    priv last_generated_line: i64 = 0
+    priv last_generated_character: i64 = 0
+    priv last_source_index: i64 = 0
+    priv last_source_line: i64 = 0
+    priv last_source_character: i64 = 0
+    priv last_name_index: i64 = 0
+    priv has_last: bool = false
+    priv pending_generated_line: i64 = 0
+    priv pending_generated_character: i64 = 0
+    priv pending_source_index: i64 = 0
+    priv pending_source_line: i64 = 0
+    priv pending_source_character: i64 = 0
+    priv pending_name_index: i64 = 0
+    priv has_pending: bool = false
+    priv has_pending_source: bool = false
+    priv has_pending_name: bool = false
+}
+
+pub fn Generator.new(
+    file: view str,
+    source_root: view str,
+    sources_directory_path: view str,
+    case_sensitivity: base.path.CaseSensitivity,
+) -> Generator {
+    Generator {
+        case_sensitivity,
+        file: file.to_owned(),
+        source_root: source_root.to_owned(),
+        sources_directory_path: sources_directory_path.to_owned(),
+        raw_sources: [],
+        sources: [],
+        source_to_source_index_map: Map.new(),
+        sources_content: [],
+        names: [],
+        name_to_name_index_map: Map.new(),
+        mappings: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Generator.sources(gen: Generator) -> [str] from { gen } {
+    gen.raw_sources.view_of()
+}
+
+/// Adds a source to the source map (Go: Generator.AddSource).
+pub fn Generator.add_source(mut gen: Generator, file_name: view str) -> i64 {
+    let source = base.path.get_relative_path_to_directory_or_url(
+        gen.sources_directory_path,
+        file_name,
+        true,
+        gen.case_sensitivity,
+    )
+    if gen.source_to_source_index_map.lookup_str(source) is .Some(index) {
+        return index
+    }
+    let source_index = gen.sources.len().to_i64()
+    gen.sources.push(source.clone())
+    gen.raw_sources.push(file_name.to_owned())
+    gen.source_to_source_index_map.insert(move source, source_index)
+    source_index
+}
+
+/// Sets the content for a source (Go: Generator.SetSourceContent).
+pub fn Generator.set_source_content(
+    mut gen: Generator,
+    source_index: i64,
+    content: view str,
+) fails { SourceMapError } {
+    if source_index < 0 || source_index.to_u64() >= gen.sources.len() {
+        fail SourceMapError { message: "sourceIndex is out of range" }
+    }
+    let index = source_index.to_u64()
+    let needed = index + 1
+    if needed > gen.sources_content.len() {
+        gen.sources_content.reserve(needed - gen.sources_content.len())
+    }
+    while gen.sources_content.len() < needed {
+        gen.sources_content.push(.None)
+    }
+    gen.sources_content[index] = .Some(content.to_owned())
+}
+
+/// Declares a name in the source map, returning its index (Go: Generator.AddName).
+pub fn Generator.add_name(mut gen: Generator, name: view str) -> i64 {
+    if gen.name_to_name_index_map.lookup_str(name) is .Some(index) {
+        return index
+    }
+    let owned = name.to_owned()
+    let name_index = gen.names.len().to_i64()
+    gen.names.push(owned.clone())
+    gen.name_to_name_index_map.insert(move owned, name_index)
+    name_index
+}
+
+priv fn is_new_generated_position(gen: Generator, generated_line: i64, generated_character: i64) -> bool {
+    !gen.has_pending
+        || gen.pending_generated_line != generated_line
+        || gen.pending_generated_character != generated_character
+}
+
+priv fn is_backtracking_source_position(
+    gen: Generator,
+    source_index: i64,
+    source_line: i64,
+    source_character: i64,
+) -> bool {
+    source_index != SOURCE_INDEX_NOT_SET
+        && source_line != NOT_SET
+        && source_character != NOT_SET
+        && gen.pending_source_index == source_index
+        && (gen.pending_source_line > source_line
+            || (gen.pending_source_line == source_line && gen.pending_source_character > source_character))
+}
+
+priv fn should_commit_mapping(gen: Generator) -> bool {
+    gen.has_pending && (!gen.has_last
+        || gen.last_generated_line != gen.pending_generated_line
+        || gen.last_generated_character != gen.pending_generated_character
+        || gen.last_source_index != gen.pending_source_index
+        || gen.last_source_line != gen.pending_source_line
+        || gen.last_source_character != gen.pending_source_character
+        || gen.last_name_index != gen.pending_name_index)
+}
+
+priv fn base64_format_encode(value: i64) -> u8 {
+    let upper_a: u8 = 'A'
+    let lower_a: u8 = 'a'
+    let zero: u8 = '0'
+    if value >= 0 && value < 26 {
+        return (upper_a.to_i64() + value).to_u8()
+    }
+    if value >= 26 && value < 52 {
+        return (lower_a.to_i64() + value - 26).to_u8()
+    }
+    if value >= 52 && value < 62 {
+        return (zero.to_i64() + value - 52).to_u8()
+    }
+    if value == 62 {
+        return '+'
+    }
+    if value == 63 {
+        return '/'
+    }
+    assert false
+    'A'
+}
+
+@overflow(wrap)
+priv fn append_base64_vlq(mut gen: Generator, in_value_in: i64) {
+    // Add a new least significant bit that has the sign of the value.
+    let in_value: i64 = if in_value_in < 0 {
+        ((-in_value_in) << 1) + 1
+    } else {
+        in_value_in << 1
+    }
+    let value: i64 = in_value
+    loop {
+        let current_digit: i64 = value & 31
+        value = value >> 5
+        let emitted: i64 = if value > 0 { current_digit | 32 } else { current_digit }
+        gen.mappings.push_byte(base64_format_encode(emitted))
+        if value <= 0 {
+            break
+        }
+    }
+}
+
+priv fn commit_pending_mapping(mut gen: Generator) {
+    if !should_commit_mapping(gen) {
+        return
+    }
+
+    // Line/Comma delimiters
+    if gen.last_generated_line < gen.pending_generated_line {
+        // Emit line delimiters
+        loop {
+            gen.mappings.push_byte(';')
+            gen.last_generated_line += 1
+            if gen.last_generated_line >= gen.pending_generated_line {
+                break
+            }
+        }
+        // Only need to set this once
+        gen.last_generated_character = 0
+    } else {
+        assert gen.last_generated_line == gen.pending_generated_line
+        // Emit comma to separate the entry
+        if gen.has_last {
+            gen.mappings.push_byte(',')
+        }
+    }
+
+    // 1. Relative generated character
+    append_base64_vlq(mut gen, gen.pending_generated_character.wrapping_sub(gen.last_generated_character))
+    gen.last_generated_character = gen.pending_generated_character
+
+    if gen.has_pending_source {
+        // 2. Relative sourceIndex
+        append_base64_vlq(mut gen, gen.pending_source_index.wrapping_sub(gen.last_source_index))
+        gen.last_source_index = gen.pending_source_index
+
+        // 3. Relative source line
+        append_base64_vlq(mut gen, gen.pending_source_line.wrapping_sub(gen.last_source_line))
+        gen.last_source_line = gen.pending_source_line
+
+        // 4. Relative source character
+        append_base64_vlq(mut gen, gen.pending_source_character.wrapping_sub(gen.last_source_character))
+        gen.last_source_character = gen.pending_source_character
+
+        if gen.has_pending_name {
+            // 5. Relative nameIndex
+            append_base64_vlq(mut gen, gen.pending_name_index.wrapping_sub(gen.last_name_index))
+            gen.last_name_index = gen.pending_name_index
+        }
+    }
+
+    gen.has_last = true
+}
+
+priv fn add_mapping(
+    mut gen: Generator,
+    generated_line: i64,
+    generated_character: i64,
+    source_index: i64,
+    source_line: i64,
+    source_character: i64,
+    name_index: i64,
+) {
+    if is_new_generated_position(gen, generated_line, generated_character)
+        || is_backtracking_source_position(gen, source_index, source_line, source_character)
+    {
+        commit_pending_mapping(mut gen)
+        gen.pending_generated_line = generated_line
+        gen.pending_generated_character = generated_character
+        gen.has_pending_source = false
+        gen.has_pending_name = false
+        gen.has_pending = true
+    }
+
+    if source_index != SOURCE_INDEX_NOT_SET && source_line != NOT_SET && source_character != NOT_SET {
+        gen.pending_source_index = source_index
+        gen.pending_source_line = source_line
+        gen.pending_source_character = source_character
+        gen.has_pending_source = true
+        if name_index != NAME_INDEX_NOT_SET {
+            gen.pending_name_index = name_index
+            gen.has_pending_name = true
+        }
+    }
+}
+
+/// Adds a mapping without source information (Go: Generator.AddGeneratedMapping).
+pub fn Generator.add_generated_mapping(
+    mut gen: Generator,
+    generated_line: i64,
+    generated_character: i64,
+) fails { SourceMapError } {
+    if generated_line < gen.pending_generated_line {
+        fail SourceMapError { message: "generatedLine cannot backtrack" }
+    }
+    if generated_character < 0 {
+        fail SourceMapError { message: "generatedCharacter cannot be negative" }
+    }
+    add_mapping(mut gen, generated_line, generated_character, SOURCE_INDEX_NOT_SET, NOT_SET, NOT_SET, NAME_INDEX_NOT_SET)
+    gen.has_pending_source = false
+    gen.has_pending_name = false
+}
+
+/// Adds a mapping with source information (Go: Generator.AddSourceMapping).
+pub fn Generator.add_source_mapping(
+    mut gen: Generator,
+    generated_line: i64,
+    generated_character: i64,
+    source_index: i64,
+    source_line: i64,
+    source_character: i64,
+) fails { SourceMapError } {
+    if generated_line < gen.pending_generated_line {
+        fail SourceMapError { message: "generatedLine cannot backtrack" }
+    }
+    if generated_character < 0 {
+        fail SourceMapError { message: "generatedCharacter cannot be negative" }
+    }
+    if source_index < 0 || source_index.to_u64() >= gen.sources.len() {
+        fail SourceMapError { message: "sourceIndex is out of range" }
+    }
+    if source_line < 0 {
+        fail SourceMapError { message: "sourceLine cannot be negative" }
+    }
+    if source_character < 0 {
+        fail SourceMapError { message: "sourceCharacter cannot be negative" }
+    }
+    if gen.has_pending && !is_new_generated_position(gen, generated_line, generated_character) && !gen.has_pending_source {
+        return
+    }
+    add_mapping(mut gen, generated_line, generated_character, source_index, source_line, source_character, NAME_INDEX_NOT_SET)
+}
+
+/// Adds a mapping with source and name information (Go: Generator.AddNamedSourceMapping).
+pub fn Generator.add_named_source_mapping(
+    mut gen: Generator,
+    generated_line: i64,
+    generated_character: i64,
+    source_index: i64,
+    source_line: i64,
+    source_character: i64,
+    name_index: i64,
+) fails { SourceMapError } {
+    if generated_line < gen.pending_generated_line {
+        fail SourceMapError { message: "generatedLine cannot backtrack" }
+    }
+    if generated_character < 0 {
+        fail SourceMapError { message: "generatedCharacter cannot be negative" }
+    }
+    if source_index < 0 || source_index.to_u64() >= gen.sources.len() {
+        fail SourceMapError { message: "sourceIndex is out of range" }
+    }
+    if source_line < 0 {
+        fail SourceMapError { message: "sourceLine cannot be negative" }
+    }
+    if source_character < 0 {
+        fail SourceMapError { message: "sourceCharacter cannot be negative" }
+    }
+    if name_index < 0 || name_index.to_u64() >= gen.names.len() {
+        fail SourceMapError { message: "nameIndex is out of range" }
+    }
+    if gen.has_pending && !is_new_generated_position(gen, generated_line, generated_character) && !gen.has_pending_source {
+        return
+    }
+    add_mapping(mut gen, generated_line, generated_character, source_index, source_line, source_character, name_index)
+}
+
+/// Gets the source map as a RawSourceMap (Go: Generator.RawSourceMap).
+pub fn Generator.raw_source_map(mut gen: Generator) -> RawSourceMap {
+    commit_pending_mapping(mut gen)
+    let mappings_str: str = gen.mappings.to_str() ?? ""
+    RawSourceMap {
+        version: 3,
+        file: gen.file.clone(),
+        source_root: gen.source_root.clone(),
+        sources: gen.sources.clone(),
+        names: gen.names.clone(),
+        mappings: move mappings_str,
+        sources_content: gen.sources_content.clone(),
+    }
+}
+
+/// Go: Generator.bytes. Serializes with the field order of RawSourceMap.
+pub fn Generator.to_json_bytes(mut gen: Generator) -> Vec<u8> {
+    commit_pending_mapping(mut gen)
+    let w = base.json.Writer.new()
+    w.begin_object()
+    w.key("version")
+    w.u64(3)
+    w.key("file")
+    w.str_bytes(gen.file)
+    if !gen.source_root.is_empty() {
+        w.key("sourceRoot")
+        w.str_bytes(gen.source_root)
+    }
+    w.key("sources")
+    w.begin_array()
+    for s in gen.sources {
+        w.str_bytes(s)
+    }
+    w.end_array()
+    w.key("names")
+    w.begin_array()
+    for n in gen.names {
+        w.str_bytes(n)
+    }
+    w.end_array()
+    w.key("mappings")
+    w.str_bytes(gen.mappings.view_of())
+    if !gen.sources_content.is_empty() {
+        w.key("sourcesContent")
+        w.begin_array()
+        for c in gen.sources_content {
+            match c {
+                .Some(txt) => w.str_bytes(txt),
+                .None => w.null(),
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish_bytes()
+}
+
+/// Go: Generator.String.
+pub fn Generator.to_string(mut gen: Generator) -> str {
+    let bytes: Vec<u8> = gen.to_json_bytes()
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+/// Go: Generator.Base64DataURL.
+pub fn Generator.base64_data_url(mut gen: Generator) -> str {
+    let prefix: str = "data:application/json;base64,"
+    let data: Vec<u8> = gen.to_json_bytes()
+    let encoded_len: u64 = ((data.len() + 2) / 3) * 4
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + encoded_len)
+    out.push_str(prefix)
+    base64_encode_bytes(mut out, data.view_of())
+    out.to_str() ?? ""
+}
+
+pub fn base64_encode_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 3 <= n {
+        let v: u32 = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        out.push_byte(base64_digit(((v >> 18) & 63).to_i64()))
+        out.push_byte(base64_digit(((v >> 12) & 63).to_i64()))
+        out.push_byte(base64_digit(((v >> 6) & 63).to_i64()))
+        out.push_byte(base64_digit((v & 63).to_i64()))
+        i += 3
+    }
+    let remaining = n - i
+    if remaining == 1 {
+        let v: u32 = data[i].to_u32() << 16
+        out.push_byte(base64_digit(((v >> 18) & 63).to_i64()))
+        out.push_byte(base64_digit(((v >> 12) & 63).to_i64()))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if remaining == 2 {
+        let v: u32 = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        out.push_byte(base64_digit(((v >> 18) & 63).to_i64()))
+        out.push_byte(base64_digit(((v >> 12) & 63).to_i64()))
+        out.push_byte(base64_digit(((v >> 6) & 63).to_i64()))
+        out.push_byte('=')
+    }
+}
+
+priv fn base64_digit(value: i64) -> u8 {
+    base64_format_encode(value)
+}
