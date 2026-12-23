@@ -1,0 +1,181 @@
+/// Proves the borrow pattern of the running records: small copies of the shapes of Go's relater, inference context, flow
+/// analysis and node builder, which call themselves through the checker, through stored callbacks and through closures.
+/// None of this is the checker's logic; that is tested through the compiler.
+namespace check
+
+/// A relater that starts another one for each constituent, as structuredTypeRelatedTo does by way of instantiations.
+priv fn Checker.small_is_related_to(mut c: Checker, p: ast.Program, r: Relater, source: ast.Ty, target: ast.Ty) -> bool {
+    let at = r.id.to_u64()
+    c.relaters[at].source_stack.push(source)
+    let depth = c.relaters[at].source_stack.len()
+    // The closure captures the handle and changes both the checker and the running record.
+    let related = c.every_type(p, source, { c, p, s =>
+        c.relaters[at].relation_count += 1
+        s == target || c.some_type(p, target, { c, p, t =>
+            let other = c.get_relater()
+            c.relaters[other.id.to_u64()].relation = .Comparable
+            assert other != r
+            let same = c.get_regular_type_of_literal_type(p, s) == c.get_regular_type_of_literal_type(p, t)
+            c.put_relater(other)
+            same || ((c.flags(s) & ast.TF_UNION) != 0 && c.small_is_related_to(p, r, s, t))
+        })
+    })
+    assert c.relaters[at].source_stack.len() == depth
+    c.relaters[at].source_stack.truncate(depth - 1)
+    if !related && c.relaters[at].error_chain == 0 {
+        // Arguments that need the checker come first, in a nested call; then the record is written.
+        let args = c.args([.Atom(c.atom(p, "x"))])
+        c.error_chains.push(ErrorChainRec { args })
+        c.relaters[at].error_chain = (c.error_chains.len() - 1).to_u32()
+    }
+    related
+}
+
+test "a relater calls back into the checker and starts others" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let r = c.get_relater()
+    let one = c.get_number_literal_type(1.0)
+    let two = c.get_number_literal_type(2.0)
+    let three = c.get_number_literal_type(3.0)
+    let small = c.get_union_type(p, [one, two])
+    let big = c.get_union_type(p, [one, two, three])
+    assert c.small_is_related_to(p, r, small, big)
+    assert c.relaters[r.id.to_u64()].relation_count == 2 && c.relaters[r.id.to_u64()].error_chain == 0
+    assert !c.small_is_related_to(p, r, big, small)
+    assert c.relaters[r.id.to_u64()].error_chain == 1
+    // Two records for any depth: a relater goes back to the free ones.
+    assert c.relaters.len() == 3
+    c.put_relater(r)
+    assert c.get_relater() == r && c.relaters[r.id.to_u64()].relation_count == 0
+}
+
+/// Go: getInferredType, reduced: the first call fixes the inference from its candidates, by way of a union.
+priv fn Checker.small_inferred_type(mut c: Checker, p: ast.Program, n: InferenceContext, i: u32) -> ast.Ty {
+    let at = c.inference_contexts[n.id.to_u64()].inferences.at(c, i).id.to_u64()
+    if c.inference_info_records[at].inferred_type.id == 0 {
+        let candidates = c.inference_info_records[at].candidates
+        // The mapper of the context, stored in the context, finds the context again.
+        let mapper = c.inference_contexts[n.id.to_u64()].mapper
+        let v: Vec<ast.Ty> = []
+        for k in 0..candidates.len() { v.push(c.map(p, mapper, candidates.at(c, k))) }
+        c.inference_info_records[at].inferred_type = c.get_union_type(p, v)
+    }
+    c.inference_info_records[at].inferred_type
+}
+
+test "a mapper of an inference context works on the context that is running" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let t = c.new_type_parameter(ast.Sym {})
+    let u = c.new_type_parameter(ast.Sym {})
+    let candidates = c.tys([c.string_type, c.number_type])
+    c.inference_info_records.push(InferenceInfoRec { type_parameter: t, candidates })
+    c.inference_info_records.push(InferenceInfoRec { type_parameter: u, inferred_type: c.string_type })
+    let inferences = c.inference_infos([InferenceInfo { id: 1 }, InferenceInfo { id: 2 }])
+    let n = InferenceContext { id: 1 }
+    c.inference_contexts.push(InferenceContextRec { inferences })
+    let mapper = c.new_mapper(.Inference { context: n, fixing: true })
+    c.inference_contexts[1].mapper = mapper
+    let inferred = c.small_inferred_type(p, n, 0)
+    assert inferred == c.string_or_number_type
+    assert c.small_inferred_type(p, n, 1) == c.string_type
+    // A type that isn't a parameter of the context stays, also through a mapper of mappers.
+    let merged = c.merge_type_mappers(mapper, c.new_simple_type_mapper(c.any_type, c.never_type))
+    assert c.map(p, merged, c.any_type) == c.never_type && c.map(p, merged, c.void_type) == c.void_type
+}
+
+/// Go: getFlowTypeOfReference and getTypeAtFlowNode: a stack of shared flows in the checker, a record for each run.
+priv fn Checker.small_flow_type(mut c: Checker, p: ast.Program, declared: ast.Ty, depth: u32) -> ast.Ty {
+    let f = c.get_flow_state()
+    let at = f.id.to_u64()
+    c.flow_states[at].declared_type = declared
+    c.flow_states[at].shared_flow_start = c.shared_flows.len().to_u32()
+    c.flow_states[at].reduce_labels.push(ast.Flow { id: depth + 1 })
+    let t = if depth == 0 { declared } else {
+        // Narrowing asks for the type of another reference, which runs a flow analysis of its own.
+        let other = c.small_flow_type(p, declared, depth - 1)
+        c.filter_type(p, other, { c, p, u => (c.flags(u) & ast.TF_NULL) == 0 })
+    }
+    c.shared_flows.push(SharedFlow { flow: ast.Flow { id: depth + 1 }, flow_type: FlowType { t } })
+    // Go: the deferred reset of getFlowTypeOfReference.
+    c.shared_flows.truncate(c.flow_states[at].shared_flow_start.to_u64())
+    assert c.flow_states[at].declared_type == declared && c.flow_states[at].reduce_labels.len() == 1
+    c.put_flow_state(f)
+    t
+}
+
+test "flow states nest and are used again" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let t = c.get_union_type(p, [c.string_type, c.null_type])
+    assert c.small_flow_type(p, t, 0) == t
+    assert c.small_flow_type(p, t, 5) == c.string_type
+    assert c.shared_flows.len() == 0 && c.flow_states.len() == 7 && c.free_flow_states.len() == 6
+}
+
+/// Go: typeToTypeNode for unions and literals. The nodes go to the overlay of the caller, the state is found by handle.
+priv fn Checker.small_type_to_node(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: ast.Overlay, t: ast.Ty) -> ast.Node {
+    let at = b.id.to_u64()
+    let ctx = c.node_builders[at].contexts.len() - 1
+    if !c.node_builders[at].contexts[ctx].visited_types.add_if_absent(id_key(t.id)) { return o.new_token(.AnyKeyword) }
+    let n = if (c.flags(t) & ast.TF_UNION) != 0 {
+        let nodes: Vec<ast.Node> = []
+        let types = c.types_of(t)
+        for i in 0..types.len() { nodes.push(c.small_type_to_node(p, b, mut o, types.at(c, i))) }
+        o.new_union_type(o.new_node_list(nodes))
+    } else {
+        let text = c.any_to_string(p, c.literal(t).value)
+        c.node_builders[at].contexts[ctx].approximate_length += text.len().to_u32()
+        o.new_literal_type(o.new_numeric_literal(o.intern(p, text), 0))
+    }
+    c.node_builders[at].contexts[ctx].visited_types.remove(id_key(t.id))
+    n
+}
+
+test "the node builder writes to the overlay of its caller" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let o = ast.Overlay.new(p)
+    let b = NodeBuilder { id: 1 }
+    c.node_builders.push(NodeBuilderRec { contexts: [NodeBuilderContextRec {}] })
+    let t = c.get_union_type(p, [c.get_number_literal_type(10.0), c.get_number_literal_type(2.0)])
+    let n = c.small_type_to_node(p, b, mut o, t)
+    let r = ast.Reader.new(p, o)
+    assert r.kind(n) == .UnionType
+    let types = r.union_type_types(n)
+    assert r.list_len(types) == 2
+    // In the order of the union, which is by value.
+    assert r.atom_text(r.numeric_literal_text(r.literal_type_literal(r.list_at(types, 0)))) == std.bytes.of_str("2")
+    assert c.node_builders[1].contexts[0].approximate_length == 3 && c.node_builders[1].contexts[0].visited_types.len() == 0
+}
+
+test "circular resolution marks the whole cycle" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let a: TypeSystemEntity = .Symbol(c.new_symbol(ast.SF_PROPERTY, ast.Atom {}))
+    let b: TypeSystemEntity = .Symbol(c.new_symbol(ast.SF_PROPERTY, ast.Atom {}))
+    let outside: TypeSystemEntity = .Type(c.string_type)
+    c.type_resolutions.push(TypeResolution { target: outside, property_name: .ResolvedBaseConstraint, result: true })
+    assert c.push_type_resolution(a, .Type) && c.push_type_resolution(b, .Type)
+    assert c.push_type_resolution(a, .WriteType)
+    assert !c.push_type_resolution(a, .Type)
+    assert !c.pop_type_resolution() && !c.pop_type_resolution() && !c.pop_type_resolution()
+    assert c.pop_type_resolution()
+    // Something that has its type meanwhile ends the search.
+    assert c.push_type_resolution(a, .Type) && c.push_type_resolution(b, .Type)
+    if b is .Symbol(s) { c.value_symbol_links.rows[c.value_symbol_links.place(s.id)].resolved_type = c.any_type }
+    assert c.push_type_resolution(a, .Type)
+}
+
+test "outputs of diagnostics nest" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let outer = c.open_output()
+    c.push_output(outer, Diagnostic { id: 1 })
+    let inner = c.open_output()
+    c.push_output(inner, Diagnostic { id: 2 })
+    c.push_output(outer, Diagnostic { id: 3 })
+    assert c.close_output(inner).len() == 1 && c.close_output(outer).len() == 2
+    assert outer != DiagnosticOutput {}
+}

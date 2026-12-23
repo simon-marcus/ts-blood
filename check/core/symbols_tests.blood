@@ -1,0 +1,74 @@
+namespace check
+
+test "lists: nil isn't empty, slices share, appending leaves the old list" {
+    let p = provide { std.tasks.PoolTasks } { program_of([]) }
+    let c = checker_of(p)
+    let none = Tys {}
+    let empty = c.tys([])
+    assert none.is_nil() && !empty.is_nil() && none.len() == 0 && empty.len() == 0 && none != empty
+    assert none.slice(0, 0).is_nil() && !empty.slice(0, 0).is_nil()
+    let a = c.tys([c.string_type, c.number_type])
+    let b = c.append_tys(a, c.any_type)
+    let d = c.append_tys(a, c.never_type)
+    assert a.len() == 2 && b.at(c, 2) == c.any_type && d.at(c, 2) == c.never_type && d.at(c, 1) == c.number_type
+    assert b.slice(1, 3).view_of(c) == [c.number_type, c.any_type] && b.slice(1, 1).len() == 0
+    assert b.index_of(c, c.any_type) == 2 && !a.contains(c, c.any_type)
+    assert c.append_tys(none, c.any_type).len() == 1
+    let v = b.to_vec(c)
+    remove_at(mut v, 0)
+    insert_at(mut v, 2, c.void_type)
+    assert v == [c.number_type, c.any_type, c.void_type]
+}
+
+test "symbols: frozen, made, and made with the data of another" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["class C { a = 1; b = 2 }"]) }
+    let c = checker_of(p)
+    let class = declared(p, 0, "C")
+    let a = declared(p, 0, "a")
+    let members = c.sym_members(p, class)
+    assert c.table_get(p, members, p.atoms.lookup("a")) == a && c.sym_check_flags(a) == 0
+    // An instantiated symbol: its own flags and links, the name and declarations of the first.
+    let s = c.new_shared_data_symbol(p, a)
+    c.set_sym_check_flags(s, ast.CF_INSTANTIATED)
+    assert s != a && c.sym_name(p, s) == c.sym_name(p, a) && c.sym_declarations(p, s) == c.sym_declarations(p, a)
+    assert c.sym_flags(p, s) == c.sym_flags(p, a) | ast.SF_TRANSIENT && c.sym_check_flags(s) == ast.CF_INSTANTIATED
+    let again = c.new_shared_data_symbol(p, s)
+    assert c.sym_name(p, again) == c.sym_name(p, a) && c.sym_check_flags(again) == 0
+    // A name that the program doesn't have, and one that it has.
+    let made = c.new_property(c.atom(p, "made up"), c.string_type)
+    assert c.atom_text(p, c.sym_name(p, made)) == std.bytes.of_str("made up") && c.atom(p, "a") == p.atoms.lookup("a")
+    assert c.find_atom(p, "never seen").id == 0 && c.value_symbol_links.get(made.id).resolved_type == c.string_type
+    assert c.value_symbol_links.get(a.id).resolved_type.id == 0
+    // A copy of a frozen table can change, in Go's order of insertion.
+    let copy = c.table_clone(p, members)
+    c.table_set(copy, c.sym_name(p, made), made)
+    c.table_set(copy, c.sym_name(p, a), s)
+    assert c.table_len(p, copy) == 3 && c.table_len(p, members) == 2
+    assert c.table_entry(p, copy, 0).symbol == s && c.table_entry(p, copy, 2).symbol == made
+    assert c.table_get(p, members, p.atoms.lookup("a")) == a && c.table_clone(p, ast.Table {}).id == 0
+    let exports = c.get_exports(made)
+    assert c.get_exports(made) == exports && c.sym_exports(p, made) == exports && exports != copy
+}
+
+test "diagnostics: one of each, in the order of files and positions" {
+    let p = provide { std.tasks.PoolTasks } { program_of(["let x, y", "let z"]) }
+    let c = checker_of(p)
+    let x = identifier(p, 0, "x")
+    let y = identifier(p, 0, "y")
+    let m = diag.CANNOT_FIND_NAME_0
+    let first = c.error(p, y, m, [.Atom(p.atoms.lookup("y"))])
+    let _ = c.error(p, x, m, [.Atom(p.atoms.lookup("x"))])
+    let _ = c.error(p, identifier(p, 1, "z"), m, [.Text(c.text("z"))])
+    // The same text from another kind of argument is the same diagnostic.
+    assert c.error(p, y, m, [.Text(c.text("y"))]) == first
+    assert c.error(p, y, m, [.Text(c.text("w"))]) != first
+    let found = c.sorted_diagnostics(p, p.files[0].root, false)
+    assert found.len() == 3 && c.diagnostic(found[0]).span == ast.Span { pos: 4, end: 5 }
+    assert found[2] == first && c.diagnostic(first).span == ast.Span { pos: 7, end: 8 }
+    // An error at a node that the checker made stands where the node was put.
+    let n = c.create_synthetic_expression(p, x, c.any_type, false, ast.Node {})
+    let d = c.new_diagnostic_for_node(p, n, m, [])
+    assert c.diagnostic(d).file == p.files[0].root && c.diagnostic(d).span == ast.Span { pos: 4, end: 5 }
+    c.add_error_or_suggestion(p, false, d)
+    assert c.sorted_diagnostics(p, p.files[0].root, true).len() == 1 && c.sorted_diagnostics(p, p.files[0].root, false).len() == 3
+}
