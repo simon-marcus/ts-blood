@@ -299,3 +299,19 @@ instead of 7. One `impl bind.Hooks for Checker`, called by `resolve_name`, was e
 - Blood allocates with `malloc`. What a profile on macOS says about memory doesn't hold for Linux: there most of what
   runs outside the check is page faults, and the exit takes 0.05 to 0.1 ms per MB. `cmd/tsc/stack.c` sets up glibc's
   heaps, since the runtime only does so in a program that has one thread by then.
+
+## Notes from making real projects fast
+
+- Compare instructions, not time, on a machine that others use: they repeat within 1 %, cycles only within 10 %. Take the
+  median of several runs, alternating, and against the build of the commit right before: against an older build a change
+  that gives 0.2 % once looked like 0.8 %.
+- A function that looks twice as expensive as Go's is often only cut differently: Go inlines `checkTypeRelatedToEx` where
+  we don't. Compare a group of functions that does the same work, with all they call.
+- Before you cache an answer look at what is below the function in the profile. The arity check of overloads took 1.1 %, but
+  that was the first resolution of the types it asks for, which a cache doesn't save.
+- An answer about types may be kept only if it can't change later. While members or a type's own declaration are being
+  resolved, it can: count what is running and keep nothing then (`types_definitely_unrelated`).
+- A question answered from memory must leave the same traces as the first time. Go numbers types as they are made, so
+  resolving a type earlier, later or not at all shows in the order of unions and in the counts.
+- Go's nil slice and empty slice are different answers in places. Look for `!= nil` in the original.
+- In tests of the checker a source starts with `export {}`, or its names are globals, which `checker_of` doesn't have.
