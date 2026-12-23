@@ -1,0 +1,86 @@
+namespace program
+
+// Spelling is significant even when the file service canonicalizes both
+// names to one key. Keep traversal order until all include reasons are known.
+struct CaseConflict {
+    original: str
+    current: str
+    reason_index: u64
+}
+
+@derive(Copy)
+priv struct Citation {
+    file: u32
+    span: ast.Span
+    related: diag.Message
+}
+
+priv fn cite_reference(p: ast.Program, g: Graph, r: Reason) -> Option<Citation> {
+    if r.kind > 1 || r.synthetic != 0 || r.index < 0 { return .None }
+    let .Some(index) = g.by_path.lookup_str(r.from) else { return .None }
+    let gap = g.files.len()-p.files.len()
+    if index.to_u64() < gap { return .None }
+    let i = index.to_u64()-gap
+    let f = p.files[i]
+    let j = r.index.to_u64()
+    let span = if r.kind == 0 {
+        let pos = p.tree.span(f.imports[j])
+        ast.Span { pos: syntax.scan.skip_trivia(f.text,pos.pos), end: pos.end }
+    } else { f.referenced_files[j].span }
+    .Some(Citation { file: i.to_u32()+1,span, related: if r.kind == 0 { diag.FILE_IS_INCLUDED_VIA_IMPORT_HERE }
+        else { diag.FILE_IS_INCLUDED_VIA_REFERENCE_HERE } })
+}
+
+fn casing_diagnostics(mut ds: Diagnostics,p: ast.Program,g: Graph,cfg: Config) {
+    for conflict in g.case_conflicts {
+        let .Some(first) = g.by_path.lookup_str(conflict.original) else { continue }
+        let .Some(second) = g.by_path.lookup_str(g.cs.canonicalize(conflict.current)) else { continue }
+        let original = g.files[first.to_u64()]
+        let other = g.files[second.to_u64()]
+        if conflict.reason_index >= other.reasons.len() { continue }
+        let current = other.reasons[conflict.reason_index]
+        let at = cite_reference(p,g,current)
+        let reverse = at.is_none() && original.reasons.any({ r => r.kind <= 1 })
+        let message = if reverse { diag.ALREADY_INCLUDED_FILE_NAME_0_DIFFERS_FROM_FILE_NAME_1_ONLY_IN_CASING }
+            else { diag.FILE_NAME_0_DIFFERS_FROM_ALREADY_INCLUDED_FILE_NAME_1_ONLY_IN_CASING }
+        let args = if reverse { [original.name.clone(),conflict.current.clone()] }
+            else { [conflict.current.clone(),original.name.clone()] }
+        let why = ds.sink.new_compiler(diag.THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON)
+        let related: Vec<Citation> = []
+        let count = original.reasons.len()
+        let primary = if first == second { conflict.reason_index } else { count+conflict.reason_index }
+        let indices: Vec<u32> = [first]
+        if first != second { indices.push(second) }
+        let next = 0u64
+        for index in indices {
+          for r in g.files[index.to_u64()].reasons {
+            let j = next+0
+            next += 1
+            if r.kind == 4 && r.index >= 0 && r.index.to_u64() < cfg.roots.len() {
+                let root = root_reason(cfg,cfg.roots[r.index.to_u64()],g.cs)
+                let reason = ds.sink.new_diagnostic_args(0,0,0,root.message,root.args)
+                ds.sink.add_chain(why,reason)
+                if root.span.end > 0 {
+                    related.push(Citation { file: CONFIG_FILE, span: root.span, related: diag.FILE_IS_MATCHED_BY_FILES_LIST_SPECIFIED_HERE })
+                }
+            } else if cite_reference(p,g,r) is .Some(cite) {
+                let f = p.files[cite.file.to_u64()-1]
+                let text = std.bytes.to_str(f.text[cite.span.pos.to_u64()..cite.span.end.to_u64()]) ?? ""
+                let msg = if r.kind == 0 { diag.IMPORTED_VIA_0_FROM_FILE_1 } else { diag.REFERENCED_VIA_0_FROM_FILE_1 }
+                let reason = ds.sink.new_compiler2(msg,text,f.file_name)
+                ds.sink.add_chain(why,reason)
+                if at.is_none() { at = .Some(cite) }
+                else if j != primary { related.push(cite) }
+            }
+          }
+        }
+        let d = if at is .Some(loc) { ds.sink.new_diagnostic_args(loc.file,loc.span.pos,loc.span.end-loc.span.pos,message,args) }
+            else { ds.sink.new_diagnostic_args(0,0,0,message,args) }
+        ds.sink.add_chain(d,why)
+        for loc in related {
+            let child = ds.sink.new_diagnostic(loc.file,loc.span.pos,loc.span.end-loc.span.pos,loc.related)
+            ds.sink.add_related(d,child)
+        }
+        ds.include.push(d)
+    }
+}
