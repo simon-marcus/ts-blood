@@ -1,0 +1,373 @@
+//! Go: tstransforms/legacydecorators.go
+namespace transform.ts
+
+struct LegacyDecorators {
+    target: u32
+    aliases: Map<ast.Node, ast.Node> = Map.new()
+    enclosing: Vec<ast.Node> = []
+}
+
+pub fn transform_legacy_decorators<H: bind.Hooks>(mut c: emit.EmitContext, p: ast.Program, file: ast.Node, mut h: H, target: u32) -> ast.Node {
+    let tx = LegacyDecorators { target }
+    tx.visit(mut c, p, mut h, file)
+}
+priv fn LegacyDecorators.node<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    c.visit_node(p, n) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+priv fn LegacyDecorators.nodes<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, l: ast.List) -> ast.List {
+    c.visit_nodes(p, l) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+priv fn LegacyDecorators.each_child<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    c.visit_each_child(p, n) { mut c, child => tx.visit(mut c, p, mut h, child) }
+}
+
+priv fn LegacyDecorators.visit<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    if r.subtree_facts(n) & ast.SUB_CONTAINS_DECORATORS == 0 && tx.enclosing.len() == 0 { return n }
+    match r.kind(n) {
+        .Identifier => {
+            for d in tx.enclosing {
+                if tx.aliases.contains(d) && references_class(c, p, mut h, n, c.most_original(d)) { return tx.aliases.get(d) ?? NONE }
+            }
+            n
+        },
+        .PropertyAccessExpression => {
+            let old = r.expression(n)
+            let expr = tx.node(mut c, p, mut h, old)
+            if old == expr { return n }
+            let r = c.reader(p)
+            c.update(p, c.overlay.new_property_access_expression(expr, r.question_dot_token(n), r.name(n), r.flags(n)), n)
+        },
+        .Decorator => NONE,
+        .ClassDeclaration => {
+            if r.class_or_constructor_parameter_is_decorated(true, n) { tx.transform_class_declaration_with_class_decorators(mut c, p, mut h, n) }
+            else if r.child_is_decorated(true, n, NONE) { tx.visit_class_without_class_decorators(mut c, p, mut h, n, false) }
+            else { tx.each_child(mut c, p, mut h, n) }
+        },
+        .ClassExpression => tx.visit_class_without_class_decorators(mut c, p, mut h, n, true),
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration => tx.visit_class_element(mut c, p, mut h, n),
+        .Parameter => tx.visit_parameter_declaration(mut c, p, mut h, n),
+        .SourceFile => {
+            let result = tx.each_child(mut c, p, mut h, n)
+            let helpers = c.read_emit_helpers()
+            c.add_emit_helper(result, helpers)
+            result
+        },
+        _ => tx.each_child(mut c, p, mut h, n),
+    }
+}
+
+priv fn references_class<H: bind.Hooks>(c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, class: ast.Node) -> bool {
+    let original = c.most_original(n)
+    if c.overlay.index_of(original) != 0 { return false }
+    let resolver = bind.ReferenceResolver {}
+    resolver.get_referenced_value_declaration(mut h, p, original) == class
+}
+
+priv fn LegacyDecorators.visit_parameter_declaration<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let old = r.modifiers(n)
+    let dots = r.dot_dot_dot_token(n)
+    let modifiers = if r.list_len(old) == 0 { old } else { c.overlay.new_list([], r.list_span(old), false) }
+    let name = tx.node(mut c, p, mut h, c.reader(p).name(n))
+    let init = tx.node(mut c, p, mut h, c.reader(p).initializer(n))
+    let r = c.reader(p)
+    if old == modifiers && name == r.name(n) && init == r.initializer(n) && r.question_token(n).id == 0 && r.type_node(n).id == 0 { return n }
+    let updated = c.update(p, c.overlay.new_parameter(modifiers, dots, name, NONE, NONE, init), n)
+    c.set_comment_range(updated, c.reader(p).span(n))
+    let loc = transform.move_range_past_modifiers(c.reader(p), n)
+    c.overlay.set_span(updated, loc)
+    c.set_source_map_range(updated, loc)
+    c.set_emit_flags(name, emit.EF_NO_TRAILING_SOURCE_MAP)
+    updated
+}
+
+priv fn LegacyDecorators.visit_property_name_of_class_element<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, member: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let name = r.name(member)
+    if r.is_computed_property_name(name) && r.has_decorators(member) {
+        let expr = tx.node(mut c, p, mut h, r.expression(name))
+        if !transform.is_simple_inlineable_expression(c.reader(p), c.reader(p).skip_partially_emitted_expressions(expr)) {
+            let generated = c.new_generated_name_for_node(p, name)
+            c.add_variable_declaration(generated)
+            return c.update(p, c.overlay.new_computed_property_name(c.new_assignment_expression(generated, expr)), name)
+        }
+    }
+    tx.node(mut c, p, mut h, name)
+}
+
+priv fn LegacyDecorators.visit_class_element<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let kind = r.kind(n)
+    if kind is .PropertyDeclaration && (r.flags(n) & ast.NF_AMBIENT != 0 || r.has_syntactic_modifier(n, ast.MF_AMBIENT | ast.MF_ABSTRACT)) { return NONE }
+    let mods = tx.nodes(mut c, p, mut h, r.modifiers(n))
+    let name = if kind is .Constructor { NONE } else { tx.visit_property_name_of_class_element(mut c, p, mut h, n) }
+    let updated = if kind is .PropertyDeclaration {
+        let init = tx.node(mut c, p, mut h, c.reader(p).initializer(n))
+        let r = c.reader(p)
+        if mods == r.modifiers(n) && name == r.name(n) && init == r.initializer(n) && r.type_node(n).id == 0 && r.property_declaration_postfix_token(n).id == 0 { return n }
+        c.overlay.new_property_declaration(mods, name, NONE, NONE, init)
+    } else {
+        let params = tx.nodes(mut c, p, mut h, c.reader(p).parameters(n))
+        let body = tx.node(mut c, p, mut h, c.reader(p).body(n))
+        let r = c.reader(p)
+        if mods == r.modifiers(n) && name == r.name(n) && params == r.parameters(n) && body == r.body(n) &&
+            r.type_parameters(n).id == 0 && r.full_signature(n).id == 0 && r.type_node(n).id == 0 && r.question_token(n).id == 0 { return n }
+        match kind {
+            .Constructor => c.overlay.new_constructor(mods, NO_LIST, params, NONE, NONE, body),
+            .MethodDeclaration => c.overlay.new_method_declaration(mods, r.asterisk_token(n), name, NONE, NO_LIST, params, NONE, NONE, body),
+            .GetAccessor => c.overlay.new_get_accessor(mods, name, NO_LIST, params, NONE, NONE, body),
+            _ => c.overlay.new_set_accessor(mods, name, NO_LIST, params, NONE, NONE, body),
+        }
+    }
+    let result = c.update(p, updated, n)
+    if !(kind is .Constructor) {
+        c.set_comment_range(result, c.reader(p).span(n))
+        c.set_source_map_range(result, transform.move_range_past_modifiers(c.reader(p), n))
+    }
+    result
+}
+
+priv fn LegacyDecorators.visit_class_without_class_decorators<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, expression: bool) -> ast.Node {
+    let name = c.reader(p).name(n)
+    let mods = tx.nodes(mut c, p, mut h, c.reader(p).modifiers(n))
+    let heritage = tx.nodes(mut c, p, mut h, c.reader(p).heritage_clauses(n))
+    let initial = tx.nodes(mut c, p, mut h, c.reader(p).members(n))
+    let (members, statements) = if expression { (initial, Vec.new<ast.Node>()) } else { tx.transform_decorators_of_class_elements(mut c, p, mut h, n, initial) }
+    if name.id == 0 && statements.len() != 0 { name = c.new_generated_name_for_node(p, n) }
+    let r = c.reader(p)
+    let updated = if mods == r.modifiers(n) && name == r.name(n) && heritage == r.heritage_clauses(n) && members == r.members(n) && r.type_parameters(n).id == 0 { n }
+        else if expression { c.update(p, c.overlay.new_class_expression(mods, name, NO_LIST, heritage, members), n) }
+        else { c.update(p, c.overlay.new_class_declaration(mods, name, NO_LIST, heritage, members), n) }
+    if statements.len() == 0 { return updated }
+    let result: Vec<ast.Node> = [updated]
+    result.append_copy(statements)
+    c.overlay.new_syntax_list(c.overlay.new_node_list(result))
+}
+
+priv fn contains_self_reference<H: bind.Hooks>(c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, class: ast.Node) -> bool {
+    let r = c.reader(p)
+    if r.is_identifier(n) { return references_class(c, p, mut h, n, class) }
+    if r.is_property_access_expression(n) { return contains_self_reference(c, p, mut h, r.expression(n), class) }
+    let cursor = r.children(n)
+    loop {
+        let child = r.next_child(mut cursor)
+        if child.id == 0 { return false }
+        if contains_self_reference(c, p, mut h, child, class) { return true }
+    }
+}
+
+priv fn LegacyDecorators.get_class_alias_if_needed<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let members = r.members(n)
+    for i in 0..r.list_len(members) {
+        let cursor = r.children(r.list_at(members, i))
+        loop {
+            let child = r.next_child(mut cursor)
+            if child.id == 0 { break }
+            if contains_self_reference(c, p, mut h, child, c.most_original(n)) {
+                let name = r.name(n)
+                let alias = if name.id == 0 || c.has_auto_generate_info(name) { c.new_unique_name(p, "default") }
+                    else { c.new_unique_name(p, c.reader(p).atom_text(c.reader(p).text(name)).to_vec()) }
+                c.add_variable_declaration(alias)
+                tx.aliases.insert(n, alias)
+                return alias
+            }
+        }
+    }
+    NONE
+}
+
+priv fn has_static_member(r: ast.Reader, members: ast.List) -> bool {
+    for i in 0..r.list_len(members) {
+        let m = r.list_at(members, i)
+        if r.is_class_static_block_declaration(m) || (r.is_property_declaration(m) && r.has_static_modifier(m)) { return true }
+    }
+    false
+}
+
+priv fn LegacyDecorators.transform_class_declaration_with_class_decorators<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let exported = r.has_syntactic_modifier(n, ast.MF_EXPORT)
+    let is_default = r.has_syntactic_modifier(n, ast.MF_DEFAULT)
+    let name = r.name(n)
+    let loc = transform.move_range_past_modifiers(r, n)
+    let old = r.modifiers(n)
+    let mods = NO_LIST
+    if r.list_len(old) != 0 {
+        let kept: Vec<ast.Node> = []
+        for i in 0..r.list_len(old) {
+            let m = r.list_at(old, i)
+            if !(r.kind(m) is .ExportKeyword | .DefaultKeyword | .Decorator) { kept.push(m) }
+        }
+        mods = if kept.len() == r.list_len(old).to_u64() { old } else { c.overlay.new_list(kept, r.list_span(old), false) }
+    }
+    let alias = tx.get_class_alias_if_needed(mut c, p, mut h, n)
+    if alias.id != 0 { tx.enclosing.push(n) }
+    let local = c.get_local_name_ex(p, n, emit.AssignedNameOptions { allow_source_maps: true })
+    let heritage = tx.nodes(mut c, p, mut h, c.reader(p).heritage_clauses(n))
+    let initial = tx.nodes(mut c, p, mut h, c.reader(p).members(n))
+    let (members, decorations) = tx.transform_decorators_of_class_elements(mut c, p, mut h, n, initial)
+    let in_block = tx.target >= 9 && alias.id != 0 && has_static_member(c.reader(p), members)
+    if in_block {
+        let assign = c.overlay.new_expression_statement(c.new_assignment_expression(alias, c.new_this_expression()))
+        let block = c.overlay.new_block(c.overlay.new_node_list([assign]), false)
+        let all: Vec<ast.Node> = [c.overlay.new_class_static_block_declaration(NO_LIST, block)]
+        all.append_copy(c.reader(p).list_items(members))
+        members = c.overlay.new_list(all, c.reader(p).list_span(members), false)
+    }
+    let expr_name = if c.has_auto_generate_info(name) { NONE } else { name }
+    let expr = c.overlay.new_class_expression(mods, expr_name, NO_LIST, heritage, members)
+    c.set_original(expr, n)
+    c.overlay.set_span(expr, loc)
+    let init = if alias.id != 0 && !in_block { c.new_assignment_expression(alias, expr) } else { expr }
+    let decl = c.overlay.new_variable_declaration(local, NONE, NONE, init)
+    c.set_original(decl, n)
+    let list = c.overlay.new_variable_declaration_list(c.overlay.new_node_list([decl]), ast.NF_LET)
+    let statement = c.overlay.new_variable_statement(NO_LIST, list)
+    c.set_original(statement, n)
+    c.overlay.set_span(statement, loc)
+    c.set_comment_range(statement, c.reader(p).span(n))
+    let result: Vec<ast.Node> = [statement]
+    result.append_copy(decorations)
+    let constructor = tx.get_constructor_decoration_statement(mut c, p, mut h, n, alias)
+    if constructor.id != 0 { result.push(constructor) }
+    if exported {
+        result.push(if is_default { c.new_export_default(local) } else { c.new_external_module_export(c.get_declaration_name(p, n)) })
+    }
+    if alias.id != 0 { tx.enclosing.truncate(tx.enclosing.len()-1) }
+    if result.len() == 1 { statement } else { c.overlay.new_syntax_list(c.overlay.new_node_list(result)) }
+}
+
+priv fn LegacyDecorators.get_constructor_decoration_statement<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, alias: ast.Node) -> ast.Node {
+    let r = c.reader(p)
+    let all = AllDecorators { decorators: r.decorators(n), parameters: get_decorators_of_parameters(r, r.get_first_constructor_with_body(n)) }
+    if alias.id != 0 { tx.enclosing.truncate(tx.enclosing.len()-1) }
+    let decorators = tx.transform_all_decorators_of_declaration(mut c, p, mut h, all)
+    if alias.id != 0 { tx.enclosing.push(n) }
+    if decorators.len() == 0 { return NONE }
+    let local = c.get_declaration_name_ex(p, n, emit.NameOptions { allow_source_maps: true })
+    let target = c.new_decorate_helper(p, decorators, local, NONE, NONE)
+    if alias.id != 0 { target = c.new_assignment_expression(alias, target) }
+    let expr = c.new_assignment_expression(local, target)
+    c.set_emit_flags(expr, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(expr, transform.move_range_past_modifiers(c.reader(p), n))
+    let result = c.overlay.new_expression_statement(expr)
+    c.set_original(result, n)
+    result
+}
+
+struct AllDecorators { decorators: Vec<ast.Node> = [], parameters: Vec<Vec<ast.Node>> = [] }
+
+priv fn get_decorators_of_parameters(r: ast.Reader, n: ast.Node) -> Vec<Vec<ast.Node>> {
+    if n.id == 0 { return [] }
+    let params = r.parameters(n)
+    let first = if r.list_len(params) > 0 && r.is_this_parameter(r.list_at(params, 0)) { 1u32 } else { 0u32 }
+    let result: Vec<Vec<ast.Node>> = []
+    for i in first..r.list_len(params) {
+        let param = r.list_at(params, i)
+        if result.len() > 0 || r.has_decorators(param) {
+            while result.len() < (i-first).to_u64() { result.push([]) }
+            result.push(r.decorators(param))
+        }
+    }
+    result
+}
+
+priv fn get_all_decorators_of_class_element(r: ast.Reader, member: ast.Node, parent: ast.Node) -> AllDecorators {
+    match r.kind(member) {
+        .GetAccessor | .SetAccessor => {
+            if r.body(member).id == 0 { return AllDecorators {} }
+            let pair = r.get_all_accessor_declarations(r.members(parent), member)
+            let first = if r.has_decorators(pair.first_accessor) { pair.first_accessor } else { pair.second_accessor }
+            if first != member || !r.has_decorators(first) { return AllDecorators {} }
+            AllDecorators { decorators: r.decorators(member), parameters: get_decorators_of_parameters(r, pair.set_accessor) }
+        },
+        .MethodDeclaration if r.body(member).id != 0 => AllDecorators { decorators: r.decorators(member), parameters: get_decorators_of_parameters(r, member) },
+        .PropertyDeclaration => AllDecorators { decorators: r.decorators(member) },
+        _ => AllDecorators {},
+    }
+}
+
+priv fn has_private_decorator(r: ast.Reader, n: ast.Node) -> bool {
+    let members = r.members(n)
+    for i in 0..r.list_len(members) {
+        let m = r.list_at(members, i)
+        if !r.can_have_decorators(m) { continue }
+        let all = get_all_decorators_of_class_element(r, m, n)
+        for d in all.decorators { if r.subtree_facts(d) & ast.SUB_CONTAINS_PRIVATE_IDENTIFIER_IN_EXPRESSION != 0 { return true } }
+        for params in all.parameters {
+            for d in params { if r.subtree_facts(d) & ast.SUB_CONTAINS_PRIVATE_IDENTIFIER_IN_EXPRESSION != 0 { return true } }
+        }
+    }
+    false
+}
+
+priv fn LegacyDecorators.transform_decorators_of_class_elements<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, members: ast.List) -> (ast.List, Vec<ast.Node>) {
+    let statements: Vec<ast.Node> = []
+    let old = c.reader(p).members(n)
+    for is_static in [false, true] {
+        let expressions: Vec<ast.Node> = []
+        for i in 0..c.reader(p).list_len(old) {
+            let r = c.reader(p)
+            let member = r.list_at(old, i)
+            if is_static == r.is_static(member) && r.node_or_child_is_decorated(true, member, n, NONE) {
+                let expr = tx.generate_class_element_decoration_expression(mut c, p, mut h, n, member)
+                if expr.id != 0 { expressions.push(expr) }
+            }
+        }
+        for expr in expressions { statements.push(c.overlay.new_expression_statement(expr)) }
+    }
+    if has_private_decorator(c.reader(p), n) {
+        let items = c.reader(p).list_items(members)
+        let body = c.overlay.new_block(c.overlay.new_node_list(statements), true)
+        items.push(c.overlay.new_class_static_block_declaration(NO_LIST, body))
+        return (c.overlay.new_node_list(items), [])
+    }
+    (members, move statements)
+}
+
+priv fn LegacyDecorators.generate_class_element_decoration_expression<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, n: ast.Node, member: ast.Node) -> ast.Node {
+    let all = get_all_decorators_of_class_element(c.reader(p), member, n)
+    let decorators = tx.transform_all_decorators_of_declaration(mut c, p, mut h, all)
+    if decorators.len() == 0 { return NONE }
+    let prefix = c.get_declaration_name(p, n)
+    if !c.reader(p).is_static(member) { prefix = c.new_property_access(prefix, c.new_identifier(p, "prototype")) }
+    let r = c.reader(p)
+    let name = r.name(member)
+    let key = match r.kind(name) {
+        .PrivateIdentifier => c.new_identifier(p, ""),
+        .ComputedPropertyName => {
+            let expr = r.expression(name)
+            if r.flags(member) & ast.NF_AMBIENT == 0 && !transform.is_simple_inlineable_expression(r, expr) { c.new_generated_name_for_node(p, name) } else { expr }
+        },
+        .Identifier => c.overlay.new_string_literal(r.text(name), 0),
+        _ => c.deep_clone_node(p, name),
+    }
+    let descriptor = if c.reader(p).is_property_declaration(member) && !c.reader(p).has_accessor_modifier(member) { c.new_void_zero_expression(p) } else { c.overlay.new_null_keyword() }
+    let helper = c.new_decorate_helper(p, decorators, prefix, key, descriptor)
+    c.set_emit_flags(helper, emit.EF_NO_COMMENTS)
+    c.set_source_map_range(helper, transform.move_range_past_modifiers(c.reader(p), member))
+    helper
+}
+
+priv fn LegacyDecorators.transform_all_decorators_of_declaration<H: bind.Hooks>(mut tx: LegacyDecorators, mut c: emit.EmitContext, p: ast.Program, mut h: H, all: AllDecorators) -> Vec<ast.Node> {
+    let result: Vec<ast.Node> = []
+    let metadata: Vec<ast.Node> = []
+    for d in all.decorators {
+        let expr = c.reader(p).expression(d)
+        if c.is_call_to_helper(p, expr, "__metadata") { metadata.push(expr) }
+        else { result.push(tx.node(mut c, p, mut h, expr)) }
+    }
+    for i in 0..all.parameters.len() {
+        for d in all.parameters[i] {
+            let expr = c.reader(p).expression(d)
+            let visited = tx.node(mut c, p, mut h, expr)
+            let helper = c.new_param_helper(p, visited, i.to_u32(), c.reader(p).span(expr))
+            c.set_emit_flags(helper, emit.EF_NO_COMMENTS)
+            result.push(helper)
+        }
+    }
+    for expr in metadata { result.push(tx.node(mut c, p, mut h, expr)) }
+    result
+}

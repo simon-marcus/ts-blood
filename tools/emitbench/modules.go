@@ -16,6 +16,12 @@ func moduleFile(ec *printer.EmitContext, file *ast.SourceFile, variant string) *
 	options := &core.CompilerOptions{Module: core.ModuleKindESNext, Target: core.ScriptTargetESNext}
 	factory := moduletransforms.NewESModuleTransformer
 	switch variant {
+	case "modules-legacy", "modules-legacy-2015":
+		options.ExperimentalDecorators = core.TSTrue
+		if variant == "modules-legacy-2015" {
+			options.Target = core.ScriptTargetES2015
+		}
+		factory = tstransforms.NewLegacyDecoratorsTransformer
 	case "modules-es2015":
 		options.Module = core.ModuleKindES2015
 	case "modules-esnext":
