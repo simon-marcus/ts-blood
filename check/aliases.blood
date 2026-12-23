@@ -208,7 +208,38 @@ pub fn Checker.get_target_of_import_specifier(mut c: Checker, p: ast.Program, no
 
 // checker.go:15003
 pub fn Checker.get_external_module_member(mut c: Checker, p: ast.Program, node: ast.Node, specifier: ast.Node, dont_resolve_alias: bool) -> ast.Sym {
-    base.todo("check: getExternalModuleMember")
+    let module_specifier = get_external_module_require_argument(p, node)
+    if module_specifier.id == 0 { module_specifier = p.tree.get_external_module_name(node) }
+    let attrs = if p.tree.has_import_attributes(node) { p.tree.get_import_attributes(node) } else { ast.Node {} }
+    let attributes = c.get_type_from_import_attributes(p, attrs)
+    let module_symbol = c.resolve_external_module_name(p, node, module_specifier, false, attributes)
+    let name = if p.kind(specifier) == .PropertyAccessExpression { p.tree.name(specifier) } else { p.tree.property_name_or_name(specifier) }
+    if !(p.kind(name) is .Identifier | .StringLiteral) { return ast.Sym {} }
+    let text = p.tree.text(name)
+    let target = c.resolve_es_module_symbol(p, module_symbol, specifier, module_specifier, false)
+    if target.id == 0 || c.atom_text(p, text).len() == 0 && p.kind(name) != .StringLiteral { return ast.Sym {} }
+    if c.is_shorthand_ambient_module_symbol(p, module_symbol) { return module_symbol }
+    let assigned = module_symbol.id != 0 && c.table_get(p, c.sym_exports(p, module_symbol), ast.ATOM_INTERNAL_EXPORT_EQUALS).id != 0
+    let variable = if assigned { c.get_property_of_type_ex(p, c.get_type_of_symbol(p, target), text, true, false) }
+        else { c.get_property_of_variable(p, target, text) }
+    variable = c.resolve_symbol_ex(p, variable, dont_resolve_alias)
+    let container = if module_symbol.id != 0 && c.table_get(p, c.sym_exports(p, module_symbol), ast.ATOM_INTERNAL_EXPORT_EQUALS).id != 0 {
+        module_symbol
+    } else { target }
+    let exported = c.get_export_of_module(p, container, text, specifier, dont_resolve_alias)
+    if exported.id == 0 && text == ast.ATOM_INTERNAL_DEFAULT {
+        let file = c.module_source_declaration(p, module_symbol)
+        if c.is_only_importable_as_default(p, module_specifier, module_symbol, attributes) || c.can_have_synthetic_default(p, file, module_symbol, dont_resolve_alias, module_specifier) {
+            exported = c.resolve_external_module_symbol(p, module_symbol, dont_resolve_alias)
+            if exported.id == 0 { exported = c.resolve_symbol_ex(p, module_symbol, dont_resolve_alias) }
+        }
+    }
+    let s = if exported.id == 0 { variable } else if variable.id == 0 { exported } else { c.combine_value_and_type_symbols(p, variable, exported) }
+    if p.tree.is_import_or_export_specifier(specifier) && c.is_only_importable_as_default(p, module_specifier, module_symbol, attributes) && text != ast.ATOM_INTERNAL_DEFAULT {
+        let mode = module_kind_text(c.options.emit_module_kind)
+        let _ = c.error(p, name, diag.NAMED_IMPORTS_FROM_A_JSON_FILE_INTO_AN_ECMASCRIPT_MODULE_ARE_NOT_ALLOWED_WHEN_MODULE_IS_SET_TO_0, [.Text(c.text(mode))])
+    } else if s.id == 0 { c.error_no_module_member_symbol(p, module_symbol, target, node, name) }
+    s
 }
 
 // checker.go:15079
@@ -255,62 +286,180 @@ pub fn Checker.get_export_of_module(mut c: Checker, p: ast.Program, symbol: ast.
 
 // checker.go:15141
 pub fn Checker.is_only_importable_as_default(mut c: Checker, p: ast.Program, usage: ast.Node, resolved_module: ast.Sym, import_attributes_type: ast.Ty) -> bool {
-    base.todo("check: isOnlyImportableAsDefault")
+    if c.options.emit_module_kind >= .Node16 && c.options.emit_module_kind <= .NodeNext && c.get_emit_syntax_for_module_specifier_expression(p, usage) == .ESNext {
+        let s = if resolved_module.id == 0 { c.resolve_external_module_name(p, usage, usage, true, import_attributes_type) } else { resolved_module }
+        let file = if s.id != 0 { c.get_source_file_of_module(p, s) } else { ast.Node {} }
+        return file.id != 0 && (p.file_of(file).is_json_source_file() || base.path.rooted_file_path_declaration_file_extension(p.file_of(file).file_name) == ".d.json.ts")
+    }
+    false
 }
 
 // checker.go:15159
 pub fn Checker.can_have_synthetic_default(mut c: Checker, p: ast.Program, file: ast.Node, module_symbol: ast.Sym, dont_resolve_alias: bool, usage: ast.Node) -> bool {
-    base.todo("check: canHaveSyntheticDefault")
+    let mode = if file.id != 0 { c.get_emit_syntax_for_module_specifier_expression(p, usage) } else { ModuleKind.None }
+    if file.id != 0 && mode != .None {
+        let index = p.file_index(file).to_u64()
+        let target = c.host.files[index].implied_node_format_for_emit
+        if mode == .ESNext && target == .CommonJS && c.options.emit_module_kind >= .Node16 && c.options.emit_module_kind <= .NodeNext { return true }
+        if mode == .ESNext && target == .ESNext { return false }
+        if target == .None && p.file_of(file).is_declaration_file && (c.host.files[index].has_redirect_for_resolution || c.host.files[index].is_output_of_reference) {
+            let kind = c.host.files[index].emit_module_format
+            if mode == .ESNext && kind >= .ES2015 && kind <= .ESNext { return false }
+        }
+    }
+    if file.id == 0 || p.file_of(file).is_declaration_file {
+        let s = c.resolve_export_by_name(p, module_symbol, ast.ATOM_INTERNAL_DEFAULT, ast.Node {}, true)
+        if s.id != 0 {
+            let ds = c.sym_declarations(p, s)
+            for i in 0..ds.len() { if is_syntactic_default(p, ds.at(c, p, i)) { return false } }
+        }
+        return c.resolve_export_by_name(p, module_symbol, c.atom(p, "__esModule"), ast.Node {}, dont_resolve_alias).id == 0
+    }
+    if !p.tree.is_in_js_file(file) { return c.has_export_assignment_symbol(p, module_symbol) }
+    let indicator = p.file_of(file).external_module_indicator
+    (indicator.id == 0 || indicator == file) && c.resolve_export_by_name(p, module_symbol, c.atom(p, "__esModule"), ast.Node {}, dont_resolve_alias).id == 0
 }
 
 // checker.go:15218
 pub fn Checker.get_emit_syntax_for_module_specifier_expression(c: Checker, p: ast.Program, usage: ast.Node) -> ModuleKind {
-    base.todo("check: getEmitSyntaxForModuleSpecifierExpression")
+    if !p.tree.is_string_literal_like(usage) { return .None }
+    let parent = p.parent(usage)
+    if p.tree.is_require_call(parent, false) || p.kind(parent) == .ExternalModuleReference && p.kind(p.parent(parent)) == .ImportEqualsDeclaration { return .CommonJS }
+    let mode = c.host.files[p.file_index(usage).to_u64()].emit_module_format
+    let call = p.tree.walk_up_parenthesized_expressions(parent)
+    if p.tree.is_import_call(call) {
+        if p.tree.is_source_phase_import_call(call) { return .ESNext }
+        let kind = c.options.emit_module_kind
+        if !(kind >= .Node16 && kind <= .NodeNext || kind == .Preserve) && mode < .ES2015 { return .CommonJS }
+        return .ESNext
+    }
+    if mode == .CommonJS { return .CommonJS }
+    if mode >= .ES2015 && mode <= .ESNext || mode == .Preserve { return .ESNext }
+    .None
 }
 
 // checker.go:15225
 pub fn Checker.error_no_module_member_symbol(mut c: Checker, p: ast.Program, module_symbol: ast.Sym, target_symbol: ast.Sym, node: ast.Node, name: ast.Node) {
-    base.todo("check: errorNoModuleMemberSymbol")
+    if c.options.no_check { return }
+    let module_name = c.get_fully_qualified_name(p, module_symbol, node)
+    let declared = c.declaration_name_text(p, name)
+    let suggestion = if p.kind(name) == .Identifier { c.get_suggested_symbol_for_nonexistent_module(p, name, target_symbol) } else { ast.Sym {} }
+    if suggestion.id != 0 {
+        let text = c.symbol_to_string(p, suggestion)
+        let d = c.error(p, name, diag.X_0_HAS_NO_EXPORTED_MEMBER_NAMED_1_DID_YOU_MEAN_2, [.Text(module_name), .Text(declared), .Text(text)])
+        let value = c.sym_value_declaration(p, suggestion)
+        if value.id != 0 { c.add_related_info(d, c.new_diagnostic_for_node(p, value, diag.X_0_IS_DECLARED_HERE, [.Text(text)])) }
+    } else if c.table_get(p, c.sym_exports(p, module_symbol), ast.ATOM_INTERNAL_DEFAULT).id != 0 {
+        let _ = c.error(p, name, diag.MODULE_0_HAS_NO_EXPORTED_MEMBER_1_DID_YOU_MEAN_TO_USE_IMPORT_1_FROM_0_INSTEAD, [.Text(module_name), .Text(declared)])
+    } else {
+        c.report_non_exported_member(p, name, c.atom_of_text(p, declared), module_symbol, c.atom_of_text(p, module_name))
+    }
 }
 
 // checker.go:15250
 pub fn Checker.report_non_exported_member(mut c: Checker, p: ast.Program, name: ast.Node, declaration_name: ast.Atom, module_symbol: ast.Sym, module_name: ast.Atom) {
-    base.todo("check: reportNonExportedMember")
+    let locals = p.locals(c.sym_value_declaration(p, module_symbol))
+    let local = if locals.id != 0 { c.table_get(p, locals, p.tree.text(name)) } else { ast.Sym {} }
+    let exports = c.sym_exports(p, module_symbol)
+    if local.id != 0 {
+        let assigned = c.table_get(p, exports, ast.ATOM_INTERNAL_EXPORT_EQUALS)
+        if assigned.id != 0 {
+            if c.get_symbol_if_same_reference(p, assigned, local).id != 0 {
+                c.report_invalid_import_equals_export_member(p, name, declaration_name, module_name)
+                return
+            }
+        } else {
+            let exported = for i in 0..c.table_len(p, exports) {
+                let s = c.table_entry(p, exports, i).symbol
+                if c.get_symbol_if_same_reference(p, s, local).id != 0 { break s }
+            } else { ast.Sym {} }
+            let d = if exported.id != 0 {
+                c.error(p, name, diag.MODULE_0_DECLARES_1_LOCALLY_BUT_IT_IS_EXPORTED_AS_2, [.Atom(module_name), .Atom(declaration_name), .Text(c.symbol_to_string(p, exported))])
+            } else {
+                c.error(p, name, diag.MODULE_0_DECLARES_1_LOCALLY_BUT_IT_IS_NOT_EXPORTED, [.Atom(module_name), .Atom(declaration_name)])
+            }
+            let ds = c.sym_declarations(p, local)
+            for i in 0..ds.len() {
+                let message = if i == 0 { diag.X_0_IS_DECLARED_HERE } else { diag.X_AND_HERE }
+                c.add_related_info(d, c.new_diagnostic_for_node(p, ds.at(c, p, i), message, [.Atom(declaration_name)]))
+            }
+            return
+        }
+    }
+    let _ = c.error(p, name, diag.MODULE_0_HAS_NO_EXPORTED_MEMBER_1, [.Atom(module_name), .Atom(declaration_name)])
 }
 
 // checker.go:15286
 pub fn Checker.report_invalid_import_equals_export_member(mut c: Checker, p: ast.Program, name: ast.Node, declaration_name: ast.Atom, module_name: ast.Atom) {
-    base.todo("check: reportInvalidImportEqualsExportMember")
+    if c.options.emit_module_kind >= .ES2015 {
+        let _ = c.error(p, name, diag.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_A_DEFAULT_IMPORT, [.Atom(declaration_name)])
+    } else if p.tree.is_in_js_file(name) {
+        let _ = c.error(p, name, diag.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_A_REQUIRE_CALL_OR_BY_USING_A_DEFAULT_IMPORT, [.Atom(declaration_name)])
+    } else {
+        let _ = c.error(p, name, diag.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_IMPORT_1_REQUIRE_2_OR_A_DEFAULT_IMPORT,
+            [.Atom(declaration_name), .Atom(declaration_name), .Atom(module_name)])
+    }
 }
 
 // checker.go:15296
 pub fn Checker.get_target_of_export_specifier(mut c: Checker, p: ast.Program, node: ast.Node, meaning: u32, dont_resolve_alias: bool) -> ast.Sym {
-    base.todo("check: getTargetOfExportSpecifier")
+    let name = p.tree.property_name_or_name(node)
+    if p.tree.module_export_name_is_default(name) {
+        let specifier = c.get_module_specifier_for_import_or_export(p, node)
+        if specifier.id != 0 {
+            let attrs = p.tree.get_import_attributes(p.parent(p.parent(node)))
+            let s = c.resolve_external_module_name(p, node, specifier, false, c.get_type_from_import_attributes(p, attrs))
+            if s.id != 0 { return c.get_target_of_module_default(p, s, node, dont_resolve_alias) }
+        }
+    }
+    let decl = p.parent(p.parent(node))
+    let resolved = if p.tree.module_specifier(decl).id != 0 { c.get_external_module_member(p, decl, node, dont_resolve_alias) }
+        else if p.kind(name) == .StringLiteral { ast.Sym {} }
+        else { c.resolve_entity_name(p, name, meaning, false, dont_resolve_alias, ast.Node {}) }
+    let _ = c.mark_symbol_of_alias_declaration_if_type_only(p, node, ast.Node {})
+    resolved
 }
 
 // checker.go:15321
 pub fn Checker.get_target_of_export_assignment(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getTargetOfExportAssignment")
+    if is_contained_by_namespace(p, node) { return ast.Sym {} }
+    let resolved = c.get_target_of_alias_like_expression(p, p.tree.expression(node))
+    let _ = c.mark_symbol_of_alias_declaration_if_type_only(p, node, ast.Node {})
+    resolved
 }
 
 // checker.go:15335
 pub fn Checker.get_target_of_binary_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getTargetOfBinaryExpression")
+    let resolved = c.get_target_of_alias_like_expression(p, p.binary_expression_right(node))
+    let _ = c.mark_symbol_of_alias_declaration_if_type_only(p, node, ast.Node {})
+    resolved
 }
 
 // checker.go:15341
 pub fn Checker.get_target_of_alias_like_expression(mut c: Checker, p: ast.Program, expression: ast.Node) -> ast.Sym {
-    base.todo("check: getTargetOfAliasLikeExpression")
+    if p.kind(expression) == .ClassExpression { return c.type_symbol(c.check_expression_cached(p, expression)) }
+    if !p.tree.is_entity_name(expression) && !p.tree.is_entity_name_expression(expression) { return ast.Sym {} }
+    let s = c.resolve_entity_name(p, expression, ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE, true, true, ast.Node {})
+    if s.id != 0 { return s }
+    let _ = c.check_expression_cached(p, expression)
+    c.get_resolved_symbol_or_nil(p, expression)
 }
 
 // checker.go:15356
 pub fn Checker.get_target_of_namespace_export_declaration(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getTargetOfNamespaceExportDeclaration")
+    if !p.tree.can_have_symbol(p.parent(node)) { return ast.Sym {} }
+    let resolved = c.resolve_external_module_symbol(p, p.symbol(p.parent(node)), true)
+    let _ = c.mark_symbol_of_alias_declaration_if_type_only(p, node, ast.Node {})
+    resolved
 }
 
 // checker.go:15365
 pub fn Checker.get_target_of_access_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    base.todo("check: getTargetOfAccessExpression")
+    let expr = p.parent(node)
+    if p.kind(expr) == .BinaryExpression && p.binary_expression_left(expr) == node && p.kind(p.binary_expression_operator_token(expr)) == .EqualsToken {
+        return c.get_target_of_alias_like_expression(p, p.binary_expression_right(expr))
+    }
+    ast.Sym {}
 }
 
 // checker.go:15375
