@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Compare seeded random type sets with Go before global library discovery."""
+import difflib
+import json
+import os
+import random
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+os.chdir(here.parents[1])
+go = Path(".ref/typescript/tsc").resolve()
+checker = go / "internal/checker"
+rng = random.Random(20261223)
+names = []
+for source in (b"".join(p.read_bytes() for p in sorted((go / "internal/bundled/libs").glob("*.d.ts"))),
+               Path("out/cases.pack").read_bytes()):
+    literals = set(re.findall(rb"""["']([a-zA-Z_][a-zA-Z_0-9]{1,19})["']""", source))
+    names.extend(s.decode() for s in rng.sample(sorted(literals), 12))
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    # Run after creation of the intrinsics, before global types consume any ids.
+    src = (checker / "checker.go").read_text()
+    assert src.count("\tc.initializeChecker()") == 1
+    (work / "checker.go").write_text(src.replace("\tc.initializeChecker()", "\tc.dumpAlgebra()"))
+    (work / "main.go").write_text((here / "go_main.go").read_text().replace("checker.DumpTypes(options)", "checker.RunAlgebra(options)"))
+    (work / "program.go").write_text("""package checker
+import "github.com/microsoft/TypeScript/tsc/internal/core"
+func RunAlgebra(options *core.CompilerOptions) { NewChecker(&emptyProgram{options: options}, nil) }
+var algebraNames = []string{""" + ", ".join(map(json.dumps, names)) + "}\n")
+    overlay = {checker/"checker.go": work/"checker.go", checker/"zz_algebra.go": here/"algebra.go",
+               checker/"zz_program.go": work/"program.go", checker/"zz_reads.go": here/"reads.go",
+               checker/"zz_dump.go": here/"go_types.go", go/"zz_algebra/main.go": work/"main.go"}
+    (work/"overlay.json").write_text(json.dumps({"Replace": {str(k): str(v) for k,v in overlay.items()}}))
+    subprocess.run(["go", "build", "-overlay", work/"overlay.json", "-o", work/"go", "./zz_algebra"], cwd=go, check=True)
+    subprocess.run(["blood", "build", "checkbench.main", "-o", work/"blood", "--dev"], check=True)
+    failed = False
+    for mode in ("strict", "loose", "exact"):
+        expected = subprocess.check_output([work/"go", mode]).splitlines(keepends=True)
+        actual = subprocess.check_output([work/"blood", mode, *names]).splitlines(keepends=True)
+        assert len(expected) == 4096 * 4
+        if actual != expected:
+            failed = True
+            for line in difflib.diff_bytes(difflib.unified_diff, expected, actual, b"go", b"blood"):
+                os.write(1, line)
+        else:
+            print(f"{mode}: 4096 unions, intersections, templates and order comparisons each matched")
+    raise SystemExit(int(failed))
