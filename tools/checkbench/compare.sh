@@ -25,7 +25,12 @@ if [ "$#" -gt 1 ]; then
     if ! "$work/blood_types" "$@" > "$work/blood.txt"; then
         count=$(wc -l < "$work/blood.txt")
         echo "Blood stopped after $count of $(wc -l < "$work/go.txt") $unit" >&2
-        head -n "$((count))" "$work/go.txt" > "$work/prefix.txt"
+        # BSD head rejects -n 0 when initialization traps before the first record.
+        if ((count > 0)); then
+            head -n "$((count))" "$work/go.txt" > "$work/prefix.txt"
+        else
+            : > "$work/prefix.txt"
+        fi
         diff -u "$work/prefix.txt" "$work/blood.txt"
         exit 1
     fi
