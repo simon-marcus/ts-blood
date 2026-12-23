@@ -1110,20 +1110,181 @@ pub fn Checker.nb_is_homomorphic_mapped_type_with_non_homomorphic_instantiation(
 
 // nodebuilderscopes.go:10 cloneNodeBuilderContext
 pub fn Checker.nb_clone_context(mut c: Checker, p: ast.Program, context: NodeBuilder) -> NodeBuilderScope {
-    base.todo("check: cloneNodeBuilderContext")
+    // Make type parameters created within this context not consume the name outside this context
+    // The symbol serializer ends up creating many sibling scopes that all need "separate" contexts when
+    // it comes to naming things - within a normal `typeToTypeNode` call, the node builder only ever descends
+    // through the type tree, so the only cases where we could have used distinct sibling scopes was when there
+    // were multiple generic overloads with similar generated type parameter names
+    // The effect:
+    // When we write out
+    // export const x: <T>(x: T) => T
+    // export const y: <T>(x: T) => T
+    // we write it out like that, rather than as
+    // export const x: <T>(x: T) => T
+    // export const y: <T_1>(x: T_1) => T_1
+    c.nb_push_scope(context, false)
+}
+priv fn Checker.nb_push_scope(mut c: Checker, b: NodeBuilder, shares_names: bool) -> NodeBuilderScope {
+    let (i, x) = c.nb_at(b)
+    let enclosing_declaration = c.node_builders[i].contexts[x].enclosing_declaration
+    let mapper = c.node_builders[i].contexts[x].mapper
+    let id = c.node_builders[i].contexts[x].scopes.len().to_u32()
+    c.node_builders[i].contexts[x].scopes.push(NodeBuilderScopeRec { shares_names, enclosing_declaration, mapper })
+    NodeBuilderScope { id }
+}
+/// Calls what Go's enterNewScope, enterSignatureScope and addSymbolTypeToContext return.
+pub fn Checker.nb_leave_scope(mut c: Checker, b: NodeBuilder, scope: NodeBuilderScope) {
+    let (i, x) = c.nb_at(b)
+    assert c.node_builders[i].contexts[x].scopes.len().to_u32() == scope.id + 1
+    let r = c.node_builders[i].contexts[x].scopes.pop() ?? NodeBuilderScopeRec {}
+    for s in r.symbol_types {
+        if s.existed { c.node_builders[i].contexts[x].enclosing_symbol_types.set(id_key(s.symbol.id), s.old_type) }
+        else { c.node_builders[i].contexts[x].enclosing_symbol_types.remove(id_key(s.symbol.id)) }
+    }
+    if r.shares_names { return }
+    for l in r.locals { if l.old_symbol.id == 0 { c.table_delete(c.made_locals.get(id_key(l.scope.id)), l.name) } }
+    for l in r.locals { if l.old_symbol.id != 0 { c.table_set(c.made_locals.get(id_key(l.scope.id)), l.name, l.old_symbol) } }
+    c.node_builders[i].contexts[x].enclosing_declaration = r.enclosing_declaration
+    c.node_builders[i].contexts[x].mapper = r.mapper
+    if r.has_names { c.node_builders[i].contexts[x].names = r.names }
 }
 
 // nodebuilderscopes.go:40 NodeBuilderImpl.addSymbolTypeToContext
 pub fn Checker.nb_add_symbol_type_to_context(mut c: Checker, p: ast.Program, b: NodeBuilder, symbol: ast.Sym, t: ast.Ty) -> NodeBuilderScope {
-    base.todo("check: NodeBuilderImpl.addSymbolTypeToContext")
+    let scope = c.nb_push_scope(b, true)
+    let (i, x) = c.nb_at(b)
+    let key = id_key(symbol.id)
+    let existed = c.node_builders[i].contexts[x].enclosing_symbol_types.has(key)
+    let old_type = c.node_builders[i].contexts[x].enclosing_symbol_types.get(key)
+    c.node_builders[i].contexts[x].scopes[scope.id.to_u64()].symbol_types.push(SymbolTypeRecord { symbol, old_type, existed })
+    c.node_builders[i].contexts[x].enclosing_symbol_types.set(key, t)
+    scope
 }
 
 // nodebuilderscopes.go:53 NodeBuilderImpl.enterSignatureScope
 pub fn Checker.nb_enter_signature_scope(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, signature: ast.Sig) -> (Syms, NodeBuilderScope) {
-    base.todo("check: NodeBuilderImpl.enterSignatureScope")
+    let expanded_params = c.get_expanded_parameters(p, signature, true)[0]
+    let s = c.signature(signature)
+    let scope = c.nb_enter_new_scope(p, b, mut o, s.declaration, expanded_params, c.sig_type_parameters(signature), s.parameters, s.mapper)
+    (expanded_params, scope)
 }
 
 // nodebuilderscopes.go:59 NodeBuilderImpl.enterNewScope
 pub fn Checker.nb_enter_new_scope(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, declaration: ast.Node, expanded_params: Syms, type_parameters: Tys, original_parameters: Syms, mapper: ast.Mapper) -> NodeBuilderScope {
-    base.todo("check: NodeBuilderImpl.enterNewScope")
+    let scope = c.nb_clone_context(p, b)
+    // For regular function/method declarations, the enclosing declaration will already be signature.declaration,
+    // so this is a no-op, but for arrow functions and function expressions, the enclosing declaration will be
+    // the declaration that the arrow function / function expression is assigned to.
+    //
+    // If the parameters or return type include "typeof globalThis.paramName", using the wrong scope will lead
+    // us to believe that we can emit "typeof paramName" instead, even though that would refer to the parameter,
+    // not the global. Make sure we are in the right scope by changing the enclosingDeclaration to the function.
+    //
+    // We can't use the declaration directly; it may be in another file and so we may lose access to symbols
+    // accessible to the current enclosing declaration, or gain access to symbols not accessible to the current
+    // enclosing declaration. To keep this chain accurate, insert a fake scope into the chain which makes the
+    // function's parameters visible.
+    if mapper.id != 0 {
+        let (i, x) = c.nb_at(b)
+        c.node_builders[i].contexts[x].mapper = mapper
+    }
+    if c.nb(b).enclosing_declaration.id == 0 || declaration.id == 0 { return scope }
+    if expanded_params.len() != 0 {
+        let fake = c.nb_find_fake_scope(p, b, .Params)
+        for i in 0..expanded_params.len() {
+            let param = expanded_params.at(c, i)
+            let original_param = if i < original_parameters.len() { original_parameters.at(c, i) } else { ast.Sym {} }
+            if !original_parameters.is_nil() && original_param != param {
+                // Can't reference the expanded parameter name, just the original, unless we've expanded the param list for some reason
+                if original_param.id != 0 { c.nb_add_local(p, b, fake, c.sym_name(p, original_param), original_param) }
+            } else {
+                let declarations = c.sym_declarations(p, param)
+                let has_pattern = for k in 0..declarations.len() {
+                    let d = declarations.at(c, p, k)
+                    let r = c.read(p)
+                    if r.kind(d) is .Parameter && r.name(d).id != 0 && r.is_binding_pattern(r.name(d)) {
+                        c.nb_add_pattern_locals(p, b, fake, p.name(d))
+                        break true
+                    }
+                } else { false }
+                if !has_pattern { c.nb_add_local(p, b, fake, c.sym_name(p, param), param) }
+            }
+        }
+        c.nb_use_fake_scope(b, fake, .Params)
+    }
+    if (c.nb(b).flags & NB_GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS) != 0 && type_parameters.len() != 0 {
+        let fake = c.nb_find_fake_scope(p, b, .TypeParams)
+        for i in 0..type_parameters.len() {
+            let type_param = type_parameters.at(c, i)
+            let name = c.nb_type_parameter_to_name(p, b, mut o, type_param)
+            let text = {
+                let r = o.reader(p)
+                r.atom_text(r.text(name)).to_vec()
+            }
+            c.nb_add_local(p, b, fake, c.atom(p, text), c.type_symbol(type_param))
+        }
+        c.nb_use_fake_scope(b, fake, .TypeParams)
+    }
+    scope
+}
+/// Where names are added: the fake scope that is there already, or the table for a new one.
+@derive(Copy)
+priv struct FakeScopeTarget { scope: ast.Node, locals: ast.Table }
+
+/// Go: pushFakeScope.
+/// As a performance optimization, reuse the same fake scope within this chain.
+/// This is especially needed when we are working on an excessively deep type;
+/// if we don't do this, then we spend all of our time adding more and more
+/// scopes that need to be searched in isSymbolAccessible later. Since all we
+/// really want to do is to mark certain names as unavailable, we can just keep
+/// all of the names we're introducing in one large table and push/pop from it as
+/// needed; isSymbolAccessible will walk upward and find the closest "fake" scope,
+/// which will conveniently report on any and all faked scopes in the chain.
+///
+/// Note that we only check the most immediate enclosingDeclaration; the only place we
+/// could potentially add another fake scope into the chain is right here, so we don't
+/// traverse all ancestors.
+priv fn Checker.nb_find_fake_scope(mut c: Checker, p: ast.Program, b: NodeBuilder, kind: FakeScope) -> FakeScopeTarget {
+    // We only ever need to look two declarations upward.
+    let at = c.nb(b).enclosing_declaration
+    for _ in 0..2 {
+        if at.id != 0 && c.node_builders[b.id.to_u64()].fake_scopes.get(id_key(at.id)) == kind {
+            return FakeScopeTarget { scope: at, locals: c.made_locals.get(id_key(at.id)) }
+        }
+        if at.id != 0 { at = c.parent_of(p, at) }
+    }
+    FakeScopeTarget { scope: ast.Node {}, locals: c.new_table() }
+}
+priv fn Checker.nb_add_local(mut c: Checker, p: ast.Program, b: NodeBuilder, to: FakeScopeTarget, name: ast.Atom, symbol: ast.Sym) {
+    // Add cleanup information only if we don't own the fake scope
+    if to.scope.id != 0 {
+        let old_symbol = c.table_get(p, to.locals, name)
+        let (i, x) = c.nb_at(b)
+        let top = c.node_builders[i].contexts[x].scopes.len() - 1
+        c.node_builders[i].contexts[x].scopes[top].locals.push(LocalsRecord { scope: to.scope, name, old_symbol })
+    }
+    c.table_set(to.locals, name, symbol)
+}
+priv fn Checker.nb_add_pattern_locals(mut c: Checker, p: ast.Program, b: NodeBuilder, to: FakeScopeTarget, pattern: ast.Node) {
+    let elements = p.elements(pattern)
+    for i in 0..p.list_len(elements) {
+        let e = p.list_at(elements, i)
+        if p.kind(e) is .OmittedExpression { continue }
+        assert p.kind(e) is .BindingElement
+        let name = p.name(e)
+        if name.id != 0 && p.tree.is_binding_pattern(name) {
+            c.nb_add_pattern_locals(p, b, to, name)
+            continue
+        }
+        let symbol = c.get_symbol_of_declaration(p, e)
+        // omitted expressions are now parsed as nameless binding patterns and also have no symbol
+        if symbol.id != 0 { c.nb_add_local(p, b, to, c.sym_name(p, symbol), symbol) }
+    }
+}
+priv fn Checker.nb_use_fake_scope(mut c: Checker, b: NodeBuilder, to: FakeScopeTarget, kind: FakeScope) {
+    if to.scope.id != 0 { return }
+    let parent = c.nb(b).enclosing_declaration
+    let fake_scope = c.new_fake_scope(parent, to.locals)
+    c.node_builders[b.id.to_u64()].fake_scopes.set(id_key(fake_scope.id), kind)
+    c.nb_set_enclosing_declaration(b, fake_scope)
 }

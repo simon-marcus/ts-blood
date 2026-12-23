@@ -1,162 +1,993 @@
 /// The node builder: types, signatures, properties and object types as nodes.
 namespace check
 
+const MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH: u64 = 3
+
 // nodebuilderimpl.go:1566 NodeBuilderImpl.createMappedTypeNodeFromType
 pub fn Checker.nb_create_mapped_type_node_from_type(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, t: ast.Ty) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.createMappedTypeNodeFromType")
+    assert (c.flags(t) & ast.TF_OBJECT) != 0
+    let declaration = c.mapped(t).declaration
+    let readonly_token = p.mapped_type_readonly_token(declaration)
+    if readonly_token.id != 0 { readonly_token = o.overlay.new_token(p.kind(readonly_token)) }
+    let question_token = p.mapped_type_question_token(declaration)
+    if question_token.id != 0 { question_token = o.overlay.new_token(p.kind(question_token)) }
+    let appropriate_constraint_type_node = ast.Node {}
+    let new_type_variable = ast.Node {}
+    let new_name = ast.Node {}
+    let template_type = c.get_template_type_from_mapped_type(p, t)
+    let type_parameter = c.get_type_parameter_from_mapped_type(p, t)
+
+    // If the mapped type isn't `keyof` constraint-declared, _but_ still has modifiers preserved, and its naive instantiation won't preserve modifiers because its constraint isn't `keyof` constrained, we have work to do
+    let needs_modifier_preserving_wrapper = !c.is_mapped_type_with_keyof_constraint_declaration(p, t) &&
+        (c.flags(c.get_modifiers_type_from_mapped_type(p, t)) & ast.TF_UNKNOWN) == 0 &&
+        (c.nb(b).flags & NB_GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS) != 0 && !c.nb_constraint_is_keyof_parameter(p, t)
+
+    if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        // We have a { [P in keyof T]: X }
+        // We do this to ensure we retain the toplevel keyof-ness of the type which may be lost due to keyof distribution during `getConstraintTypeFromMappedType`
+        if (c.nb(b).flags & NB_GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS) != 0 && c.nb_is_homomorphic_mapped_type_with_non_homomorphic_instantiation(p, b, t) {
+            let new_constraint_param = c.new_type_parameter(c.new_symbol(ast.SF_TYPE_PARAMETER, c.atom(p, "T")))
+            new_name = c.nb_type_parameter_to_name(p, b, mut o, new_constraint_param)
+            let target = c.target(t)
+            new_type_variable = o.overlay.new_type_reference(new_name, ast.List {})
+            let of_target = c.get_template_type_from_mapped_type(p, target)
+            let target_parameter = c.get_type_parameter_from_mapped_type(p, target)
+            let target_modifiers = c.get_modifiers_type_from_mapped_type(p, target)
+            let mapper = c.new_type_mapper(c.tys([target_parameter, target_modifiers]), c.tys([type_parameter, new_constraint_param]))
+            template_type = c.instantiate_type(p, of_target, mapper)
+        }
+        let index_target = if new_type_variable.id != 0 { new_type_variable }
+            else { c.nb_type_to_type_node(p, b, mut o, c.get_modifiers_type_from_mapped_type(p, t)) }
+        appropriate_constraint_type_node = o.overlay.new_type_operator(.KeyOfKeyword, index_target)
+    } else if needs_modifier_preserving_wrapper {
+        // So, step 1: new type variable
+        let new_param = c.new_type_parameter(c.new_symbol(ast.SF_TYPE_PARAMETER, c.atom(p, "T")))
+        new_name = c.nb_type_parameter_to_name(p, b, mut o, new_param)
+        new_type_variable = o.overlay.new_type_reference(new_name, ast.List {})
+        // step 2: make that new type variable itself the constraint node, making the mapped type `{[K in T_1]: Template}`
+        appropriate_constraint_type_node = new_type_variable
+    } else {
+        appropriate_constraint_type_node = c.nb_type_to_type_node(p, b, mut o, c.get_constraint_type_from_mapped_type(p, t))
+    }
+
+    // nameType and templateType nodes have to be in the new scope
+    let own = c.tys([c.get_type_parameter_from_mapped_type(p, t)])
+    let scope = c.nb_enter_new_scope(p, b, mut o, declaration, Syms {}, own, Syms {}, ast.Mapper {})
+    let type_parameter_declaration_node = c.nb_type_parameter_to_declaration_with_constraint(p, b, mut o, type_parameter, appropriate_constraint_type_node)
+    let name_type_node = if p.mapped_type_name_type(declaration).id != 0 { c.nb_type_to_type_node(p, b, mut o, c.get_name_type_from_mapped_type(p, t)) }
+        else { ast.Node {} }
+    let is_optional = (c.get_mapped_type_modifiers(p, t) & ast.MAPPED_INCLUDE_OPTIONAL) != 0
+    let template_type_node = c.nb_type_to_type_node(p, b, mut o, c.remove_missing_type(p, template_type, is_optional))
+    c.nb_leave_scope(b, scope)
+    let result = o.overlay.new_mapped_type(readonly_token, type_parameter_declaration_node, name_type_node, question_token, template_type_node, ast.List {})
+    c.nb_add_length(b, 10)
+    o.add_emit_flags(result, emit.EF_SINGLE_LINE)
+
+    if (c.nb(b).flags & NB_GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS) != 0 && c.nb_is_homomorphic_mapped_type_with_non_homomorphic_instantiation(p, b, t) {
+        // homomorphic mapped type with a non-homomorphic naive inlining
+        // wrap it with a conditional like `SomeModifiersType extends infer U ? {..the mapped type...} : never` to ensure the resulting
+        // type stays homomorphic
+        let constraint = p.type_parameter_constraint(p.mapped_type_type_parameter(declaration))
+        let raw_constraint_type_from_declaration = c.nb_get_type_from_type_node(p, b, p.type_node(constraint), false)
+        if raw_constraint_type_from_declaration.id != 0 { raw_constraint_type_from_declaration = c.get_constraint_of_type_parameter(p, raw_constraint_type_from_declaration) }
+        if raw_constraint_type_from_declaration.id == 0 { raw_constraint_type_from_declaration = c.unknown_type }
+        let original_constraint = c.instantiate_type(p, raw_constraint_type_from_declaration, c.object(t).mapper)
+        let original_constraint_node = if (c.flags(original_constraint) & ast.TF_UNKNOWN) == 0 { c.nb_type_to_type_node(p, b, mut o, original_constraint) }
+            else { ast.Node {} }
+        let check_type_node = c.nb_type_to_type_node(p, b, mut o, c.get_modifiers_type_from_mapped_type(p, t))
+        return new_wrapper(p, mut o, check_type_node, new_name, original_constraint_node, result)
+    } else if needs_modifier_preserving_wrapper {
+        // and step 3: once the mapped type is reconstructed, create a `ConstraintType extends infer T_1 extends keyof ModifiersType ? {[K in T_1]: Template} : never`
+        // subtly different from the `keyof` constraint case, by including the `keyof` constraint on the `infer` type parameter, it doesn't rely on the constraint type being itself
+        // constrained to a `keyof` type to preserve its modifier-preserving behavior. This is all basically because we preserve modifiers for a wider set of mapped types than
+        // just homomorphic ones.
+        let check_type_node = c.nb_type_to_type_node(p, b, mut o, c.get_constraint_type_from_mapped_type(p, t))
+        let modifiers_node = c.nb_type_to_type_node(p, b, mut o, c.get_modifiers_type_from_mapped_type(p, t))
+        let keyof_node = o.overlay.new_type_operator(.KeyOfKeyword, modifiers_node)
+        return new_wrapper(p, mut o, check_type_node, new_name, keyof_node, result)
+    }
+    result
+}
+priv fn Checker.nb_constraint_is_keyof_parameter(mut c: Checker, p: ast.Program, t: ast.Ty) -> bool {
+    (c.flags(c.get_constraint_type_from_mapped_type(p, t)) & ast.TF_TYPE_PARAMETER) != 0 &&
+        (c.flags(c.get_constraint_of_type_parameter(p, c.get_constraint_type_from_mapped_type(p, t))) & ast.TF_INDEX) != 0
+}
+/// `check extends infer name extends constraint ? mapped : never`
+priv fn new_wrapper(p: ast.Program, mut o: emit.EmitContext, check_type: ast.Node, name: ast.Node, constraint: ast.Node, mapped: ast.Node) -> ast.Node {
+    let clone = o.clone_node(p, name)
+    let infer_type = o.overlay.new_infer_type(o.overlay.new_type_parameter(ast.List {}, clone, constraint, ast.Node {}, ast.Node {}))
+    o.overlay.new_conditional_type(check_type, infer_type, mapped, o.overlay.new_token(.NeverKeyword))
 }
 
 // nodebuilderimpl.go:1682 NodeBuilderImpl.typePredicateToTypePredicateNode
 pub fn Checker.nb_type_predicate_to_type_predicate_node(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, predicate: TypePredicate) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.typePredicateToTypePredicateNode")
+    c.nb_new_type_predicate(p, b, mut o, predicate)
+}
+priv fn Checker.nb_new_type_predicate(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, predicate: TypePredicate) -> ast.Node {
+    let r = c.type_predicate(predicate)
+    let asserts_modifier = if r.kind is .AssertsIdentifier | .AssertsThis { o.overlay.new_token(.AssertsKeyword) } else { ast.Node {} }
+    let parameter_name = if r.kind is .Identifier | .AssertsIdentifier {
+        let name = c.nb_new_identifier(p, b, mut o, r.parameter_name, ast.Sym {})
+        o.set_emit_flags(name, emit.EF_NO_ASCII_ESCAPING)
+        name
+    } else { o.overlay.new_this_type() }
+    let type_node = if r.t.id != 0 { c.nb_type_to_type_node(p, b, mut o, r.t) } else { ast.Node {} }
+    o.overlay.new_type_predicate(asserts_modifier, parameter_name, type_node)
 }
 
 // nodebuilderimpl.go:1705 NodeBuilderImpl.typeToTypeNodeHelperWithPossibleReusableTypeNode
 pub fn Checker.nb_type_to_type_node_helper_with_possible_reusable_type_node(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, t: ast.Ty, type_node: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.typeToTypeNodeHelperWithPossibleReusableTypeNode")
+    if t.id == 0 { return o.overlay.new_token(.AnyKeyword) }
+    if type_node.id != 0 && c.nb_get_type_from_type_node(p, b, type_node, false) == t {
+        let reused = c.nb_try_reuse_existing_node_helper(p, b, mut o, type_node)
+        if reused.id != 0 { return reused }
+    }
+    c.nb_type_to_type_node(p, b, mut o, t)
 }
 
 // nodebuilderimpl.go:1719 NodeBuilderImpl.typeParameterToDeclaration
 pub fn Checker.nb_type_parameter_to_declaration(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, parameter: ast.Ty) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.typeParameterToDeclaration")
+    let constraint = c.get_constraint_of_type_parameter(p, parameter)
+    let constraint_node = if constraint.id != 0 {
+        c.nb_type_to_type_node_helper_with_possible_reusable_type_node(p, b, mut o, constraint, c.get_constraint_declaration(p, parameter))
+    } else { ast.Node {} }
+    c.nb_type_parameter_to_declaration_with_constraint(p, b, mut o, parameter, constraint_node)
 }
 
 // nodebuilderimpl.go:1728 NodeBuilderImpl.symbolToTypeParameterDeclarations
 pub fn Checker.nb_symbol_to_type_parameter_declarations(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, symbol: ast.Sym) -> Vec<ast.Node> {
-    base.todo("check: NodeBuilderImpl.symbolToTypeParameterDeclarations")
+    c.nb_type_parameters_to_type_parameter_declarations(p, b, mut o, symbol)
 }
 
 // nodebuilderimpl.go:1732 NodeBuilderImpl.typeParametersToTypeParameterDeclarations
 pub fn Checker.nb_type_parameters_to_type_parameter_declarations(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, symbol: ast.Sym) -> Vec<ast.Node> {
-    base.todo("check: NodeBuilderImpl.typeParametersToTypeParameterDeclarations")
+    let target_flags = c.sym_flags(p, c.get_target_symbol(p, symbol))
+    let params = if (target_flags & (ast.SF_CLASS | ast.SF_INTERFACE | ast.SF_TYPE_ALIAS)) != 0 { c.get_local_type_parameters_of_class_or_interface_or_type_alias(p, symbol) }
+        else if (target_flags & ast.SF_FUNCTION) != 0 { c.get_type_parameters_from_declaration(p, c.sym_value_declaration(p, symbol)) }
+        else { return [] }
+    let results: Vec<ast.Node> = Vec.with_capacity(params.len().to_u64())
+    for i in 0..params.len() { results.push(c.nb_type_parameter_to_declaration(p, b, mut o, params.at(c, i))) }
+    results
 }
 
 // nodebuilderimpl.go:1751
 pub fn Checker.get_effective_parameter_declaration(c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Node {
-    base.todo("check: getEffectiveParameterDeclaration")
+    let parameter_declaration = c.get_declaration_of_kind(p, symbol, .Parameter)
+    if parameter_declaration.id != 0 { return parameter_declaration }
+    if (c.sym_flags(p, symbol) & ast.SF_TRANSIENT) == 0 { return c.get_declaration_of_kind(p, symbol, .JSDocParameterTag) }
+    ast.Node {}
 }
 
 // nodebuilderimpl.go:1762 NodeBuilderImpl.symbolToParameterDeclaration
 pub fn Checker.nb_symbol_to_parameter_declaration(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, parameter_symbol: ast.Sym, preserve_modifier_flags: bool) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.symbolToParameterDeclaration")
+    let parameter_declaration = c.get_effective_parameter_declaration(p, parameter_symbol)
+
+    let parameter_type = c.get_type_of_symbol(p, parameter_symbol)
+    let parameter_type_node = c.nb_serialize_type_for_declaration(p, b, mut o, parameter_declaration, parameter_type, parameter_symbol, true)
+    let modifiers = ast.List {}
+    if (c.nb(b).flags & NB_OMIT_PARAMETER_MODIFIERS) == 0 && preserve_modifier_flags && parameter_declaration.id != 0 && p.tree.can_have_modifiers(parameter_declaration) {
+        let originals = p.modifiers(parameter_declaration)
+        let clones: Vec<ast.Node> = []
+        for i in 0..p.list_len(originals) {
+            let m = p.list_at(originals, i)
+            if p.tree.is_modifier(m) { clones.push(o.clone_node(p, m)) }
+        }
+        if clones.len() > 0 { modifiers = o.overlay.new_node_list(clones) }
+    }
+    let check_flags = c.sym_check_flags(parameter_symbol)
+    let is_rest = (parameter_declaration.id != 0 && is_rest_parameter(p, parameter_declaration)) || (check_flags & ast.CF_REST_PARAMETER) != 0
+    let dot_dot_dot_token = if is_rest { o.overlay.new_token(.DotDotDotToken) } else { ast.Node {} }
+    let name = c.nb_parameter_to_parameter_declaration_name(p, b, mut o, parameter_symbol, parameter_declaration)
+    let is_optional = (parameter_declaration.id != 0 && c.is_optional_parameter(p, parameter_declaration)) || (check_flags & ast.CF_OPTIONAL_PARAMETER) != 0
+    let question_token = if is_optional { o.overlay.new_token(.QuestionToken) } else { ast.Node {} }
+
+    let parameter_node = o.overlay.new_parameter(modifiers, dot_dot_dot_token, name, question_token, parameter_type_node, ast.Node {})
+    c.nb_add_length(b, c.atom_text(p, c.sym_name(p, parameter_symbol)).len() + 3)
+    parameter_node
 }
 
 // nodebuilderimpl.go:1799 NodeBuilderImpl.parameterToParameterDeclarationName
 pub fn Checker.nb_parameter_to_parameter_declaration_name(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, parameter_symbol: ast.Sym, parameter_declaration: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.parameterToParameterDeclarationName")
+    let name = if parameter_declaration.id == 0 { ast.Node {} } else { p.name(parameter_declaration) }
+    if name.id == 0 { return c.nb_new_identifier(p, b, mut o, c.sym_name(p, parameter_symbol), parameter_symbol) }
+    let own = match p.kind(name) {
+        .Identifier => name,
+        .QualifiedName => p.qualified_name_right(name),
+        _ => return c.nb_clone_binding_name(p, b, mut o, name)
+    }
+    let cloned = o.deep_clone_node(p, own)
+    o.set_emit_flags(cloned, emit.EF_NO_ASCII_ESCAPING)
+    cloned
 }
 
 // nodebuilderimpl.go:1821 NodeBuilderImpl.cloneBindingName
 pub fn Checker.nb_clone_binding_name(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, node: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.cloneBindingName")
+    let kind = p.kind(node)
+    if kind is .ComputedPropertyName && c.is_late_bindable_name(p, node) {
+        let enclosing = c.nb(b).enclosing_declaration
+        c.nb_track_computed_name(p, b, p.expression(node), enclosing)
+    }
+
+    // Go: cloneBindingNameVisitor.VisitEachChild. Every child is replaced by a clone, so a node with children is a new one.
+    let visited = node
+    let layout = kind.layout()
+    for i in 0..layout.syntax {
+        let slot = layout.slot(i)
+        let old = p.tree.slot(node, i)
+        if !slot.child || old == 0 { continue }
+        let new = if slot.tag is .List {
+            let l = ast.List { id: old }
+            if p.list_len(l) == 0 { continue }
+            let items: Vec<ast.Node> = Vec.with_capacity(p.list_len(l).to_u64())
+            for k in 0..p.list_len(l) { items.push(c.nb_clone_binding_name(p, b, mut o, p.list_at(l, k))) }
+            o.overlay.new_list(items, o.reader(p).list_span(l), false).id
+        } else { c.nb_clone_binding_name(p, b, mut o, ast.Node { id: old }).id }
+        if visited == node { visited = o.clone_node(p, node) }
+        o.overlay.set_slot(visited, i, new)
+    }
+
+    if kind is .BindingElement {
+        let r = o.reader(p)
+        let (dots, property_name, name, initializer) = (r.dot_dot_dot_token(visited), r.property_name(visited), r.name(visited), r.initializer(visited))
+        // remove initializer
+        if initializer.id != 0 { visited = o.update(p, o.overlay.new_binding_element(dots, property_name, name, ast.Node {}), visited) }
+    }
+
+    if !o.reader(p).node_is_synthesized(visited) { visited = o.deep_clone_node(p, visited) }
+
+    o.set_emit_flags(visited, emit.EF_SINGLE_LINE | emit.EF_NO_ASCII_ESCAPING)
+    visited
 }
 
 // nodebuilderimpl.go:1847 NodeBuilderImpl.serializeTypeForExpression
 pub fn Checker.nb_serialize_type_for_expression(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, expr: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.serializeTypeForExpression")
+    let widened = c.get_widened_type(p, c.get_regular_type_of_expression(p, expr))
+    c.nb_type_to_type_node(p, b, mut o, c.instantiate_type(p, widened, c.nb(b).mapper))
 }
 
 // nodebuilderimpl.go:1853 NodeBuilderImpl.serializeInferredReturnTypeForSignature
 pub fn Checker.nb_serialize_inferred_return_type_for_signature(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, signature: ast.Sig, return_type: ast.Ty) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.serializeInferredReturnTypeForSignature")
+    let old_suppress_report_inference_fallback = c.nb(b).suppress_report_inference_fallback
+    c.nb_set_suppress_fallback(b, true)
+    let type_predicate = c.get_type_predicate_of_signature(p, signature)
+    let return_type_node = if !type_predicate.is_none() {
+        let mapper = c.nb(b).mapper
+        let predicate = if mapper.id != 0 { c.instantiate_type_predicate(p, type_predicate, mapper) } else { type_predicate }
+        c.nb_type_predicate_to_type_predicate_node_helper(p, b, mut o, predicate)
+    } else { c.nb_type_to_type_node(p, b, mut o, return_type) }
+    c.nb_set_suppress_fallback(b, old_suppress_report_inference_fallback)
+    return_type_node
+}
+priv fn Checker.nb_set_suppress_fallback(mut c: Checker, b: NodeBuilder, value: bool) {
+    let (i, x) = c.nb_at(b)
+    c.node_builders[i].contexts[x].suppress_report_inference_fallback = value
 }
 
 // nodebuilderimpl.go:1873 NodeBuilderImpl.typePredicateToTypePredicateNodeHelper
 pub fn Checker.nb_type_predicate_to_type_predicate_node_helper(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, type_predicate: TypePredicate) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.typePredicateToTypePredicateNodeHelper")
+    c.nb_new_type_predicate(p, b, mut o, type_predicate)
 }
 
 // nodebuilderimpl.go:1900 NodeBuilderImpl.signatureToSignatureDeclarationHelper
 pub fn Checker.nb_signature_to_signature_declaration_helper(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, signature: ast.Sig, kind: ast.Kind, options: SignatureDeclarationOptions) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.signatureToSignatureDeclarationHelper")
+    let type_parameters: Vec<ast.Node> = []
+    let type_arguments: Vec<ast.Node> = []
+
+    let (expanded_params, scope) = c.nb_enter_signature_scope(p, b, mut o, signature)
+    c.nb_add_length(b, 3)
+    // Usually a signature contributes a few more characters than this, but 3 is the minimum
+
+    let s = c.signature(signature)
+    let target_parameters = if (c.nb(b).flags & NB_WRITE_TYPE_ARGUMENTS_OF_SIGNATURE) != 0 && s.target.id != 0 && s.mapper.id != 0 { c.sig_type_parameters(s.target) }
+        else { Tys {} }
+    if target_parameters.len() != 0 {
+        for i in 0..target_parameters.len() {
+            type_arguments.push(c.nb_type_to_type_node(p, b, mut o, c.instantiate_type(p, target_parameters.at(c, i), s.mapper)))
+        }
+    } else {
+        let own = c.sig_type_parameters(signature)
+        for i in 0..own.len() { type_parameters.push(c.nb_type_parameter_to_declaration(p, b, mut o, own.at(c, i))) }
+    }
+
+    let saved = c.nb_save_restore_flags(p, b)
+    c.nb_set_flags(b, saved.flags & ~NB_SUPPRESS_ANY_RETURN_TYPE)
+    // If the expanded parameter list had a variadic in a non-trailing position, don't expand it
+    let count = expanded_params.len()
+    let has_inner_variadic = for i in 0..count {
+        let x = expanded_params.at(c, i)
+        if x != expanded_params.at(c, count - 1) && (c.sym_check_flags(x) & ast.CF_REST_PARAMETER) != 0 { break true }
+    } else { false }
+    let params = if has_inner_variadic { s.parameters } else { expanded_params }
+    let parameters: Vec<ast.Node> = Vec.with_capacity(params.len().to_u64() + 1)
+    for i in 0..params.len() { parameters.push(c.nb_symbol_to_parameter_declaration(p, b, mut o, params.at(c, i), kind is .Constructor)) }
+    if (c.nb(b).flags & NB_OMIT_THIS_PARAMETER) == 0 {
+        let this_parameter = c.nb_try_get_this_parameter_declaration(p, b, mut o, signature)
+        if this_parameter.id != 0 {
+            let all: Vec<ast.Node> = [this_parameter]
+            for x in parameters { all.push(x) }
+            parameters = all
+        }
+    }
+    c.nb_restore_flags(b, saved)
+
+    let return_type_node = c.nb_serialize_return_type_for_signature(p, b, mut o, signature, true)
+
+    let modifiers = options.modifiers.to_vec(c, p)
+    if kind is .ConstructorType && (s.flags & ast.SIG_ABSTRACT) != 0 {
+        let flags = o.reader(p).modifiers_to_flags(o.overlay.new_node_list(modifiers))
+        modifiers = o.reader(p).list_items(o.overlay.create_modifiers_from_modifier_flags(flags | ast.MF_ABSTRACT))
+    }
+
+    let param_list = o.overlay.new_node_list(parameters)
+    let type_param_list = if type_parameters.len() != 0 { o.overlay.new_node_list(type_parameters) } else { ast.List {} }
+    let modifier_list = if modifiers.len() > 0 { o.overlay.new_node_list(modifiers) } else { ast.List {} }
+    let name = if options.name.id != 0 { options.name } else { o.new_identifier(p, "") }
+    if return_type_node.id == 0 && kind is .FunctionType | .ConstructorType {
+        return_type_node = o.overlay.new_type_reference(o.new_identifier(p, ""), ast.List {})
+    }
+
+    let none = ast.Node {}
+    let node = match kind {
+        .CallSignature => o.overlay.new_call_signature(type_param_list, param_list, return_type_node),
+        .ConstructSignature => o.overlay.new_construct_signature(type_param_list, param_list, return_type_node),
+        .MethodSignature => o.overlay.new_method_signature(modifier_list, name, options.question_token, type_param_list, param_list, return_type_node),
+        .MethodDeclaration => o.overlay.new_method_declaration(modifier_list, none, name, none, type_param_list, param_list, return_type_node, none, none),
+        .Constructor => o.overlay.new_constructor(modifier_list, ast.List {}, param_list, none, none, none),
+        .GetAccessor => o.overlay.new_get_accessor(modifier_list, name, ast.List {}, param_list, return_type_node, none, none),
+        .SetAccessor => o.overlay.new_set_accessor(modifier_list, name, ast.List {}, param_list, none, none, none),
+        .IndexSignature => o.overlay.new_index_signature(modifier_list, param_list, return_type_node),
+        .FunctionType => o.overlay.new_function_type(type_param_list, param_list, return_type_node),
+        .ConstructorType => o.overlay.new_constructor_type(modifier_list, type_param_list, param_list, return_type_node),
+        .FunctionDeclaration => o.overlay.new_function_declaration(modifier_list, none, name, type_param_list, param_list, return_type_node, none, none),
+        .FunctionExpression => o.overlay.new_function_expression(modifier_list, none, name, type_param_list, param_list, return_type_node, none, new_empty_block(mut o)),
+        .ArrowFunction => o.overlay.new_arrow_function(modifier_list, type_param_list, param_list, return_type_node, none, none, new_empty_block(mut o)),
+        _ => {
+            assert false // Unhandled kind in signatureToSignatureDeclarationHelper
+            none
+        }
+    }
+
+    // The printer shows these in place of the type parameters.
+    if type_arguments.len() != 0 { o.set_display_type_arguments(node, o.overlay.new_node_list(type_arguments)) }
+
+    c.nb_leave_scope(b, scope)
+    node
 }
+priv fn new_empty_block(mut o: emit.EmitContext) -> ast.Node { o.overlay.new_block(o.overlay.new_node_list([]), false) }
 
 // nodebuilderimpl.go:2021
 pub fn Checker.get_expanded_parameters(mut c: Checker, p: ast.Program, sig: ast.Sig, skip_union_expanding: bool) -> Vec<Syms> {
-    base.todo("check: getExpandedParameters")
+    let parameters = c.signature(sig).parameters
+    if c.signature_has_rest_parameter(p, sig) {
+        let rest_index = parameters.len() - 1
+        let rest_symbol = parameters.at(c, rest_index)
+        let rest_type = c.get_type_of_symbol(p, rest_symbol)
+        if c.is_tuple_type(p, rest_type) { return [c.expand_signature_parameters(p, parameters, rest_type, rest_index, rest_symbol)] }
+        if !skip_union_expanding && (c.flags(rest_type) & ast.TF_UNION) != 0 {
+            let types = c.types_of(rest_type)
+            let all_tuples = for i in 0..types.len() { if !c.is_tuple_type(p, types.at(c, i)) { break false } } else { true }
+            if all_tuples {
+                let results: Vec<Syms> = Vec.with_capacity(types.len().to_u64())
+                for i in 0..types.len() { results.push(c.expand_signature_parameters(p, parameters, types.at(c, i), rest_index, rest_symbol)) }
+                return results
+            }
+        }
+    }
+    [parameters]
+}
+/// Go: getUniqAssociatedNamesFromTupleType.
+priv fn Checker.get_uniq_names_from_tuple(mut c: Checker, p: ast.Program, t: ast.Ty, rest_symbol: ast.Sym) -> Vec<ast.Atom> {
+    let tuple = c.target_tuple(t)
+    let names: Vec<ast.Atom> = Vec.with_capacity(tuple.element_count.to_u64())
+    for i in 0..tuple.element_count { names.push(c.get_tuple_element_label(p, c.tuple_element_info(tuple, i), rest_symbol, i)) }
+    let duplicates: Vec<u64> = []
+    let unique_names = KeySet.new()
+    for i in 0..names.len() {
+        if unique_names.has(id_key(names[i].id)) { duplicates.push(i) } else { unique_names.add(id_key(names[i].id)) }
+    }
+    // Go keeps the counter under the new name, so it is always 1 at the start for the old one.
+    let counters: KeyMap<u32> = KeyMap.new(1)
+    for i in duplicates {
+        let counter = counters.get(id_key(names[i].id))
+        let name = c.atom(p, numbered_name(c.atom_text(p, names[i]), counter))
+        while unique_names.has(id_key(name.id)) {
+            counter += 1
+            name = c.atom(p, numbered_name(c.atom_text(p, names[i]), counter))
+        }
+        unique_names.add(id_key(name.id))
+        names[i] = name
+        counters.set(id_key(name.id), counter + 1)
+    }
+    names
+}
+/// Go: expandSignatureParametersWithTupleMembers.
+priv fn Checker.expand_signature_parameters(mut c: Checker, p: ast.Program, parameters: Syms, rest_type: ast.Ty, rest_index: u32, rest_symbol: ast.Sym) -> Syms {
+    let element_types = c.get_type_arguments(p, rest_type)
+    let associated_names = c.get_uniq_names_from_tuple(p, rest_type, rest_symbol)
+    let tuple = c.target_tuple(rest_type)
+    let result = parameters.slice(0, rest_index).to_vec(c)
+    for i in 0..element_types.len() {
+        let t = element_types.at(c, i)
+        let flags = c.tuple_element_info(tuple, i).flags
+        let check_flags = if (flags & ast.EF_VARIABLE) != 0 { ast.CF_REST_PARAMETER } else if (flags & ast.EF_OPTIONAL) != 0 { ast.CF_OPTIONAL_PARAMETER } else { 0 }
+        let symbol = c.new_symbol_ex(ast.SF_FUNCTION_SCOPED_VARIABLE, associated_names[i.to_u64()], check_flags)
+        let resolved_type = if (flags & ast.EF_REST) != 0 { c.create_array_type(p, t) } else { t }
+        let at = c.value_symbol_links.place(symbol.id)
+        c.value_symbol_links.rows[at].resolved_type = resolved_type
+        result.push(symbol)
+    }
+    c.syms(result)
 }
 
 // nodebuilderimpl.go:2109 NodeBuilderImpl.tryGetThisParameterDeclaration
 pub fn Checker.nb_try_get_this_parameter_declaration(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, signature: ast.Sig) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.tryGetThisParameterDeclaration")
+    let this_parameter = c.sig_this_parameter(signature)
+    if this_parameter.id != 0 { return c.nb_symbol_to_parameter_declaration(p, b, mut o, this_parameter, false) }
+    ast.Node {}
 }
 
 // nodebuilderimpl.go:2132 NodeBuilderImpl.serializeReturnTypeForSignature
 pub fn Checker.nb_serialize_return_type_for_signature(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, signature: ast.Sig, try_reuse: bool) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.serializeReturnTypeForSignature")
+    let saved = c.nb_save_restore_flags(p, b)
+    let suppress_any = (saved.flags & NB_SUPPRESS_ANY_RETURN_TYPE) != 0
+    if suppress_any { c.nb_set_flags(b, saved.flags & ~NB_SUPPRESS_ANY_RETURN_TYPE) } // suppress only toplevel `any`s
+    let return_type_node = ast.Node {}
+
+    let declaration = c.signature(signature).declaration
+    let has_declaration = declaration.id != 0 && !c.read(p).node_is_synthesized(declaration)
+    let return_type = ast.Ty {}
+    if has_declaration {
+        let symbol = c.get_symbol_of_declaration(p, declaration)
+        return_type = c.nb(b).enclosing_symbol_types.get(id_key(symbol.id))
+        if return_type.id == 0 { return_type = c.instantiate_type(p, c.get_return_type_of_signature(p, signature), c.nb(b).mapper) }
+    } else {
+        return_type = c.get_return_type_of_signature(p, signature)
+    }
+    if !(suppress_any && c.is_type_any(p, return_type)) {
+        if try_reuse && c.nb(b).enclosing_declaration.id != 0 && has_declaration {
+            let scope = c.nb_add_symbol_type_to_context(p, b, c.get_symbol_of_declaration(p, declaration), return_type)
+            let pt = c.pseudo_get_return_type_of_signature(p, declaration)
+            if c.nb_pseudo_type_equivalent_to_type(p, b, pt, return_type, false, !c.nb(b).suppress_report_inference_fallback) {
+                // Also verify the pseudo type captures any inferred type predicate, not just the boolean return type.
+                // The pseudochecker is unaware of inferred type predicates, so it produces boolean where
+                // the checker infers e.g. `x is string`.
+                let type_predicate = c.get_type_predicate_of_signature(p, signature)
+                if !type_predicate.is_none() && !c.nb_pseudo_return_type_matches_predicate(p, b, pt, type_predicate) {
+                    if !c.nb(b).suppress_report_inference_fallback { c.symbol_tracker_report_inference_fallback(p, c.nb(b).tracker, declaration) }
+                    pt = PseudoType {}
+                }
+                // !!! TODO: If annotated type node is a reference with insufficient type arguments, we should still fall back to type serialization
+                // see: canReuseTypeNodeAnnotation in strada for context
+                if !pt.is_none() { return_type_node = c.nb_pseudo_type_to_node_with_checker_fallback(p, b, mut o, pt, return_type) }
+            }
+            c.nb_leave_scope(b, scope)
+        }
+        if return_type_node.id == 0 { return_type_node = c.nb_serialize_inferred_return_type_for_signature(p, b, mut o, signature, return_type) }
+    }
+
+    if return_type_node.id == 0 && !suppress_any { return_type_node = o.overlay.new_token(.AnyKeyword) }
+    c.nb_restore_flags(b, saved)
+    return_type_node
 }
 
 // nodebuilderimpl.go:2187 NodeBuilderImpl.isTriviallySerializableComputedName
 pub fn Checker.nb_is_trivially_serializable_computed_name(mut c: Checker, p: ast.Program, b: NodeBuilder, e: ast.Node) -> bool {
-    base.todo("check: NodeBuilderImpl.isTriviallySerializableComputedName")
+    let name = if e.id != 0 { p.name(e) } else { ast.Node {} }
+    if name.id == 0 || !(p.kind(name) is .ComputedPropertyName) || !p.tree.is_entity_name_expression(p.expression(name)) { return false }
+    c.is_entity_name_visible(p, p.expression(name), c.nb(b).enclosing_declaration, false).accessibility == .Accessible
 }
 
 // nodebuilderimpl.go:2195 NodeBuilderImpl.indexInfoToObjectComputedNamesOrSignatureDeclaration
 pub fn Checker.nb_index_info_to_object_computed_names_or_signature_declaration(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, index_info: IndexInfo, type_node: ast.Node) -> Vec<ast.Node> {
-    base.todo("check: NodeBuilderImpl.indexInfoToObjectComputedNamesOrSignatureDeclaration")
+    let info = c.index_info(index_info)
+    let count = info.components.len()
+    if count > 0 && c.nb(b).enclosing_declaration.id != 0 {
+        // Index info is derived from object or class computed property names (plus explicit named members) - we can clone those instead of writing out the result computed index signature
+        let all_component_computed_names_serializable = for i in 0..count {
+            if !c.nb_is_trivially_serializable_computed_name(p, b, info.components.at(c, p, i)) { break false }
+        } else { true }
+        if all_component_computed_names_serializable {
+            // Only use computed name serialization form if all components are visible and take the `a.b.c` form
+            let new_components: Vec<ast.Node> = []
+            for i in 0..count {
+                // skip late bound props that contribute to the index signature - they'll be created by property creation anyway
+                let e = info.components.at(c, p, i)
+                if !c.has_late_bindable_name(p, e) { new_components.push(e) }
+            }
+            let bailed = false
+            let results: Vec<ast.Node> = Vec.with_capacity(new_components.len())
+            for e in new_components {
+                let name = c.nb_reuse_node(p, b, mut o, p.name(e))
+                if name.id == 0 {
+                    bailed = true
+                    continue
+                }
+                // Still need to track visibility even if we've already checked it to paint references as used
+                let enclosing = c.nb(b).enclosing_declaration
+                c.nb_track_computed_name(p, b, p.expression(p.name(e)), enclosing)
+                let mods = if info.is_readonly { new_readonly(mut o) } else { ast.List {} }
+                let postfix_token = o.clone_node(p, p.tree.postfix_token(e))
+                let current_type_node = if type_node.id != 0 { o.deep_clone_node(p, type_node) }
+                    else { c.nb_type_to_type_node(p, b, mut o, c.get_type_of_symbol(p, p.symbol(e))) }
+                let sig = o.overlay.new_property_signature(mods, name, postfix_token, current_type_node, ast.Node {})
+                o.overlay.set_span(sig, p.span(e))
+                results.push(sig)
+            }
+            if !bailed { return results }
+        }
+    }
+    [c.nb_index_info_to_index_signature_declaration_helper(p, b, mut o, index_info, type_node)]
 }
+priv fn new_readonly(mut o: emit.EmitContext) -> ast.List { o.overlay.new_node_list([o.overlay.new_token(.ReadonlyKeyword)]) }
 
 // nodebuilderimpl.go:2246 NodeBuilderImpl.indexInfoToIndexSignatureDeclarationHelper
 pub fn Checker.nb_index_info_to_index_signature_declaration_helper(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, index_info: IndexInfo, type_node: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.indexInfoToIndexSignatureDeclarationHelper")
+    let name = c.get_name_from_index_info(p, index_info)
+    let info = c.index_info(index_info)
+    let indexer_type_node = c.nb_type_to_type_node(p, b, mut o, info.key_type)
+
+    let identifier = c.nb_new_identifier(p, b, mut o, name, ast.Sym {})
+    let indexing_parameter = o.overlay.new_parameter(ast.List {}, ast.Node {}, identifier, ast.Node {}, indexer_type_node, ast.Node {})
+    let value_node = if type_node.id != 0 { type_node }
+        else if info.value_type.id == 0 { o.overlay.new_token(.AnyKeyword) }
+        else { c.nb_type_to_type_node(p, b, mut o, info.value_type) }
+    if info.value_type.id == 0 && (c.nb(b).flags & NB_ALLOW_EMPTY_INDEX_INFO_TYPE) == 0 { c.nb_set_encountered_error(b) }
+    c.nb_add_length(b, c.atom_text(p, name).len() + 4)
+    let modifiers = ast.List {}
+    if info.is_readonly {
+        c.nb_add_length(b, 9)
+        modifiers = new_readonly(mut o)
+    }
+    let parameters = o.overlay.new_node_list([indexing_parameter])
+    o.overlay.new_index_signature(modifiers, parameters, value_node)
 }
 
 // nodebuilderimpl.go:2270
 pub fn has_type_annotation(p: ast.Program, declaration: ast.Node) -> bool {
-    base.todo("check: hasTypeAnnotation")
+    // Type alias declarations have a .Type() that is their type definition, not a type annotation on a value.
+    // Exclude them so callers don't mistake them for annotated value declarations.
+    declaration.id != 0 && p.type_node(declaration).id != 0 && !(p.kind(declaration) is .TypeAliasDeclaration | .JSTypeAliasDeclaration)
 }
 
 // nodebuilderimpl.go:2289 NodeBuilderImpl.serializeTypeForDeclaration
 pub fn Checker.nb_serialize_type_for_declaration(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, declaration: ast.Node, t: ast.Ty, symbol: ast.Sym, try_reuse: bool) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.serializeTypeForDeclaration")
+    let decl = declaration
+    if decl.id == 0 && symbol.id != 0 {
+        decl = c.sym_value_declaration(p, symbol)
+        // TODO: prefer annotated declarations like in strada (but does this ever even matter in practice? All callers should supply a declaration!)
+        if decl.id == 0 && c.sym_declarations(p, symbol).len() != 0 { decl = c.sym_declarations(p, symbol).at(c, p, 0) }
+    }
+    let sym = if symbol.id != 0 { symbol } else { c.get_symbol_of_declaration(p, decl) }
+    let ty = t
+    if ty.id == 0 {
+        if sym.id == 0 {
+            ty = if p.tree.is_variable_like(decl) { c.get_type_for_variable_like_declaration(p, decl, false, ast.MODE_NORMAL) } else { c.error_type }
+        } else {
+            ty = c.nb(b).enclosing_symbol_types.get(id_key(sym.id))
+            if ty.id == 0 {
+                if (c.sym_flags(p, sym) & ast.SF_ACCESSOR) != 0 && p.kind(decl) is .SetAccessor {
+                    ty = c.instantiate_type(p, c.get_write_type_of_symbol(p, sym), c.nb(b).mapper)
+                } else if (c.sym_flags(p, sym) & (ast.SF_TYPE_LITERAL | ast.SF_SIGNATURE)) == 0 {
+                    ty = c.instantiate_type(p, c.get_widened_literal_type(p, c.get_type_of_symbol(p, sym)), c.nb(b).mapper)
+                } else {
+                    ty = c.error_type
+                }
+            }
+        }
+    }
+
+    let enclosing = c.nb(b).enclosing_declaration
+    // A declaration that the checker made, such as a parameter of a made-up signature, is none that this can reuse.
+    let decl_kind = if decl.id == 0 { ast.Kind.Unknown } else { c.read(p).kind(decl) }
+    let is_member_or_parameter = decl_kind is .Parameter | .PropertySignature | .PropertyDeclaration
+    let requires_adding_undefined = is_member_or_parameter && c.requires_adding_implicit_undefined(p, decl, sym, enclosing)
+    let add_undefined_for_parameter = requires_adding_undefined && decl_kind is .Parameter
+    if add_undefined_for_parameter { ty = c.get_optional_type(p, ty, false) }
+
+    let saved = c.nb_save_restore_flags(p, b)
+    if (c.flags(ty) & ast.TF_UNIQUE_ES_SYMBOL) != 0 && c.type_symbol(ty) == sym && (enclosing.id == 0 || c.nb_is_declared_in_enclosing_file(p, b, sym)) {
+        c.nb_set_flags(b, saved.flags | NB_ALLOW_UNIQUE_ES_SYMBOL_TYPE)
+    }
+    let result = ast.Node {}
+    let reported_inference_fallback = false
+    let is_accessor = decl_kind is .GetAccessor | .SetAccessor
+    if try_reuse && enclosing.id != 0 && decl.id != 0 && (is_accessor ||
+        (c.read(p).has_inferred_type(decl) && !c.read(p).node_is_synthesized(decl) && (c.object_flags(ty) & ast.OF_REQUIRES_WIDENING) == 0)) {
+        let (has_scope, scope) = if sym.id != 0 { (true, c.nb_add_symbol_type_to_context(p, b, sym, ty)) } else { (false, NodeBuilderScope {}) }
+        let pt = if is_accessor { c.pseudo_get_type_of_accessor(p, decl) } else { c.pseudo_get_type_of_declaration(p, decl) }
+        if (pt.is_none() || c.pseudo_type(pt).kind is .NoResult) && decl_kind is .BinaryExpression && sym.id != 0 {
+            let declarations = c.sym_declarations(p, sym)
+            for i in 0..declarations.len() {
+                let d = declarations.at(c, p, i)
+                if has_type_annotation(p, d) {
+                    // Binary expressions have a first-in-wins type annotation system. The first one with an annotation supplies the type for the rest.
+                    pt = c.pseudo_get_type_of_declaration(p, d)
+                    break
+                }
+            }
+        }
+        let report_errors = !c.nb(b).suppress_report_inference_fallback
+        if c.nb_pseudo_type_equivalent_to_type(p, b, pt, ty, !requires_adding_undefined && is_member_or_parameter && is_optional_declaration(p, decl), report_errors) {
+            // !!! TODO: If annotated type node is a reference with insufficient type arguments, we should still fall back to type serialization
+            // see: canReuseTypeNodeAnnotation in strada for context
+            let ptt = c.nb_pseudo_type_to_type(p, b, pt)
+            if ptt.id != 0 && requires_adding_undefined && c.contains_non_missing_undefined_type(p, ty) && !c.contains_non_missing_undefined_type(p, ptt) {
+                pt = c.pseudo_with_undefined(pt)
+            }
+            result = c.nb_pseudo_type_to_node_with_checker_fallback(p, b, mut o, pt, ty)
+        } else {
+            // Equivalence failed; if errors from inferred-with-errors pseudo types were
+            // reported, note it so we can suppress nested errors during the fallback
+            // typeToTypeNode serialization (mirroring the suppression that
+            // pseudoTypeToNodeWithCheckerFallback provides).
+            let r = c.pseudo_type(pt)
+            reported_inference_fallback = report_errors && r.kind is .Inferred && r.error_nodes.len() > 0
+            let should_add_undefined = false
+            if requires_adding_undefined {
+                let ptt = c.nb_pseudo_type_to_type(p, b, pt)
+                should_add_undefined = if ptt.id != 0 { !c.contains_non_missing_undefined_type(p, ptt) } else { !c.could_already_refer_to_undefined_type(p, pt) }
+            }
+            if should_add_undefined {
+                pt = c.pseudo_with_undefined(pt)
+                if c.nb_pseudo_type_equivalent_to_type(p, b, pt, ty, false, report_errors) {
+                    result = c.nb_pseudo_type_to_node_with_checker_fallback(p, b, mut o, pt, ty)
+                    reported_inference_fallback = false
+                }
+            }
+        }
+        if has_scope { c.nb_leave_scope(b, scope) }
+    }
+    if result.id == 0 {
+        if reported_inference_fallback {
+            let old_suppress = c.nb(b).suppress_report_inference_fallback
+            c.nb_set_suppress_fallback(b, true)
+            result = c.nb_type_to_type_node(p, b, mut o, ty)
+            c.nb_set_suppress_fallback(b, old_suppress)
+        } else {
+            result = c.nb_type_to_type_node(p, b, mut o, ty)
+        }
+    }
+    c.nb_restore_flags(b, saved)
+    if result.id == 0 { o.overlay.new_token(.AnyKeyword) } else { result }
+}
+priv fn Checker.pseudo_with_undefined(mut c: Checker, pt: PseudoType) -> PseudoType {
+    let undefined = c.new_pseudo_type(PseudoTypeRec { kind: .Undefined })
+    let types = c.pseudo_types_of([pt, undefined])
+    c.new_pseudo_type(PseudoTypeRec { kind: .Union, types })
+}
+priv fn Checker.nb_is_declared_in_enclosing_file(c: Checker, p: ast.Program, b: NodeBuilder, symbol: ast.Sym) -> bool {
+    let d = c.sym_declarations(p, symbol)
+    let file = c.nb(b).enclosing_file
+    for i in 0..d.len() { if p.get_source_file_of_node(d.at(c, p, i)) == file { return true } }
+    false
 }
 
 // nodebuilderimpl.go:2409 NodeBuilderImpl.shouldUsePlaceholderForProperty
 pub fn Checker.nb_should_use_placeholder_for_property(c: Checker, p: ast.Program, b: NodeBuilder, property_symbol: ast.Sym) -> bool {
-    base.todo("check: NodeBuilderImpl.shouldUsePlaceholderForProperty")
+    // Reverse mapped type placeholders are for display, not declaration emit.
+    if (c.nb(b).flags & NB_ALLOW_ANONYMOUS_IDENTIFIER) == 0 { return false }
+    // Use placeholders for reverse mapped types we've either
+    // (1) already descended into, or
+    // (2) are nested reverse mappings within a mapping over a non-anonymous type, or
+    // (3) are deeply nested properties that originate from the same mapped type.
+    // Condition (2) is a restriction mostly just to
+    // reduce the blowup in printback size from doing, eg, a deep reverse mapping over `Window`.
+    // Since anonymous types usually come from expressions, this allows us to preserve the output
+    // for deep mappings which likely come from expressions, while truncating those parts which
+    // come from mappings over library functions.
+    // Condition (3) limits printing of possibly infinitely deep reverse mapped types.
+    if (c.sym_check_flags(property_symbol) & ast.CF_REVERSE_MAPPED) == 0 { return false }
+    let stack: view Vec<ast.Sym> = c.nb(b).reverse_mapped_stack
+    let depth = stack.len()
+    // (1)
+    for i in 0..depth { if stack[i] == property_symbol { return true } }
+    // (2)
+    if depth > 0 {
+        let property_type = c.reverse_mapped_symbol_links.get(stack[depth - 1].id).property_type
+        if property_type.id != 0 && (c.object_flags(property_type) & ast.OF_ANONYMOUS) == 0 { return true }
+    }
+    // (3) - we only inspect the last MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH elements of the
+    // stack for approximate matches to catch tight infinite loops
+    // TODO: Why? Reasoning lost to time. this could probably stand to be improved?
+    if depth < MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH { return false }
+    let prop_mapped_type = c.reverse_mapped_symbol_links.get(property_symbol.id).mapped_type
+    if prop_mapped_type.id == 0 || c.type_symbol(prop_mapped_type).id == 0 { return false }
+    for i in 0..depth {
+        if i > MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH { break }
+        let mapped_type = c.reverse_mapped_symbol_links.get(stack[depth - 1 - i].id).mapped_type
+        if mapped_type.id != 0 && c.type_symbol(mapped_type) == c.type_symbol(prop_mapped_type) { return true }
+    }
+    false
 }
 
 // nodebuilderimpl.go:2472 NodeBuilderImpl.trackComputedName
 pub fn Checker.nb_track_computed_name(mut c: Checker, p: ast.Program, b: NodeBuilder, access_expression: ast.Node, enclosing_declaration: ast.Node) {
-    base.todo("check: NodeBuilderImpl.trackComputedName")
+    // get symbol of the first identifier of the entityName
+    let first_identifier = p.tree.get_first_identifier(access_expression)
+    let text = p.text(first_identifier)
+    let name = c.resolve_name(p, enclosing_declaration, text, ast.SF_VALUE | ast.SF_EXPORT_VALUE, diag.Message.none(), true, false)
+    // Name does not resolve at target location, track symbol at dest location (should be inaccessible)
+    if name.id == 0 { name = c.resolve_name(p, first_identifier, text, ast.SF_VALUE | ast.SF_EXPORT_VALUE, diag.Message.none(), true, false) }
+    if name.id != 0 { let _ = c.symbol_tracker_track_symbol(p, c.nb(b).tracker, name, enclosing_declaration, ast.SF_VALUE) }
 }
 
 // nodebuilderimpl.go:2495
-pub fn classify_property_name(p: ast.Program, name: [u8], string_named: bool, is_method: bool) -> PropertyNameNodeKind {
-    base.todo("check: classifyPropertyName")
+pub fn classify_property_name(name: [u8], string_named: bool, is_method: bool) -> PropertyNameNodeKind {
+    if is_method && name.eq("new") { return .StringLiteral }
+    if syntax.scan.is_identifier_text(name, .Standard) { return .Identifier }
+    if !string_named && base.jsnum.is_numeric_literal_name(name) && base.jsnum.from_string(name).value >= 0.0 { .NumericLiteral } else { .StringLiteral }
 }
 
 // nodebuilderimpl.go:2505 NodeBuilderImpl.createPropertyNameNodeForIdentifierOrLiteral
 pub fn Checker.nb_create_property_name_node_for_identifier_or_literal(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, name: ast.Atom, single_quote: bool, string_named: bool, is_method: bool, symbol: ast.Sym) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.createPropertyNameNodeForIdentifierOrLiteral")
+    match classify_property_name(c.atom_text(p, name), string_named, is_method) {
+        .Identifier => c.nb_new_identifier(p, b, mut o, name, symbol),
+        .NumericLiteral => o.new_numeric_literal(p, c.atom_text(p, name)),
+        .StringLiteral => c.new_quoted(p, mut o, name, single_quote)
+    }
+}
+priv fn Checker.new_quoted(c: Checker, p: ast.Program, mut o: emit.EmitContext, text: ast.Atom, single_quote: bool) -> ast.Node {
+    o.overlay.new_string_literal(o.intern(p, c.atom_text(p, text)), if single_quote { ast.TOK_SINGLE_QUOTE } else { ast.TOK_NONE })
 }
 
 // nodebuilderimpl.go:2516 NodeBuilderImpl.isStringNamed
 pub fn Checker.nb_is_string_named(mut c: Checker, p: ast.Program, b: NodeBuilder, d: ast.Node) -> bool {
-    base.todo("check: NodeBuilderImpl.isStringNamed")
+    let name = p.tree.get_name_of_declaration(d)
+    if name.id == 0 { return false }
+    match p.kind(name) {
+        .ComputedPropertyName => (c.flags(c.check_expression(p, p.expression(name))) & ast.TF_STRING_LIKE) != 0,
+        .ElementAccessExpression => (c.flags(c.check_expression(p, p.element_access_expression_argument_expression(name))) & ast.TF_STRING_LIKE) != 0,
+        .StringLiteral => true,
+        _ => false
+    }
 }
 
 // nodebuilderimpl.go:2532 NodeBuilderImpl.isSingleQuotedStringNamed
 pub fn Checker.nb_is_single_quoted_string_named(c: Checker, p: ast.Program, b: NodeBuilder, d: ast.Node) -> bool {
-    base.todo("check: NodeBuilderImpl.isSingleQuotedStringNamed")
+    let name = p.tree.get_name_of_declaration(d)
+    name.id != 0 && p.kind(name) is .StringLiteral && (p.string_literal_token_flags(name) & ast.TOK_SINGLE_QUOTE) != 0
 }
 
 // nodebuilderimpl.go:2537 NodeBuilderImpl.getPropertyNameNodeForSymbol
 pub fn Checker.nb_get_property_name_node_for_symbol(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, symbol: ast.Sym, enclosing_declaration: ast.Node) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.getPropertyNameNodeForSymbol")
+    // For hash-private names, clone the original private identifier from the declaration
+    let value = c.sym_value_declaration(p, symbol)
+    if value.id != 0 {
+        let decl_name = p.name(value)
+        if decl_name.id != 0 && p.kind(decl_name) is .PrivateIdentifier { return o.deep_clone_node(p, decl_name) }
+    }
+    let declarations = c.sym_declarations(p, symbol)
+    let count = declarations.len()
+    let string_named = count != 0 && (for i in 0..count { if !c.nb_is_string_named(p, b, declarations.at(c, p, i)) { break false } } else { true })
+    let single_quote = count != 0 && (for i in 0..count { if !c.nb_is_single_quoted_string_named(p, b, declarations.at(c, p, i)) { break false } } else { true })
+    let is_method = (c.sym_flags(p, symbol) & ast.SF_METHOD) != 0
+    let from_name_type = c.nb_get_property_name_node_for_symbol_from_name_type(p, b, mut o, symbol, enclosing_declaration, single_quote, string_named, is_method)
+    if from_name_type.id != 0 { return from_name_type }
+
+    let name = c.sym_name(p, symbol)
+    let text = c.atom_text(p, name)
+    if text.len() >= 2 && text[0] == 0xFE && text[1] == '#' {
+        // symbol IDs are unstable - replace #nnn# with #private#
+        let at = 2u64
+        while at < text.len() && text[at] >= '0' && text[at] <= '9' { at += 1 }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes("__#private")
+        out.push_bytes(text[at..])
+        name = c.atom(p, std.bytes.Bytes.into_vec(move out))
+    }
+
+    c.nb_create_property_name_node_for_identifier_or_literal(p, b, mut o, name, single_quote, string_named, is_method, symbol)
 }
 
 // nodebuilderimpl.go:2566 NodeBuilderImpl.getPropertyNameNodeForSymbolFromNameType
 pub fn Checker.nb_get_property_name_node_for_symbol_from_name_type(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, symbol: ast.Sym, enclosing_declaration: ast.Node, single_quote: bool, string_named: bool, is_method: bool) -> ast.Node {
-    base.todo("check: NodeBuilderImpl.getPropertyNameNodeForSymbolFromNameType")
+    let name_type = c.value_symbol_extra.get(symbol.id).name_type
+    if name_type.id == 0 { return ast.Node {} }
+    let enum_enclosing_declaration = if enclosing_declaration.id != 0 { enclosing_declaration } else { c.nb(b).enclosing_file }
+    let flags = c.flags(name_type)
+    if (flags & ast.TF_ENUM_LITERAL) != 0 {
+        let member = c.type_symbol(name_type)
+        let enum_symbol = c.sym_parent(p, member)
+        if enum_symbol.id == 0 { enum_symbol = member }
+        if enum_enclosing_declaration.id != 0 && c.is_symbol_accessible_by_flags(p, enum_symbol, enum_enclosing_declaration, ast.SF_VALUE) {
+            let save_enclosing_declaration = c.nb(b).enclosing_declaration
+            c.nb_set_enclosing_declaration(b, enum_enclosing_declaration)
+            let result = o.overlay.new_computed_property_name(c.nb_symbol_to_expression(p, b, mut o, member, ast.SF_VALUE))
+            c.nb_set_enclosing_declaration(b, save_enclosing_declaration)
+            return result
+        }
+    }
+    if (flags & ast.TF_STRING_OR_NUMBER_LITERAL) != 0 {
+        let value = c.literal(name_type).value
+        let name = match value { .Str(a) => a, _ => c.atom(p, c.any_to_string(p, value)) }
+        let text = c.atom_text(p, name)
+        let numeric = base.jsnum.is_numeric_literal_name(text)
+        if !syntax.scan.is_identifier_text(text, .Standard) && (string_named || !numeric) { return c.new_quoted(p, mut o, name, single_quote) }
+        if numeric && text[0] == '-' {
+            let number = o.new_numeric_literal(p, text[1..])
+            return o.overlay.new_computed_property_name(o.overlay.new_prefix_unary_expression(.MinusToken, number))
+        }
+        return c.nb_create_property_name_node_for_identifier_or_literal(p, b, mut o, name, single_quote, string_named, is_method, symbol)
+    }
+    if (flags & ast.TF_UNIQUE_ES_SYMBOL) != 0 {
+        // The reference was tracked in the destination scope by trackComputedName.
+        // Reconstructing its spelling in the source scope must not paint that scope's declarations visible.
+        return o.overlay.new_computed_property_name(c.nb_symbol_to_expression_worker(p, b, mut o, c.type_symbol(name_type), ast.SF_VALUE))
+    }
+    ast.Node {}
 }
 
 // nodebuilderimpl.go:2617 NodeBuilderImpl.addPropertyToElementList
 pub fn Checker.nb_add_property_to_element_list(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, property_symbol: ast.Sym, mut type_elements: Vec<ast.Node>) {
-    base.todo("check: NodeBuilderImpl.addPropertyToElementList")
+    let property_is_reverse_mapped = (c.sym_check_flags(property_symbol) & ast.CF_REVERSE_MAPPED) != 0
+    let property_type = if c.nb_should_use_placeholder_for_property(p, b, property_symbol) { c.any_type } else { c.get_non_missing_type_of_symbol(p, property_symbol) }
+    let save_enclosing_declaration = c.nb(b).enclosing_declaration
+    c.nb_set_enclosing_declaration(b, ast.Node {})
+    let declarations = c.sym_declarations(p, property_symbol)
+    let value_declaration = c.sym_value_declaration(p, property_symbol)
+    if is_late_bound_name(p, c.atom_text(p, c.sym_name(p, property_symbol))) {
+        if declarations.len() > 0 {
+            let decl = declarations.at(c, p, 0)
+            if c.has_late_bindable_name(p, decl) {
+                if p.kind(decl) is .BinaryExpression {
+                    let name = p.tree.get_name_of_declaration(decl)
+                    if name.id != 0 && p.kind(name) is .ElementAccessExpression {
+                        let argument = p.element_access_expression_argument_expression(name)
+                        if p.tree.is_property_access_entity_name_expression(argument, false) { c.nb_track_computed_name(p, b, argument, save_enclosing_declaration) }
+                    }
+                } else {
+                    c.nb_track_computed_name(p, b, p.expression(p.name(decl)), save_enclosing_declaration)
+                }
+            }
+        } else {
+            let text = c.symbol_to_string(p, property_symbol)
+            c.symbol_tracker_report_non_serializable_property(p, c.nb(b).tracker, c.atom(p, text.view_of(c).to_vec()))
+        }
+    }
+    c.nb_set_enclosing_declaration(b, if value_declaration.id != 0 { value_declaration } else if declarations.len() > 0 { declarations.at(c, p, 0) } else { save_enclosing_declaration })
+    let property_name = c.nb_get_property_name_node_for_symbol(p, b, mut o, property_symbol, save_enclosing_declaration)
+    c.nb_set_enclosing_declaration(b, save_enclosing_declaration)
+    c.nb_add_length(b, c.atom_text(p, c.symbol_name(p, property_symbol)).len() + 1)
+
+    let flags = c.sym_flags(p, property_symbol)
+    if (flags & ast.SF_ACCESSOR) != 0 {
+        let write_type = c.get_write_type_of_symbol(p, property_symbol)
+        if !c.is_error_type(p, property_type) && !c.is_error_type(p, write_type) {
+            let prop_declaration = c.get_declaration_of_kind(p, property_symbol, .PropertyDeclaration)
+            let parent = c.sym_parent(p, property_symbol)
+            let in_class = parent.id != 0 && (c.sym_flags(p, parent) & ast.SF_CLASS) != 0
+            if property_type != write_type || (in_class && prop_declaration.id == 0) {
+                let getter_declaration = c.get_declaration_of_kind(p, property_symbol, .GetAccessor)
+                if getter_declaration.id != 0 { type_elements.push(c.nb_new_accessor(p, b, mut o, property_symbol, getter_declaration, .GetAccessor, property_name)) }
+                let setter_declaration = c.get_declaration_of_kind(p, property_symbol, .SetAccessor)
+                if setter_declaration.id != 0 { type_elements.push(c.nb_new_accessor(p, b, mut o, property_symbol, setter_declaration, .SetAccessor, property_name)) }
+                return
+            } else if in_class && prop_declaration.id != 0 && has_accessor_keyword(p, prop_declaration) {
+                let options = SignatureDeclarationOptions { name: property_name }
+                let fake_getter_signature = c.new_signature(ast.SIG_NONE, ast.Node {}, Tys {}, ast.Sym {}, Syms {}, property_type, TypePredicate {}, 0)
+                let fake_getter_declaration = c.nb_signature_to_signature_declaration_helper(p, b, mut o, fake_getter_signature, .GetAccessor, options)
+                c.nb_set_comment_range(p, b, mut o, fake_getter_declaration, prop_declaration)
+                type_elements.push(fake_getter_declaration)
+
+                let setter_param = c.new_symbol(ast.SF_FUNCTION_SCOPED_VARIABLE, c.atom(p, "arg"))
+                let at = c.value_symbol_links.place(setter_param.id)
+                c.value_symbol_links.rows[at].resolved_type = write_type
+                let fake_setter_signature = c.new_signature(ast.SIG_NONE, ast.Node {}, Tys {}, ast.Sym {}, c.syms([setter_param]), c.void_type, TypePredicate {}, 0)
+                type_elements.push(c.nb_signature_to_signature_declaration_helper(p, b, mut o, fake_setter_signature, .SetAccessor, options))
+                return
+            }
+        }
+    }
+
+    let optional_token = if (flags & ast.SF_OPTIONAL) != 0 { o.overlay.new_token(.QuestionToken) } else { ast.Node {} }
+    if (flags & (ast.SF_FUNCTION | ast.SF_METHOD)) != 0 && c.get_properties_of_object_type(p, property_type).len() == 0 && !c.is_readonly_symbol(p, property_symbol) {
+        let defined = c.filter_type(p, property_type) { mut c, p, t => (c.flags(t) & ast.TF_UNDEFINED) == 0 }
+        let signatures = c.get_signatures_of_type(p, defined, .Call)
+        for i in 0..signatures.len() {
+            let signature = signatures.at(c, i)
+            let method_declaration = c.nb_signature_to_signature_declaration_helper(p, b, mut o, signature, .MethodSignature,
+                SignatureDeclarationOptions { name: property_name, question_token: optional_token })
+            let declaration = c.signature(signature).declaration
+            c.nb_set_comment_range(p, b, mut o, method_declaration, if declaration.id != 0 { declaration } else { value_declaration })
+            type_elements.push(method_declaration)
+        }
+        if signatures.len() != 0 || optional_token.id == 0 { return }
+    }
+    let property_type_node = if c.nb_should_use_placeholder_for_property(p, b, property_symbol) {
+        c.nb_create_elided_information_placeholder(p, b, mut o)
+    } else {
+        let (i, x) = c.nb_at(b)
+        if property_is_reverse_mapped { c.node_builders[i].contexts[x].reverse_mapped_stack.push(property_symbol) }
+        let n = if property_type.id != 0 { c.nb_serialize_type_for_declaration(p, b, mut o, ast.Node {}, property_type, property_symbol, true) }
+            else { o.overlay.new_token(.AnyKeyword) }
+        if property_is_reverse_mapped { let _ = c.node_builders[i].contexts[x].reverse_mapped_stack.pop() ?? ast.Sym {} }
+        n
+    }
+
+    let modifiers = ast.List {}
+    if c.is_readonly_symbol(p, property_symbol) {
+        modifiers = new_readonly(mut o)
+        c.nb_add_length(b, 9)
+    }
+    let property_signature = o.overlay.new_property_signature(modifiers, property_name, optional_token, property_type_node, ast.Node {})
+
+    c.nb_set_comment_range(p, b, mut o, property_signature, value_declaration)
+    type_elements.push(property_signature)
+}
+priv fn Checker.nb_new_accessor(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, property: ast.Sym, declaration: ast.Node, kind: ast.Kind, name: ast.Node) -> ast.Node {
+    let mapper = c.value_symbol_links.get(property.id).mapper
+    let signature = c.get_signature_from_declaration(p, declaration)
+    if mapper.id != 0 { signature = c.instantiate_signature(p, signature, mapper) }
+    let node = c.nb_signature_to_signature_declaration_helper(p, b, mut o, signature, kind, SignatureDeclarationOptions { name })
+    c.nb_set_comment_range(p, b, mut o, node, declaration)
+    node
+}
+priv fn has_accessor_keyword(p: ast.Program, declaration: ast.Node) -> bool {
+    let modifiers = p.modifiers(declaration)
+    for i in 0..p.list_len(modifiers) { if p.kind(p.list_at(modifiers, i)) is .AccessorKeyword { return true } }
+    false
 }
 
 // nodebuilderimpl.go:2758 NodeBuilderImpl.createTypeNodesFromResolvedType
 pub fn Checker.nb_create_type_nodes_from_resolved_type(mut c: Checker, p: ast.Program, b: NodeBuilder, mut o: emit.EmitContext, resolved_type: ast.Ty) -> ast.List {
-    base.todo("check: NodeBuilderImpl.createTypeNodesFromResolvedType")
+    let no_truncation = (c.nb(b).flags & NB_NO_TRUNCATION) != 0
+    if c.nb_check_truncation_length(p, b) {
+        let elem = if no_truncation { o.add_synthetic_trailing_comment(p, o.overlay.new_not_emitted_type_element(), .MultiLineCommentTrivia, "elided", false) }
+            else { new_dots_element(p, mut o, "...") }
+        return o.overlay.new_node_list([elem])
+    }
+    let type_elements: Vec<ast.Node> = []
+    let call_signatures = c.call_signatures(resolved_type)
+    for i in 0..call_signatures.len() {
+        type_elements.push(c.nb_signature_to_signature_declaration_helper(p, b, mut o, call_signatures.at(c, i), .CallSignature, SignatureDeclarationOptions {}))
+    }
+    let construct_signatures = c.construct_signatures(resolved_type)
+    for i in 0..construct_signatures.len() {
+        let signature = construct_signatures.at(c, i)
+        if (c.signature(signature).flags & ast.SIG_ABSTRACT) != 0 { continue }
+        type_elements.push(c.nb_signature_to_signature_declaration_helper(p, b, mut o, signature, .ConstructSignature, SignatureDeclarationOptions {}))
+    }
+    let index_infos = c.get_index_infos_of_structured_type(p, resolved_type)
+    for i in 0..index_infos.len() {
+        let type_node = if (c.object_flags(resolved_type) & ast.OF_REVERSE_MAPPED) != 0 && (c.nb(b).flags & NB_ALLOW_ANONYMOUS_IDENTIFIER) != 0 {
+            c.nb_create_elided_information_placeholder(p, b, mut o)
+        } else { ast.Node {} }
+        for n in c.nb_index_info_to_object_computed_names_or_signature_declaration(p, b, mut o, index_infos.at(c, i), type_node) { type_elements.push(n) }
+    }
+
+    let properties = c.get_properties_of_type(p, resolved_type)
+    let count = properties.len()
+    if count == 0 { return o.overlay.new_node_list(type_elements) }
+
+    for k in 0..count {
+        let property_symbol = properties.at(c, k)
+        let i = k + 1
+        if (c.nb(b).flags & NB_WRITE_CLASS_EXPRESSION_AS_TYPE_LITERAL) != 0 {
+            if (c.sym_flags(p, property_symbol) & ast.SF_PROTOTYPE) != 0 { continue }
+            if (c.get_declaration_modifier_flags_from_symbol(p, property_symbol) & (ast.MF_PRIVATE | ast.MF_PROTECTED)) != 0 {
+                c.symbol_tracker_report_private_in_base_of_class_expression(p, c.nb(b).tracker, c.sym_name(p, property_symbol))
+            }
+            if c.is_private_identifier_symbol(p, property_symbol) {
+                c.symbol_tracker_report_private_in_base_of_class_expression(p, c.nb(b).tracker, c.symbol_name(p, property_symbol))
+            }
+        }
+        if c.nb_check_truncation_length(p, b) && i + 3 < count {
+            let more = count - i
+            if no_truncation {
+                let last = type_elements[type_elements.len() - 1]
+                let _ = o.add_synthetic_trailing_comment(p, last, .MultiLineCommentTrivia, "... $more more elided ...", false)
+            } else {
+                type_elements.push(new_dots_element(p, mut o, "... $more more ..."))
+            }
+            c.nb_add_property_to_element_list(p, b, mut o, properties.at(c, count - 1), mut type_elements)
+            break
+        }
+        c.nb_add_property_to_element_list(p, b, mut o, property_symbol, mut type_elements)
+    }
+    if type_elements.len() != 0 { o.overlay.new_node_list(type_elements) } else { ast.List {} }
+}
+/// A property with a name like `... 3 more ...`.
+priv fn new_dots_element(p: ast.Program, mut o: emit.EmitContext, text: [u8]) -> ast.Node {
+    let name = o.new_identifier(p, text)
+    o.overlay.new_property_signature(ast.List {}, name, ast.Node {}, ast.Node {}, ast.Node {})
 }
