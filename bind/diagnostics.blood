@@ -1,0 +1,80 @@
+namespace bind
+
+priv fn variant(info: ast.FileRec) -> syntax.scan.LanguageVariant {
+    if info.options.language_variant == 1 { .JSX } else { .Standard }
+}
+
+priv fn diagnostic(f: ast.File, n: ast.Node, message: diag.Message, move args: Vec<str>, first: bool) -> ast.FileDiagnostic {
+    let r = if first {
+        syntax.scan.get_range_of_token_at_position(f.info.text, f.tree.span(n).pos, variant(f.info))
+    } else {
+        syntax.scan.get_error_range_for_node(f.tree, f.info.text, f.info.line_starts, variant(f.info), n)
+    }
+    ast.FileDiagnostic { span: ast.Span { pos: r.pos, end: r.end }, message, args: move args }
+}
+
+priv fn error_on_node(mut f: ast.File, n: ast.Node, message: diag.Message, move args: Vec<str>) {
+    let d = diagnostic(f, n, message, move args, false)
+    f.info.bind_diagnostics.push(move d)
+}
+
+priv fn error_on_first_token(mut f: ast.File, n: ast.Node, message: diag.Message, move args: Vec<str>) {
+    let d = diagnostic(f, n, message, move args, true)
+    f.info.bind_diagnostics.push(move d)
+}
+
+priv fn declaration_name_to_string(f: ast.File, n: ast.Node) -> str {
+    let bytes = syntax.scan.declaration_name_to_string(f.tree, f.atoms, f.info.text, n)
+    std.text.from_utf8(bytes) ?? "(Missing)"
+}
+
+priv fn atom_string(f: ast.File, a: ast.Atom) -> str {
+    std.text.from_utf8_slice(f.atoms.text(a)) ?? std.text.from_utf8(ast.escape_internal_symbol_name(f.atoms.text(a))) ?? "(Missing)"
+}
+
+priv fn name_or_self(t: ast.Tree, n: ast.Node) -> ast.Node {
+    let name = t.get_name_of_declaration(n)
+    if name.id == 0 { n } else { name }
+}
+
+priv fn conflict_args(mut b: Binder, mut f: ast.File, n: ast.Node, needs_name: bool) -> Vec<str> {
+    if !needs_name { return [] }
+    let name = f.tree.name(n)
+    if name.id != 0 { return [declaration_name_to_string(f, name)] }
+    let key = get_declaration_name(mut b, mut f, n)
+    if key == ast.ATOM_INTERNAL_MISSING { ["(Missing)"] } else { [atom_string(f, key)] }
+}
+
+priv fn report_conflict(mut b: Binder, mut f: ast.File, sym: ast.Sym, n: ast.Node, includes: u32, default_export: bool) {
+    let r = f.symbols.record(sym)
+    let multiple = r.declarations.len != 0 && (default_export ||
+        (f.tree.is_export_assignment(n) && !f.tree.export_assignment_is_export_equals(n)))
+    let enum_conflict = ((r.flags | includes) & ast.SF_ENUM) != 0
+    let needs_name = !multiple && !enum_conflict
+    let message = if multiple { diag.A_MODULE_CANNOT_HAVE_MULTIPLE_DEFAULT_EXPORTS }
+        else if enum_conflict { diag.ENUM_DECLARATIONS_CAN_ONLY_MERGE_WITH_NAMESPACE_OR_OTHER_ENUM_DECLARATIONS }
+        else if (r.flags & ast.SF_BLOCK_SCOPED_VARIABLE) != 0 { diag.CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE_0 }
+        else { diag.DUPLICATE_IDENTIFIER_0 }
+    let name = name_or_self(f.tree, n)
+    let args = conflict_args(mut b, mut f, n, needs_name)
+    let current = diagnostic(f, name, message, move args, false)
+    if f.tree.is_type_alias_declaration(n) && f.tree.node_is_missing(f.tree.type_node(n)) &&
+        f.tree.has_syntactic_modifier(n, ast.MF_EXPORT) && (r.flags & (ast.SF_ALIAS | ast.SF_TYPE | ast.SF_NAMESPACE)) != 0 {
+        let text = atom_string(f, f.tree.text(f.tree.name(n)))
+        current.related.push(diagnostic(f, n, diag.DID_YOU_MEAN_0, ["export type { $text }"], false))
+    }
+    for i in 0..r.declarations.len {
+        let prev = f.symbols.declaration_at(sym, i)
+        let decl = name_or_self(f.tree, prev)
+        let prev_args = conflict_args(mut b, mut f, prev, needs_name)
+        let d = diagnostic(f, decl, message, move prev_args, false)
+        if multiple {
+            let msg = if i == 0 { diag.ANOTHER_EXPORT_DEFAULT_IS_HERE } else { diag.X_AND_HERE }
+            d.related.push(diagnostic(f, name, msg, [], false))
+            current.related.push(diagnostic(f, decl, diag.THE_FIRST_EXPORT_DEFAULT_IS_HERE, [], false))
+        }
+        f.info.bind_diagnostics.push(move d)
+    }
+    f.info.bind_diagnostics.push(move current)
+}
+

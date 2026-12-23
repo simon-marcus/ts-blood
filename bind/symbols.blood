@@ -1,0 +1,197 @@
+namespace bind
+
+priv fn pattern_star(text: [u8]) -> i64 {
+    let at: i64 = -1
+    for i in 0..text.len() {
+        if text[i] == '*' {
+            if at >= 0 { return -2 }
+            at = i.to_i64()
+        }
+    }
+    at
+}
+
+priv fn quoted(mut b: Binder, mut f: ast.File, text: [u8]) -> ast.Atom {
+    b.buf.clear()
+    b.buf.push_byte('"')
+    b.buf.push_bytes(text)
+    b.buf.push_byte('"')
+    f.atoms.intern(b.buf.view_of())
+}
+
+priv fn get_declaration_name(mut b: Binder, mut f: ast.File, n: ast.Node) -> ast.Atom {
+    if f.tree.is_export_assignment(n) {
+        return if f.tree.export_assignment_is_export_equals(n) { ast.ATOM_INTERNAL_EXPORT_EQUALS } else { ast.ATOM_INTERNAL_DEFAULT }
+    }
+    let name = f.tree.get_name_of_declaration(n)
+    if name.id != 0 {
+        let text = f.tree.text(name)
+        if f.tree.is_ambient_module(n) {
+            if f.tree.is_global_scope_augmentation(n) { return ast.ATOM_INTERNAL_GLOBAL }
+            let attributes = f.tree.module_declaration_attributes(n)
+            if attributes.id != 0 && pattern_star(f.atoms.text(text)) >= 0 {
+                return f.intern_numbered(ast.NumberedName { text, attributes }, mut b.buf)
+            }
+            b.buf.clear()
+            b.buf.push_byte('"')
+            b.buf.push_bytes(f.atoms.text(text))
+            b.buf.push_byte('"')
+            return f.atoms.intern(b.buf.view_of())
+        }
+        if f.tree.is_private_identifier(name) {
+            let cls = f.tree.get_containing_class(n)
+            if cls.id == 0 { return ast.ATOM_INTERNAL_MISSING }
+            let class_symbol = f.tree.symbol(cls)
+            return f.intern_numbered(ast.NumberedName { text, class_symbol }, mut b.buf)
+        }
+        if f.tree.is_property_name_literal(name) { return text }
+        if f.tree.is_jsx_namespaced_name(name) {
+            let bytes = f.tree.text_bytes(name, f.atoms)
+            return f.atoms.intern(bytes)
+        }
+        if f.tree.is_computed_property_name(name) {
+            let expr = f.tree.expression(name)
+            if f.tree.is_string_or_numeric_literal_like(expr) { return f.tree.text(expr) }
+            assert f.tree.is_signed_numeric_literal(expr)
+            b.buf.clear()
+            b.buf.push_byte(if f.tree.prefix_unary_expression_operator(expr) is .PlusToken { '+' } else { '-' })
+            b.buf.push_bytes(f.atoms.text(f.tree.text(f.tree.prefix_unary_expression_operand(expr))))
+            return f.atoms.intern(b.buf.view_of())
+        }
+        return ast.ATOM_INTERNAL_MISSING
+    }
+    match f.tree.kind(n) {
+        .Constructor => ast.ATOM_INTERNAL_CONSTRUCTOR,
+        .FunctionType | .CallSignature => ast.ATOM_INTERNAL_CALL,
+        .ConstructorType | .ConstructSignature => ast.ATOM_INTERNAL_NEW,
+        .IndexSignature => ast.ATOM_INTERNAL_INDEX,
+        .ExportDeclaration => ast.ATOM_INTERNAL_EXPORT_STAR,
+        .SourceFile | .BinaryExpression => ast.ATOM_INTERNAL_EXPORT_EQUALS,
+        _ => ast.ATOM_INTERNAL_MISSING
+    }
+}
+
+priv fn is_assignment_declaration(t: ast.Tree, n: ast.Node) -> bool {
+    t.kind(n) is .BinaryExpression | .PropertyAccessExpression | .ElementAccessExpression | .Identifier | .CallExpression
+}
+
+pub fn set_value_declaration(t: ast.Tree, mut symbols: ast.Symbols, sym: ast.Sym, n: ast.Node) {
+    let d = symbols.record(sym).value_declaration
+    if d.id == 0 || (is_assignment_declaration(t, d) && !is_assignment_declaration(t, n)) ||
+        (t.kind(d) != t.kind(n) && t.kind(d) is .ModuleDeclaration | .Identifier) {
+        symbols.records[sym.id.to_u64()].value_declaration = n
+    }
+}
+
+priv const NON_CONST: u32 = ast.SF_FUNCTION | ast.SF_CLASS | ast.SF_REGULAR_ENUM
+
+priv fn add_declaration_to_symbol(mut b: Binder, mut f: ast.File, sym: ast.Sym, n: ast.Node, flags: u32) {
+    let all = f.symbols.record(sym).flags | flags
+    if (all & ast.SF_CONST_ENUM_ONLY_MODULE) != 0 && (all & NON_CONST) != 0 {
+        all &= ~ast.SF_CONST_ENUM_ONLY_MODULE
+        let _ = b.not_const.insert(sym)
+    }
+    f.symbols.records[sym.id.to_u64()].flags = all
+    f.tree.set_symbol(n, sym)
+    let unique = for d in f.symbols.declarations(sym) { if d == n { break false } } else { true }
+    if unique { f.symbols.add_declaration(sym, n) }
+    if (flags & ast.SF_VALUE) != 0 { set_value_declaration(f.tree, mut f.symbols, sym, n) }
+}
+
+priv fn bind_anonymous_declaration(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32, name: ast.Atom) {
+    let sym = f.symbols.new_symbol(name, flags)
+    if (flags & (ast.SF_ENUM_MEMBER | ast.SF_CLASS_MEMBER)) != 0 {
+        f.symbols.records[sym.id.to_u64()].parent = f.tree.symbol(b.container)
+    }
+    add_declaration_to_symbol(mut b, mut f, sym, n, flags)
+}
+
+priv fn declare_symbol(mut b: Binder, mut f: ast.File, table: ast.Table, parent: ast.Sym, n: ast.Node, flags: u32, excludes: u32) -> ast.Sym {
+    declare_symbol_ex(mut b, mut f, table, parent, n, flags, excludes, false, false)
+}
+
+priv fn declare_symbol_ex(mut b: Binder, mut f: ast.File, table: ast.Table, parent: ast.Sym, n: ast.Node, flags: u32, excludes: u32, replaceable: bool, computed: bool) -> ast.Sym {
+    let default_export = f.tree.has_syntactic_modifier(n, ast.MF_DEFAULT) ||
+        (f.tree.is_export_specifier(n) && f.tree.module_export_name_is_default(f.tree.name(n)))
+    let name = if computed { ast.ATOM_INTERNAL_COMPUTED }
+        else if default_export && parent.id != 0 { ast.ATOM_INTERNAL_DEFAULT }
+        else { get_declaration_name(mut b, mut f, n) }
+    let sym = f.symbols.get(table, name)
+    let old = f.symbols.record(sym).flags
+    if name == ast.ATOM_INTERNAL_MISSING {
+        sym = f.symbols.new_symbol(name, 0)
+    } else if sym.id == 0 {
+        sym = f.symbols.new_symbol(name, if replaceable { ast.SF_REPLACEABLE_BY_METHOD } else { 0 })
+        f.symbols.set(table, name, sym)
+    } else if replaceable && (old & ast.SF_REPLACEABLE_BY_METHOD) == 0 {
+        return sym
+    } else if (old & excludes) != 0 {
+        if (old & ast.SF_REPLACEABLE_BY_METHOD) != 0 {
+            sym = f.symbols.new_symbol(name, 0)
+            f.symbols.set(table, name, sym)
+        } else if !(((flags & ast.SF_VARIABLE) != 0 && (old & ast.SF_ASSIGNMENT) != 0) ||
+            ((flags & ast.SF_ASSIGNMENT) != 0 && (old & ast.SF_VARIABLE) != 0)) {
+            report_conflict(mut b, mut f, sym, n, flags, default_export)
+            if (old & ast.SF_ACCESSOR) != 0 && (old & ast.SF_ACCESSOR) != (flags & ast.SF_ACCESSOR) {
+                f.symbols.records[sym.id.to_u64()].flags |= ast.SF_ACCESSOR
+            }
+            // Leave the original in the table. A later conflict still points at it.
+            sym = f.symbols.new_symbol(name, 0)
+        }
+    }
+    add_declaration_to_symbol(mut b, mut f, sym, n, flags)
+    assert f.symbols.record(sym).parent.id == 0 || f.symbols.record(sym).parent == parent
+    f.symbols.records[sym.id.to_u64()].parent = parent
+    sym
+}
+
+priv fn declare_export(mut b: Binder, mut f: ast.File, owner: ast.Sym, n: ast.Node, flags: u32, excludes: u32) -> ast.Sym {
+    let table = f.symbols.get_exports(owner)
+    declare_symbol(mut b, mut f, table, owner, n, flags, excludes)
+}
+
+priv fn declare_local(mut b: Binder, mut f: ast.File, container: ast.Node, n: ast.Node, flags: u32, excludes: u32) -> ast.Sym {
+    let table = f.get_locals(container)
+    declare_symbol(mut b, mut f, table, ast.Sym {}, n, flags, excludes)
+}
+
+priv fn declare_module_member(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32, excludes: u32) -> ast.Sym {
+    let c = b.container
+    let owner = f.tree.symbol(c)
+    let exported = (f.tree.get_combined_modifier_flags(n) & ast.MF_EXPORT) != 0 ||
+        (f.tree.parent(n) == f.info.root && f.info.is_external_or_common_js_module() &&
+        (f.tree.is_js_type_alias_declaration(n) || (f.tree.is_module_declaration(n) && (f.tree.flags(n) & ast.NF_REPARSED) != 0)))
+    if (flags & ast.SF_ALIAS) != 0 {
+        if f.tree.is_export_specifier(n) || (f.tree.is_import_equals_declaration(n) && exported) {
+            return declare_export(mut b, mut f, owner, n, flags, excludes)
+        }
+    } else if !f.tree.is_ambient_module(n) && (exported || (f.tree.flags(c) & ast.NF_EXPORT_CONTEXT) != 0) {
+        if !f.tree.is_locals_container(c) || (f.tree.has_syntactic_modifier(n, ast.MF_DEFAULT) && get_declaration_name(mut b, mut f, n) == ast.ATOM_INTERNAL_MISSING) {
+            return declare_export(mut b, mut f, owner, n, flags, excludes)
+        }
+        let export_kind = if (flags & ast.SF_VALUE) != 0 { ast.SF_EXPORT_VALUE } else { 0 }
+        let local = declare_local(mut b, mut f, c, n, export_kind, excludes)
+        let export_sym = declare_export(mut b, mut f, owner, n, flags, excludes)
+        f.symbols.records[local.id.to_u64()].export_symbol = export_sym
+        f.tree.set_local_symbol(n, local)
+        return local
+    }
+    declare_local(mut b, mut f, c, n, flags, excludes)
+}
+
+priv fn declare_symbol_and_add_to_symbol_table(mut b: Binder, mut f: ast.File, n: ast.Node, flags: u32, excludes: u32) -> ast.Sym {
+    let c = b.container
+    let owner = f.tree.symbol(c)
+    match f.tree.kind(c) {
+        .ModuleDeclaration => declare_module_member(mut b, mut f, n, flags, excludes),
+        .SourceFile if f.info.is_external_module() => declare_module_member(mut b, mut f, n, flags, excludes),
+        .EnumDeclaration => declare_export(mut b, mut f, owner, n, flags, excludes),
+        .ClassExpression | .ClassDeclaration if f.tree.is_static(n) => declare_export(mut b, mut f, owner, n, flags, excludes),
+        .ClassExpression | .ClassDeclaration | .TypeLiteral | .ObjectLiteralExpression | .InterfaceDeclaration | .JsxAttributes => {
+            let members = f.symbols.get_members(owner)
+            declare_symbol(mut b, mut f, members, owner, n, flags, excludes)
+        },
+        _ => declare_local(mut b, mut f, c, n, flags, excludes)
+    }
+}
+

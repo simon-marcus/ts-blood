@@ -1,0 +1,88 @@
+namespace bind
+
+pub fn find_use_strict_prologue(t: ast.Tree, atoms: ast.Atoms, file: ast.FileRec, statements: ast.List) -> ast.Node {
+    for i in 0..t.list_len(statements) {
+        let n = t.list_at(statements, i)
+        if !t.is_prologue_directive(n) { break }
+        let text = syntax.scan.get_text_of_node_from_source_file(t, atoms, file.text, t.expression(n), false)
+        if same(text.view_of(), "\"use strict\"") || same(text.view_of(), "'use strict'") { return n }
+    }
+    ast.Node {}
+}
+
+priv fn check_contextual_identifier(mut f: ast.File, n: ast.Node) {
+    if f.info.diagnostics.len() != 0 || (f.tree.flags(n) & (ast.NF_AMBIENT | ast.NF_JSDOC)) != 0 { return }
+    let k = syntax.scan.get_identifier_token(f.atoms.text(f.tree.text(n)))
+    if k is .Identifier || f.tree.is_identifier_name(n) { return }
+    let msg = if k.value() >= ast.FIRST_FUTURE_RESERVED_WORD.value() && k.value() <= ast.LAST_FUTURE_RESERVED_WORD.value() {
+        if f.tree.get_containing_class(n).id != 0 {
+            diag.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_CLASS_DEFINITIONS_ARE_AUTOMATICALLY_IN_STRICT_MODE
+        } else if f.info.is_external_module() {
+            diag.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE
+        } else { diag.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE }
+    } else if k is .AwaitKeyword && f.info.is_external_module() && f.tree.is_in_top_level_context(n) {
+        diag.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_AT_THE_TOP_LEVEL_OF_A_MODULE
+    } else if (k is .AwaitKeyword && (f.tree.flags(n) & ast.NF_AWAIT_CONTEXT) != 0) ||
+        (k is .YieldKeyword && (f.tree.flags(n) & ast.NF_YIELD_CONTEXT) != 0) {
+        diag.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE
+    } else { return }
+    let args: Vec<str> = [declaration_name_to_string(f, n)]
+    error_on_node(mut f, n, msg, move args)
+}
+
+priv fn check_strict_mode_eval_or_arguments(mut f: ast.File, n: ast.Node, name: ast.Node) {
+    if !f.tree.is_identifier(name) { return }
+    let key = f.tree.text(name)
+    if key != ast.ATOM_ARGUMENTS && !same(f.atoms.text(key), "eval") { return }
+    let msg = if f.tree.is_class_like(n) || f.tree.get_containing_class(n).id != 0 {
+        diag.CODE_CONTAINED_IN_A_CLASS_IS_EVALUATED_IN_JAVASCRIPT_S_STRICT_MODE_WHICH_DOES_NOT_ALLOW_THIS_USE_OF_0_FOR_MORE_INFORMA_f9edfe5d3
+    } else if f.info.is_external_module() {
+        diag.INVALID_USE_OF_0_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE
+    } else { diag.INVALID_USE_OF_0_IN_STRICT_MODE }
+    let text = atom_string(f, key)
+    error_on_node(mut f, name, msg, [move text])
+}
+
+priv fn check_strict_mode(mut f: ast.File, n: ast.Node) {
+    let target = match f.tree.kind(n) {
+        .PrivateIdentifier => {
+            if f.info.diagnostics.len() == 0 && same(f.atoms.text(f.tree.text(n)), "#constructor") {
+                let args: Vec<str> = [declaration_name_to_string(f, n)]
+                error_on_node(mut f, n, diag.X_CONSTRUCTOR_IS_A_RESERVED_WORD, move args)
+            }
+            return
+        },
+        .DeleteExpression => {
+            let expr = f.tree.expression(n)
+            if f.tree.is_identifier(expr) { error_on_node(mut f, expr, diag.X_DELETE_CANNOT_BE_CALLED_ON_AN_IDENTIFIER_IN_STRICT_MODE, []) }
+            return
+        },
+        .WithStatement => {
+            error_on_first_token(mut f, n, diag.X_WITH_STATEMENTS_ARE_NOT_ALLOWED_IN_STRICT_MODE, [])
+            return
+        },
+        .LabeledStatement => {
+            let stmt = f.tree.labeled_statement_statement(n)
+            if f.tree.is_declaration_statement(stmt) || f.tree.is_variable_statement(stmt) {
+                let label = f.tree.labeled_statement_label(n)
+                error_on_first_token(mut f, label, diag.A_LABEL_IS_NOT_ALLOWED_HERE, [])
+            }
+            return
+        },
+        .BinaryExpression => {
+            let left = f.tree.binary_expression_left(n)
+            if !f.tree.is_left_hand_side_expression(left) || !ast.is_assignment_operator(f.tree.get_operator(n)) { return }
+            left
+        },
+        .CatchClause => f.tree.name(f.tree.catch_clause_variable_declaration(n)),
+        .PostfixUnaryExpression => f.tree.postfix_unary_expression_operand(n),
+        .PrefixUnaryExpression if f.tree.prefix_unary_expression_operator(n) is .PlusPlusToken | .MinusMinusToken => f.tree.prefix_unary_expression_operand(n),
+        .VariableDeclaration | .BindingElement => f.tree.name(n),
+        .Parameter | .ClassDeclaration | .ClassExpression | .FunctionDeclaration | .FunctionExpression if (f.tree.flags(n) & ast.NF_AMBIENT) == 0 => f.tree.name(n),
+        _ => { return }
+    }
+    check_strict_mode_eval_or_arguments(mut f, n, target)
+}
+
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
