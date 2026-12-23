@@ -73,77 +73,316 @@ pub fn Checker.report_flow_control_error(mut c: Checker, p: ast.Program, node: a
 
 // flow.go:1597
 pub fn Checker.is_matching_reference(mut c: Checker, p: ast.Program, source: ast.Node, target: ast.Node) -> bool {
-    base.todo("check: isMatchingReference")
+    let tk = c.read(p).kind(target)
+    match tk {
+        .ParenthesizedExpression | .NonNullExpression => {
+            return c.is_matching_reference(p, source, c.read(p).expression(target))
+        },
+        .BinaryExpression => {
+            return (c.read(p).is_assignment_expression(target, false) &&
+                c.is_matching_reference(p, source, c.read(p).binary_expression_left(target))) ||
+                (c.read(p).get_operator(target) == .CommaToken &&
+                c.is_matching_reference(p, source, c.read(p).binary_expression_right(target)))
+        },
+        _ => {}
+    }
+    match c.read(p).kind(source) {
+        .MetaProperty => {
+            return tk == .MetaProperty && c.read(p).meta_property_keyword_token(source) == c.read(p).meta_property_keyword_token(target) &&
+                c.read(p).text(c.read(p).name(source)) == c.read(p).text(c.read(p).name(target))
+        },
+        .Identifier | .PrivateIdentifier => {
+            if c.read(p).is_this_in_type_query(source) { return tk == .ThisKeyword }
+            if tk == .Identifier { return c.get_resolved_symbol(p, source) == c.get_resolved_symbol(p, target) }
+            if tk is .VariableDeclaration | .BindingElement {
+                // Avoid resolving symbols for unrelated declarations on this path.
+                let name = c.read(p).name(target)
+                if name.id != 0 && c.read(p).kind(name) == .Identifier && c.read(p).text(name) != c.read(p).text(source) { return false }
+                let resolved = c.get_resolved_symbol(p, source)
+                return c.get_export_symbol_of_value_symbol_if_exported(p, resolved) == c.get_symbol_of_declaration(p, target)
+            }
+        },
+        .ThisKeyword => { return tk == .ThisKeyword },
+        .SuperKeyword => { return tk == .SuperKeyword },
+        .NonNullExpression | .ParenthesizedExpression | .SatisfiesExpression => {
+            return c.is_matching_reference(p, c.read(p).expression(source), target)
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if !c.read(p).is_access_expression(target) { return false }
+            let (a, has_a) = c.get_accessed_property_name(p, source)
+            if has_a {
+                let (b, has_b) = c.get_accessed_property_name(p, target)
+                if has_b {
+                    return b == a && c.is_matching_reference(p, c.read(p).expression(source), c.read(p).expression(target))
+                }
+            }
+            if c.read(p).kind(source) == .ElementAccessExpression && tk == .ElementAccessExpression {
+                let x = c.read(p).element_access_expression_argument_expression(source)
+                let y = c.read(p).element_access_expression_argument_expression(target)
+                if c.read(p).kind(x) == .Identifier && c.read(p).kind(y) == .Identifier {
+                    let symbol = c.get_resolved_symbol(p, x)
+                    if symbol == c.get_resolved_symbol(p, y) && (c.is_constant_variable(p, symbol) ||
+                        (c.is_parameter_or_mutable_local_variable(p, symbol) && !c.is_symbol_assigned(p, symbol))) {
+                        return c.is_matching_reference(p, c.read(p).expression(source), c.read(p).expression(target))
+                    }
+                }
+            }
+        },
+        .QualifiedName => {
+            if c.read(p).is_access_expression(target) {
+                let (name, ok) = c.get_accessed_property_name(p, target)
+                return ok && c.read(p).text(c.read(p).qualified_name_right(source)) == name &&
+                    c.is_matching_reference(p, c.read(p).qualified_name_left(source), c.read(p).expression(target))
+            }
+        },
+        .BinaryExpression => {
+            return c.read(p).get_operator(source) == .CommaToken &&
+                c.is_matching_reference(p, c.read(p).binary_expression_right(source), target)
+        },
+        _ => {}
+    }
+    false
 }
 
 // flow.go:1669
 pub fn Checker.get_flow_reference_key(mut c: Checker, p: ast.Program, f: FlowState) -> Key {
-    base.todo("check: getFlowReferenceKey")
+    let i = f.id.to_u64()
+    let b = KeyBuilder {}
+    if c.write_flow_cache_key(p, mut b, c.flow_states[i].reference, c.flow_states[i].declared_type,
+        c.flow_states[i].initial_type, c.flow_states[i].flow_container) { return b.hash() }
+    non_dotted_name_cache_key()
 }
 
 // flow.go:1677
 pub fn Checker.write_flow_cache_key(mut c: Checker, p: ast.Program, mut b: KeyBuilder, node: ast.Node, declared_type: ast.Ty, initial_type: ast.Ty, flow_container: ast.Node) -> bool {
-    base.todo("check: writeFlowCacheKey")
+    match c.read(p).kind(node) {
+        .Identifier | .ThisKeyword => {
+            if c.read(p).kind(node) == .Identifier && !c.read(p).is_this_in_type_query(node) {
+                let symbol = c.get_resolved_symbol(p, node)
+                if symbol == c.unknown_symbol { return false }
+                b.write_symbol(symbol)
+            }
+            b.write_byte(':')
+            b.write_type(declared_type)
+            if initial_type != declared_type { b.write_byte('='); b.write_type(initial_type) }
+            if flow_container.id != 0 { b.write_byte('@'); b.write_node(flow_container) }
+            return true
+        },
+        .NonNullExpression | .ParenthesizedExpression => {
+            return c.write_flow_cache_key(p, mut b, c.read(p).expression(node), declared_type, initial_type, flow_container)
+        },
+        .QualifiedName => {
+            if !c.write_flow_cache_key(p, mut b, c.read(p).qualified_name_left(node), declared_type, initial_type, flow_container) { return false }
+            b.write_byte('.')
+            b.write_string(c.read(p).text(c.read(p).qualified_name_right(node)))
+            return true
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            let (name, ok) = c.get_accessed_property_name(p, node)
+            if ok {
+                if !c.write_flow_cache_key(p, mut b, c.read(p).expression(node), declared_type, initial_type, flow_container) { return false }
+                b.write_byte('.')
+                b.write_string(name)
+                return true
+            }
+            if c.read(p).kind(node) == .ElementAccessExpression {
+                let arg = c.read(p).element_access_expression_argument_expression(node)
+                if c.read(p).kind(arg) == .Identifier {
+                    let symbol = c.get_resolved_symbol(p, arg)
+                    if c.is_constant_variable(p, symbol) || (c.is_parameter_or_mutable_local_variable(p, symbol) && !c.is_symbol_assigned(p, symbol)) {
+                        if !c.write_flow_cache_key(p, mut b, c.read(p).expression(node), declared_type, initial_type, flow_container) { return false }
+                        b.write_byte('.')
+                        b.write_byte('@')
+                        b.write_symbol(symbol)
+                        return true
+                    }
+                }
+            }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration => {
+            b.write_node(node)
+            b.write_byte('#')
+            b.write_type(declared_type)
+            return true
+        },
+        _ => {}
+    }
+    false
 }
 
 // flow.go:1739
 pub fn Checker.get_accessed_property_name(mut c: Checker, p: ast.Program, access: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: getAccessedPropertyName")
+    match c.read(p).kind(access) {
+        .PropertyAccessExpression => (c.read(p).text(c.read(p).name(access)), true),
+        .ElementAccessExpression => c.try_get_element_access_expression_name(p, access),
+        .BindingElement => c.get_destructuring_property_name(p, access),
+        .Parameter => {
+            let index = c.read(p).index_of_node(c.read(p).parameters(c.parent_of(p, access)), access)
+            (c.atom(p, "$index"), true)
+        },
+        _ => (ast.Atom {}, false)
+    }
 }
 
 // flow.go:1755
 pub fn Checker.try_get_element_access_expression_name(mut c: Checker, p: ast.Program, node: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: tryGetElementAccessExpressionName")
+    let arg = c.read(p).element_access_expression_argument_expression(node)
+    if c.read(p).is_string_or_numeric_literal_like(arg) { return (c.read(p).text(arg), true) }
+    if c.read(p).is_entity_name_expression(arg) { return c.try_get_name_from_entity_name_expression(p, arg) }
+    (ast.Atom {}, false)
 }
 
 // flow.go:1765
 pub fn Checker.try_get_name_from_entity_name_expression(mut c: Checker, p: ast.Program, node: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: tryGetNameFromEntityNameExpression")
+    let symbol = c.resolve_entity_name(p, node, ast.SF_VALUE, true, false, ast.Node {})
+    if symbol.id == 0 || !(c.is_constant_variable(p, symbol) || (c.sym_flags(p, symbol) & ast.SF_ENUM_MEMBER) != 0) {
+        return (ast.Atom {}, false)
+    }
+    let declaration = c.sym_value_declaration(p, symbol)
+    if declaration.id == 0 { return (ast.Atom {}, false) }
+    let t = c.try_get_type_from_type_node(p, declaration)
+    if t.id != 0 && c.is_type_usable_as_property_name(p, t) { return (c.get_property_name_from_type(p, t), true) }
+    // Binding element initializers alone do not determine the type. Resolving it here can be circular.
+    if has_only_expression_initializer(p, declaration) && p.kind(declaration) != .BindingElement &&
+        c.is_block_scoped_name_declared_before_use(p, declaration, node) {
+        let initializer = p.tree.initializer(declaration)
+        if initializer.id != 0 {
+            let init = c.get_type_of_expression(p, initializer)
+            if init.id != 0 && c.is_type_usable_as_property_name(p, init) { return (c.get_property_name_from_type(p, init), true) }
+        } else if p.kind(declaration) == .EnumMember {
+            if p.tree.try_get_text_of_property_name(p.tree.name(declaration), p.atoms) is .Some(text) {
+                return (c.atom(p, text), true)
+            }
+        }
+    }
+    (ast.Atom {}, false)
 }
 
 // flow.go:1804
 pub fn Checker.get_destructuring_property_name(mut c: Checker, p: ast.Program, node: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: getDestructuringPropertyName")
+    let parent = c.parent_of(p, node)
+    if c.read(p).kind(node) == .BindingElement && c.read(p).kind(parent) == .ObjectBindingPattern {
+        return c.get_literal_property_name_text(p, c.read(p).property_name_or_name(node))
+    }
+    if c.read(p).kind(node) is .PropertyAssignment | .ShorthandPropertyAssignment {
+        return c.get_literal_property_name_text(p, c.read(p).name(node))
+    }
+    if c.read(p).kind(parent) is .ArrayLiteralExpression | .ArrayBindingPattern {
+        let index = c.read(p).index_of_node(c.read(p).elements(parent), node)
+        return (c.atom(p, "$index"), true)
+    }
+    (ast.Atom {}, false)
 }
 
 // flow.go:1818
 pub fn Checker.get_literal_property_name_text(mut c: Checker, p: ast.Program, name: ast.Node) -> (ast.Atom, bool) {
-    base.todo("check: getLiteralPropertyNameText")
+    let t = c.get_literal_type_from_property_name(p, name)
+    if (c.flags(t) & (ast.TF_STRING_LITERAL | ast.TF_NUMBER_LITERAL)) != 0 { return (c.get_property_name_from_type(p, t), true) }
+    (ast.Atom {}, false)
 }
 
 // flow.go:1826
 pub fn Checker.is_constant_reference(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: isConstantReference")
+    match c.read(p).kind(node) {
+        .ThisKeyword => { return true },
+        .Identifier => {
+            if !c.read(p).is_this_in_type_query(node) {
+                let symbol = c.get_resolved_symbol(p, node)
+                return c.is_constant_variable(p, symbol) ||
+                    (c.is_parameter_or_mutable_local_variable(p, symbol) && !c.is_symbol_assigned(p, symbol)) ||
+                    c.read(p).kind(c.sym_value_declaration(p, symbol)) == .FunctionExpression
+            }
+        },
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if c.is_constant_reference(p, c.read(p).expression(node)) {
+                let symbol = c.get_resolved_symbol_or_nil(p, node)
+                return symbol.id != 0 && c.is_readonly_symbol(p, symbol)
+            }
+        },
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            let root = c.read(p).get_root_declaration(c.parent_of(p, node))
+            if c.read(p).kind(root) == .Parameter ||
+                (c.read(p).kind(root) == .VariableDeclaration && c.read(p).kind(c.parent_of(p, root)) == .CatchClause) {
+                return !c.is_some_symbol_assigned(p, root)
+            }
+            return c.read(p).kind(root) == .VariableDeclaration && c.is_var_const_like(p, root)
+        },
+        _ => {}
+    }
+    false
 }
 
 // flow.go:1853
 pub fn Checker.contains_matching_reference(mut c: Checker, p: ast.Program, source: ast.Node, target: ast.Node) -> bool {
-    base.todo("check: containsMatchingReference")
+    let n = source
+    while c.read(p).is_access_expression(n) {
+        n = c.read(p).expression(n)
+        if c.is_matching_reference(p, n, target) { return true }
+    }
+    false
 }
 
 // flow.go:1863
 pub fn Checker.optional_chain_contains_reference(mut c: Checker, p: ast.Program, source: ast.Node, target: ast.Node) -> bool {
-    base.todo("check: optionalChainContainsReference")
+    let n = source
+    while c.read(p).is_optional_chain(n) {
+        n = c.read(p).expression(n)
+        if c.is_matching_reference(p, n, target) { return true }
+    }
+    false
 }
 
 // flow.go:1873
 pub fn Checker.get_reference_candidate(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getReferenceCandidate")
+    let n = node
+    loop {
+        match c.read(p).kind(n) {
+            .ParenthesizedExpression => { n = c.read(p).expression(n) },
+            .BinaryExpression => {
+                match c.read(p).get_operator(n) {
+                    .EqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken | .QuestionQuestionEqualsToken => {
+                        n = c.read(p).binary_expression_left(n)
+                    },
+                    .CommaToken => { n = c.read(p).binary_expression_right(n) },
+                    _ => { return n }
+                }
+            },
+            _ => { return n }
+        }
+    }
 }
 
 // flow.go:1888
 pub fn Checker.get_reference_root(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getReferenceRoot")
+    let n = node
+    loop {
+        let parent = c.parent_of(p, n)
+        if c.read(p).kind(parent) == .ParenthesizedExpression ||
+            (c.read(p).kind(parent) == .BinaryExpression && c.read(p).get_operator(parent) == .EqualsToken &&
+                c.read(p).binary_expression_left(parent) == n) ||
+            (c.read(p).kind(parent) == .BinaryExpression && c.read(p).get_operator(parent) == .CommaToken &&
+                c.read(p).binary_expression_right(parent) == n) {
+            n = parent
+        } else { return n }
+    }
 }
 
 // flow.go:1898
 pub fn Checker.has_matching_argument(mut c: Checker, p: ast.Program, expression: ast.Node, reference: ast.Node) -> bool {
-    base.todo("check: hasMatchingArgument")
+    let args = c.read(p).arguments(expression)
+    for i in 0..c.read(p).list_len(args) {
+        let arg = c.read(p).list_at(args, i)
+        if c.is_or_contains_matching_reference(p, reference, arg) || c.optional_chain_contains_reference(p, arg, reference) {
+            return true
+        }
+    }
+    let callee = c.read(p).expression(expression)
+    c.read(p).kind(callee) == .PropertyAccessExpression && c.is_or_contains_matching_reference(p, reference, c.read(p).expression(callee))
 }
 
 // flow.go:1910
 pub fn Checker.is_or_contains_matching_reference(mut c: Checker, p: ast.Program, source: ast.Node, target: ast.Node) -> bool {
-    base.todo("check: isOrContainsMatchingReference")
+    c.is_matching_reference(p, source, target) || c.contains_matching_reference(p, source, target)
 }
 
 // flow.go:1919
@@ -606,4 +845,10 @@ pub fn Checker.extend_assignment_position(c: Checker, p: ast.Program, node: ast.
         n = p.parent(n)
     }
     pos
+}
+
+priv fn non_dotted_name_cache_key() -> Key {
+    let b = KeyBuilder {}
+    b.write_byte('?')
+    b.hash()
 }
