@@ -1,0 +1,125 @@
+namespace options
+
+test "merge compiler options raw nulls" {
+    for name_i in 0..4 {
+        let name = ["moduleDetection", "ModuleDetection", "moduleDetectionKind", "unknownOption"][name_i].clone()
+        let raw_options = base.json.Object.new()
+        raw_options.set(name.clone(), .Null)
+        let raw = base.json.Object.new()
+        raw.set("compilerOptions", .Object(raw_options))
+        let raw_value: base.json.Value = .Object(raw)
+        let target = CompilerOptions { module_detection: .Force }
+        let source = CompilerOptions { module_detection: .Auto }
+        merge_compiler_option_fields(mut target, source, explicit_null_fields_of(raw_value))
+        let expected: ModuleDetectionKind = if name == "moduleDetection" { .None } else { .Auto }
+        assert target.module_detection == expected
+        let source2 = CompilerOptions { module_detection: .Auto }
+        merge_compiler_option_fields(mut source2, source2.shallow_clone(), explicit_null_fields_of(raw_value))
+        assert source2.module_detection == expected
+    }
+}
+
+test "merge compiler options nil source and target unchanged" {
+    let target = CompilerOptions { strict: .TSTrue }
+    let result = merge_compiler_options(mut target, CompilerOptions {}, .Null)
+    assert target.strict == .TSTrue
+    assert result.strict == .TSTrue
+}
+
+test "config dir substitution scalar and list" {
+    let opt = ParsedCompilerOptions { compiler_options: CompilerOptions {}, unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }
+    opt.unresolved_paths.insert("generateCpuProfile", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("generateTrace", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("outFile", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("outDir", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("rootDir", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("tsBuildInfoFile", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("baseUrl", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("declarationDir", .Str("$${configDir}/output".clone()))
+    opt.unresolved_paths.insert("rootDirs", .Array([base.json.Value.Str("$${configDir}/types"), base.json.Value.Str("unchanged")]))
+    opt.unresolved_paths.insert("typeRoots", .Array([base.json.Value.Str("$${configDir}/types"), base.json.Value.Str("unchanged")]))
+    handle_option_config_dir_template_substitution(mut opt, "/config")
+    assert opt.compiler_options.generate_cpu_profile == "/config/output"
+    assert opt.compiler_options.generate_trace == "/config/output"
+    assert opt.compiler_options.out_file == "/config/output"
+    assert opt.compiler_options.out_dir == "/config/output"
+    assert opt.compiler_options.root_dir == "/config/output"
+    assert opt.compiler_options.ts_build_info_file == "/config/output"
+    assert opt.compiler_options.base_url == "/config/output"
+    assert opt.compiler_options.declaration_dir == "/config/output"
+    let root_dirs = opt.compiler_options.root_dirs ?? Vec.new<str>()
+    assert root_dirs.len() == 2
+    assert root_dirs[0] == "/config/types"
+    assert root_dirs[1] == "/config/unchanged"
+    let type_roots = opt.compiler_options.type_roots ?? Vec.new<str>()
+    assert type_roots[0] == "/config/types"
+    assert type_roots[1] == "/config/unchanged"
+}
+
+test "config dir substitution copy on write paths" {
+    let original = Paths.with_capacity(2)
+    let unchanged = Vec.new<str>()
+    unchanged.push("unchanged".clone())
+    let changed = Vec.new<str>()
+    changed.push("$${configDir}/src".clone())
+    changed.push("other".clone())
+    original.set("unchanged", .Some(unchanged))
+    original.set("changed", .Some(changed))
+    let opt = ParsedCompilerOptions { compiler_options: CompilerOptions { paths: .Some(original) }, unresolved_paths: std.OrderedMap.new<str, base.json.Value>() }
+    handle_option_config_dir_template_substitution(mut opt, "/config")
+    match opt.compiler_options.paths {
+        .Some(entries) => {
+            match entries.get_cloned("changed") {
+                .Some(changed_out) => {
+                    match changed_out {
+                        .Some(items) => {
+                            assert items.len() == 2
+                            assert items[0] == "/config/src"
+                            assert items[1] == "other"
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            let keys = entries.entries()
+            assert keys.len() == 2
+            assert keys[0].0 == "unchanged"
+            assert keys[1].0 == "changed"
+        },
+        .None => assert false,
+    }
+}
+
+test "raw compiler options finalize paths" {
+    let text = "{\"outDir\":\"dist\",\"rootDirs\":[\"src\",\"$${configDir}/generated\"],\"tsBuildInfoFile\":\"cache/build.tsbuildinfo\",\"sourceRoot\":\"sources\\\\mapped\",\"paths\":{\"*a\":[\"first/*\"],\"*\":[\"fallback/*\"]},\"allowNonTsExtensions\":true,\"suppressOutputPathCheck\":true,\"configFilePath\":\"\",\"pathsBasePath\":\"config\",\"NoImplicitAny\":true}"
+    match RawCompilerOptions.from_json(text) {
+        .Some(r) => {
+            let (opts, diagnostics) = r.finalize("/project")
+            assert diagnostics.len() == 0
+            assert opts.out_dir == "/project/dist"
+            let roots = opts.root_dirs ?? Vec.new<str>()
+            assert roots.len() == 2
+            assert roots[0] == "/project/src"
+            assert roots[1] == "/project/generated"
+            assert opts.ts_build_info_file == "/project/cache/build.tsbuildinfo"
+            assert opts.source_root == "sources/mapped"
+            let paths = opts.paths ?? Paths.new()
+            let keys = paths.entries()
+            assert keys.len() == 2
+            assert keys[0].0 == "*a"
+            assert keys[1].0 == "*"
+            let first = paths.get_or_none("*a") ?? Vec.new<str>()
+            assert first.len() == 1
+            assert first[0] == "first/*"
+            assert opts.allow_non_ts_extensions == .TSTrue
+            assert opts.suppress_output_path_check == .TSTrue
+            assert opts.config_file_path == ""
+            assert opts.paths_base_path == "/project/config"
+            assert opts.no_implicit_any == .TSUnknown
+            let marshaled = r.marshal_json()
+            assert marshaled.starts_with("{")
+        },
+        .None => assert false,
+    }
+}

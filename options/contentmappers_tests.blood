@@ -1,0 +1,288 @@
+namespace options
+
+priv fn cm_memory(files: Vec<(str, str)>) -> std.sync.Shared<std.sync.Mutex<base.vfs.MemState>> {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    for i in 0..files.len() {
+        let text_bytes: [u8] = files[i].1
+        let _ = base.vfs.memory_try_add_file(st, files[i].0, text_bytes)
+    }
+    st
+}
+
+priv fn cm_parse(
+    json_text: str,
+    files: Vec<(str, str)>,
+    config_name: str,
+    base_path: str,
+    existing: Option<CompilerOptions>,
+) -> (Option<ParsedCommandLine>, Diagnostics) {
+    let st = cm_memory(files)
+    provide { base.vfs.Files.Memory(move st) } {
+        let sf = new_tsconfig_source_file_from_file_path(config_name.clone(), config_name.clone(), json_text)
+        let parsed = parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), base_path.clone(), existing, .None, Vec.new<base.path.PathKey>(), .None)
+        (Option<ParsedCommandLine>.Some(parsed), Diagnostics.new())
+    }
+}
+
+priv fn cm_make_mapper(package: str, exts: Vec<str>) -> ContentMapper {
+    let m = ContentMapper { package: package.clone() }
+    m.extensions = .Some(clone_vec_str(exts))
+    m
+}
+
+test "content mapper longest extension lookup" {
+    let p = new_parsed_command_line(CompilerOptions {}, Vec.new<str>(), .None, "/".clone(), .CaseSensitive)
+    let z = cm_make_mapper("z", [".z".clone()])
+    let yz = cm_make_mapper("yz", [".y.z".clone()])
+    let mappers = Vec.new<ContentMapper>()
+    mappers.push(z)
+    mappers.push(yz)
+    p.parsed_config.content_mappers = .Some(mappers)
+    match p.get_content_mapper_for_file_name("/src/Component.y.z") {
+        .Some(m) => assert m.package == "yz",
+        .None => assert false,
+    }
+    match p.get_content_mapper_for_file_name("/src/Component.z") {
+        .Some(m) => assert m.package == "z",
+        .None => assert false,
+    }
+}
+
+test "content mapper lookup uses host case sensitivity" {
+    let insensitive = new_parsed_command_line(CompilerOptions {}, Vec.new<str>(), .None, "/".clone(), .CaseInsensitive)
+    let mutable_mapper = ContentMapper { package: "m" }
+    let sens_mappers = Vec.new<ContentMapper>()
+    let ins_mappers = Vec.new<ContentMapper>()
+    let mapper_name = ContentMapper { package: "".clone() }
+    mutable_mapper.extensions = .Some([".vue".clone()])
+    sens_mappers.push(mutable_mapper.copy_of())
+    ins_mappers.push(mutable_mapper.copy_of())
+    let sensitive = new_parsed_command_line(CompilerOptions {}, Vec.new<str>(), .None, "/".clone(), .CaseSensitive)
+    insensitive.parsed_config.content_mappers = .Some(ins_mappers)
+    sensitive.parsed_config.content_mappers = .Some(sens_mappers)
+    assert insensitive.get_content_mapper_for_file_name("/src/Component.VUE").is_some()
+    assert sensitive.get_content_mapper_for_file_name("/src/Component.VUE").is_none()
+    let _ = mapper_name
+}
+
+test "content mapper include inheritance" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/shared/base.json".clone(), "{ \"contentMappers\": [{\"package\": \"mapper\", \"include\": [\"src\", \"$${configDir}/local\"]}] }".clone()))
+    files.push(("/project/tsconfig.json".clone(), "{ \"extends\": \"../shared/base.json\", \"compilerOptions\": {\"noLib\": true}, \"include\": [\"../shared/src\", \"local\", \"other\"] }".clone()))
+    files.push(("/shared/node_modules/mapper/package.json".clone(), "{ \"name\": \"mapper\", \"typescript\": {\"contentMapper\": {\"exec\": [\"run\"], \"extensions\": [\".toml\"]}} }".clone()))
+    files.push(("/shared/src/a.toml".clone(), "".clone()))
+    files.push(("/project/local/b.toml".clone(), "".clone()))
+    files.push(("/project/other/c.toml".clone(), "".clone()))
+    let config_json = "{ \"extends\": \"../shared/base.json\", \"compilerOptions\": {\"noLib\": true}, \"include\": [\"../shared/src\", \"local\", \"other\"] }"
+    let (parsed, _) = cm_parse(config_json, files, "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    match parsed {
+        .Some(p) => {
+            assert p.errors.len() == 0
+            let names = p.file_names()
+            assert names.len() == 2
+            assert names[0] == "/shared/src/a.toml"
+            assert names[1] == "/project/local/b.toml"
+        },
+        .None => assert false,
+    }
+}
+
+test "content mapper manifest extension validation" {
+    let exts = ["null", "\"toml\"", "[1]", "[\"toml\"]", "[\".ts\"]", "[\".foo.ts\"]", "[\".a/b\"]"]
+    for i in 0..exts.len() {
+        let pkg_json = "{ \"name\": \"mapper\", \"typescript\": {\"contentMapper\": {\"exec\": [\"run\"], \"extensions\": ${exts[i]}}} }"
+        let files = Vec.new<(str, str)>()
+        files.push(("/project/tsconfig.json".clone(), "{\"contentMappers\": [{\"package\": \"mapper\"}]}".clone()))
+        files.push(("/project/index.ts".clone(), "".clone()))
+        files.push(("/project/node_modules/mapper/package.json".clone(), pkg_json))
+        let (parsed, _) = cm_parse("{\"contentMappers\": [{\"package\": \"mapper\"}]}", files, "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+        match parsed {
+            .Some(p) => {
+                assert p.errors.len() == 1
+                assert p.errors.file_id(0) != 0
+                assert p.content_mapper_extensions().len() == 0
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "content mapper filtered duplicate extensions" {
+    let definitions = ["{\"package\": \"mapper\", \"include\": [\"src\"]}", "{\"package\": \"mapper\", \"include\": [\"src\"], \"extensions\": [\".toml\", \".toml\"]}"]
+    for i in 0..2 {
+        let config_json = "{\"contentMappers\": [${definitions[i]}]}"
+        let files = Vec.new<(str, str)>()
+        files.push(("/project/tsconfig.json".clone(), config_json.clone()))
+        files.push(("/project/index.ts".clone(), "".clone()))
+        files.push(("/project/node_modules/mapper/package.json".clone(), "{ \"name\": \"mapper\", \"typescript\": {\"contentMapper\": {\"exec\": [\"run\"], \"extensions\": [\".toml\", \".toml\"]}} }".clone()))
+        let (parsed, _) = cm_parse(config_json.clone(), files, "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+        match parsed {
+            .Some(p) => {
+                assert p.errors.len() == 1
+                assert p.content_mapper_extensions().len() == 1
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "resolve content mapper manifest success and malformed output extensions" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/home/project/node_modules/vue-ts-mapper/package.json".clone(), "{ \"name\": \"vue-ts-mapper\", \"version\": \"1.2.3\", \"typescript\": {\"contentMapper\": {\"exec\": [\"node\", \"./dist/mapper.js\"], \"compilerOptions\": [\"target\", \"jsx\"], \"outputExtensions\": {\".vue\": \".js\"}} } }".clone()))
+    let st = cm_memory(files)
+    provide { base.vfs.Files.Memory(move st) } {
+        let resolution = resolve_content_mapper_manifest(ParseConfigHost.new_default(), "/home/project/tsconfig.json", "vue-ts-mapper")
+        assert resolution.diagnostic is .None
+        assert resolution.manifest.name == "vue-ts-mapper"
+        assert resolution.manifest.version == "1.2.3"
+        assert resolution.manifest.exec.len() == 2
+        assert resolution.manifest.compiler_options.len() == 2
+        assert resolution.package_directory == "/home/project/node_modules/vue-ts-mapper"
+        let out = resolution.manifest.default_output_extensions.get_cloned(".vue") ?? ""
+        assert out == ".js"
+    }
+    let malformed = ["\"invalid\"", "null", "[]", "{\".vue\": 1}", "{\".vue\": null}", "{\".vue/foo\": \".js\"}", "{\".vue\\\\foo\": \".js\"}", "{\".vue\": \".js/foo\"}", "{\".vue\": \".js\\\\foo\"}"]
+    for i in 0..malformed.len() {
+        let pkg = "{ \"name\": \"mapper\", \"typescript\": {\"contentMapper\": {\"exec\": [\"run\"], \"outputExtensions\": ${malformed[i]}}} }"
+        let fs = Vec.new<(str, str)>()
+        fs.push(("/home/project/node_modules/mapper/package.json".clone(), pkg))
+        let st2 = cm_memory(fs)
+        let has_diag = provide { base.vfs.Files.Memory(move st2) } {
+            let r = resolve_content_mapper_manifest(ParseConfigHost.new_default(), "/home/project/tsconfig.json", "mapper")
+            r.diagnostic.is_some()
+        }
+        assert has_diag
+    }
+}
+
+test "content mapper host authorization" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/tsconfig.json".clone(), "{ \"compilerOptions\": {\"noLib\": true}, \"contentMappers\": [{\"package\": \"mapper\", \"extensions\": [\".vue\"]}] }".clone()))
+    files.push(("/project/index.ts".clone(), "".clone()))
+    files.push(("/project/node_modules/mapper/package.json".clone(), "{ \"name\": \"mapper\", \"typescript\": {\"contentMapper\": {\"exec\": [\"run\"]}} }".clone()))
+    let config_json = "{ \"compilerOptions\": {\"noLib\": true}, \"contentMappers\": [{\"package\": \"mapper\", \"extensions\": [\".vue\"]}] }"
+    for allowed_i in 0..2 {
+        let allowed = allowed_i == 1
+        let st = cm_memory(files.clone())
+        provide { base.vfs.Files.Memory(move st) } {
+            let host = ParseConfigHost { allow_content_mapper_packages: allowed, allowed_package_prefixes: .None }
+            let (parsed_opt, errors) = get_parsed_command_line_of_config_file("/project/tsconfig.json".clone(), .Some(CompilerOptions { run_external_code: .TSTrue }), .None, host, .None)
+            assert errors.len() == 0
+            match parsed_opt {
+                .Some(parsed) => {
+                    if allowed {
+                        assert parsed.content_mappers().len() == 1
+                        assert parsed.content_mapper_extensions()[0] == ".vue"
+                        assert parsed.get_config_file_parsing_diagnostics().len() == 0
+                    } else {
+                        assert parsed.content_mappers().len() == 0
+                        assert parsed.content_mapper_extensions().len() == 0
+                        let diags = parsed.get_config_file_parsing_diagnostics()
+                        assert diags.len() == 1
+                        assert diags.code(0) == diag.THE_CONTENT_MAPPER_PACKAGE_0_IS_OUTSIDE_THE_OPEN_WORKSPACE_AND_WILL_NOT_BE_LOADED.code()
+                    }
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "content mapper extension rewrites preserve longest extension" {
+    let mapper = ContentMapper { package: "m" }
+    mapper.extensions = .Some([".z".clone(), ".y.z".clone(), ".identity.y.z".clone(), ".unmapped.y.z".clone()])
+    mapper.output_extensions.insert(".z", ".js")
+    mapper.output_extensions.insert(".y.z", ".mjs")
+    mapper.output_extensions.insert(".identity.y.z", ".identity.y.z")
+    let mappers = Vec.new<ContentMapper>()
+    mappers.push(mapper)
+    let names = Vec.new<str>()
+    names.push("/src/Widget.y.z".clone())
+    names.push("/src/Widget.identity.y.z".clone())
+    names.push("/src/Widget.unmapped.y.z".clone())
+    let command = new_parsed_command_line(CompilerOptions { declaration: .TSTrue, out_dir: "/dist".clone() }, names, .None, "/".clone(), .CaseSensitive)
+    command.parsed_config.content_mappers = .Some(mappers)
+    let rewrites = command.content_mapper_extension_rewrites()
+    assert rewrites.len() == 4
+    assert rewrites[0].source.len() >= rewrites[1].source.len()
+    let outputs = command.get_output_file_names()
+    assert outputs.len() == 3
+    assert outputs[0] == "/dist/Widget.d.mts"
+    assert outputs[1] == "/dist/Widget.d.identity.y.z.ts"
+    assert outputs[2] == "/dist/Widget.d.unmapped.y.z.ts"
+}
+
+test "content mapper output paths use winning mapper" {
+    let m1 = ContentMapper { package: "m1" }
+    m1.extensions = .Some([".toml".clone()])
+    m1.output_extensions.insert(".toml", ".js")
+    let m2 = ContentMapper { package: "m2" }
+    m2.extensions = .Some([".config.toml".clone()])
+    m2.include = .Some(["src".clone()])
+    let mappers = Vec.new<ContentMapper>()
+    mappers.push(m1)
+    mappers.push(m2)
+    let names = Vec.new<str>()
+    names.push("/project/src/a.config.toml".clone())
+    names.push("/project/other/b.config.toml".clone())
+    let config = new_parsed_command_line(CompilerOptions { declaration: .TSTrue, out_dir: "/dist".clone() }, names, .None, "/project".clone(), .CaseSensitive)
+    config.parsed_config.content_mappers = .Some(mappers)
+    assert config.content_mapper_extension_for_file_name("/project/src/a.config.toml") == ".config.toml"
+    assert config.content_mapper_extension_for_file_name("/project/other/b.config.toml") == ".toml"
+    let outputs = config.get_output_file_names()
+    assert outputs.len() == 2
+    assert outputs[0] == "/dist/src/a.d.config.toml.ts"
+    assert outputs[1] == "/dist/other/b.config.d.ts"
+}
+
+test "content mapper output file names excludes mapper owned outputs" {
+    let mapper = ContentMapper { package: "m" }
+    mapper.extensions = .Some([".vue".clone()])
+    let mappers = Vec.new<ContentMapper>()
+    mappers.push(mapper)
+    let names = Vec.new<str>()
+    names.push("/src/Component.vue".clone())
+    let command = new_parsed_command_line(CompilerOptions { out_dir: "/dist".clone(), declaration: .TSTrue, declaration_map: .TSTrue, source_map: .TSTrue }, names, .None, "/".clone(), .CaseSensitive)
+    command.parsed_config.content_mappers = .Some(mappers)
+    let outputs = command.get_output_file_names()
+    assert outputs.len() == 1
+    assert outputs[0] == "/dist/Component.d.vue.ts"
+}
+
+test "content mapper include and manifest extensions" {
+    let config_json = "{ \"compilerOptions\": { \"noLib\": true }, \"contentMappers\": [ { \"package\": \"mapper\", \"include\": [\"src\", \"**/blob.toml\"] } ] }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/tsconfig.json".clone(), config_json.clone()))
+    files.push(("/project/node_modules/mapper/package.json".clone(), "{ \"name\": \"mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"], \"extensions\": [\".toml\"] } } }".clone()))
+    files.push(("/project/src/config.toml".clone(), "".clone()))
+    files.push(("/project/src/.hidden/config.toml".clone(), "".clone()))
+    files.push(("/project/blob.toml".clone(), "".clone()))
+    files.push(("/project/other.toml".clone(), "".clone()))
+    files.push(("/project/index.ts".clone(), "".clone()))
+    files.push(("/project/node_modules/pkg/blob.toml".clone(), "".clone()))
+    files.push(("/project/node_modules/pkg/other.toml".clone(), "".clone()))
+    let (parsed_opt, errors) = cm_parse(config_json, files, "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    assert errors.len() == 0
+    match parsed_opt {
+        .Some(command) => {
+            assert command.get_config_file_parsing_diagnostics().len() == 0
+            let exts = command.content_mapper_extensions()
+            assert exts.len() == 1
+            assert exts[0] == ".toml"
+            let names = command.file_names()
+            assert names.len() == 3
+            assert names[0] == "/project/blob.toml"
+            assert names[1] == "/project/index.ts"
+            assert names[2] == "/project/src/config.toml"
+            let should_match = ["/project/src/config.toml", "/project/src/.hidden/config.toml", "/project/blob.toml", "/project/node_modules/pkg/blob.toml"]
+            for i in 0..should_match.len() {
+                assert command.get_content_mapper_for_file_name(should_match[i]).is_some()
+            }
+            let should_not_match = ["/project/other.toml", "/project/node_modules/pkg/other.toml", "/project/src/file.ts"]
+            for i in 0..should_not_match.len() {
+                assert command.get_content_mapper_for_file_name(should_not_match[i]).is_none()
+            }
+        },
+        .None => assert false,
+    }
+}

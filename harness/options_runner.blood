@@ -1,0 +1,1375 @@
+namespace harness
+
+struct BaselineFile {
+    path: str
+    content: Vec<u8>
+}
+
+fn find_at(text: view str, from: u64, needle: view str) -> Option<u64> {
+    std.text.find_sub_in(text, from, text.len(), needle)
+}
+
+fn slice_bytes(text: view str, a: u64, b: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    out.push_bytes(text[a..b])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn slice_str(text: view str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    out.push_bytes(text[a..b])
+    out.to_str() ?? ""
+}
+
+fn clone_baseline_files(files: Vec<BaselineFile>) -> Vec<BaselineFile> {
+    let out = Vec.with_capacity<BaselineFile>(files.len())
+    for i in 0..files.len() {
+        let content = Vec.with_capacity<u8>(files[i].content.len())
+        for j in 0..files[i].content.len() { content.push(files[i].content[j]) }
+        out.push(BaselineFile { path: files[i].path.clone(), content: content })
+    }
+    out
+}
+
+fn parse_fs_section(text: view str, start: u64, end: u64) -> Vec<BaselineFile> {
+    let files = Vec.new<BaselineFile>()
+    let last_end = if end >= 4 { end - 4 } else { end }
+    let pos = start
+    while pos < last_end {
+        match find_at(text, pos, "//// [") {
+            .Some(header_start) => {
+                if header_start != pos {
+                    // skip until next header line
+                    pos = header_start
+                }
+                match find_at(text, pos + 6, "]\r\n") {
+                    .Some(header_end) => {
+                        let path = slice_str(text, pos + 6, header_end)
+                        let content_start = header_end + 3
+                        match find_at(text, content_start, "//// [") {
+                            .Some(next_header) => {
+                                let content_end = if next_header >= 4 { next_header - 4 } else { content_start }
+                                let ce = if content_end > last_end { last_end } else { content_end }
+                                let content = if ce >= content_start { slice_bytes(text, content_start, ce) } else { Vec.new<u8>() }
+                                files.push(BaselineFile { path: path, content: content })
+                                pos = next_header
+                            },
+                            .None => {
+                                let content = if last_end >= content_start { slice_bytes(text, content_start, last_end) } else { Vec.new<u8>() }
+                                files.push(BaselineFile { path: path, content: content })
+                                pos = last_end
+                            },
+                        }
+                    },
+                    .None => {
+                        pos = last_end
+                    },
+                }
+            },
+            .None => {
+                pos = last_end
+            },
+        }
+    }
+    files
+}
+
+fn dirname_path(path: view str) -> str {
+    base.path.rooted_file_path_directory(path)
+}
+
+fn locate_config_in_files(files: Vec<BaselineFile>, config_file_name: str) -> (str, str) {
+    if config_file_name.starts_with("/") {
+        return (config_file_name.clone(), dirname_path(config_file_name))
+    }
+    for i in 0..files.len() {
+        let p = files[i].path
+        if p.len() >= config_file_name.len() + 1 && p.ends_with(config_file_name) {
+            let slash = p.byte(p.len() - config_file_name.len() - 1)
+            if slash == '/' {
+                return (p.clone(), dirname_path(p))
+            }
+        }
+    }
+    ("/${config_file_name}", "/".clone())
+}
+
+fn read_file_content(files: Vec<BaselineFile>, path: view str) -> str {
+    for i in 0..files.len() {
+        if files[i].path == path {
+            return std.bytes.to_str(files[i].content.view_of()) ?? ""
+        }
+    }
+    ""
+}
+
+fn join_file_names(names: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(names[i])
+    }
+    out.to_str() ?? ""
+}
+
+fn append_compiler_options_json(mut out: std.bytes.Bytes, opts: options.CompilerOptions) {
+    let w = base.json.Writer.with_indent("", "  ")
+    options.write_compiler_options_json(mut w, opts)
+    let s = w.finish_str()
+    out.push_str(s)
+}
+
+fn append_type_acquisition_json(mut out: std.bytes.Bytes, ta: options.TypeAcquisition) {
+    let w = base.json.Writer.with_indent("", "  ")
+    options.write_type_acquisition_json(mut w, ta)
+    let s = w.finish_str()
+    out.push_str(s)
+}
+
+fn append_diagnostics_pretty(mut out: std.bytes.Bytes, d: options.Diagnostics, base_path: str, new_line: str) {
+    let opts = diag.FormattingOptions.new()
+    opts.current_directory = base_path.clone()
+    opts.case_sensitive = true
+    opts.new_line = new_line.clone()
+    let bytes = std.bytes.Bytes.new()
+    d.format_pretty(mut bytes, opts)
+    out.push_bytes(bytes.view_of())
+}
+
+struct ParsedBaseline {
+    compiler_options: options.CompilerOptions
+    type_acquisition: Option<options.TypeAcquisition>
+    file_names: Vec<str>
+    errors: options.Diagnostics
+}
+
+fn parse_config_baseline(
+    files: Vec<BaselineFile>,
+    config_name: str,
+    use_source_api: bool,
+) -> ParsedBaseline needs { base.vfs.Files } {
+    let (resolved_config, base_path) = locate_config_in_files(files, config_name)
+    let config_text = read_file_content(files, resolved_config)
+    let host = options.ParseConfigHost.new_default()
+    if use_source_api {
+        let sf = options.new_tsconfig_source_file_from_file_path(resolved_config.clone(), resolved_config.clone(), config_text)
+        let parsed = options.parse_json_source_file_config_file_content(
+            move sf,
+            host,
+            base_path.clone(),
+            .None,
+            .None,
+            Vec.new<base.path.PathKey>(),
+            .None,
+        )
+        return ParsedBaseline {
+            compiler_options: parsed.compiler_options().shallow_clone()
+            type_acquisition: match parsed.type_acquisition() {
+                .Some(ta) => .Some(ta.shallow_clone()),
+                .None => .None,
+            }
+            file_names: parsed.file_names()
+            errors: parsed.errors
+        }
+    }
+    let (raw, _errs) = options.parse_config_file_text_to_json(resolved_config.clone(), resolved_config.clone(), config_text)
+    let parsed = options.parse_json_config_file_content(
+        raw,
+        host,
+        base_path.clone(),
+        .None,
+        resolved_config.clone(),
+        Vec.new<base.path.PathKey>(),
+        .None,
+    )
+    ParsedBaseline {
+        compiler_options: parsed.compiler_options().shallow_clone()
+        type_acquisition: match parsed.type_acquisition() {
+            .Some(ta) => .Some(ta.shallow_clone()),
+            .None => .None,
+        }
+        file_names: parsed.file_names()
+        errors: parsed.errors
+    }
+}
+
+fn build_tsconfig_tail(
+    parsed: ParsedBaseline,
+    include_compiler_options: bool,
+    base_path: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if include_compiler_options {
+        out.push_str("CompilerOptions::\n")
+        append_compiler_options_json(mut out, parsed.compiler_options)
+        out.push_str("\n\n")
+        if parsed.type_acquisition is .Some(ta) {
+            out.push_str("TypeAcquisition::\n")
+            append_type_acquisition_json(mut out, ta)
+            out.push_str("\n\n")
+        }
+    }
+    out.push_str("FileNames::\n")
+    out.push_str(join_file_names(parsed.file_names))
+    out.push_str("\nErrors::\n")
+    append_diagnostics_pretty(mut out, parsed.errors, base_path, "\r\n")
+    out.push_str("\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn setup_memory_files(st: std.sync.Shared<std.sync.Mutex<base.vfs.MemState>>, files: Vec<BaselineFile>) {
+    for i in 0..files.len() {
+        let _ = base.vfs.memory_try_add_file(st, files[i].path, files[i].content.view_of())
+    }
+}
+
+
+fn write_value_pretty(v: base.json.Value) -> str {
+    let w = base.json.Writer.with_indent("", "  ")
+    w.write_value(v) catch { _ => {} }
+    w.finish_str()
+}
+
+fn check_jsonparse_baseline(text: view str) -> Option<str> {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    provide { base.vfs.Files.Memory(move st) } {
+        check_jsonparse_inner(text)
+    }
+}
+
+fn check_jsonparse_inner(text: view str) -> Option<str> needs { base.vfs.Files } {
+    let block_start: u64 = 0
+    let block_index: u64 = 0
+    while block_start < text.len() {
+        if !text[block_start..].starts_with("Input::\n") { return .Some("block $block_index missing Input header") }
+        let input_start = block_start + "Input::\n".len()
+        let config_marker = match find_at(text, input_start, "\nConfig::\n") {
+            .Some(idx) => idx,
+            .None => return .Some("block $block_index missing Config marker"),
+        }
+        let json_text = slice_str(text, input_start, config_marker)
+        let config_start = config_marker + "\nConfig::\n".len()
+        let errors_marker = match find_at(text, config_start, "\nErrors::\n") {
+            .Some(idx) => idx,
+            .None => return .Some("block $block_index missing Errors marker"),
+        }
+        let errors_start = errors_marker + "\nErrors::\n".len()
+        let next_input_marker = find_at(text, errors_start, "\nInput::\n")
+        let block_end: u64 = match next_input_marker {
+            .Some(idx) => idx + 1,
+            .None => text.len(),
+        }
+        let (raw, errors) = options.parse_config_file_text_to_json("/apath/tsconfig.json", "/apath", json_text)
+        let actual = std.bytes.Bytes.new()
+        actual.push_str("Input::\n")
+        actual.push_str(json_text)
+        actual.push_str("\nConfig::\n")
+        actual.push_str(write_value_pretty(raw))
+        actual.push_str("\nErrors::\n")
+        let opts = diag.FormattingOptions.new()
+        opts.current_directory = "/".clone()
+        opts.case_sensitive = true
+        opts.new_line = "\n".clone()
+        let err_bytes = std.bytes.Bytes.new()
+        errors.format_pretty(mut err_bytes, opts)
+        actual.push_bytes(err_bytes.view_of())
+        actual.push_str("\n")
+        if next_input_marker is .Some(_) { actual.push_str("\n") }
+        let expected = slice_bytes(text, block_start, block_end)
+        if !expected.view_of().eq(actual.view_of()) {
+            let at: u64 = 0
+            while at < expected.len() && at < actual.view_of().len() && expected[at] == actual.view_of()[at] { at += 1 }
+            let exp_s = std.bytes.to_str(expected.view_of()[at..]) ?? ""
+            let act_s = std.bytes.to_str(actual.view_of()[at..]) ?? ""
+            let el = if exp_s.len() > 200 { 200u64 } else { exp_s.len() }
+            let al = if act_s.len() > 200 { 200u64 } else { act_s.len() }
+            return .Some("block $block_index offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+        }
+        block_index += 1
+        block_start = block_end
+    }
+    .None
+}
+
+fn check_tsconfig_baseline(path: str, data: Vec<u8>) -> Option<str> {
+    let text = std.bytes.to_str(data.view_of()) ?? { return .Some("invalid baseline utf8") }
+    if text.starts_with("Input::\n") {
+        return check_jsonparse_baseline(text)
+    }
+    let use_source_api = path.contains("jsonSourceFile api")
+    let segments = Vec.new<(u64, u64, u64, u64)>()
+    let pos = 0
+    while pos < text.len() {
+        if !text[pos..].starts_with("Fs::\n") {
+            break
+        }
+        match find_at(text, pos + 5, "\nconfigFileName:: ") {
+            .Some(delim) => {
+                let cfg_value_start = delim + "\nconfigFileName:: ".len()
+                match find_at(text, cfg_value_start, "\n") {
+                    .Some(cfg_end) => {
+                        let out_start = cfg_end + 1
+                        let next_marker = find_at(text, out_start, "\nFs::\n")
+                        let out_end = match next_marker {
+                            .Some(idx) => idx,
+                            .None => text.len(),
+                        }
+                        segments.push((pos, delim, cfg_end, out_end))
+                        if next_marker is .Some(idx) {
+                            pos = idx + 1
+                        } else {
+                            pos = text.len()
+                        }
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    let seg_index: u64 = 0
+    for seg in segments {
+        let seg_start = seg.0
+        let delim = seg.1
+        let cfg_end = seg.2
+        let out_end = seg.3
+        let files = parse_fs_section(text, seg_start + 5, delim)
+        let cfg_start = delim + "\nconfigFileName:: ".len()
+        let config_name = slice_str(text, cfg_start, cfg_end)
+        let out_start = cfg_end + 1
+        let expected = slice_bytes(text, out_start, out_end)
+        // find base path for diagnostics
+        let (resolved_config, base_path) = locate_config_in_files(files.clone(), config_name)
+        let include_compiler_options = match find_at(text, out_start, "CompilerOptions::\n") {
+            .Some(idx) => idx < out_end,
+            .None => false,
+        }
+        let files_for_parse = clone_baseline_files(files)
+        let st = base.vfs.memory_new(.CaseSensitive)
+        setup_memory_files(st, files)
+        let actual = provide { base.vfs.Files.Memory(move st) } {
+            let parsed = parse_config_baseline(files_for_parse, config_name, use_source_api)
+            build_tsconfig_tail(parsed, include_compiler_options, base_path)
+        }
+        let _ = resolved_config
+        if !expected.view_of().eq(actual.view_of()) {
+            let at: u64 = 0
+            while at < expected.len() && at < actual.view_of().len() && expected[at] == actual.view_of()[at] { at += 1 }
+            let exp_s = std.bytes.to_str(expected.view_of()[at..]) ?? ""
+            let act_s = std.bytes.to_str(actual.view_of()[at..]) ?? ""
+            let el = if exp_s.len() > 220 { 220u64 } else { exp_s.len() }
+            let al = if act_s.len() > 220 { 220u64 } else { act_s.len() }
+            return .Some("segment $seg_index offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+        }
+        seg_index += 1
+    }
+    .None
+}
+
+pub fn run_options_tsconfig(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = if args.len() >= 2 { args[1].clone() } else { ".ref/typescript/tsc/testdata/baselines/reference/config/tsconfigParsing".clone() }
+    let filter = if args.len() >= 3 { args[2].clone() } else { "".clone() }
+    let entries = std.sys.Fs.list(dir)?
+    let names = Vec.new<str>()
+    for e in entries {
+        if e.kind is .File {
+            if filter == "" || e.name.contains(filter) { names.push(e.name.clone()) }
+        }
+    }
+    names.sort()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    for name in names {
+        let path = "${dir}/${name}"
+        let data = std.sys.Fs.read(path)?
+        match check_tsconfig_baseline(path, data) {
+            .Some(message) => {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL $name: $message\n")?
+            },
+            .None => {
+                passed += 1
+            },
+        }
+    }
+    std.sys.Stdio.write_out("tsconfig baselines passed=$passed failed=$failed skipped=$skipped\n")?
+    if failed == 0 { 0 } else { 1 }
+}
+
+// --- config/matchFiles baselines ----------------------------------------------
+
+struct FsEntry {
+    path: str
+    kind: u8 = 0 // 0 file, 1 symlink
+    content: Vec<u8>
+    target: str = ""
+}
+
+fn clone_fs_entries(files: Vec<FsEntry>) -> Vec<FsEntry> {
+    let out = Vec.with_capacity<FsEntry>(files.len())
+    for i in 0..files.len() {
+        let content = Vec.with_capacity<u8>(files[i].content.len())
+        for j in 0..files[i].content.len() { content.push(files[i].content[j]) }
+        out.push(FsEntry { path: files[i].path.clone(), kind: files[i].kind, content: content, target: files[i].target.clone() })
+    }
+    out
+}
+
+fn setup_memory_fs_entries(st: std.sync.Shared<std.sync.Mutex<base.vfs.MemState>>, files: Vec<FsEntry>) {
+    for i in 0..files.len() {
+        if files[i].kind == 1 {
+            let _ = base.vfs.memory_try_add_symlink(st, files[i].path, files[i].target)
+        } else {
+            let _ = base.vfs.memory_try_add_file(st, files[i].path, files[i].content.view_of())
+        }
+    }
+}
+
+fn parse_matchfiles_fs(text: view str, start: u64, end: u64) -> Vec<FsEntry> {
+    let files = Vec.new<FsEntry>()
+    let pos = start
+    while pos + 4 < end {
+        if !text[pos..].starts_with("//// [") { break }
+        let line_end = match find_at(text, pos, "\r\n") { .Some(v) => v, .None => end }
+        let header = slice_str(text, pos, line_end)
+        let close = match find_at(text, pos + 6, "]") { .Some(v) => v, .None => line_end }
+        let path = slice_str(text, pos + 6, close)
+        let rest = slice_str(text, close + 1, line_end)
+        if rest.starts_with(" symlink(") && rest.ends_with(")") {
+            let target = slice_str(text, close + 1 + " symlink(".len(), line_end - 1)
+            files.push(FsEntry { path: path, kind: 1, content: Vec.new<u8>(), target: target })
+            pos = line_end + 2
+            continue
+        }
+        let content_start = line_end + 2
+        let next_header = find_at(text, content_start, "//// [")
+        if next_header is .Some(nh) {
+            let content_end = if nh >= 4 { nh - 4 } else { content_start }
+            let ce = if content_end > content_start { content_end } else { content_start }
+            files.push(FsEntry { path: path, kind: 0, content: slice_bytes(text, content_start, ce), target: "" })
+            pos = nh
+        } else {
+            let files_end = end
+            let content_end = if files_end >= content_start + 4 { files_end - 4 } else { content_start }
+            let ce = if content_end > content_start { content_end } else { content_start }
+            files.push(FsEntry { path: path, kind: 0, content: slice_bytes(text, content_start, ce), target: "" })
+            break
+        }
+    }
+    files
+}
+
+fn write_json_string_value(mut out: std.bytes.Bytes, text: view str) {
+    let bytes: [u8] = text
+    base.json.push_json_string(mut out, bytes)
+}
+
+fn append_indented_object(mut out: std.bytes.Bytes, value: base.json.Value) {
+    let w = base.json.Writer.with_indent("  ", "  ")
+    w.write_value(value) catch { _ => {} }
+    out.push_str(w.finish_str())
+}
+
+fn append_options_object(mut out: std.bytes.Bytes, opts: options.CompilerOptions, config_text: str) {
+    let w = base.json.Writer.new()
+    options.write_compiler_options_json(mut w, opts)
+    let opts_json = w.finish_str()
+    let opts_val = base.json.parse_with(opts_json, base.json.ParseOptions {}) ?? { out.push_str("{}")
+        return }
+    let config_val = base.json.parse_with(config_text, base.json.ParseOptions {}) ?? base.json.Value.Null
+    let rebuilt = base.json.Object.with_capacity(8)
+    let seen = std.Set.new<str>()
+    if opts_val is .Object(opts_obj) {
+        let added = false
+        if config_val is .Object(cfg_obj) {
+            if cfg_obj.get_view("compilerOptions") is .Some(co_val) {
+                if co_val is .Object(co_obj) {
+                    for i in 0..co_obj.len() {
+                        if co_obj.key_view_at(i) is .Some(k) {
+                            if seen.contains(k.to_owned()) == false {
+                                if opts_obj.get_view(k) is .Some(v) {
+                                    rebuilt.set(k.to_owned(), clone_json_value_for_harness(v))
+                                    let _ = seen.insert(k.to_owned())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..opts_obj.len() {
+            if opts_obj.key_view_at(i) is .Some(k) {
+                if seen.contains(k.to_owned()) == false {
+                    if opts_obj.value_view_at(i) is .Some(v) {
+                        rebuilt.set(k.to_owned(), clone_json_value_for_harness(v))
+                        let _ = seen.insert(k.to_owned())
+                    }
+                }
+            }
+        }
+    }
+    let w2 = base.json.Writer.with_indent("  ", "  ")
+    w2.write_value(.Object(rebuilt)) catch { _ => {} }
+    out.push_str(w2.finish_str())
+}
+
+fn clone_json_value_for_harness(v: view base.json.Value) -> base.json.Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(n) => .Number(n),
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out = Vec.with_capacity<base.json.Value>(items.len())
+            for i in 0..items.len() { out.push(clone_json_value_for_harness(items[i])) }
+            .Array(out)
+        },
+        .Object(obj) => {
+            let out = base.json.Object.with_capacity(obj.len())
+            for i in 0..obj.len() {
+                if obj.key_view_at(i) is .Some(k) {
+                    if obj.value_view_at(i) is .Some(val) {
+                        out.set(k.to_owned(), clone_json_value_for_harness(val))
+                    }
+                }
+            }
+            .Object(out)
+        },
+    }
+}
+
+fn append_string_array(mut out: std.bytes.Bytes, names: Vec<str>) {
+    if names.len() == 0 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..names.len() {
+        out.push_str("    ")
+        write_json_string_value(mut out, names[i])
+        if i + 1 < names.len() { out.push_str(",") }
+        out.push_str("\n")
+    }
+    out.push_str("  ]")
+}
+
+fn append_wildcard_directories(mut out: std.bytes.Bytes, dirs: Option<std.OrderedMap<str, bool>>) {
+    let entries: Vec<(str, bool)> = []
+    if dirs is .Some(m) {
+        let keys = m.keys()
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let recursive = m.get_cloned(key.clone()) ?? false
+            entries.push((key, recursive))
+        }
+    }
+    if entries.len() == 0 {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\n")
+    for i in 0..entries.len() {
+        out.push_str("    ")
+        write_json_string_value(mut out, entries[i].0)
+        out.push_str(": ")
+        if entries[i].1 {
+            out.push_str("\"WatchDirectoryFlags.Recursive\"")
+        } else {
+            out.push_str("\"WatchDirectoryFlags.None\"")
+        }
+        if i + 1 < entries.len() { out.push_str(",") }
+        out.push_str("\n")
+    }
+    out.push_str("  }")
+}
+
+fn append_matchfiles_errors(mut out: std.bytes.Bytes, errors: options.Diagnostics, base_path: str) {
+    out.push_str("Errors::\n")
+    if errors.len() == 0 {
+        out.push_str("\n")
+        return
+    }
+    let opts = diag.FormattingOptions.new()
+    opts.current_directory = base_path.clone()
+    opts.case_sensitive = true
+    opts.new_line = "\r\n".clone()
+    for i in 0..errors.len() {
+        let part = std.bytes.Bytes.new()
+        diag.format_diagnostic_with_color_and_context(errors.sink, errors.items[i], errors, mut part, opts)
+        let pb = part.view_of()
+        out.push_bytes(pb)
+        let ends_crlf = pb.len() >= 2 && pb[pb.len() - 2] == 13u8 && pb[pb.len() - 1] == 10u8
+        if !ends_crlf { out.push_str("\r\n") }
+    }
+    out.push_str("\n")
+}
+
+struct MatchFilesParsed {
+    options: options.CompilerOptions
+    file_names: Vec<str>
+    raw: base.json.Value
+    wildcard_directories: Option<std.OrderedMap<str, bool>>
+    compile_on_save: bool
+    errors: options.Diagnostics
+}
+
+fn parse_matchfiles_config(config_text: str, config_name: str, base_path: str, use_source_api: bool) -> MatchFilesParsed needs { base.vfs.Files } {
+    let host = options.ParseConfigHost.new_default()
+    if use_source_api {
+        let sf = options.new_tsconfig_source_file_from_file_path(config_name.clone(), config_name.clone(), config_text)
+        let parsed = options.parse_json_source_file_config_file_content(move sf, host, base_path.clone(), .None, .None, Vec.new<base.path.PathKey>(), .None)
+        return MatchFilesParsed {
+            options: parsed.compiler_options().shallow_clone()
+            file_names: parsed.file_names()
+            raw: parsed.raw.clone()
+            wildcard_directories: parsed.wildcard_directories()
+            compile_on_save: parsed.compile_on_save ?? false
+            errors: parsed.errors
+        }
+    }
+    let (raw0, _parse_errors) = options.parse_config_file_text_to_json(config_name.clone(), config_name.clone(), config_text)
+    let mut_raw = raw0
+    if options.json_object_has_key(mut_raw, "compileOnSave") == false {
+        mut_raw = options.json_object_set_key(mut_raw, "compileOnSave".clone(), .Bool(false))
+    }
+    let parsed = options.parse_json_config_file_content(mut_raw, host, base_path.clone(), .None, config_name.clone(), Vec.new<base.path.PathKey>(), .None)
+    MatchFilesParsed {
+        options: parsed.compiler_options().shallow_clone()
+        file_names: parsed.file_names()
+        raw: parsed.raw.clone()
+        wildcard_directories: parsed.wildcard_directories()
+        compile_on_save: parsed.compile_on_save ?? false
+        errors: parsed.errors
+    }
+}
+
+fn build_matchfiles_result(parsed: MatchFilesParsed, base_path: str, config_text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Result\n{\n  \"options\": ")
+    append_options_object(mut out, parsed.options, config_text)
+    out.push_str(",\n  \"fileNames\": ")
+    append_string_array(mut out, parsed.file_names)
+    out.push_str(",\n  \"typeAcquisition\": {\n    \"enable\": false,\n    \"include\": [],\n    \"exclude\": []\n  },\n  \"raw\": ")
+    append_indented_object(mut out, parsed.raw)
+    out.push_str(",\n  \"wildcardDirectories\": ")
+    append_wildcard_directories(mut out, parsed.wildcard_directories)
+    out.push_str(",\n  \"compileOnSave\": ")
+    if parsed.compile_on_save { out.push_str("true") } else { out.push_str("false") }
+    out.push_str("\n}\n")
+    append_matchfiles_errors(mut out, parsed.errors, base_path)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn check_matchfiles_baseline(path: str, data: Vec<u8>) -> Option<str> {
+    let text = std.bytes.to_str(data.view_of()) ?? { return .Some("invalid utf8") }
+    if !text.starts_with("config:\n") { return .Some("missing config header") }
+    let config_start = "config:\n".len()
+    let fs_marker = match find_at(text, config_start, "\nFs::\n") { .Some(v) => v, .None => return .Some("missing Fs marker") }
+    let config_text = slice_str(text, config_start, fs_marker)
+    let fs_start = fs_marker + "\nFs::\n".len()
+    let config_delim = match find_at(text, fs_start, "\nconfigFileName:: ") { .Some(v) => v, .None => return .Some("missing configFileName") }
+    let config_name_start = config_delim + "\nconfigFileName:: ".len()
+    let config_name_end = match find_at(text, config_name_start, "\n") { .Some(v) => v, .None => return .Some("missing config name newline") }
+    let config_name = slice_str(text, config_name_start, config_name_end)
+    let out_start = config_name_end + 1
+    let expected = slice_bytes(text, out_start, text.len())
+    let use_source_api = path.contains("jsonSourceFile api")
+    let entries = parse_matchfiles_fs(text, fs_start, config_delim)
+    let entries_for_parse = clone_fs_entries(entries)
+    let base_path = base.path.rooted_file_path_directory(config_name.clone())
+    let st = base.vfs.memory_new(.CaseSensitive)
+    setup_memory_fs_entries(st, entries)
+    let actual = provide { base.vfs.Files.Memory(move st) } {
+        let parsed = parse_matchfiles_config(config_text, config_name, base_path.clone(), use_source_api)
+        build_matchfiles_result(parsed, base_path, config_text)
+    }
+    if !expected.view_of().eq(actual.view_of()) {
+        let at: u64 = 0
+        while at < expected.len() && at < actual.len() && expected[at] == actual[at] { at += 1 }
+        let exp_s = std.bytes.to_str(expected.view_of()[at..]) ?? ""
+        let act_s = std.bytes.to_str(actual.view_of()[at..]) ?? ""
+        let el = if exp_s.len() > 260 { 260u64 } else { exp_s.len() }
+        let al = if act_s.len() > 260 { 260u64 } else { act_s.len() }
+        return .Some("offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+    }
+    .None
+}
+
+fn collect_baseline_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = "${dir}/${e.name}"
+        if e.kind is .Dir {
+            let nested = collect_baseline_files(full)?
+            for i in 0..nested.len() { out.push(nested[i].clone()) }
+        } else if e.kind is .File {
+            out.push(full)
+        }
+    }
+    out
+}
+
+pub fn run_options_matchfiles(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = if args.len() >= 2 { args[1].clone() } else { ".ref/typescript/tsc/testdata/baselines/reference/config/matchFiles".clone() }
+    let filter = if args.len() >= 3 { args[2].clone() } else { "".clone() }
+    let files = collect_baseline_files(dir)?
+    files.sort()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for path in files {
+        if filter != "" && !path.contains(filter) { continue }
+        let data = std.sys.Fs.read(path)?
+        match check_matchfiles_baseline(path, data) {
+            .Some(message) => {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL $path: $message\n")?
+            },
+            .None => { passed += 1 },
+        }
+    }
+    std.sys.Stdio.write_out("matchFiles baselines passed=$passed failed=$failed\n")?
+    if failed == 0 { 0 } else { 1 }
+}
+
+// --- tsoptions commandLineParsing and removedWatchOptions baselines -----------
+
+fn parse_args_line(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let val = base.json.parse_with(line, base.json.ParseOptions {}) ?? base.json.Value.Null
+    if val is .Array(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+fn format_args_json(args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..args.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("\"")
+        out.push_str(args[i])
+        out.push_str("\"")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+fn command_options_to_json_value(m: std.OrderedMap<str, base.json.Value>) -> base.json.Value {
+    let obj = base.json.Object.with_capacity(m.len())
+    for i in 0..m.len() {
+        if m.key_view_at(i) is .Some(k) {
+            if m.value_view_at(i) is .Some(v) {
+                obj.set(k.to_owned(), options.clone_value(v))
+            }
+        }
+    }
+    .Object(obj)
+}
+
+fn compact_json_of_value(v: base.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = base.json.Writer.new()
+    w.write_value(v) catch { _ => {} }
+    out.push_bytes(w.finish_bytes().view_of())
+    out.to_str() ?? ""
+}
+
+fn format_plain_diagnostics(errors: options.Diagnostics) -> str {
+    let out = std.bytes.Bytes.new()
+    let opts = diag.FormattingOptions.new()
+    errors.format_plain(mut out, opts)
+    out.to_str() ?? ""
+}
+
+fn write_command_options_json_compact(opts: options.CompilerOptions) -> str {
+    let w = base.json.Writer.new()
+    options.write_compiler_options_json(mut w, opts)
+    w.finish_str()
+}
+
+fn write_build_options_json_compact(opts: options.BuildOptions) -> str {
+    let w = base.json.Writer.new()
+    options.write_build_options_json(mut w, opts)
+    w.finish_str()
+}
+
+fn extra_decl_for_baseline(path: str) -> Option<options.CommandLineOption> {
+    if path.contains("option of type string") {
+        return .Some(options.CommandLineOption { name: "optionName", kind: .String, is_tsconfig_only: true })
+    }
+    if path.contains("option of type number") {
+        return .Some(options.CommandLineOption { name: "optionName", kind: .Number, is_tsconfig_only: true })
+    }
+    .None
+}
+
+fn join_comma(values: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(values[i])
+    }
+    out.to_str() ?? ""
+}
+
+fn check_commandline_baseline(path: str, data: Vec<u8>) -> Option<str> {
+    let text = std.bytes.to_str(data.view_of()) ?? { return .Some("invalid utf8") }
+    let args_marker = match find_at(text, 0, "Args::\n") { .Some(v) => v, .None => return .Some("missing Args") }
+    let args_start = args_marker + "Args::\n".len()
+    let args_end = match find_at(text, args_start, "\n") { .Some(v) => v, .None => return .Some("missing Args newline") }
+    let args_line = slice_str(text, args_start, args_end)
+    let args = parse_args_line(args_line)
+    let actual: str = ""
+    if path.contains("/parseCommandLine/") {
+        let extra = extra_decl_for_baseline(path)
+        let st = base.vfs.memory_new(.CaseSensitive)
+        let (raw_json, names, errors_str) = provide { base.vfs.Files.Memory(move st) } {
+            let parsed = options.parse_command_line_test_worker(extra, args.view_of(), "/project".clone())
+            let raw_val = command_options_to_json_value(parsed.options)
+            (compact_json_of_value(raw_val), join_comma(parsed.file_names), format_plain_diagnostics(parsed.errors))
+        }
+        actual = "Args::\n${args_line}\n\nCompilerOptions::\n${raw_json}\n\nFileNames::\n${names}\n\nErrors::\n${errors_str}"
+    } else if path.contains("/parseBuildOptions/") {
+        let st = base.vfs.memory_new(.CaseSensitive)
+        let (build_json, comp_json, projects, errors_str) = provide { base.vfs.Files.Memory(move st) } {
+            let parsed = options.parse_build_command_line(args.view_of(), "/project".clone())
+            (
+                write_build_options_json_compact(parsed.build_options),
+                write_command_options_json_compact(parsed.compiler_options),
+                join_comma(parsed.projects),
+                format_plain_diagnostics(parsed.errors),
+            )
+        }
+        actual = "Args::\n${args_line}\n\nbuildOptions::\n${build_json}\n\ncompilerOptions::\n${comp_json}\n\nProjects::\n${projects}\n\nErrors::\n${errors_str}"
+    } else {
+        return .Some("unknown baseline kind")
+    }
+    if !text.eq(actual) {
+        let eb: [u8] = text
+        let ab: [u8] = actual
+        let at: u64 = 0
+        while at < eb.len && at < ab.len && eb[at] == ab[at] { at += 1 }
+        let exp_s = std.bytes.to_str(eb[at..]) ?? ""
+        let act_s = std.bytes.to_str(ab[at..]) ?? ""
+        let el = if exp_s.len() > 220 { 220u64 } else { exp_s.len() }
+        let al = if act_s.len() > 220 { 220u64 } else { act_s.len() }
+        return .Some("offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+    }
+    .None
+}
+
+fn check_removed_watch_baseline(path: str, data: Vec<u8>) -> Option<str> {
+    let text = std.bytes.to_str(data.view_of()) ?? { return .Some("invalid utf8") }
+    let name = base.path.get_base_file_name(path)
+    let option_name = base.path.remove_file_extension(name).to_owned()
+    let args = Vec.with_capacity<str>(2)
+    args.push("--watch".clone())
+    args.push("--${option_name}")
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let actual = provide { base.vfs.Files.Memory(move st) } {
+        let parsed = options.parse_command_line(args.view_of(), "/project".clone())
+        let build = options.parse_build_command_line(args.view_of(), "/project".clone())
+        let errors = format_plain_diagnostics(parsed.errors)
+        let build_errors = format_plain_diagnostics(build.errors)
+        "${errors}${build_errors}"
+    }
+    if !text.eq(actual) {
+        return .Some("expected [$text] actual [$actual]")
+    }
+    .None
+}
+
+pub fn run_options_commandline(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = if args.len() >= 2 { args[1].clone() } else { ".ref/typescript/tsc/testdata/baselines/reference/tsoptions".clone() }
+    let filter = if args.len() >= 3 { args[2].clone() } else { "".clone() }
+    let files = collect_baseline_files(root)?
+    files.sort()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for path in files {
+        if filter != "" && !path.contains(filter) { continue }
+        let data = std.sys.Fs.read(path)?
+        let result = if path.contains("/removedWatchOptions/") {
+            check_removed_watch_baseline(path, data)
+        } else {
+            check_commandline_baseline(path, data)
+        }
+        match result {
+            .Some(message) => {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL $path: $message\n")?
+            },
+            .None => { passed += 1 },
+        }
+    }
+    std.sys.Stdio.write_out("tsoptions baselines passed=$passed failed=$failed\n")?
+    if failed == 0 { 0 } else { 1 }
+}
+
+// --- cases.pack tsconfig cases ------------------------------------------------
+
+struct PackCase {
+    name: str = ""
+    cwd: str = ""
+    base: str = ""
+    roots: str = ""
+    options: str = ""
+    compiler_options: str = ""
+    original: str = ""
+    config: str = ""
+    inputs: str = ""
+    others: str = ""
+    symlinks: str = ""
+    file_hashes: Vec<str> = []
+}
+
+struct PackFileRecord {
+    path: str = ""
+    text: str = ""
+}
+
+fn read_case_record(data: [u8], rec: Range) -> PackCase {
+    let out = PackCase { file_hashes: Vec.new<str>() }
+    let pos = rec.at
+    while pos < rec.end {
+        let f = read_field(data, mut pos) ?? { break }
+        let key = f.key.string(data)
+        if key == "name" { out.name = f.value.string(data) }
+        else if key == "cwd" { out.cwd = f.value.string(data) }
+        else if key == "base" { out.base = f.value.string(data) }
+        else if key == "roots" { out.roots = f.value.string(data) }
+        else if key == "options" { out.options = f.value.string(data) }
+        else if key == "compilerOptions" { out.compiler_options = f.value.string(data) }
+        else if key == "original" { out.original = f.value.string(data) }
+        else if key == "config" { out.config = f.value.string(data) }
+        else if key == "inputs" { out.inputs = f.value.string(data) }
+        else if key == "others" { out.others = f.value.string(data) }
+        else if key == "symlinks" { out.symlinks = f.value.string(data) }
+        else if key == "file" { out.file_hashes.push(f.value.string(data)) }
+    }
+    out
+}
+
+fn read_pack_file(data: [u8], rec: Range) -> PackFileRecord {
+    let out = PackFileRecord {}
+    let pos = rec.at
+    while pos < rec.end {
+        let f = read_field(data, mut pos) ?? { break }
+        let key = f.key.string(data)
+        if key == "path" {
+            out.path = f.value.string(data)
+        } else if key == "text" {
+            out.text = f.value.string(data)
+        }
+    }
+    out
+}
+
+fn ascii_lower_char(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn ascii_lower_str(s: view str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len { out.push_byte(ascii_lower_char(b[i])) }
+    out.to_str() ?? ""
+}
+
+fn trim_ascii_ws(s: view str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0
+    let end = b.len
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 13u8 || b[start] == 10u8) { start += 1 }
+    while end > start && (b[end - 1] == 32u8 || b[end - 1] == 9u8 || b[end - 1] == 13u8 || b[end - 1] == 10u8) { end -= 1 }
+    slice_str(s, start, end)
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn parse_directive_line(line: view str) -> Option<(str, str)> {
+    if !line.starts_with("//") { return .None }
+    let b: [u8] = line
+    let i: u64 = 2
+    while i < b.len && (b[i] == 32u8 || b[i] == 9u8) { i += 1 }
+    if i >= b.len || b[i] != 64u8 { return .None }
+    i += 1
+    let name_start = i
+    while i < b.len && is_word_byte(b[i]) { i += 1 }
+    if i == name_start { return .None }
+    let name = ascii_lower_str(slice_str(line, name_start, i))
+    while i < b.len && (b[i] == 32u8 || b[i] == 9u8) { i += 1 }
+    if i >= b.len || b[i] != 58u8 { return .None }
+    i += 1
+    while i < b.len && (b[i] == 32u8 || b[i] == 9u8) { i += 1 }
+    let raw_value = trim_ascii_ws(slice_str(line, i, b.len))
+    let value = if raw_value.ends_with(";") { slice_str(raw_value, 0, raw_value.len() - 1) } else { raw_value }
+    .Some((name, value))
+}
+
+fn extract_directive_settings(text: view str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = match find_at(text, pos, "\n") { .Some(v) => v, .None => n }
+        let tb: [u8] = text
+        let line_end = if nl > pos && tb[nl - 1] == 13u8 { nl - 1 } else { nl }
+        let line = slice_str(text, pos, line_end)
+        match parse_directive_line(line) {
+            .Some(pair) => {
+                let key = pair.0
+                let value = pair.1
+                let found = false
+                for i in 0..out.len() {
+                    if out[i].0 == key {
+                        out[i].1 = value.clone()
+                        found = true
+                        break
+                    }
+                }
+                if !found { out.push((key, value)) }
+            },
+            .None => {},
+        }
+        pos = nl + 1
+    }
+    out
+}
+
+fn extract_suffix_config(name: str) -> Vec<(str, str)> {
+    let open = match find_at(name, 0, "(") { .Some(v) => v, .None => return Vec.new<(str, str)>() }
+    let close = match options.find_last_sub_index(name, ")") { .Some(v) => v, .None => return Vec.new<(str, str)>() }
+    if close <= open { return Vec.new<(str, str)>() }
+    let desc = slice_str(name, open + 1, close)
+    let out = Vec.new<(str, str)>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= desc.len() {
+        if i == desc.len() || desc.byte(i) == 44u8 {
+            let part = slice_str(desc, start, i)
+            match find_at(part, 0, "=") {
+                .Some(eq) => {
+                    let key = ascii_lower_str(trim_ascii_ws(slice_str(part, 0, eq)))
+                    let value = ascii_lower_str(trim_ascii_ws(slice_str(part, eq + 1, part.len())))
+                    out.push((key, value))
+                },
+                .None => {},
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn effective_config_value(settings: Vec<(str, str)>, suffix: Vec<(str, str)>, key: str) -> str {
+    for i in 0..suffix.len() {
+        if suffix[i].0 == key { return suffix[i].1.clone() }
+    }
+    for i in 0..settings.len() {
+        if settings[i].0 == key { return settings[i].1.clone() }
+    }
+    ""
+}
+
+fn extract_original_unit_names(original: str, current_directory: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = original.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = match find_at(original, pos, "\n") { .Some(v) => v, .None => n }
+        let ob: [u8] = original
+        let line_end = if nl > pos && ob[nl - 1] == 13u8 { nl - 1 } else { nl }
+        let line = slice_str(original, pos, line_end)
+        match parse_directive_line(line) {
+            .Some(pair) => {
+                if pair.0 == "filename" {
+                    let raw_name = trim_ascii_ws(pair.1)
+                    let rooted = base.path.to_rooted_file_path(raw_name, current_directory)
+                    out.push(rooted)
+                }
+            },
+            .None => {},
+        }
+        pos = nl + 1
+    }
+    out
+}
+
+fn lookup_harness_compiler_option(key: str) -> Option<options.CommandLineOption> {
+    if options.compiler_option_map_get(key) is .Some(d) { return .Some(d) }
+    let extras = ["allowNonTsExtensions", "noErrorTruncation", "suppressOutputPathCheck", "noCheck"]
+    for i in 0..extras.len() {
+        if std.text.eq_fold(extras[i], key) {
+            return .Some(options.CommandLineOption { name: extras[i].clone(), kind: .Boolean })
+        }
+    }
+    .None
+}
+
+fn parse_int_f64_harness(value: str) -> f64 {
+    let b: [u8] = value
+    let negative = b.len > 0 && b[0] == 45u8
+    let start = if negative { 1u64 } else { 0u64 }
+    let acc: f64 = 0.0
+    for i in start..b.len {
+        if b[i] >= 48u8 && b[i] <= 57u8 {
+            acc = acc * 10.0 + (b[i] - 48u8).to_f64()
+        }
+    }
+    if negative { -acc } else { acc }
+}
+
+fn option_value_for_harness(decl: options.CommandLineOption, value: str, current_directory: str) -> base.json.Value {
+    match decl.kind {
+        .String => {
+            if decl.path_kind.is_rooted() {
+                .Str(base.path.get_normalized_absolute_path(value, current_directory))
+            } else {
+                .Str(value.clone())
+            }
+        },
+        .Number => .Number(parse_int_f64_harness(value)),
+        .Boolean => {
+            let lower = ascii_lower_str(value)
+            .Bool(lower == "true")
+        },
+        .Enum => {
+            let lower = ascii_lower_str(value)
+            match options.enum_map_lookup(decl.enum_map(), lower) {
+                .Some(v) => v,
+                .None => .Str(value.clone()),
+            }
+        },
+        .List | .ListOrElement => {
+            let (vals, _errs) = options.parse_list_type_option(decl, value)
+            if decl.elements() is .Some(el_idx) {
+                let el = options.element_declaration(el_idx)
+                if el.path_kind.is_rooted() {
+                    let out = Vec.with_capacity<base.json.Value>(vals.len())
+                    for i in 0..vals.len() {
+                        if vals[i] is .Str(s) {
+                            out.push(.Str(base.path.get_normalized_absolute_path(s.clone(), current_directory)))
+                        } else {
+                            out.push(options.clone_value(vals[i]))
+                        }
+                    }
+                    return .Array(out)
+                }
+            }
+            .Array(vals)
+        },
+        .Object => .Null,
+    }
+}
+
+fn apply_test_configuration(
+    mut compiler_options: options.CompilerOptions,
+    settings: Vec<(str, str)>,
+    suffix: Vec<(str, str)>,
+    current_directory: str,
+) {
+    for i in 0..settings.len() {
+        let key = settings[i].0.clone()
+        if key == "typescriptversion" { continue }
+        let value = effective_config_value(settings, suffix, key.clone())
+        match lookup_harness_compiler_option(key) {
+            .Some(decl) => {
+                let converted = option_value_for_harness(decl, value, current_directory)
+                options.parse_compiler_options_value(decl.name.clone(), converted, mut compiler_options)
+            },
+            .None => {},
+        }
+    }
+}
+
+fn json_array_of_strings(values: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..values.len() {
+        if i > 0 { out.push_str(",") }
+        let b: [u8] = values[i]
+        base.json.push_json_string(mut out, b)
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+fn fill_memory_from_pack_case(
+    st: std.sync.Shared<std.sync.Mutex<base.vfs.MemState>>,
+    file_records: Vec<PackFileRecord>,
+    symlinks_json: str,
+) {
+    for i in 0..file_records.len() {
+        let text_bytes: [u8] = file_records[i].text
+        let _ = base.vfs.memory_try_add_file(st, file_records[i].path, text_bytes)
+    }
+    let sl = base.json.parse_with(symlinks_json, base.json.ParseOptions {}) ?? base.json.Value.Null
+    if sl is .Object(obj) {
+        for i in 0..obj.len() {
+            if obj.key_view_at(i) is .Some(link) {
+                if obj.value_view_at(i) is .Some(target_val) {
+                    if target_val is .Str(target) {
+                        let _ = base.vfs.memory_try_add_symlink(st, link.to_owned(), target.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_pack_config_case(data: [u8], key: str, rec: Range, file_index: Map<str, Range>) -> Option<str> needs { base.vfs.Files } {
+    let case = read_case_record(data, rec)
+    if case.config == "" { return .None }
+    let config_rec = file_index.lookup("file ${case.config}") ?? { return .Some("missing config file record") }
+    let config_file = read_pack_file(data, config_rec)
+    let original_rec = file_index.lookup("file ${case.original}") ?? { return .Some("missing original file record") }
+    let original_file = read_pack_file(data, original_rec)
+    let file_records = Vec.with_capacity<PackFileRecord>(case.file_hashes.len() + 1)
+    for i in 0..case.file_hashes.len() {
+        match file_index.lookup("file ${case.file_hashes[i]}") {
+            .Some(r) => {
+                let fr = read_pack_file(data, r)
+                file_records.push(fr)
+            },
+            .None => { return .Some("missing file record ${case.file_hashes[i]}") },
+        }
+    }
+    file_records.push(PackFileRecord { path: config_file.path.clone(), text: config_file.text.clone() })
+    // original test directives -> settings/configuration
+    let settings = extract_directive_settings(original_file.text)
+    let suffix = extract_suffix_config(case.name)
+    let current_directory = if case.cwd != "" { case.cwd.clone() } else { "/.src".clone() }
+    let run_external = ascii_lower_str(effective_config_value(settings, suffix, "runexternalcode".clone())) == "true"
+    let existing_options: Option<options.CompilerOptions> = if run_external {
+        .Some(options.CompilerOptions { run_external_code: .TSTrue })
+    } else {
+        .None
+    }
+    let base_path = base.path.rooted_file_path_directory(config_file.path.clone())
+    let sf = options.new_tsconfig_source_file_from_file_path(config_file.path.clone(), config_file.path.clone(), config_file.text.clone())
+    let parsed = options.parse_json_source_file_config_file_content(
+        move sf,
+        options.ParseConfigHost.new_default(),
+        base_path.clone(),
+        existing_options,
+        .None,
+        Vec.new<base.path.PathKey>(),
+        .None,
+    )
+    // final harness options
+    let final_options = parsed.compiler_options().shallow_clone()
+    if final_options.new_line == .None { final_options.new_line = .CRLF }
+    if final_options.skip_default_lib_check == .TSUnknown { final_options.skip_default_lib_check = .TSTrue }
+    final_options.no_error_truncation = .TSTrue
+    apply_test_configuration(mut final_options, settings, suffix, current_directory.clone())
+    // serialize options
+    let w = base.json.Writer.new()
+    options.write_compiler_options_json(mut w, final_options)
+    let actual_options = w.finish_str()
+    if actual_options != case.options {
+        let eb: [u8] = case.options
+        let ab: [u8] = actual_options
+        let at: u64 = 0
+        while at < eb.len && at < ab.len && eb[at] == ab[at] { at += 1 }
+        let exp_s = std.bytes.to_str(eb[at..]) ?? ""
+        let act_s = std.bytes.to_str(ab[at..]) ?? ""
+        let el = if exp_s.len() > 220 { 220u64 } else { exp_s.len() }
+        let al = if act_s.len() > 220 { 220u64 } else { act_s.len() }
+        return .Some("options offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+    }
+    // compilerOptions from convertToTSConfig with final options
+    let show_parsed = options.new_parsed_command_line(final_options.shallow_clone(), parsed.file_names(), .None, base_path.clone(), .CaseSensitive)
+    let tsconfig = options.convert_to_tsconfig(show_parsed, "")
+    let cm_val = command_options_to_json_value(tsconfig.compiler_options)
+    let actual_compiler_options = compact_json_of_value(cm_val)
+    if actual_compiler_options != case.compiler_options {
+        let eb: [u8] = case.compiler_options
+        let ab: [u8] = actual_compiler_options
+        let at: u64 = 0
+        while at < eb.len && at < ab.len && eb[at] == ab[at] { at += 1 }
+        let exp_s = std.bytes.to_str(eb[at..]) ?? ""
+        let act_s = std.bytes.to_str(ab[at..]) ?? ""
+        let el = if exp_s.len() > 220 { 220u64 } else { exp_s.len() }
+        let al = if act_s.len() > 220 { 220u64 } else { act_s.len() }
+        return .Some("compilerOptions offset $at expected [${exp_s[0..el]}] actual [${act_s[0..al]}]")
+    }
+    // roots computed from original units filtered by parsed file names
+    let unit_names = extract_original_unit_names(original_file.text.clone(), current_directory.clone())
+    let parsed_names = parsed.file_names()
+    let computed_roots = Vec.new<str>()
+    for i in 0..unit_names.len() {
+        let name = unit_names[i].clone()
+        if name == config_file.path { continue }
+        let in_parsed = false
+        for j in 0..parsed_names.len() {
+            if parsed_names[j] == name { in_parsed = true; break }
+        }
+        if in_parsed && !base.path.file_extension_is(name, ".json") && !base.path.file_extension_is(name, ".tsbuildinfo") {
+            computed_roots.push(name)
+        }
+    }
+    let actual_roots = json_array_of_strings(computed_roots)
+    if actual_roots != case.roots {
+        return .Some("roots expected [${case.roots}] actual [$actual_roots]")
+    }
+    .None
+}
+
+pub fn run_options_cases(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pack_path = if args.len() >= 2 { args[1].clone() } else { "out/cases.pack".clone() }
+    let filter = if args.len() >= 3 { args[2].clone() } else { "".clone() }
+    let data = std.sys.Fs.read(pack_path)?
+    let pack = read_pack(data) ?? { std.sys.Stdio.write_err_bytes("invalid pack\n")?
+        return 2 }
+    let file_index = Map.new<str, Range>()
+    for item in pack.entries {
+        if item.key.starts_with("file ") {
+            file_index.insert(item.key.clone(), item.record)
+        }
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let config_cases: u64 = 0
+    for item in pack.entries {
+        if !item.key.starts_with("case ") { continue }
+        if filter != "" && !item.key.contains(filter) { continue }
+        // skip non-config cases cheaply by reading just first fields? read full case record
+        let case = read_case_record(data, item.record)
+        if case.config == "" { continue }
+        config_cases += 1
+        let file_records = Vec.with_capacity<PackFileRecord>(case.file_hashes.len() + 1)
+        // We need memory FS for parsing; re-read file records (check function also re-reads)
+        for i in 0..case.file_hashes.len() {
+            if file_index.lookup("file ${case.file_hashes[i]}") is .Some(r) {
+                file_records.push(read_pack_file(data, r))
+            }
+        }
+        if file_index.lookup("file ${case.config}") is .Some(r) {
+            let cf = read_pack_file(data, r)
+            file_records.push(PackFileRecord { path: cf.path.clone(), text: cf.text.clone() })
+        }
+        let st = base.vfs.memory_new(.CaseSensitive)
+        fill_memory_from_pack_case(st, file_records, case.symlinks.clone())
+        let result = provide { base.vfs.Files.Memory(move st) } {
+            check_pack_config_case(data, item.key.clone(), item.record, file_index)
+        }
+        match result {
+            .Some(message) => {
+                failed += 1
+                std.sys.Stdio.write_out("FAIL ${item.key}: $message\n")?
+            },
+            .None => { passed += 1 },
+        }
+    }
+    std.sys.Stdio.write_out("cases config cases=$config_cases passed=$passed failed=$failed\n")?
+    if failed == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,412 @@
+namespace options
+
+priv fn ts_setup(files: Vec<(str, str)>, cs: base.path.CaseSensitivity) -> std.sync.Shared<std.sync.Mutex<base.vfs.MemState>> {
+    let st = base.vfs.memory_new(cs)
+    for i in 0..files.len() {
+        let text_bytes: [u8] = files[i].1
+        let _ = base.vfs.memory_try_add_file(st, files[i].0, text_bytes)
+    }
+    st
+}
+
+priv fn ts_parse_source(
+    json_text: str,
+    files: Vec<(str, str)>,
+    config_name: str,
+    base_path: str,
+    existing: Option<CompilerOptions>,
+) -> ParsedCommandLine {
+    let st = ts_setup(files, .CaseSensitive)
+    provide { base.vfs.Files.Memory(move st) } {
+        let sf = new_tsconfig_source_file_from_file_path(config_name.clone(), config_name.clone(), json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), base_path.clone(), existing, .None, Vec.new<base.path.PathKey>(), .None)
+    }
+}
+
+priv fn ts_parse_json(
+    json_text: str,
+    files: Vec<(str, str)>,
+    config_name: str,
+    base_path: str,
+    existing: Option<CompilerOptions>,
+) -> ParsedCommandLine {
+    let st = ts_setup(files, .CaseSensitive)
+    provide { base.vfs.Files.Memory(move st) } {
+        let (raw, _errs) = parse_config_file_text_to_json(config_name.clone(), config_name.clone(), json_text)
+        parse_json_config_file_content(raw, ParseConfigHost.new_default(), base_path.clone(), existing, config_name.clone(), Vec.new<base.path.PathKey>(), .None)
+    }
+}
+
+priv fn file_pairs_a() -> Vec<(str, str)> {
+    let files = Vec.new<(str, str)>()
+    files.push(("/apath/a.ts".clone(), "".clone()))
+    files.push(("/apath/src/b.ts".clone(), "".clone()))
+    files
+}
+
+test "tsconfig smoke parse source file" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/apath/a.ts", "")
+    let _ = base.vfs.memory_try_add_file(st, "/apath/src/b.ts", "")
+    let text = "{\"compilerOptions\":{\"strict\":true,\"outDir\":\"./dist\",\"noEmit\":false},\"include\":[\"src\"]}"
+    let _ = base.vfs.memory_try_add_file(st, "/apath/tsconfig.json", text)
+    provide { base.vfs.Files.Memory(move st) } {
+        let sf = new_tsconfig_source_file_from_file_path("/apath/tsconfig.json", "/apath/tsconfig.json", text)
+        let parsed = parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/apath", .None, .None, Vec.new<base.path.PathKey>(), .None)
+        assert parsed.errors.len() == 0
+        assert parsed.file_names().len() == 1
+        assert parsed.file_names()[0] == "/apath/src/b.ts"
+        assert parsed.compiler_options().strict.is_true()
+        assert parsed.compiler_options().out_dir == "/apath/dist"
+        assert parsed.compiler_options().no_emit.is_false()
+        assert parsed.compiler_options().config_file_path == "/apath/tsconfig.json"
+    }
+}
+
+test "tsconfig smoke parse json api" {
+    let files = file_pairs_a()
+    let text = "{\"files\":[\"a.ts\"],\"compilerOptions\":{\"target\":\"es2017\",\"paths\":{\"x\":[\"./x/*\"]}}}"
+    let parsed = ts_parse_json(text, files, "/apath/tsconfig.json", "/apath", .None)
+    assert parsed.errors.len() == 0
+    assert parsed.file_names().len() == 1
+    assert parsed.file_names()[0] == "/apath/a.ts"
+    assert parsed.compiler_options().target == .ES2017
+}
+
+test "tsconfig parse json config accepts json representations" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/index.ts".clone(), "export {};".clone()))
+    let text = "{\"compilerOptions\":{\"strict\":true},\"files\":[\"index.ts\"]}"
+    let json_parsed = ts_parse_json(text, files.clone(), "/project/tsconfig.json", "/project", .None)
+    assert json_parsed.file_names().len() == 1
+    assert json_parsed.file_names()[0] == "/project/index.ts"
+    assert json_parsed.compiler_options().strict.is_true()
+    assert json_parsed.errors.len() == 0
+
+    let obj = base.json.Object.new()
+    let co = base.json.Object.new()
+    co.set("strict", .Bool(true))
+    obj.set("compilerOptions", .Object(co))
+    let files_arr = Vec.new<base.json.Value>()
+    files_arr.push(.Str("index.ts".clone()))
+    obj.set("files", .Array(files_arr))
+    let st = ts_setup(files, .CaseSensitive)
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_json_config_file_content(.Object(obj), ParseConfigHost.new_default(), "/project", .None, "/project/tsconfig.json", Vec.new<base.path.PathKey>(), .None)
+    }
+    assert parsed.file_names().len() == 1
+    assert parsed.file_names()[0] == "/project/index.ts"
+    assert parsed.compiler_options().strict.is_true()
+    assert parsed.errors.len() == 0
+}
+
+test "tsconfig parse json config content preserves raw" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/index.ts".clone(), "export {};".clone()))
+    let st = ts_setup(files, .CaseSensitive)
+    let obj = base.json.Object.new()
+    let files_arr = Vec.new<base.json.Value>()
+    files_arr.push(.Str("index.ts".clone()))
+    obj.set("compileOnSave", .Bool(true))
+    let custom = base.json.Object.new()
+    custom.set("enabled", .Bool(true))
+    obj.set("customSetting", .Object(custom))
+    obj.set("files", .Array(files_arr))
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_json_config_file_content(.Object(obj), ParseConfigHost.new_default(), "/project", .None, "/project/tsconfig.json", Vec.new<base.path.PathKey>(), .None)
+    }
+    assert parsed.errors.len() == 0
+    assert parsed.compile_on_save is .Some(true)
+    match parsed.raw {
+        .Object(raw_obj) => {
+            assert raw_obj.get_view("customSetting").is_some()
+            assert raw_obj.get_view("compileOnSave").is_some()
+            assert raw_obj.get_view("files").is_some()
+        },
+        _ => assert false,
+    }
+}
+
+test "tsconfig parse json config handles null array elements" {
+    let props = ["files", "include", "exclude", "extends"]
+    for pi in 0..4 {
+        let files = Vec.new<(str, str)>()
+        files.push(("/project/index.ts".clone(), "export {};".clone()))
+        let st = ts_setup(files, .CaseSensitive)
+        let obj = base.json.Object.new()
+        let arr = Vec.new<base.json.Value>()
+        arr.push(.Null)
+        obj.set(props[pi].clone(), .Array(arr))
+        let parsed = provide { base.vfs.Files.Memory(move st) } {
+            parse_json_config_file_content(.Object(obj), ParseConfigHost.new_default(), "/project", .None, "/project/tsconfig.json", Vec.new<base.path.PathKey>(), .None)
+        }
+        assert parsed.errors.len() > 0
+        assert parsed.errors.code(0) == diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1.code()
+    }
+}
+
+test "tsconfig parse json config defaults compileOnSave to false" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/index.ts".clone(), "export {};".clone()))
+    let st = ts_setup(files, .CaseSensitive)
+    let obj = base.json.Object.new()
+    let arr = Vec.new<base.json.Value>()
+    arr.push(.Str("index.ts".clone()))
+    obj.set("files", .Array(arr))
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_json_config_file_content(.Object(obj), ParseConfigHost.new_default(), "/project", .None, "/project/tsconfig.json", Vec.new<base.path.PathKey>(), .None)
+    }
+    assert parsed.compile_on_save == .Some(false)
+}
+
+test "tsconfig extends invalid array elements" {
+    let text = "{\"extends\":[\"./base.json\",42,false,{},[\"./base.json\"]],\"files\":[\"index.ts\"]}"
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/base.json".clone(), "{\"compilerOptions\":{\"strict\":true}}".clone()))
+    files.push(("/project/index.ts".clone(), "export {};".clone()))
+    let json_parsed = ts_parse_json(text, files.clone(), "/project/tsconfig.json", "/project", .None)
+    assert json_parsed.errors.len() == 4
+    for i in 0..4 {
+        assert json_parsed.errors.code(i) == diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1.code()
+        let args = json_parsed.errors.message_args(i)
+        assert args.len() == 2
+        assert args[0] == "extends"
+        assert args[1] == "string"
+    }
+    let source_parsed = ts_parse_source(text, files, "/project/tsconfig.json", "/project", .None)
+    assert source_parsed.errors.len() == 4
+    let elements = ["42", "false", "{}", "[\"./base.json\"]"]
+    for i in 0..4 {
+        assert source_parsed.errors.code(i) == diag.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1.code()
+        let args = source_parsed.errors.message_args(i)
+        assert args[0] == "extends"
+        assert args[1] == "string"
+        let expected_pos: u32 = match find_sub_index(text, elements[i]) {
+            .Some(idx) => idx.to_u32(),
+            .None => 0u32,
+        }
+        assert source_parsed.errors.pos(i) == expected_pos
+        assert source_parsed.errors.len_at(i) == elements[i].len().to_u32()
+    }
+    assert source_parsed.compiler_options().strict.is_true()
+}
+
+test "tsconfig reports invalid extended config" {
+    let text = "{\n  \"extends\": \"./bad.json\"\n}"
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/bad.json".clone(), "{ this is not json".clone()))
+    files.push(("/project/main.ts".clone(), "export const x = 1;".clone()))
+    let parsed = ts_parse_source(text, files, "/project/tsconfig.json", "/project", .None)
+    let expected_messages = [":", ",", ",", "}"]
+    let expected_positions: [u32; 4] = [7u32, 10u32, 14u32, 18u32]
+    let count: u64 = 0
+    let idx = 0u64
+    for i in 0..parsed.errors.len() {
+        if parsed.errors.code(i) == diag.X_0_EXPECTED.code() {
+            let args = parsed.errors.message_args(i)
+            assert args.len() == 1
+            assert args[0] == expected_messages[count]
+            assert parsed.errors.pos(i) == expected_positions[count]
+            assert parsed.errors.file_name(i) == "/project/bad.json"
+            count += 1
+        }
+        idx += 1
+    }
+    assert count == 4
+    let _ = idx
+}
+
+test "tsconfig reports circular extends chain" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/a.json".clone(), "{ \"extends\": \"./b.json\" }".clone()))
+    files.push(("/project/b.json".clone(), "{ \"extends\": \"./a.json\" }".clone()))
+    files.push(("/project/main.ts".clone(), "export const x = 1;".clone()))
+    let parsed = ts_parse_source("{ \"extends\": \"./a.json\" }", files, "/project/tsconfig.json", "/project", .None)
+    let found = false
+    for i in 0..parsed.errors.len() {
+        if parsed.errors.code(i) == diag.CIRCULARITY_DETECTED_WHILE_RESOLVING_CONFIGURATION_COLON_0.code() {
+            let args = parsed.errors.message_args(i)
+            assert args.len() == 1
+            assert args[0] == "/project/a.json -> /project/b.json -> /project/a.json"
+            found = true
+        }
+    }
+    assert found
+}
+
+test "tsconfig empty extended config" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/base.json".clone(), "".clone()))
+    files.push(("/project/main.ts".clone(), "export const x = 1;".clone()))
+    let parsed = ts_parse_source("{\n  \"extends\": \"./base.json\"\n}", files, "/project/tsconfig.json", "/project", .None)
+    assert parsed.file_names().len() == 1
+    assert parsed.file_names()[0] == "/project/main.ts"
+}
+
+test "tsconfig does not duplicate unquoted key diagnostics" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/main.ts".clone(), "export const x = 1;".clone()))
+    let text = "{\n  compilerOptions: {\n    strict: true\n  }\n}"
+    let parsed = ts_parse_source(text, files, "/tsconfig.json", "/", .None)
+    let diags = parsed.get_config_file_parsing_diagnostics()
+    assert diags.len() == 2
+    let expected_lines: [u32; 2] = [1u32, 2u32]
+    let expected_chars: [u32; 2] = [2u32, 4u32]
+    for i in 0..2 {
+        assert diags.code(i) == diag.STRING_LITERAL_WITH_DOUBLE_QUOTES_EXPECTED.code()
+        let (line, character) = diags.line_and_character(i)
+        assert line == expected_lines[i]
+        assert character == expected_chars[i]
+    }
+}
+
+test "tsconfig reports question token diagnostics" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/main.ts".clone(), "export const x = 1;".clone()))
+    let text = "{\n  compilerOptions?: {\n    strict?: true\n  }\n}"
+    let parsed = ts_parse_source(text, files, "/tsconfig.json", "/", .None)
+    let diags = parsed.get_config_file_parsing_diagnostics()
+    let expected_lines: [u32; 2] = [1u32, 2u32]
+    let expected_chars: [u32; 2] = [17u32, 10u32]
+    let count: u64 = 0
+    for i in 0..diags.len() {
+        if diags.code(i) == diag.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES.code() {
+            let (line, character) = diags.line_and_character(i)
+            assert line == expected_lines[count]
+            assert character == expected_chars[count]
+            count += 1
+        }
+    }
+    assert count == 2
+}
+
+test "tsconfig content mappers inherited from extended config" {
+    let json_text = "{ \"extends\": \"./base.json\" }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/project/base.json".clone(), "{ \"contentMappers\": [{ \"package\": \"vue-mapper\", \"extensions\": [\".vue\"] }], \"include\": [\"src\"] }".clone()))
+    files.push(("/project/src/index.ts".clone(), "export {};".clone()))
+    files.push(("/project/src/component.vue".clone(), "<template></template>".clone()))
+    files.push(("/project/node_modules/vue-mapper/package.json".clone(), "{ \"name\": \"vue-mapper\", \"version\": \"1.2.3\", \"typescript\": { \"contentMapper\": { \"exec\": [\"node\", \"./mapper.js\"] } } }".clone()))
+    let parsed = ts_parse_source(json_text, files.clone(), "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    assert parsed.errors.len() == 0
+    assert parsed.content_mappers().len() == 1
+    assert parsed.content_mappers()[0].package == "vue-mapper"
+    let exts = parsed.content_mapper_extensions()
+    assert exts.len() == 1
+    assert exts[0] == ".vue"
+    let names = parsed.file_names()
+    let found = false
+    for i in 0..names.len() { if names[i] == "/project/src/component.vue" { found = true } }
+    assert found
+    let parsed2 = ts_parse_json(json_text, files, "/project/tsconfig.json", "/project", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    assert parsed2.content_mappers().len() == 1
+    assert parsed2.content_mapper_extensions()[0] == ".vue"
+}
+
+test "tsconfig inherited content mapper package path resolved from declaring config" {
+    let json_text = "{ \"extends\": \"../config/middle.json\" }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/repo/config/middle.json".clone(), "{ \"extends\": \"./base.json\" }".clone()))
+    files.push(("/repo/config/base.json".clone(), "{ \"contentMappers\": [ { \"package\": \"./mapper\", \"extensions\": [\".vue\"] }, { \"package\": \"named-mapper\", \"extensions\": [\".view\"] } ] }".clone()))
+    files.push(("/repo/config/mapper/package.json".clone(), "{ \"name\": \"config-mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"] } } }".clone()))
+    files.push(("/repo/config/node_modules/named-mapper/package.json".clone(), "{ \"name\": \"config-named-mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"] } } }".clone()))
+    files.push(("/repo/app/mapper/package.json".clone(), "{ \"name\": \"app-mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"] } } }".clone()))
+    files.push(("/repo/app/node_modules/named-mapper/package.json".clone(), "{ \"name\": \"app-named-mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"] } } }".clone()))
+    files.push(("/repo/app/index.ts".clone(), "".clone()))
+    let parsed = ts_parse_source(json_text, files, "/repo/app/tsconfig.json", "/repo/app", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    assert parsed.errors.len() == 0
+    assert parsed.content_mappers().len() == 2
+    let mappers = parsed.content_mappers()
+    assert mappers[0].package_directory == "/repo/config/mapper"
+    assert mappers[0].name == "config-mapper"
+    assert mappers[1].package == "named-mapper"
+    assert mappers[1].package_directory == "/repo/config/node_modules/named-mapper"
+    assert mappers[1].name == "config-named-mapper"
+}
+
+test "tsconfig content mappers register without run external code" {
+    let json_text = "{ \"contentMappers\": [{ \"package\": \"vue-mapper\", \"extensions\": [\".vue\"] }] }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/app.ts".clone(), "export {}".clone()))
+    files.push(("/App.vue".clone(), "<template />".clone()))
+    files.push(("/node_modules/vue-mapper/package.json".clone(), "{ \"name\": \"vue-mapper\", \"typescript\": { \"contentMapper\": { \"exec\": [\"run\"] } } }".clone()))
+    let parsed = ts_parse_source(json_text, files, "/tsconfig.json", "/", .None)
+    assert parsed.errors.len() == 0
+    assert parsed.content_mappers().len() == 1
+    assert parsed.content_mapper_extensions()[0] == ".vue"
+    let names = parsed.file_names()
+    let found = false
+    for i in 0..names.len() { if names[i] == "/App.vue" { found = true } }
+    assert found
+}
+
+test "tsconfig unresolved content mapper does not register extensions" {
+    let json_text = "{ \"contentMappers\": [{ \"package\": \"missing-mapper\", \"extensions\": [\".vue\"] }], \"include\": [\"src\"] }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/src/app.ts".clone(), "export {}".clone()))
+    files.push(("/src/Component.vue".clone(), "<template />".clone()))
+    let parsed = ts_parse_source(json_text, files, "/tsconfig.json", "/", .Some(CompilerOptions { run_external_code: .TSTrue }))
+    assert parsed.content_mappers().len() == 0
+    assert parsed.content_mapper_extensions().len() == 0
+    let names = parsed.file_names()
+    let has_vue = false
+    let has_ts = false
+    for i in 0..names.len() {
+        if names[i] == "/src/Component.vue" { has_vue = true }
+        if names[i] == "/src/app.ts" { has_ts = true }
+    }
+    assert !has_vue
+    assert has_ts
+}
+
+test "tsconfig extended config errors appear on cache hit" {
+    let jf = "{ \"extends\": \"./base.json\" }"
+    let base_json = "{ \"excludes\": [\"**/*.ts\"] }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/base.json".clone(), base_json.clone()))
+    files.push(("/app.ts".clone(), "export {}".clone()))
+    let cache = new_extended_config_cache()
+    for _ in 0..2 {
+        let st = ts_setup(files.clone(), .CaseSensitive)
+        let errors_len = provide { base.vfs.Files.Memory(move st) } {
+            let sf = new_tsconfig_source_file_from_file_path("/tsconfig.json", "/tsconfig.json", jf)
+            let parsed = parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/", .None, .None, Vec.new<base.path.PathKey>(), .Some(cache))
+            parsed.errors.len()
+        }
+        assert errors_len > 0
+    }
+    close_extended_config_cache(move cache)
+}
+
+test "tsconfig extended config configDir paths are not cached" {
+    let base_json = "{ \"compilerOptions\": { \"paths\": { \"@pkg/*\": [\"$${configDir}/src/*\"] } } }"
+    let files = Vec.new<(str, str)>()
+    files.push(("/tsconfig.base.json".clone(), base_json.clone()))
+    files.push(("/packages/a/tsconfig.json".clone(), "{ \"extends\": \"../../tsconfig.base.json\" }".clone()))
+    files.push(("/packages/b/tsconfig.json".clone(), "{ \"extends\": \"../../tsconfig.base.json\" }".clone()))
+    files.push(("/packages/a/index.ts".clone(), "export {}".clone()))
+    files.push(("/packages/b/index.ts".clone(), "export {}".clone()))
+    let st = ts_setup(files, .CaseSensitive)
+    provide { base.vfs.Files.Memory(move st) } {
+        let cache = new_extended_config_cache()
+        let (pa, ea) = get_parsed_command_line_of_config_file("/packages/a/tsconfig.json".clone(), .None, .None, ParseConfigHost.new_default(), .Some(cache))
+        assert ea.len() == 0
+        assert pa.is_some()
+        let (pb, eb) = get_parsed_command_line_of_config_file("/packages/b/tsconfig.json".clone(), .None, .None, ParseConfigHost.new_default(), .Some(cache))
+        assert eb.len() == 0
+        match pb {
+            .Some(parsed) => {
+                match parsed.compiler_options().paths {
+                    .Some(paths) => {
+                        let items = paths.get_or_none("@pkg/*") ?? Vec.new<str>()
+                        assert items.len() == 1
+                        assert items[0] == "/packages/b/src/*"
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        close_extended_config_cache(move cache)
+    }
+}

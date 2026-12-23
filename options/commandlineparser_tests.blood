@@ -1,0 +1,176 @@
+namespace options
+
+test "response file does not panic" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line_test_worker(.None, ["@".clone()], "/tmp/project".clone())
+    }
+    assert parsed.errors.len() > 0
+    let st2 = base.vfs.memory_new(.CaseSensitive)
+    let parsed2 = provide { base.vfs.Files.Memory(move st2) } {
+        parse_command_line_test_worker(.None, ["@blah".clone()], "/tmp/project".clone())
+    }
+    assert parsed2.errors.len() > 0
+}
+
+test "response file parsing final token without trailing whitespace" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/args.txt", "--strict --outDir dist")
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["@args.txt".clone()], "/project".clone())
+    }
+    assert parsed.errors.len() == 0
+    assert parsed.compiler_options().strict.is_true()
+    assert parsed.compiler_options().out_dir == "/project/dist"
+}
+
+test "response file parsing cyclic response files" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/a.txt", "@/project/b.txt --strict")
+    let _ = base.vfs.memory_try_add_file(st, "/project/b.txt", "@/project/a.txt --outDir dist")
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["@a.txt".clone()], "/project".clone())
+    }
+    assert parsed.errors.len() == 0
+    assert parsed.compiler_options().strict.is_true()
+    assert parsed.compiler_options().out_dir == "/project/dist"
+}
+
+test "response file parsing network path" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let content = "--pprofDir \\\\server\\share --outDir dist"
+    let _ = base.vfs.memory_try_add_file(st, "/project/args.txt", content)
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["@args.txt".clone()], "/project".clone())
+    }
+    assert parsed.errors.len() == 1
+    assert parsed.errors.code(0) == diag.NETWORK_PATH_0_IS_NOT_SUPPORTED.code()
+    assert parsed.compiler_options().pprof_dir == ""
+    assert parsed.compiler_options().out_dir == "/project/dist"
+}
+
+priv fn parse_response_flags(content: str) -> ParsedCommandLine {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/.flags.ts", content)
+    provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["@.flags.ts".clone()], "/project".clone())
+    }
+}
+
+test "response file parsing runExternalCode rejected cases" {
+    // bare flag
+    let bare = parse_response_flags("--runExternalCode")
+    assert bare.errors.len() == 1
+    assert bare.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+    assert bare.compiler_options().run_external_code == .TSUnknown
+    assert bare.file_names().len() == 0
+    // single dash case-insensitive
+    let lower = parse_response_flags("-RUNEXTERNALCODE")
+    assert lower.errors.len() == 1
+    assert lower.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+    assert lower.compiler_options().run_external_code == .TSUnknown
+    assert lower.file_names().len() == 0
+    // explicit values
+    for idx in 0..3 {
+        let val = ["true", "false", "null"][idx]
+        let parsed = parse_response_flags("--runExternalCode ${val} --strict")
+        assert parsed.errors.len() == 1
+        assert parsed.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+        assert parsed.compiler_options().run_external_code == .TSUnknown
+        assert parsed.compiler_options().strict.is_true()
+        assert parsed.file_names().len() == 0
+    }
+    // followed by filename
+    let with_file = parse_response_flags("--runExternalCode index.ts")
+    assert with_file.errors.len() == 1
+    assert with_file.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+    assert with_file.compiler_options().run_external_code == .TSUnknown
+    let names = with_file.file_names()
+    assert names.len() == 1
+    assert names[0] == "/project/index.ts"
+}
+
+test "response file parsing runExternalCode nested and build" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/a.txt", "@b.txt")
+    let _ = base.vfs.memory_try_add_file(st, "/project/b.txt", "--runExternalCode")
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["@a.txt".clone()], "/project".clone())
+    }
+    assert parsed.errors.len() == 1
+    assert parsed.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+    assert parsed.compiler_options().run_external_code == .TSUnknown
+
+    let st2 = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st2, "/project/.flags", "--runExternalCode")
+    let build = provide { base.vfs.Files.Memory(move st2) } {
+        parse_build_command_line(["-b".clone(), "@.flags".clone()], "/project".clone())
+    }
+    assert build.errors.len() == 1
+    assert build.errors.code(0) == diag.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE.code()
+    assert build.compiler_options.run_external_code == .TSUnknown
+}
+
+test "response file parsing runExternalCode allowed alongside response file" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/args.txt", "--strict")
+    let out = provide { base.vfs.Files.Memory(move st) } {
+        let r1 = parse_command_line(["--runExternalCode".clone(), "@args.txt".clone()], "/project".clone())
+        let r2 = parse_command_line(["@args.txt".clone(), "--runExternalCode".clone()], "/project".clone())
+        let r2_ok = r2.errors.len() == 0 && r2.compiler_options().run_external_code.is_true() && r2.compiler_options().strict.is_true()
+        (r1.errors.len() == 0 && r1.compiler_options().run_external_code.is_true() && r1.compiler_options().strict.is_true(), r2_ok)
+    }
+    assert out.0 && out.1
+    let st2 = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st2, "/project/build.txt", "--verbose")
+    let build = provide { base.vfs.Files.Memory(move st2) } {
+        parse_build_command_line(["-b".clone(), "--runExternalCode".clone(), "@build.txt".clone()], "/project".clone())
+    }
+    assert build.errors.len() == 0
+    assert build.compiler_options.run_external_code.is_true()
+    assert build.build_options.verbose.is_true()
+}
+
+test "command line type roots relative path" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/home/project/bug.ts", "let x = 1;")
+    let cmd = provide { base.vfs.Files.Memory(move st) } {
+        parse_command_line(["--typeRoots".clone(), "t".clone(), "bug.ts".clone()], "/home/project".clone())
+    }
+    let roots = cmd.compiler_options().type_roots ?? Vec.new<str>()
+    assert roots.len() == 1
+    assert roots[0] == "/home/project/t"
+}
+
+test "custom conditions null override" {
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/project/tsconfig.json", "{\n  \"compilerOptions\": {\n    \"customConditions\": [\"condition1\", \"condition2\"]\n  }\n}")
+    let _ = base.vfs.memory_try_add_file(st, "/project/index.ts", "console.log(\"Hello, World!\");")
+    provide { base.vfs.Files.Memory(move st) } {
+        let cmd = parse_command_line(["--project".clone(), "/project".clone(), "--customConditions".clone(), "null".clone()], "/project".clone())
+        if cmd.raw is .Object(raw_obj) {
+            match raw_obj.get_view("customConditions") {
+                .Some(raw_val) => assert raw_val is .Null,
+                .None => assert false,
+            }
+        } else {
+            assert false
+        }
+        let wrapped = std.OrderedMap.new<str, base.json.Value>()
+        wrapped.insert("compilerOptions".clone(), cmd.raw.clone())
+        let (parsed, errors) = get_parsed_command_line_of_config_file(
+            "/project/tsconfig.json".clone(),
+            .Some(cmd.compiler_options().shallow_clone()),
+            .Some(wrapped),
+            ParseConfigHost.new_default(),
+            .None,
+        )
+        assert errors.len() == 0
+        match parsed {
+            .Some(p) => {
+                assert p.compiler_options().custom_conditions is .None
+            },
+            .None => assert false,
+        }
+    }
+}

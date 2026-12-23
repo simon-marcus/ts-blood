@@ -1,0 +1,148 @@
+namespace options
+
+priv fn parse_cfg_from_text(
+    json_text: str,
+    files: Vec<(str, str)>,
+    current_directory: str,
+    cs: base.path.CaseSensitivity,
+) -> ParsedCommandLine {
+    let st = base.vfs.memory_new(cs)
+    for i in 0..files.len() {
+        let text_bytes: [u8] = files[i].1
+        let _ = base.vfs.memory_try_add_file(st, files[i].0, text_bytes)
+    }
+    provide { base.vfs.Files.Memory(move st) } {
+        let config_file_name = base.path.rooted_directory_path_resolve_file(current_directory, "tsconfig.json")
+        let sf = new_tsconfig_source_file_from_file_path(config_file_name.clone(), config_file_name.clone(), json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), current_directory.clone(), .None, .None, Vec.new<base.path.PathKey>(), .None)
+    }
+}
+
+priv fn dev_files_list() -> Vec<(str, str)> {
+    let names = [
+        "/dev/a.ts", "/dev/a.d.ts", "/dev/a.js", "/dev/b.ts", "/dev/b.js", "/dev/c.d.ts",
+        "/dev/z/a.ts", "/dev/z/abz.ts", "/dev/z/aba.ts", "/dev/z/b.ts", "/dev/z/bbz.ts", "/dev/z/bba.ts",
+        "/dev/x/a.ts", "/dev/x/aa.ts", "/dev/x/b.ts", "/dev/x/y/a.ts", "/dev/x/y/b.ts",
+        "/dev/js/a.js", "/dev/js/b.js", "/dev/js/d.min.js", "/dev/js/ab.min.js",
+        "/ext/ext.ts", "/ext/b/a..b.ts",
+    ]
+    let out = Vec.new<(str, str)>()
+    for i in 0..names.len() { out.push((names[i].clone(), "".clone())) }
+    out
+}
+
+priv fn assert_possibly_matches(parsed: ParsedCommandLine, files: Vec<(str, str)>, matches: Vec<str>) {
+    for i in 0..files.len() {
+        let file_name = files[i].0.clone()
+        let expected = false
+        for j in 0..matches.len() {
+            if matches[j] == file_name { expected = true; break }
+        }
+        let rooted = base.path.to_rooted_file_path(file_name.clone(), parsed.base_directory())
+        assert parsed.possibly_matches_file_name(rooted) == expected
+    }
+}
+
+test "parsed command line possibly matches literal files" {
+    let files = dev_files_list()
+    let parsed = parse_cfg_from_text("{\"files\":[\"a.ts\",\"b.ts\"]}", files.clone(), "/dev", .CaseSensitive)
+    assert_possibly_matches(parsed, files.clone(), ["/dev/a.ts".clone(), "/dev/b.ts".clone()])
+
+    let parsed2 = parse_cfg_from_text("{\"files\":[\"a.ts\",\"b.ts\"],\"exclude\":[\"b.ts\"]}", files.clone(), "/dev", .CaseSensitive)
+    assert_possibly_matches(parsed2, files.clone(), ["/dev/a.ts".clone(), "/dev/b.ts".clone()])
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let empty = provide { base.vfs.Files.Memory(move st) } {
+        parsed2.reload_file_names_of_parsed_command_line()
+    }
+    assert_possibly_matches(empty, Vec.new<(str, str)>(), ["/dev/a.ts".clone(), "/dev/b.ts".clone()])
+}
+
+test "parsed command line duplicates in literal files" {
+    let files = dev_files_list()
+    let parsed = parse_cfg_from_text("{\"files\":[\"a.ts\",\"a.ts\",\"b.ts\"]}", files, "/dev", .CaseSensitive)
+    let literals = parsed.literal_file_names()
+    assert literals.len() == 2
+    assert literals[0] == "/dev/a.ts"
+    assert literals[1] == "/dev/b.ts"
+}
+
+test "parsed command line possibly matches literal include" {
+    let files = dev_files_list()
+    let parsed = parse_cfg_from_text("{\"include\":[\"a.ts\",\"b.ts\"]}", files.clone(), "/dev", .CaseSensitive)
+    assert_possibly_matches(parsed, files.clone(), ["/dev/a.ts".clone(), "/dev/b.ts".clone()])
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let empty = provide { base.vfs.Files.Memory(move st) } {
+        parsed.reload_file_names_of_parsed_command_line()
+    }
+    assert_possibly_matches(empty, Vec.new<(str, str)>(), ["/dev/a.ts".clone(), "/dev/b.ts".clone()])
+}
+
+test "parsed command line possibly matches content mapper extensions" {
+    let json_text = "{\n\t\"include\": [\"src\"],\n\t\"contentMappers\": [ { \"package\": \"mapper\", \"extensions\": [\".box\"] } ]\n}"
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let _ = base.vfs.memory_try_add_file(st, "/dev/node_modules/mapper/package.json", "{\"name\":\"mapper\",\"version\":\"1.0.0\",\"typescript\":{\"contentMapper\":{\"exec\":[\"mapper\"]}}}")
+    let parsed = provide { base.vfs.Files.Memory(move st) } {
+        let sf = new_tsconfig_source_file_from_file_path("/dev/tsconfig.json", "/dev/tsconfig.json", json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/dev", .Some(CompilerOptions { run_external_code: .TSTrue }), .None, Vec.new<base.path.PathKey>(), .None)
+    }
+    assert parsed.possibly_matches_file_name("/dev/src/new.box")
+    assert parsed.possibly_matches_file_name("/dev/src/new.ts")
+    assert !parsed.possibly_matches_file_name("/dev/src/new.vue")
+    assert !parsed.possibly_matches_file_name("/dev/other/new.box")
+
+    let st2 = base.vfs.memory_new(.CaseInsensitive)
+    let _ = base.vfs.memory_try_add_file(st2, "/dev/node_modules/mapper/package.json", "{\"name\":\"mapper\",\"version\":\"1.0.0\",\"typescript\":{\"contentMapper\":{\"exec\":[\"mapper\"]}}}")
+    let insensitive = provide { base.vfs.Files.Memory(move st2) } {
+        let sf = new_tsconfig_source_file_from_file_path("/dev/tsconfig.json", "/dev/tsconfig.json", json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/dev", .Some(CompilerOptions { run_external_code: .TSTrue }), .None, Vec.new<base.path.PathKey>(), .None)
+    }
+    assert insensitive.possibly_matches_file_name("/dev/src/new.BOX")
+}
+
+test "parsed command line owns config file specs" {
+    let json_text = "{ \"files\": [\"SRC/a.ts\"] }"
+    let st = base.vfs.memory_new(.CaseSensitive)
+    let sensitive = provide { base.vfs.Files.Memory(move st) } {
+        let sf = new_tsconfig_source_file_from_file_path("/dev/tsconfig.json", "/dev/tsconfig.json", json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/dev", .None, .None, Vec.new<base.path.PathKey>(), .None)
+    }
+    let st2 = base.vfs.memory_new(.CaseInsensitive)
+    let _insensitive = provide { base.vfs.Files.Memory(move st2) } {
+        let sf = new_tsconfig_source_file_from_file_path("/dev/tsconfig.json", "/dev/tsconfig.json", json_text)
+        parse_json_source_file_config_file_content(move sf, ParseConfigHost.new_default(), "/dev", .None, .None, Vec.new<base.path.PathKey>(), .None)
+    }
+    assert sensitive.get_matched_file_spec("/dev/SRC/a.ts") == "SRC/a.ts"
+}
+
+test "parsed command line literal files and include share canonical keys" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/dev/src/a.ts".clone(), "".clone()))
+    let parsed = parse_cfg_from_text("{\"files\":[\"src/a.ts\"],\"include\":[\"src/*.ts\"]}", files, "/dev", .CaseSensitive)
+    let names = parsed.file_names()
+    assert names.len() == 1
+    assert names[0] == "/dev/src/a.ts"
+}
+
+test "parsed command line with file names preserves config identity" {
+    let parsed = parse_cfg_from_text("{}", Vec.new<(str, str)>(), "/dev", .CaseSensitive)
+    let new_names = Vec.new<str>()
+    new_names.push("/dev/index.ts".clone())
+    new_names.push("/cache/@types/pkg/index.d.ts".clone())
+    let with_typings = parsed.with_file_names(move new_names)
+    assert with_typings.config_name() == "/dev/tsconfig.json"
+    let names = with_typings.file_names()
+    assert names.len() == 2
+    assert names[0] == "/dev/index.ts"
+    assert names[1] == "/cache/@types/pkg/index.d.ts"
+}
+
+test "parsed command line common source directory does not mutate errors" {
+    let files = Vec.new<(str, str)>()
+    files.push(("/dev/src/index.ts".clone(), "".clone()))
+    files.push(("/dev/other/outside.ts".clone(), "".clone()))
+    let json_text = "{\n\t\"compilerOptions\": {\"rootDir\": \"./src\"},\n\t\"files\": [\"src/index.ts\", \"other/outside.ts\"]\n}"
+    let parsed = parse_cfg_from_text(json_text, files, "/dev", .CaseSensitive)
+    let initial = parsed.errors.len()
+    assert parsed.common_source_directory() == "/dev/src"
+    assert parsed.errors.len() == initial
+}

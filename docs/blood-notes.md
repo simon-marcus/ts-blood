@@ -257,3 +257,11 @@ the implementation and the call sites.
 - `priv fn T.method` can't be called with a dot from another file, also not in the same package.
 - Tried on the parser without gain: parents set in the builders instead of by `finish_node`, a hash tag in the buckets of `ast.Atoms`, buckets a quarter
   full, and for whole programs libraries queued before the files.
+
+## Notes from the options port
+
+- Mutating through a pattern-bound payload, `if o is .Some(p) { p.x = 1 }` or `match o { .Some(p) => ... }`, writes a copy; build a local copy and assign `o = .Some(p)`, or use a `mut` parameter. `assert o is .Some(p)` does not bind `p` for the next statement — use a `match` or `if` block.
+- An `Option<T>` whose `T` contains a linear `std.sync.Shared` is itself linear, even as `.None`. Use `Option<view T>` for optional shared caches, and `release_mutex(move state)` at the owner.
+- `let` locals are mutable; `mut` parameters are references and cannot be returned directly (return a clone). Pattern bindings cannot be handed where two arguments alias the same mutable place; clone one side.
+- A free function and `T.method` cannot share a name: the method body resolves the bare name to itself. Rename the free helper.
+- In strings, `$$` escapes the interpolation dollar (`"$${configDir}"`), and `\"`/`\\` are the escapes for JSON test literals. String slices are owned for method lookup in this grammar (`.clone()` on owned, `.to_owned()` on views).
