@@ -2,46 +2,1025 @@
 namespace check
 
 // relater.go:3438 Relater.structuredTypeRelatedToWorker
-pub fn Checker.relater_structured_type_related_to_worker(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.structuredTypeRelatedToWorker")
+pub fn Checker.relater_structured_type_related_to_worker(mut c: Checker, p: ast.Program, move r: Relater, move original_source: ast.Ty, move target: ast.Ty, report_errors: bool, intersection_state: u32) -> Ternary {
+    let at = r.id.to_u64()
+    let relation = c.relaters[at].relation
+    let source = original_source
+    let variance_check_failed = false
+    let original_error_chain: u32 = 0
+    let save_error_state = c.relater_get_error_state(p, r)
+    let s = c.flags(source)
+    let t = c.flags(target)
+    if relation == RelationKind.Identity {
+        let (result, done) = c.relater_parts_identical_to(p, r, source, target)
+        if done || (s & ast.TF_OBJECT) == 0 { return result }
+    } else if (s & ast.TF_UNION_OR_INTERSECTION) != 0 || (t & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let result = c.relater_union_or_intersection_related_to(p, r, source, target, report_errors, intersection_state)
+        if !result.is_false() { return result }
+        // The ordered decomposition above doesn't handle all cases. Specifically, we also need to handle:
+        // Source is instantiable (e.g. source has union or intersection constraint).
+        // Source is an object, target is a union (e.g. { a, b: boolean } <=> { a, b: true } | { a, b: false }).
+        // Source is an intersection, target is an object (e.g. { a } & { b } <=> { a, b }).
+        // Source is an intersection, target is a union (e.g. { a } & { b: boolean } <=> { a, b: true } | { a, b: false }).
+        // Source is an intersection, target instantiable (e.g. string & { tag } <=> T["a"] constrained to string & { tag }).
+        if !((s & ast.TF_INSTANTIABLE) != 0
+            || (s & ast.TF_OBJECT) != 0 && (t & ast.TF_UNION) != 0
+            || (s & ast.TF_INTERSECTION) != 0 && (t & (ast.TF_OBJECT | ast.TF_UNION | ast.TF_INSTANTIABLE)) != 0) { return TERNARY_FALSE }
+    }
+    // We limit alias variance probing to only object and conditional types since their alias behavior
+    // is more predictable than other, interned types, which may or may not have an alias depending on
+    // the order in which things were checked.
+    let source_alias = c.alias(c.type_alias(source))
+    let target_alias = c.alias(c.type_alias(target))
+    if (s & (ast.TF_OBJECT | ast.TF_CONDITIONAL)) != 0 && c.type_alias(source).id != 0 && source_alias.type_arguments.len() != 0
+        && c.type_alias(target).id != 0 && source_alias.symbol == target_alias.symbol && !(c.is_marker_type(p, source) || c.is_marker_type(p, target)) {
+        let variances = c.get_alias_variances(p, source_alias.symbol)
+        if variances.count == 0 { return TERNARY_UNKNOWN }
+        let params = c.type_alias_links.get(source_alias.symbol.id).type_parameters
+        let min_params = c.get_min_type_argument_count(p, params)
+        let node_is_in_js_file = c.read(p).is_in_js_file(c.sym_value_declaration(p, source_alias.symbol))
+        let source_types = c.fill_missing_type_arguments(p, source_alias.type_arguments, params, min_params, node_is_in_js_file)
+        let target_types = c.fill_missing_type_arguments(p, target_alias.type_arguments, params, min_params, node_is_in_js_file)
+        let (variance_result, ok) = c.relater_relate_variances(p, r, source_types, target_types, variances, report_errors, intersection_state, save_error_state, mut variance_check_failed, mut original_error_chain)
+        if ok { return variance_result }
+    }
+    // For a generic type T and a type U that is assignable to T, [...U] is assignable to T, U is assignable to readonly [...T],
+    // and U is assignable to [...T] when U is constrained to a mutable array or tuple type.
+    if c.is_single_element_generic_tuple_type(p, source) && !c.target_tuple(source).is_readonly {
+        let element = c.get_type_arguments(p, source).at(c, 0)
+        let result = c.relater_is_related_to(p, r, element, target, ast.REC_SOURCE, false)
+        if !result.is_false() { return result }
+    }
+    if c.is_single_element_generic_tuple_type(p, target) {
+        let is_candidate = c.target_tuple(target).is_readonly
+        if !is_candidate {
+            let constraint = c.get_base_constraint_or_type(p, source)
+            is_candidate = c.is_mutable_array_or_tuple(p, constraint)
+        }
+        if is_candidate {
+            let element = c.get_type_arguments(p, target).at(c, 0)
+            let result = c.relater_is_related_to(p, r, source, element, ast.REC_TARGET, false)
+            if !result.is_false() { return result }
+        }
+    }
+    let (by_target, target_done) = c.relater_related_by_target(p, r, source, target, report_errors, intersection_state, save_error_state, mut original_error_chain)
+    if target_done { return by_target }
+    if (s & ast.TF_TYPE_VARIABLE) != 0 {
+        // IndexedAccess comparisons are handled in relater_related_by_target
+        if (s & ast.TF_INDEXED_ACCESS) != 0 && (t & ast.TF_INDEXED_ACCESS) != 0 { return TERNARY_FALSE }
+        let constraint = c.get_constraint_of_type(p, source)
+        if constraint.id == 0 { constraint = c.unknown_type }
+        // hi-speed no-this-instantiation check (less accurate, but avoids costly `this`-instantiation when the constraint will suffice), see #28231 for report on why this is needed
+        let result = c.relater_is_related_to_ex(p, r, constraint, target, ast.REC_SOURCE, false, diag.Message.none(), intersection_state)
+        if !result.is_false() { return result }
+        let constraint_with_this = c.get_type_with_this_argument(p, constraint, source, false)
+        let report = report_errors && constraint != c.unknown_type && (t & s & ast.TF_TYPE_PARAMETER) == 0
+        result = c.relater_is_related_to_ex(p, r, constraint_with_this, target, ast.REC_SOURCE, report, diag.Message.none(), intersection_state)
+        if !result.is_false() { return result }
+        if c.is_mapped_type_generic_indexed_access(p, source) {
+            // For an indexed access type { [P in K]: E}[X], above we have already explored an instantiation of E with X
+            // substituted for P. We also want to explore type { [P in K]: E }[C], where C is the constraint of X.
+            let access = c.indexed_access(source)
+            let index_constraint = c.get_constraint_of_type(p, access.index_type)
+            if index_constraint.id != 0 {
+                let indexed = c.get_indexed_access_type(p, access.object_type, index_constraint)
+                result = c.relater_is_related_to(p, r, indexed, target, ast.REC_SOURCE, report_errors)
+                if !result.is_false() { return result }
+            }
+        }
+        return TERNARY_FALSE
+    }
+    if (s & ast.TF_INDEX) != 0 {
+        let index = c.index_type(source)
+        let is_deferred_mapped_index = c.should_defer_index_type(p, index.target, index.index_flags) && (c.object_flags(index.target) & ast.OF_MAPPED) != 0
+        let result = c.relater_is_related_to(p, r, c.string_number_symbol_type, target, ast.REC_SOURCE, report_errors && !is_deferred_mapped_index)
+        if !result.is_false() { return result }
+        if is_deferred_mapped_index {
+            let mapped_type = index.target
+            let name_type = c.get_name_type_from_mapped_type(p, mapped_type)
+            // Unlike on the target side, on the source side we do *not* include the generic part of the `nameType`, since that comes from a
+            // (potentially anonymous) mapped type local type parameter, so that'd never assign outside the mapped type body, but we still want to
+            // allow assignments of index types of identical (or similar enough) mapped types.
+            // eg, `keyof {[X in keyof A]: Obj[X]}` should be assignable to `keyof {[Y in keyof A]: Tup[Y]}` because both map over the same set of keys (`keyof A`).
+            // Without this source-side breakdown, a `keyof {[X in keyof A]: Obj[X]}` style type won't be assignable to anything except itself, which is much too strict.
+            let source_mapped_keys = if name_type.id != 0 && c.is_mapped_type_with_keyof_constraint_declaration(p, mapped_type) {
+                c.get_apparent_mapped_type_keys(p, name_type, mapped_type)
+            } else if name_type.id != 0 { name_type } else { c.get_constraint_type_from_mapped_type(p, mapped_type) }
+            result = c.relater_is_related_to(p, r, source_mapped_keys, target, ast.REC_SOURCE, report_errors)
+            if !result.is_false() { return result }
+        }
+        return TERNARY_FALSE
+    }
+    if (s & ast.TF_CONDITIONAL) != 0 { return c.relater_conditional_source_related_to(p, r, source, target, report_errors, save_error_state) }
+    if (s & ast.TF_TEMPLATE_LITERAL) != 0 && (t & ast.TF_OBJECT) == 0 {
+        if (t & ast.TF_TEMPLATE_LITERAL) == 0 {
+            let constraint = c.get_base_constraint_of_type(p, source)
+            if constraint.id != 0 && constraint != source { return c.relater_is_related_to(p, r, constraint, target, ast.REC_SOURCE, report_errors) }
+        }
+        return TERNARY_FALSE
+    }
+    if (s & ast.TF_STRING_MAPPING) != 0 {
+        if (t & ast.TF_STRING_MAPPING) != 0 {
+            if c.type_symbol(source) != c.type_symbol(target) { return TERNARY_FALSE }
+            return c.relater_is_related_to(p, r, c.string_mapping(source).target, c.string_mapping(target).target, ast.REC_BOTH, report_errors)
+        }
+        let constraint = c.get_base_constraint_of_type(p, source)
+        return if constraint.id != 0 { c.relater_is_related_to(p, r, constraint, target, ast.REC_SOURCE, report_errors) } else { TERNARY_FALSE }
+    }
+    // An empty object type is related to any mapped type that includes a '?' modifier.
+    let is_subtype_relation = relation == RelationKind.Subtype || relation == RelationKind.StrictSubtype
+    if !is_subtype_relation && c.is_partial_mapped_type(p, target) && c.is_empty_object_type(p, source) { return TERNARY_TRUE }
+    if c.is_generic_mapped_type(p, target) {
+        return if c.is_generic_mapped_type(p, source) { c.relater_mapped_type_related_to(p, r, source, target, report_errors) } else { TERNARY_FALSE }
+    }
+    let source_is_primitive = (s & ast.TF_PRIMITIVE) != 0
+    if relation != RelationKind.Identity {
+        source = c.get_apparent_type(p, source)
+    } else if c.is_generic_mapped_type(p, source) { return TERNARY_FALSE }
+    let source_flags = c.flags(source)
+    if (c.object_flags(source) & ast.OF_REFERENCE) != 0 && (c.object_flags(target) & ast.OF_REFERENCE) != 0 && c.target(source) == c.target(target)
+        && !c.is_tuple_type(p, source) && !c.is_marker_type(p, source) && !c.is_marker_type(p, target) {
+        // When strictNullChecks is disabled, the element type of the empty array literal is undefinedWideningType,
+        // and an empty array literal wouldn't be assignable to a `never[]` without this check.
+        if c.is_empty_array_literal_type(p, source) { return TERNARY_TRUE }
+        // We have type references to the same generic type, and the type references are not marker
+        // type references (which are intended by be compared structurally). Obtain the variance
+        // information for the type parameters and relate the type arguments accordingly.
+        let variances = c.get_variances(p, c.target(source))
+        // We return Ternary.Maybe for a recursive invocation of get_variances (signaled by an empty list). This
+        // effectively means we measure variance only from type parameter occurrences that aren't nested in
+        // recursive instantiations of the generic type.
+        if variances.count == 0 { return TERNARY_UNKNOWN }
+        let source_arguments = c.get_type_arguments(p, source)
+        let target_arguments = c.get_type_arguments(p, target)
+        let (variance_result, ok) = c.relater_relate_variances(p, r, source_arguments, target_arguments, variances, report_errors, intersection_state, save_error_state, mut variance_check_failed, mut original_error_chain)
+        if ok { return variance_result }
+    } else if c.is_array_type(p, target) && (c.is_readonly_array_type(p, target) && (c.every_type(p, source, { c, p, x => c.is_array_or_tuple_type(p, x) }))
+        || (c.every_type(p, source, { c, p, x => c.is_mutable_tuple_type(p, x) }))) {
+        // By flags alone, we know that the `target` is a readonly array while the source is a normal array or tuple
+        // or `target` is an array and source is a tuple - in both cases the types cannot be identical, by construction
+        if relation == RelationKind.Identity { return TERNARY_FALSE }
+        let source_element = c.get_index_type_of_type_ex(p, source, c.number_type, c.any_type)
+        let target_element = c.get_index_type_of_type_ex(p, target, c.number_type, c.any_type)
+        return c.relater_is_related_to(p, r, source_element, target_element, ast.REC_BOTH, report_errors)
+    } else if c.is_generic_tuple_type(p, source) && c.is_tuple_type(p, target) && !c.is_generic_tuple_type(p, target) {
+        let constraint = c.get_base_constraint_or_type(p, source)
+        if constraint != source { return c.relater_is_related_to(p, r, constraint, target, ast.REC_SOURCE, report_errors) }
+    } else if is_subtype_relation && c.is_empty_object_type(p, target) && (c.object_flags(target) & ast.OF_FRESH_LITERAL) != 0 && !c.is_empty_object_type(p, source) {
+        return TERNARY_FALSE
+    }
+    // Even if relationship doesn't hold for unions, intersections, or generic type references,
+    // it may hold in a structural comparison.
+    // In a check of the form X = A & B, we will have previously checked if A relates to X or B relates
+    // to X. Failing both of those we want to check if the aggregation of A and B's members structurally
+    // relates to X. Thus, we include intersection types on the source side here.
+    if (source_flags & (ast.TF_OBJECT | ast.TF_INTERSECTION)) != 0 && (t & ast.TF_OBJECT) != 0 {
+        // Report structural errors only if we haven't reported any errors yet
+        let report_structural_errors = report_errors && c.relaters[at].error_chain == save_error_state.error_chain && !source_is_primitive
+        let result = c.relater_properties_related_to(p, r, source, target, report_structural_errors, [], false, intersection_state)
+        if !result.is_false() { result = result.and(c.relater_signatures_related_to(p, r, source, target, .Call, report_structural_errors, intersection_state)) }
+        if !result.is_false() { result = result.and(c.relater_signatures_related_to(p, r, source, target, .Construct, report_structural_errors, intersection_state)) }
+        if !result.is_false() { result = result.and(c.relater_index_signatures_related_to(p, r, source, target, source_is_primitive, report_structural_errors, intersection_state)) }
+        if !result.is_false() {
+            if !variance_check_failed { return result }
+            if original_error_chain != 0 {
+                c.relaters[at].error_chain = original_error_chain
+            } else if c.relaters[at].error_chain == 0 {
+                c.relaters[at].error_chain = save_error_state.error_chain
+            }
+            // Use variance error (there is no structural one) and return false
+        }
+    }
+    // If S is an object type and T is a discriminated union, S may be related to T if
+    // there exists a constituent of T for every combination of the discriminants of S
+    // with respect to T. We do not report errors here, as we will use the existing
+    // error result from checking each constituent of the union.
+    if (source_flags & (ast.TF_OBJECT | ast.TF_INTERSECTION)) != 0 && (t & ast.TF_UNION) != 0 {
+        let object_only_target = c.extract_types_of_kind(p, target, ast.TF_OBJECT | ast.TF_INTERSECTION | ast.TF_SUBSTITUTION)
+        if (c.flags(object_only_target) & ast.TF_UNION) != 0 { return c.relater_type_related_to_discriminated_type(p, r, source, object_only_target) }
+    }
+    TERNARY_FALSE
 }
 
 // relater.go:4045 Relater.typeArgumentsRelatedTo
 pub fn Checker.relater_type_arguments_related_to(mut c: Checker, p: ast.Program, move r: Relater, move sources: Tys, move targets: Tys, move variances: Variances, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.typeArgumentsRelatedTo")
+    let relation = c.relaters[r.id.to_u64()].relation
+    if sources.len() != targets.len() && relation == RelationKind.Identity { return TERNARY_FALSE }
+    let length = if sources.len() < targets.len() { sources.len() } else { targets.len() }
+    let result = TERNARY_TRUE
+    for i in 0..length {
+        // When variance information isn't available we default to covariance. This happens
+        // in the process of computing variance information for recursive types and when
+        // comparing 'this' type arguments.
+        let variance_flags = if i < variances.count { variances.at(c, i) } else { ast.VAR_COVARIANT }
+        let variance = variance_flags & ast.VAR_VARIANCE_MASK
+        // We ignore arguments for independent type parameters (because they're never witnessed).
+        if variance == ast.VAR_INDEPENDENT { continue }
+        let s = sources.at(c, i)
+        let t = targets.at(c, i)
+        let related = TERNARY_FALSE
+        if (variance_flags & ast.VAR_UNMEASURABLE) != 0 {
+            // Even an `Unmeasurable` variance works out without a structural check if the source and target are _identical_.
+            // We can't simply assume invariance, because `Unmeasurable` marks nonlinear relations, for example, a relation tainted by
+            // the `-?` modifier in a mapped type (where, no matter how the inputs are related, the outputs still might not be)
+            related = if relation == RelationKind.Identity { c.relater_is_related_to(p, r, s, t, ast.REC_BOTH, false) } else { c.compare_types_identical(p, s, t) }
+        } else {
+            // Propagate unreliable variance flag in variance computations
+            if c.variance_stack.len() != 0 && (variance_flags & ast.VAR_UNRELIABLE) != 0 { let mapper = c.report_unreliable_mapper; let _ = c.instantiate_type(p, s, mapper) }
+            if variance == ast.VAR_COVARIANT {
+                related = c.relater_is_related_to_ex(p, r, s, t, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+            } else if variance == ast.VAR_CONTRAVARIANT {
+                related = c.relater_is_related_to_ex(p, r, t, s, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+            } else if variance == ast.VAR_BIVARIANT {
+                // In the bivariant case we first compare contravariantly without reporting
+                // errors. Then, if that doesn't succeed, we compare covariantly with error
+                // reporting. Thus, error elaboration will be based on the covariant check,
+                // which is generally easier to reason about.
+                related = c.relater_is_related_to(p, r, t, s, ast.REC_BOTH, false)
+                if related.is_false() { related = c.relater_is_related_to_ex(p, r, s, t, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state) }
+            } else {
+                // In the invariant case we first compare covariantly, and only when that
+                // succeeds do we proceed to compare contravariantly. Thus, error elaboration
+                // will typically be based on the covariant check.
+                related = c.relater_is_related_to_ex(p, r, s, t, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+                if !related.is_false() { related = related.and(c.relater_is_related_to_ex(p, r, t, s, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)) }
+            }
+        }
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4114 Relater.mappedTypeRelatedTo
 pub fn Checker.relater_mapped_type_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool) -> Ternary {
-    base.todo("check: Relater.mappedTypeRelatedTo")
+    let relation = c.relaters[r.id.to_u64()].relation
+    let modifiers_related = if relation == RelationKind.Comparable { true }
+        else if relation == RelationKind.Identity { c.get_mapped_type_modifiers(p, source) == c.get_mapped_type_modifiers(p, target) }
+        else { c.get_combined_mapped_type_optionality(p, source) <= c.get_combined_mapped_type_optionality(p, target) }
+    if !modifiers_related { return TERNARY_FALSE }
+    let target_constraint = c.get_constraint_type_from_mapped_type(p, target)
+    let source_key_constraint = c.get_constraint_type_from_mapped_type(p, source)
+    let reporter = if c.get_combined_mapped_type_optionality(p, source) < 0 { c.report_unmeasurable_mapper } else { c.report_unreliable_mapper }
+    let source_constraint = c.instantiate_type(p, source_key_constraint, reporter)
+    let result = c.relater_is_related_to(p, r, target_constraint, source_constraint, ast.REC_BOTH, report_errors)
+    if result.is_false() { return TERNARY_FALSE }
+    let source_parameter = c.get_type_parameter_from_mapped_type(p, source)
+    let target_parameter = c.get_type_parameter_from_mapped_type(p, target)
+    let mapper = c.new_simple_type_mapper(source_parameter, target_parameter)
+    let source_name = c.instantiated_name_type(p, source, mapper)
+    let target_name = c.instantiated_name_type(p, target, mapper)
+    if source_name != target_name { return TERNARY_FALSE }
+    let source_template = c.get_template_type_from_mapped_type(p, source)
+    let mapped_template = c.instantiate_type(p, source_template, mapper)
+    let target_template = c.get_template_type_from_mapped_type(p, target)
+    result.and(c.relater_is_related_to(p, r, mapped_template, target_template, ast.REC_BOTH, report_errors))
 }
 
 // relater.go:4131 Relater.typeRelatedToDiscriminatedType
 pub fn Checker.relater_type_related_to_discriminated_type(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty) -> Ternary {
-    base.todo("check: Relater.typeRelatedToDiscriminatedType")
+    // 1. Generate the combinations of discriminant properties & types 'source' can satisfy.
+    //    a. If the number of combinations is above a set limit, the comparison is too complex.
+    // 2. Filter 'target' to the subset of types whose discriminants exist in the matrix.
+    //    a. If 'target' does not satisfy all discriminants in the matrix, 'source' is not related.
+    // 3. For each type in the filtered 'target', determine if all non-discriminant properties of
+    //    'target' are related to a property in 'source'.
+    //
+    // NOTE: See ~/tests/cases/conformance/types/typeRelationships/assignmentCompatibility/assignmentCompatWithDiscriminatedUnion.ts
+    //       for examples.
+    let source_properties = c.get_properties_of_type(p, source)
+    let filtered = c.find_discriminant_properties(p, source_properties, target)
+    if filtered.len() == 0 { return TERNARY_FALSE }
+    // Though we could compute the number of combinations as we generate
+    // the matrix, this would incur additional memory overhead due to
+    // array allocations. To reduce this overhead, we first compute
+    // the number of combinations to ensure we will not surpass our
+    // fixed limit before incurring the cost of any allocations:
+    let num_combinations: u32 = 1
+    for i in 0..filtered.len() {
+        let property_type = c.get_non_missing_type_of_symbol(p, filtered.at(c, i))
+        num_combinations *= c.count_types(p, property_type)
+        if num_combinations > 25 || num_combinations == 0 { return TERNARY_FALSE }
+    }
+    // Compute the set of types for each discriminant property.
+    let source_discriminant_types: Vec<Tys> = []
+    let excluded_properties: Vec<ast.Atom> = []
+    for i in 0..filtered.len() {
+        let source_property = filtered.at(c, i)
+        let property_type = c.get_non_missing_type_of_symbol(p, source_property)
+        source_discriminant_types.push(c.distributed(property_type))
+        excluded_properties.push(c.sym_name(p, source_property))
+    }
+    // Match each combination of the cartesian product of discriminant properties to one or more
+    // constituents of 'target'. If any combination does not have a match then 'source' is not relatable.
+    let skip_optional = c.strict_null_checks || c.relaters[r.id.to_u64()].relation == RelationKind.Comparable
+    let target_types = c.types_of(target)
+    let matching_types: Vec<ast.Ty> = []
+    let combination: Vec<ast.Ty> = [ast.Ty {} for _ in 0..source_discriminant_types.len()]
+    for k in 0..num_combinations {
+        let n = k
+        let j = source_discriminant_types.len()
+        while j > 0 {
+            j -= 1
+            let source_types = source_discriminant_types[j]
+            combination[j] = source_types.at(c, n % source_types.len())
+            n = n / source_types.len()
+        }
+        let has_match = false
+        for m in 0..target_types.len() {
+            let t = target_types.at(c, m)
+            let matches = true
+            for i in 0..filtered.len() {
+                let source_property = filtered.at(c, i)
+                let target_property = c.get_property_of_type(p, t, c.sym_name(p, source_property))
+                if target_property.id == 0 { matches = false; break }
+                if source_property == target_property { continue }
+                // We compare the source property to the target in the context of a single discriminant type.
+                let discriminant_type = combination[i.to_u64()]
+                let related = c.relater_property_related_to(p, r, source, target, source_property, target_property, { _, _, _ => discriminant_type }, false, ast.ISTATE_NONE, skip_optional)
+                // If the target property could not be found, or if the properties were not related,
+                // then this constituent is not a match.
+                if related.is_false() { matches = false; break }
+            }
+            if !matches { continue }
+            if !matching_types.contains(t) { matching_types.push(t) }
+            has_match = true
+        }
+        // We failed to match any type for this combination.
+        if !has_match { return TERNARY_FALSE }
+    }
+    // Compare the remaining non-discriminant properties of each match.
+    let result = TERNARY_TRUE
+    for t in matching_types {
+        result = result.and(c.relater_properties_related_to(p, r, source, t, false, excluded_properties, false, ast.ISTATE_NONE))
+        if !result.is_false() { result = result.and(c.relater_signatures_related_to(p, r, source, t, .Call, false, ast.ISTATE_NONE)) }
+        if !result.is_false() { result = result.and(c.relater_signatures_related_to(p, r, source, t, .Construct, false, ast.ISTATE_NONE)) }
+        if !result.is_false() && !(c.is_tuple_type(p, source) && c.is_tuple_type(p, t)) {
+            // Comparing numeric index types when both `source` and `type` are tuples is unnecessary as the
+            // element types should be sufficiently covered by `relater_properties_related_to`. It also causes problems
+            // with index type assignability as the types for the excluded discriminants are still included
+            // in the index type.
+            result = result.and(c.relater_index_signatures_related_to(p, r, source, t, false, false, ast.ISTATE_NONE))
+        }
+        if result.is_false() { return result }
+    }
+    result
 }
 
 // relater.go:4242 Relater.propertiesRelatedTo
 pub fn Checker.relater_properties_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, excluded_properties: [ast.Atom], optionals_only: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.propertiesRelatedTo")
+    let relation = c.relaters[r.id.to_u64()].relation
+    if relation == RelationKind.Identity { return c.relater_properties_identical_to(p, r, source, target, excluded_properties) }
+    if c.is_tuple_type(p, target) {
+        if c.is_array_or_tuple_type(p, source) { return c.relater_elements_related_to(p, r, source, target, report_errors, excluded_properties, intersection_state) }
+        if (c.target_tuple(target).combined_flags & ast.EF_VARIABLE) != 0 { return TERNARY_FALSE }
+    }
+    let result = TERNARY_TRUE
+    let require_optional_properties = (relation == RelationKind.Subtype || relation == RelationKind.StrictSubtype)
+        && !c.is_object_literal_type(p, source) && !c.is_empty_array_literal_type(p, source) && !c.is_tuple_type(p, source)
+    let unmatched_property = c.get_unmatched_property(p, source, target, require_optional_properties, false)
+    if unmatched_property.id != 0 {
+        if report_errors && c.should_report_unmatched_property_error(p, source, target) {
+            c.relater_report_unmatched_property(p, r, source, target, unmatched_property, require_optional_properties)
+        }
+        return TERNARY_FALSE
+    }
+    if c.is_object_literal_type(p, target) {
+        let all_source_properties = c.get_properties_of_type(p, source)
+        let source_properties = c.exclude_properties(p, all_source_properties, excluded_properties)
+        for i in 0..source_properties.len() {
+            let source_prop = source_properties.at(c, i)
+            if c.get_property_of_object_type(p, target, c.sym_name(p, source_prop)).id != 0 { continue }
+            if report_errors {
+                let prop_text = c.symbol_to_string(p, source_prop)
+                let target_text = c.type_to_string(p, target, ast.Node {})
+                c.relater_report_error(p, r, diag.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [.Text(prop_text), .Text(target_text)])
+            }
+            return TERNARY_FALSE
+        }
+    }
+    // We only call this for union target types when we're attempting to do excess property checking - in those cases, we want to get _all possible props_
+    // from the target union, across all members
+    let all_properties = c.get_properties_of_type(p, target)
+    let numeric_names_only = c.is_tuple_type(p, source) && c.is_tuple_type(p, target)
+    let properties = c.exclude_properties(p, all_properties, excluded_properties)
+    for i in 0..properties.len() {
+        let target_prop = properties.at(c, i)
+        let name = c.sym_name(p, target_prop)
+        let flags = c.sym_flags(p, target_prop)
+        if (flags & ast.SF_PROTOTYPE) != 0 || optionals_only && (flags & ast.SF_OPTIONAL) == 0
+            || numeric_names_only && !base.jsnum.is_numeric_literal_name(c.atom_text(p, name)) && name != ast.ATOM_LENGTH { continue }
+        let source_prop = c.get_property_of_type(p, source, name)
+        if source_prop.id == 0 || source_prop == target_prop { continue }
+        let related = c.relater_property_related_to(p, r, source, target, source_prop, target_prop, { c, p, x => c.get_non_missing_type_of_symbol(p, x) }, report_errors, intersection_state, relation == RelationKind.Comparable)
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4412 Relater.propertyRelatedTo
 pub fn Checker.relater_property_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, move source_prop: ast.Sym, move target_prop: ast.Sym, get_type_of_source_property: (mut Checker, ast.Program, ast.Sym) -> ast.Ty, report_errors: bool, intersection_state: u32, skip_optional: bool) -> Ternary {
-    base.todo("check: Relater.propertyRelatedTo")
+    let source_prop_flags = c.get_declaration_modifier_flags_from_symbol(p, source_prop)
+    let target_prop_flags = c.get_declaration_modifier_flags_from_symbol(p, target_prop)
+    if ((source_prop_flags | target_prop_flags) & ast.MF_PRIVATE) != 0 {
+        if c.sym_value_declaration(p, source_prop) != c.sym_value_declaration(p, target_prop) {
+            if report_errors {
+                let prop_text = c.symbol_to_string(p, target_prop)
+                if (source_prop_flags & target_prop_flags & ast.MF_PRIVATE) != 0 {
+                    c.relater_report_error(p, r, diag.TYPES_HAVE_SEPARATE_DECLARATIONS_OF_A_PRIVATE_PROPERTY_0, [.Text(prop_text)])
+                } else {
+                    let source_is_private = (source_prop_flags & ast.MF_PRIVATE) != 0
+                    let private_text = c.type_to_string(p, if source_is_private { source } else { target }, ast.Node {})
+                    let other_text = c.type_to_string(p, if source_is_private { target } else { source }, ast.Node {})
+                    c.relater_report_error(p, r, diag.PROPERTY_0_IS_PRIVATE_IN_TYPE_1_BUT_NOT_IN_TYPE_2, [.Text(prop_text), .Text(private_text), .Text(other_text)])
+                }
+            }
+            return TERNARY_FALSE
+        }
+    } else if (target_prop_flags & ast.MF_PROTECTED) != 0 {
+        if !c.is_valid_override_of(p, source_prop, target_prop) {
+            if report_errors {
+                let source_type = c.get_declaring_class(p, source_prop)
+                if source_type.id == 0 { source_type = source }
+                let target_type = c.get_declaring_class(p, target_prop)
+                if target_type.id == 0 { target_type = target }
+                c.relater_report_property_error(p, r, diag.PROPERTY_0_IS_PROTECTED_BUT_TYPE_1_IS_NOT_A_CLASS_DERIVED_FROM_2, target_prop, source_type, target_type)
+            }
+            return TERNARY_FALSE
+        }
+    } else if (source_prop_flags & ast.MF_PROTECTED) != 0 {
+        if report_errors { c.relater_report_property_error(p, r, diag.PROPERTY_0_IS_PROTECTED_IN_TYPE_1_BUT_PUBLIC_IN_TYPE_2, target_prop, source, target) }
+        return TERNARY_FALSE
+    }
+    // Ensure {readonly a: whatever} is not a subtype of {a: whatever},
+    // while {a: whatever} is a subtype of {readonly a: whatever}.
+    // This ensures the subtype relationship is ordered, and preventing declaration order
+    // from deciding which type "wins" in union subtype reduction.
+    // They're still assignable to one another, since `readonly` doesn't affect assignability.
+    // This is only applied during the strictSubtypeRelation -- currently used in subtype reduction
+    if c.relaters[r.id.to_u64()].relation == RelationKind.StrictSubtype && c.is_readonly_symbol(p, source_prop) && !c.is_readonly_symbol(p, target_prop) { return TERNARY_FALSE }
+    // If the target comes from a partial union prop, allow `undefined` in the target type
+    let related = c.relater_is_property_symbol_type_related(p, r, source_prop, target_prop, get_type_of_source_property, report_errors, intersection_state)
+    if related.is_false() {
+        if report_errors {
+            let prop_text = c.symbol_to_string(p, target_prop)
+            c.relater_report_error(p, r, diag.TYPES_OF_PROPERTY_0_ARE_INCOMPATIBLE, [.Text(prop_text)])
+        }
+        return TERNARY_FALSE
+    }
+    // When checking for comparability, be more lenient with optional properties.
+    let target_flags = c.sym_flags(p, target_prop)
+    if !skip_optional && (c.sym_flags(p, source_prop) & ast.SF_OPTIONAL) != 0 && (target_flags & ast.SF_CLASS_MEMBER) != 0 && (target_flags & ast.SF_OPTIONAL) == 0 {
+        // TypeScript 1.0 spec (April 2014): 3.8.3
+        // S is a subtype of a type T, and T is a supertype of S if ...
+        // S' and T are object types and, for each member M in T..
+        // M is a property and S' contains a property N where
+        // if M is a required property, N is also a required property
+        // (M - property in T)
+        // (N - property in S)
+        if report_errors { c.relater_report_property_error(p, r, diag.PROPERTY_0_IS_OPTIONAL_IN_TYPE_1_BUT_REQUIRED_IN_TYPE_2, target_prop, source, target) }
+        return TERNARY_FALSE
+    }
+    related
 }
 
 // relater.go:4476 Relater.isPropertySymbolTypeRelated
 pub fn Checker.relater_is_property_symbol_type_related(mut c: Checker, p: ast.Program, move r: Relater, move source_prop: ast.Sym, move target_prop: ast.Sym, get_type_of_source_property: (mut Checker, ast.Program, ast.Sym) -> ast.Ty, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.isPropertySymbolTypeRelated")
+    let target_is_optional = c.strict_null_checks && (c.sym_check_flags(target_prop) & ast.CF_PARTIAL) != 0
+    let target_type = c.get_non_missing_type_of_symbol(p, target_prop)
+    let effective_target = c.add_optionality_ex(p, target_type, false, target_is_optional)
+    // source could resolve to `any` and that's not related to `unknown` target under strict subtype relation
+    let accepts_all = if c.relaters[r.id.to_u64()].relation == RelationKind.StrictSubtype { ast.TF_ANY } else { ast.TF_ANY_OR_UNKNOWN }
+    if (c.flags(effective_target) & accepts_all) != 0 { return TERNARY_TRUE }
+    let effective_source = get_type_of_source_property(mut c, p, source_prop)
+    c.relater_is_related_to_ex(p, r, effective_source, effective_target, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
 }
 
 // relater.go:4487 Relater.reportUnmatchedProperty
 pub fn Checker.relater_report_unmatched_property(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, move unmatched_property: ast.Sym, require_optional_properties: bool) {
-    base.todo("check: Relater.reportUnmatchedProperty")
+    // give specific error in case where private names have the same description
+    let declaration = c.sym_value_declaration(p, unmatched_property)
+    let source_symbol = c.type_symbol(source)
+    if declaration.id != 0 && source_symbol.id != 0 && (c.sym_flags(p, source_symbol) & ast.SF_CLASS) != 0 {
+        let name = c.read(p).name(declaration)
+        if name.id != 0 && c.read(p).is_private_identifier(name) {
+            let description = c.read(p).text(name)
+            let buf = std.bytes.Bytes.new()
+            let key = bind.get_symbol_name_for_private_identifier(p, source_symbol, description, mut buf)
+            if key.id != 0 && c.get_property_of_type(p, source, key).id != 0 {
+                let source_text = c.symbol_to_string(p, source_symbol)
+                let target_text = c.symbol_to_string(p, c.type_symbol(target))
+                c.relater_report_error(p, r, diag.PROPERTY_0_IN_TYPE_1_REFERS_TO_A_DIFFERENT_MEMBER_THAT_CANNOT_BE_ACCESSED_FROM_WITHIN_TYPE_2, [.Atom(description), .Text(source_text), .Text(target_text)])
+                return
+            }
+        }
+    }
+    let props = c.get_unmatched_properties(p, source, target, require_optional_properties, false)
+    if props.len() == 1 {
+        let (source_type, target_type) = c.get_type_names_for_error_display(p, source, target)
+        let prop_name = c.symbol_to_string(p, unmatched_property)
+        c.relater_report_error(p, r, diag.PROPERTY_0_IS_MISSING_IN_TYPE_1_BUT_REQUIRED_IN_TYPE_2, [.Text(prop_name), .Text(source_type), .Text(target_type)])
+        let declarations = c.sym_declarations(p, unmatched_property)
+        if declarations.len() != 0 {
+            let related = c.new_diagnostic_for_node(p, declarations.at(c, p, 0), diag.X_0_IS_DECLARED_HERE, [.Text(prop_name)])
+            let at = r.id.to_u64()
+            c.relaters[at].related_info = c.append_diagnostics(c.relaters[at].related_info, related)
+        }
+    } else if c.relater_try_elaborate_array_like_errors(p, r, source, target, false) {
+        let (source_type, target_type) = c.get_type_names_for_error_display(p, source, target)
+        let shown = if props.len() > 5 { 4 } else { props.len() }
+        let names = std.bytes.Bytes.new()
+        for i in 0..shown {
+            if i != 0 { names.push_str(", ") }
+            let name = c.symbol_to_string(p, props.at(c, i))
+            names.push_bytes(name.view_of(c))
+        }
+        let prop_names = c.text(names.view_of())
+        if props.len() > 5 {
+            c.relater_report_error(p, r, diag.TYPE_0_IS_MISSING_THE_FOLLOWING_PROPERTIES_FROM_TYPE_1_COLON_2_AND_3_MORE, [.Text(source_type), .Text(target_type), .Text(prop_names), .Int((props.len() - 4).to_i64())])
+        } else {
+            c.relater_report_error(p, r, diag.TYPE_0_IS_MISSING_THE_FOLLOWING_PROPERTIES_FROM_TYPE_1_COLON_2, [.Text(source_type), .Text(target_type), .Text(prop_names)])
+        }
+    }
 }
 
 // relater.go:4521 Relater.tryElaborateArrayLikeErrors
 pub fn Checker.relater_try_elaborate_array_like_errors(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool) -> bool {
-    base.todo("check: Relater.tryElaborateArrayLikeErrors")
+    // The spec for elaboration is:
+    // - If the source is a readonly tuple and the target is a mutable array or tuple, elaborate on mutability and skip property elaborations.
+    // - If the source is a tuple then skip property elaborations if the target is an array or tuple.
+    // - If the source is a readonly array and the target is a mutable array or tuple, elaborate on mutability and skip property elaborations.
+    // - If the source an array then skip property elaborations if the target is a tuple.
+    let source_is_tuple = c.is_tuple_type(p, source)
+    let source_is_readonly = if source_is_tuple { c.target_tuple(source).is_readonly } else { c.is_readonly_array_type(p, source) }
+    if source_is_readonly && c.is_mutable_array_or_tuple(p, target) {
+        if report_errors {
+            let source_text = c.type_to_string(p, source, ast.Node {})
+            let target_text = c.type_to_string(p, target, ast.Node {})
+            c.relater_report_error(p, r, diag.THE_TYPE_0_IS_READONLY_AND_CANNOT_BE_ASSIGNED_TO_THE_MUTABLE_TYPE_1, [.Text(source_text), .Text(target_text)])
+        }
+        return false
+    }
+    if source_is_tuple { return c.is_array_or_tuple_type(p, target) }
+    if c.is_tuple_type(p, target) { return c.is_array_type(p, source) }
+    true
+}
+
+/// The switch of structuredTypeRelatedToWorker for the identity relation, where the flags of both are the same. False: no
+/// return, compare as objects.
+fn Checker.relater_parts_identical_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty) -> (Ternary, bool) {
+    let s = c.flags(source)
+    if (s & ast.TF_UNION_OR_INTERSECTION) != 0 {
+        let result = c.relater_each_type_related_to_some_type(p, r, source, target)
+        if !result.is_false() { result = result.and(c.relater_each_type_related_to_some_type(p, r, target, source)) }
+        return (result, true)
+    }
+    if (s & ast.TF_INDEX) != 0 { return (c.relater_is_related_to(p, r, c.index_type(source).target, c.index_type(target).target, ast.REC_BOTH, false), true) }
+    if (s & ast.TF_INDEXED_ACCESS) != 0 {
+        let a = c.indexed_access(source)
+        let b = c.indexed_access(target)
+        return (c.relater_pairs_identical(p, r, [a.object_type, a.index_type], [b.object_type, b.index_type]), true)
+    }
+    if (s & ast.TF_CONDITIONAL) != 0 {
+        if c.conditional_root(c.conditional(source).root).is_distributive != c.conditional_root(c.conditional(target).root).is_distributive { return (TERNARY_FALSE, true) }
+        let a = c.get_non_distributed_conditional_type(p, source)
+        let b = c.get_non_distributed_conditional_type(p, target)
+        let result = c.relater_pairs_identical(p, r, [c.conditional(a).check_type, c.conditional(a).extends_type], [c.conditional(b).check_type, c.conditional(b).extends_type])
+        if result.is_false() { return (result, true) }
+        let source_true = c.get_true_type_from_conditional_type(p, a)
+        let target_true = c.get_true_type_from_conditional_type(p, b)
+        result = result.and(c.relater_is_related_to(p, r, source_true, target_true, ast.REC_BOTH, false))
+        if result.is_false() { return (result, true) }
+        let source_false = c.get_false_type_from_conditional_type(p, a)
+        let target_false = c.get_false_type_from_conditional_type(p, b)
+        return (result.and(c.relater_is_related_to(p, r, source_false, target_false, ast.REC_BOTH, false)), true)
+    }
+    if (s & ast.TF_SUBSTITUTION) != 0 {
+        let a = c.substitution(source)
+        let b = c.substitution(target)
+        return (c.relater_pairs_identical(p, r, [a.base_type, a.constraint], [b.base_type, b.constraint]), true)
+    }
+    if (s & ast.TF_TEMPLATE_LITERAL) != 0 {
+        let a = c.template_literal(source)
+        let b = c.template_literal(target)
+        if !c.same_atoms(a.texts, b.texts) { return (TERNARY_FALSE, true) }
+        let result = TERNARY_TRUE
+        for i in 0..a.types.len() {
+            result = result.and(c.relater_is_related_to(p, r, a.types.at(c, i), b.types.at(c, i), ast.REC_BOTH, false))
+            if result.is_false() { break }
+        }
+        return (result, true)
+    }
+    if (s & ast.TF_STRING_MAPPING) != 0 && c.type_symbol(source) == c.type_symbol(target) {
+        return (c.relater_is_related_to(p, r, c.string_mapping(source).target, c.string_mapping(target).target, ast.REC_BOTH, false), true)
+    }
+    (TERNARY_FALSE, false)
+}
+
+/// Relates the pairs one after the other until one isn't related.
+fn Checker.relater_pairs_identical(mut c: Checker, p: ast.Program, move r: Relater, sources: [ast.Ty; 2], targets: [ast.Ty; 2]) -> Ternary {
+    let result = c.relater_is_related_to(p, r, sources[0], targets[0], ast.REC_BOTH, false)
+    if result.is_false() { return result }
+    result.and(c.relater_is_related_to(p, r, sources[1], targets[1], ast.REC_BOTH, false))
+}
+
+fn Checker.same_atoms(c: Checker, a: Atoms, b: Atoms) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a.at(c, i) != b.at(c, i) { return false } }
+    true
+}
+
+/// `getNameTypeFromMappedType` through a mapper; there may be none.
+fn Checker.instantiated_name_type(mut c: Checker, p: ast.Program, move t: ast.Ty, move mapper: ast.Mapper) -> ast.Ty {
+    let name_type = c.get_name_type_from_mapped_type(p, t)
+    if name_type.id != 0 { c.instantiate_type(p, name_type, mapper) } else { name_type }
+}
+
+/// The switch of structuredTypeRelatedToWorker over the target. True: that is the result.
+fn Checker.relater_related_by_target(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, intersection_state: u32, save_error_state: ErrorState, mut original_error_chain: u32) -> (Ternary, bool) {
+    let at = r.id.to_u64()
+    let relation = c.relaters[at].relation
+    let s = c.flags(source)
+    let t = c.flags(target)
+    if (t & ast.TF_TYPE_PARAMETER) != 0 {
+        // A source type { [P in Q]: X } is related to a target type T if keyof T is related to Q and X is related to T[Q].
+        if (c.object_flags(source) & ast.OF_MAPPED) != 0 && p.mapped_type_name_type(c.mapped(source).declaration).id == 0 {
+            let target_keys = c.get_index_type(p, target)
+            let source_keys = c.get_constraint_type_from_mapped_type(p, source)
+            if !c.relater_is_related_to(p, r, target_keys, source_keys, ast.REC_BOTH, false).is_false()
+                && (c.get_mapped_type_modifiers(p, source) & ast.MAPPED_INCLUDE_OPTIONAL) == 0 {
+                let template_type = c.get_template_type_from_mapped_type(p, source)
+                let type_parameter = c.get_type_parameter_from_mapped_type(p, source)
+                let indexed_access_type = c.get_indexed_access_type(p, target, type_parameter)
+                let result = c.relater_is_related_to(p, r, template_type, indexed_access_type, ast.REC_BOTH, report_errors)
+                if !result.is_false() { return (result, true) }
+            }
+        }
+        if relation == RelationKind.Comparable && (s & ast.TF_TYPE_PARAMETER) != 0 {
+            // This is a carve-out in comparability to essentially forbid comparing a type parameter with another type parameter
+            // unless one extends the other. (Remember: comparability is mostly bidirectional!)
+            let constraint = c.get_constraint_of_type_parameter(p, source)
+            if constraint.id != 0 && (c.some_type(p, constraint, { c, _, x => (c.flags(x) & ast.TF_TYPE_PARAMETER) != 0 })) {
+                return (c.relater_is_related_to(p, r, constraint, target, ast.REC_SOURCE, false), true)
+            }
+            return (TERNARY_FALSE, true)
+        }
+        return (TERNARY_FALSE, false)
+    }
+    if (t & ast.TF_INDEXED_ACCESS) != 0 {
+        let b = c.indexed_access(target)
+        if (s & ast.TF_INDEXED_ACCESS) != 0 {
+            // Relate components directly before falling back to constraint relationships
+            // A type S[K] is related to a type T[J] if S is related to T and K is related to J.
+            let a = c.indexed_access(source)
+            let result = c.relater_is_related_to(p, r, a.object_type, b.object_type, ast.REC_BOTH, report_errors)
+            if !result.is_false() { result = result.and(c.relater_is_related_to(p, r, a.index_type, b.index_type, ast.REC_BOTH, report_errors)) }
+            if !result.is_false() { return (result, true) }
+            if report_errors { original_error_chain = c.relaters[at].error_chain }
+        }
+        // A type S is related to a type T[K] if S is related to C, where C is the base
+        // constraint of T[K] for writing.
+        if relation == RelationKind.Assignable || relation == RelationKind.Comparable {
+            let base_object_type = c.get_base_constraint_or_type(p, b.object_type)
+            let base_index_type = c.get_base_constraint_or_type(p, b.index_type)
+            if !c.is_generic_object_type(p, base_object_type) && !c.is_generic_index_type(p, base_index_type) {
+                let access_flags = ast.ACCESS_WRITING | (if base_object_type != b.object_type { ast.ACCESS_NO_INDEX_SIGNATURES } else { 0 })
+                let constraint = c.get_indexed_access_type_or_undefined(p, base_object_type, base_index_type, access_flags, ast.Node {}, TypeAlias {})
+                if constraint.id != 0 {
+                    // create a new chain for the constraint error
+                    if report_errors && original_error_chain != 0 { c.relater_restore_error_state(p, r, save_error_state) }
+                    let result = c.relater_is_related_to_ex(p, r, source, constraint, ast.REC_TARGET, report_errors, diag.Message.none(), intersection_state)
+                    if !result.is_false() { return (result, true) }
+                    // prefer the shorter chain of the constraint comparison chain, and the direct comparison chain
+                    let chain = c.relaters[at].error_chain
+                    if report_errors && original_error_chain != 0 && chain != 0 && c.chain_depth(p, original_error_chain) <= c.chain_depth(p, chain) {
+                        c.relaters[at].error_chain = original_error_chain
+                    }
+                }
+            }
+        }
+        if report_errors { original_error_chain = 0 }
+        return (TERNARY_FALSE, false)
+    }
+    if (t & ast.TF_INDEX) != 0 { return c.relater_related_to_index(p, r, source, target, report_errors) }
+    if (t & ast.TF_CONDITIONAL) != 0 {
+        // If we reach 10 levels of nesting for the same conditional type, assume it is an infinitely expanding recursive
+        // conditional type and bail out with a Ternary.Maybe result.
+        if c.is_deeply_nested_type(p, target, .RelaterTarget(r), 10) { return (TERNARY_MAYBE, true) }
+        let conditional = c.conditional(target)
+        // We check for a relationship to a conditional type target only when the conditional type has no
+        // 'infer' positions, is not distributive or is distributive but doesn't reference the check type
+        // parameter in either of the result types, and the source isn't an instantiation of the same
+        // conditional type (as happens when computing variance).
+        if c.conditional_root(conditional.root).infer_type_parameters.is_nil() && !c.is_distribution_dependent(p, conditional.root)
+            && !((s & ast.TF_CONDITIONAL) != 0 && c.conditional(source).root == conditional.root) {
+            // Check if the conditional is always true or always false but still deferred for distribution purposes.
+            let permissive_check = c.get_permissive_instantiation(p, conditional.check_type)
+            let permissive_extends = c.get_permissive_instantiation(p, conditional.extends_type)
+            let skip_true = !c.is_type_assignable_to(p, permissive_check, permissive_extends)
+            let skip_false = false
+            if !skip_true {
+                let restrictive_check = c.get_restrictive_instantiation(p, conditional.check_type)
+                let restrictive_extends = c.get_restrictive_instantiation(p, conditional.extends_type)
+                skip_false = c.is_type_assignable_to(p, restrictive_check, restrictive_extends)
+            }
+            // TODO: Find a nice way to include potential conditional type breakdowns in error output, if they seem good (they usually don't)
+            let result = TERNARY_TRUE
+            if !skip_true {
+                let true_type = c.get_true_type_from_conditional_type(p, target)
+                result = c.relater_is_related_to_ex(p, r, source, true_type, ast.REC_TARGET, false, diag.Message.none(), intersection_state)
+            }
+            if !result.is_false() && !skip_false {
+                let false_type = c.get_false_type_from_conditional_type(p, target)
+                result = result.and(c.relater_is_related_to_ex(p, r, source, false_type, ast.REC_TARGET, false, diag.Message.none(), intersection_state))
+            }
+            if !result.is_false() { return (result, true) }
+        }
+        return (TERNARY_FALSE, false)
+    }
+    if (t & ast.TF_TEMPLATE_LITERAL) != 0 {
+        if (s & ast.TF_TEMPLATE_LITERAL) != 0 {
+            if relation == RelationKind.Comparable {
+                return (if c.template_literal_types_definitely_unrelated(p, source, target) { TERNARY_FALSE } else { TERNARY_TRUE }, true)
+            }
+            // Report unreliable variance for type variables referenced in template literal type placeholders.
+            // For example, `foo-${number}` is related to `foo-${string}` even though number isn't related to string.
+            let mapper = c.report_unreliable_mapper
+            let _ = c.instantiate_type(p, source, mapper)
+        }
+        return (TERNARY_TRUE, c.is_type_matched_by_template_literal_type(p, source, target, .Relater(r)))
+    }
+    if (t & ast.TF_STRING_MAPPING) != 0 {
+        return (TERNARY_TRUE, (s & ast.TF_STRING_MAPPING) == 0 && c.is_member_of_string_mapping(p, source, target))
+    }
+    if c.is_generic_mapped_type(p, target) && relation != RelationKind.Identity {
+        return c.relater_related_to_generic_mapped_type(p, r, source, target, report_errors, save_error_state, mut original_error_chain)
+    }
+    (TERNARY_FALSE, false)
+}
+
+/// The target is a `keyof T`.
+fn Checker.relater_related_to_index(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool) -> (Ternary, bool) {
+    let index = c.index_type(target)
+    let target_type = index.target
+    // A keyof S is related to a keyof T if T is related to S.
+    if (c.flags(source) & ast.TF_INDEX) != 0 {
+        let result = c.relater_is_related_to(p, r, target_type, c.index_type(source).target, ast.REC_BOTH, false)
+        if !result.is_false() { return (result, true) }
+    }
+    if c.is_tuple_type(p, target_type) {
+        // An index type can have a tuple type target when the tuple type contains variadic elements.
+        // Check if the source is related to the known keys of the tuple type.
+        let known_keys = c.get_known_keys_of_tuple_type(p, target_type)
+        let result = c.relater_is_related_to(p, r, source, known_keys, ast.REC_TARGET, report_errors)
+        return (result, !result.is_false())
+    }
+    // A type S is assignable to keyof T if S is assignable to keyof C, where C is the
+    // simplified form of T or, if T doesn't simplify, the constraint of T.
+    let constraint = c.get_simplified_type_or_constraint(p, target_type)
+    let target_keys = ast.Ty {}
+    if constraint.id != 0 {
+        // We require Ternary.True below such that circular constraints don't cause
+        // false positives. For example, given 'T extends { [K in keyof T]: string }',
+        // 'keyof T' has itself as its constraint and produces a Ternary.Maybe when
+        // related to other types.
+        target_keys = c.get_index_type_ex(p, constraint, index.index_flags | ast.INDEX_NO_REDUCIBLE_CHECK)
+    } else if c.is_generic_mapped_type(p, target_type) {
+        // generic mapped types that don't simplify or have a constraint still have a very simple set of keys we can compare against
+        // - their nameType or constraintType.
+        // In many ways, this comparison is a deferred version of what `getIndexTypeForMappedType` does to actually resolve the keys for _non_-generic types
+        let name_type = c.get_name_type_from_mapped_type(p, target_type)
+        let constraint_type = c.get_constraint_type_from_mapped_type(p, target_type)
+        if name_type.id != 0 && c.is_mapped_type_with_keyof_constraint_declaration(p, target_type) {
+            // we need to get the apparent mappings and union them with the generic mappings, since some properties may be
+            // missing from the `constraintType` which will otherwise be mapped in the object
+            let mapped_keys = c.get_apparent_mapped_type_keys(p, name_type, target_type)
+            // We still need to include the non-apparent (and thus still generic) keys in the target side of the comparison (in case they're in the source side)
+            target_keys = c.get_union_type(p, [mapped_keys, name_type])
+        } else {
+            target_keys = if name_type.id != 0 { name_type } else { constraint_type }
+        }
+    } else {
+        return (TERNARY_FALSE, false)
+    }
+    (TERNARY_TRUE, c.relater_is_related_to(p, r, source, target_keys, ast.REC_TARGET, report_errors) == TERNARY_TRUE)
+}
+
+/// The target is `{ [P in Q]: T }` or `{ [P in Q as R]: T}`.
+fn Checker.relater_related_to_generic_mapped_type(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, save_error_state: ErrorState, mut original_error_chain: u32) -> (Ternary, bool) {
+    // Check if source type `S` is related to target type `{ [P in Q]: T }` or `{ [P in Q as R]: T}`.
+    let keys_remapped = p.mapped_type_name_type(c.mapped(target).declaration).id != 0
+    let template_type = c.get_template_type_from_mapped_type(p, target)
+    let modifiers = c.get_mapped_type_modifiers(p, target)
+    if (modifiers & ast.MAPPED_EXCLUDE_OPTIONAL) != 0 { return (TERNARY_FALSE, false) }
+    // If the mapped type has shape `{ [P in Q]: T[P] }`,
+    // source `S` is related to target if `T` = `S`, i.e. `S` is related to `{ [P in Q]: S[P] }`.
+    if !keys_remapped && (c.flags(template_type) & ast.TF_INDEXED_ACCESS) != 0 && c.indexed_access(template_type).object_type == source
+        && c.indexed_access(template_type).index_type == c.get_type_parameter_from_mapped_type(p, target) { return (TERNARY_TRUE, true) }
+    if c.is_generic_mapped_type(p, source) { return (TERNARY_FALSE, false) }
+    // If target has shape `{ [P in Q as R]: T}`, then its keys have type `R`.
+    // If target has shape `{ [P in Q]: T }`, then its keys have type `Q`.
+    let target_keys = if keys_remapped { c.get_name_type_from_mapped_type(p, target) } else { c.get_constraint_type_from_mapped_type(p, target) }
+    // Type of the keys of source type `S`, i.e. `keyof S`.
+    let source_keys = c.get_index_type_ex(p, source, ast.INDEX_NO_INDEX_SIGNATURES)
+    let include_optional = (modifiers & ast.MAPPED_INCLUDE_OPTIONAL) != 0
+    let filtered_by_applicability = if include_optional { c.intersect_types(p, target_keys, source_keys) } else { ast.Ty {} }
+    // A source type `S` is related to a target type `{ [P in Q]: T }` if `Q` is related to `keyof S` and `S[Q]` is related to `T`.
+    // A source type `S` is related to a target type `{ [P in Q as R]: T }` if `R` is related to `keyof S` and `S[R]` is related to `T.
+    // A source type `S` is related to a target type `{ [P in Q]?: T }` if some constituent `Q'` of `Q` is related to `keyof S` and `S[Q']` is related to `T`.
+    // A source type `S` is related to a target type `{ [P in Q as R]?: T }` if some constituent `R'` of `R` is related to `keyof S` and `S[R']` is related to `T`.
+    let keys_related = if include_optional { (c.flags(filtered_by_applicability) & ast.TF_NEVER) == 0 }
+        else { !c.relater_is_related_to(p, r, target_keys, source_keys, ast.REC_BOTH, false).is_false() }
+    if keys_related {
+        let type_parameter = c.get_type_parameter_from_mapped_type(p, target)
+        // Fastpath: When the template type has the form `Obj[P]` where `P` is the mapped type parameter, directly compare source `S` with `Obj`
+        // to avoid creating the (potentially very large) number of new intermediate types made by manufacturing `S[P]`.
+        let non_null_component = c.extract_types_of_kind(p, template_type, ~ast.TF_NULLABLE)
+        let result = TERNARY_FALSE
+        if !keys_remapped && (c.flags(non_null_component) & ast.TF_INDEXED_ACCESS) != 0 && c.indexed_access(non_null_component).index_type == type_parameter {
+            result = c.relater_is_related_to(p, r, source, c.indexed_access(non_null_component).object_type, ast.REC_TARGET, report_errors)
+        } else {
+            // We need to compare the type of a property on the source type `S` to the type of the same property on the target type,
+            // so we need to construct an indexing type representing a property, and then use indexing type to index the source type for comparison.
+            // If the target type has shape `{ [P in Q]: T }`, then a property of the target has type `P`.
+            // If the target type has shape `{ [P in Q]?: T }`, then a property of the target has type `P`,
+            // but the property is optional, so we only want to compare properties `P` that are common between `keyof S` and `Q`.
+            // If the target type has shape `{ [P in Q as R]: T }`, then a property of the target has type `R`.
+            // If the target type has shape `{ [P in Q as R]?: T }`, then a property of the target has type `R`,
+            // but the property is optional, so we only want to compare properties `R` that are common between `keyof S` and `R`.
+            let indexing_type = type_parameter
+            if keys_remapped {
+                indexing_type = if filtered_by_applicability.id != 0 { filtered_by_applicability } else { target_keys }
+            } else if filtered_by_applicability.id != 0 {
+                indexing_type = c.get_intersection_type(p, [filtered_by_applicability, type_parameter])
+            }
+            let indexed_access_type = c.get_indexed_access_type(p, source, indexing_type)
+            // Compare `S[indexingType]` to `T`, where `T` is the type of a property of the target type.
+            result = c.relater_is_related_to(p, r, indexed_access_type, template_type, ast.REC_BOTH, report_errors)
+        }
+        if !result.is_false() { return (result, true) }
+    }
+    original_error_chain = c.relaters[r.id.to_u64()].error_chain
+    c.relater_restore_error_state(p, r, save_error_state)
+    (TERNARY_FALSE, false)
+}
+
+/// The source is a conditional type.
+fn Checker.relater_conditional_source_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, save_error_state: ErrorState) -> Ternary {
+    // If we reach 10 levels of nesting for the same conditional type, assume it is an infinitely expanding recursive
+    // conditional type and bail out with a Ternary.Maybe result.
+    if c.is_deeply_nested_type(p, source, .RelaterSource(r), 10) { return TERNARY_MAYBE }
+    let target_is_conditional = (c.flags(target) & ast.TF_CONDITIONAL) != 0
+    if target_is_conditional {
+        // The constituent types of an uninstantiated distributive conditional type reference the distributed
+        // form of the check type parameter. Normalize both sides to their non-distributed form such that the
+        // comparison doesn't depend on whether either side has been instantiated.
+        let s = c.get_non_distributed_conditional_type(p, source)
+        let t = c.get_non_distributed_conditional_type(p, target)
+        // Two conditional types 'T1 extends U1 ? X1 : Y1' and 'T2 extends U2 ? X2 : Y2' are related if
+        // one of T1 and T2 is related to the other, U1 and U2 are identical types, X1 is related to X2,
+        // and Y1 is related to Y2.
+        let source_params = c.conditional_root(c.conditional(s).root).infer_type_parameters
+        let source_extends = c.conditional(s).extends_type
+        let target_extends = c.conditional(t).extends_type
+        let mapper = ast.Mapper {}
+        if source_params.len() != 0 {
+            // If the source has infer type parameters, we instantiate them in the context of the target
+            let context = c.new_inference_context(p, source_params, ast.Sig {}, ast.INF_NONE, .Relater(r))
+            let inferences = c.inference_contexts[context.id.to_u64()].inferences
+            c.infer_types(p, inferences, target_extends, source_extends, ast.PRIORITY_NO_CONSTRAINTS | ast.PRIORITY_ALWAYS_STRICT, false)
+            mapper = c.inference_contexts[context.id.to_u64()].mapper
+            source_extends = c.instantiate_type(p, source_extends, mapper)
+        }
+        if c.is_type_identical_to(p, source_extends, target_extends) {
+            let source_check = c.conditional(s).check_type
+            let target_check = c.conditional(t).check_type
+            if !c.relater_is_related_to(p, r, source_check, target_check, ast.REC_BOTH, false).is_false()
+                || !c.relater_is_related_to(p, r, target_check, source_check, ast.REC_BOTH, false).is_false() {
+                let source_true = c.get_true_type_from_conditional_type(p, s)
+                if mapper.id != 0 { source_true = c.instantiate_type(p, source_true, mapper) }
+                let target_true = c.get_true_type_from_conditional_type(p, t)
+                let result = c.relater_is_related_to(p, r, source_true, target_true, ast.REC_BOTH, report_errors)
+                if !result.is_false() {
+                    let source_false = c.get_false_type_from_conditional_type(p, s)
+                    let target_false = c.get_false_type_from_conditional_type(p, t)
+                    result = result.and(c.relater_is_related_to(p, r, source_false, target_false, ast.REC_BOTH, report_errors))
+                }
+                if !result.is_false() { return result }
+            }
+        }
+    }
+    // conditionals can be related to one another via normal constraint, as, eg, `A extends B ? O : never` should be assignable to `O`
+    // when `O` is a conditional (`never` is trivially assignable to `O`, as is `O`!).
+    let default_constraint = c.get_default_constraint_of_conditional_type(p, source)
+    if default_constraint.id != 0 {
+        let result = c.relater_is_related_to(p, r, default_constraint, target, ast.REC_SOURCE, report_errors)
+        if !result.is_false() { return result }
+    }
+    // conditionals aren't related to one another via distributive constraint as it is much too inaccurate and allows way
+    // more assignments than are desirable (since it maps the source check type to its constraint, it loses information).
+    if !target_is_conditional && c.has_non_circular_base_constraint(p, source) {
+        let distributive_constraint = c.get_constraint_of_distributive_conditional_type(p, source)
+        if distributive_constraint.id != 0 {
+            c.relater_restore_error_state(p, r, save_error_state)
+            return c.relater_is_related_to(p, r, distributive_constraint, target, ast.REC_SOURCE, report_errors)
+        }
+    }
+    TERNARY_FALSE
+}
+
+/// propertiesRelatedTo, where the target is a tuple and the source an array or a tuple.
+fn Checker.relater_elements_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, report_errors: bool, excluded_properties: [ast.Atom], intersection_state: u32) -> Ternary {
+    let target_tuple = c.target_tuple(target)
+    let source_is_tuple = c.is_tuple_type(p, source)
+    let source_tuple = if source_is_tuple { c.target_tuple(source) } else { TupleType { combined_flags: ast.EF_REST } }
+    if !target_tuple.is_readonly && (c.is_readonly_array_type(p, source) || source_tuple.is_readonly) { return TERNARY_FALSE }
+    let source_arity = c.get_type_reference_arity(p, source)
+    let target_arity = c.get_type_reference_arity(p, target)
+    let source_rest = (source_tuple.combined_flags & ast.EF_REST) != 0
+    let target_has_rest_element = (target_tuple.combined_flags & ast.EF_REST) != 0
+    let target_has_variable_element = (target_tuple.combined_flags & ast.EF_VARIABLE) != 0
+    let source_min_length = source_tuple.min_length
+    let target_min_length = target_tuple.min_length
+    if !source_rest && source_arity < target_min_length {
+        if report_errors { c.relater_report_error(p, r, diag.SOURCE_HAS_0_ELEMENT_S_BUT_TARGET_REQUIRES_1, [.Int(source_arity.to_i64()), .Int(target_min_length.to_i64())]) }
+        return TERNARY_FALSE
+    }
+    if !target_has_variable_element && target_arity < source_min_length {
+        if report_errors { c.relater_report_error(p, r, diag.SOURCE_HAS_0_ELEMENT_S_BUT_TARGET_ALLOWS_ONLY_1, [.Int(source_min_length.to_i64()), .Int(target_arity.to_i64())]) }
+        return TERNARY_FALSE
+    }
+    if !target_has_variable_element && (source_rest || target_arity < source_arity) {
+        if report_errors {
+            if source_min_length < target_min_length {
+                c.relater_report_error(p, r, diag.TARGET_REQUIRES_0_ELEMENT_S_BUT_SOURCE_MAY_HAVE_FEWER, [.Int(target_min_length.to_i64())])
+            } else {
+                c.relater_report_error(p, r, diag.TARGET_ALLOWS_ONLY_0_ELEMENT_S_BUT_SOURCE_MAY_HAVE_MORE, [.Int(target_arity.to_i64())])
+            }
+        }
+        return TERNARY_FALSE
+    }
+    let source_type_arguments = c.get_type_arguments(p, source)
+    let target_type_arguments = c.get_type_arguments(p, target)
+    let target_start_count = c.get_start_element_count(p, c.target(target), ast.EF_NON_REST)
+    let target_end_count = c.get_end_element_count(p, c.target(target), ast.EF_NON_REST)
+    let can_exclude_discriminants = excluded_properties.len() != 0
+    let result = TERNARY_TRUE
+    for source_position in 0..source_arity {
+        let source_flags = if source_is_tuple { c.tuple_element_info(source_tuple, source_position).flags } else { ast.EF_REST }
+        let source_position_from_end = source_arity - 1 - source_position
+        let in_rest = target_has_rest_element && source_position >= target_start_count
+        if !in_rest && source_position >= target_arity {
+            if report_errors { c.relater_report_error(p, r, diag.TARGET_ALLOWS_ONLY_0_ELEMENT_S_BUT_SOURCE_MAY_HAVE_MORE, [.Int(target_arity.to_i64())]) }
+            return TERNARY_FALSE
+        }
+        // Not less than 0: a target with a rest element has more elements than `target_end_count`.
+        let target_position = if in_rest { target_arity - 1 - (if source_position_from_end < target_end_count { source_position_from_end } else { target_end_count }) } else { source_position }
+        let target_flags = c.tuple_element_info(target_tuple, target_position).flags
+        if (target_flags & ast.EF_VARIADIC) != 0 && (source_flags & ast.EF_VARIADIC) == 0 {
+            if report_errors { c.relater_report_error(p, r, diag.SOURCE_PROVIDES_NO_MATCH_FOR_VARIADIC_ELEMENT_AT_POSITION_0_IN_TARGET, [.Int(target_position.to_i64())]) }
+            return TERNARY_FALSE
+        }
+        if (source_flags & ast.EF_VARIADIC) != 0 && (target_flags & ast.EF_VARIABLE) == 0 {
+            if report_errors { c.relater_report_error(p, r, diag.VARIADIC_ELEMENT_AT_POSITION_0_IN_SOURCE_DOES_NOT_MATCH_ELEMENT_AT_POSITION_1_IN_TARGET, [.Int(source_position.to_i64()), .Int(target_position.to_i64())]) }
+            return TERNARY_FALSE
+        }
+        if (target_flags & ast.EF_REQUIRED) != 0 && (source_flags & ast.EF_REQUIRED) == 0 {
+            if report_errors { c.relater_report_error(p, r, diag.SOURCE_PROVIDES_NO_MATCH_FOR_REQUIRED_ELEMENT_AT_POSITION_0_IN_TARGET, [.Int(target_position.to_i64())]) }
+            return TERNARY_FALSE
+        }
+        // We can only exclude discriminant properties if we have not yet encountered a variable-length element.
+        if can_exclude_discriminants {
+            if ((source_flags | target_flags) & ast.EF_VARIABLE) != 0 { can_exclude_discriminants = false }
+            if can_exclude_discriminants && is_excluded(excluded_properties, c.index_name(p, source_position)) { continue }
+        }
+        let source_type = c.remove_missing_type(p, source_type_arguments.at(c, source_position), (source_flags & target_flags & ast.EF_OPTIONAL) != 0)
+        let target_type = target_type_arguments.at(c, target_position)
+        let target_check_type = if (source_flags & ast.EF_VARIADIC) != 0 && (target_flags & ast.EF_REST) != 0 { c.create_array_type(p, target_type) }
+            else { c.remove_missing_type(p, target_type, (target_flags & ast.EF_OPTIONAL) != 0) }
+        let related = c.relater_is_related_to_ex(p, r, source_type, target_check_type, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+        if related.is_false() {
+            if report_errors && (target_arity > 1 || source_arity > 1) {
+                // Go's signed numbers: `source_arity - target_end_count - 1` can be negative.
+                let last = source_arity.to_i64() - target_end_count.to_i64() - 1
+                if in_rest && source_position_from_end >= target_end_count && target_start_count.to_i64() != last {
+                    c.relater_report_error(p, r, diag.TYPE_AT_POSITIONS_0_THROUGH_1_IN_SOURCE_IS_NOT_COMPATIBLE_WITH_TYPE_AT_POSITION_2_IN_TARGET, [.Int(target_start_count.to_i64()), .Int(last), .Int(target_position.to_i64())])
+                } else {
+                    c.relater_report_error(p, r, diag.TYPE_AT_POSITION_0_IN_SOURCE_IS_NOT_COMPATIBLE_WITH_TYPE_AT_POSITION_1_IN_TARGET, [.Int(source_position.to_i64()), .Int(target_position.to_i64())])
+                }
+            }
+            return TERNARY_FALSE
+        }
+        result = result.and(related)
+    }
+    result
+}
+
+/// An error with a property and two types as arguments.
+fn Checker.relater_report_property_error(mut c: Checker, p: ast.Program, move r: Relater, message: diag.Message, move prop: ast.Sym, move source: ast.Ty, move target: ast.Ty) {
+    let prop_text = c.symbol_to_string(p, prop)
+    let source_text = c.type_to_string(p, source, ast.Node {})
+    let target_text = c.type_to_string(p, target, ast.Node {})
+    c.relater_report_error(p, r, message, [.Text(prop_text), .Text(source_text), .Text(target_text)])
 }

@@ -3,120 +3,613 @@ namespace check
 
 // relater.go:4550 Relater.tryElaborateErrorsForPrimitivesAndObjects
 pub fn Checker.relater_try_elaborate_errors_for_primitives_and_objects(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty) {
-    base.todo("check: Relater.tryElaborateErrorsForPrimitivesAndObjects")
+    if source == c.global_string_type && target == c.string_type
+        || source == c.global_number_type && target == c.number_type
+        || source == c.global_boolean_type && target == c.boolean_type
+        || source == c.global_type(p, .ESSymbol) && target == c.es_symbol_type {
+        let target_text = c.type_to_string(p, target, ast.Node {})
+        let source_text = c.type_to_string(p, source, ast.Node {})
+        c.relater_report_error(p, r, diag.X_0_IS_A_PRIMITIVE_BUT_1_IS_A_WRAPPER_OBJECT_PREFER_USING_0_WHEN_POSSIBLE, [.Text(target_text), .Text(source_text)])
+    }
 }
 
 // relater.go:4559 Relater.propertiesIdenticalTo
 pub fn Checker.relater_properties_identical_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, excluded_properties: [ast.Atom]) -> Ternary {
-    base.todo("check: Relater.propertiesIdenticalTo")
+    if (c.flags(source) & ast.TF_OBJECT) == 0 || (c.flags(target) & ast.TF_OBJECT) == 0 { return TERNARY_FALSE }
+    let all_source_properties = c.get_properties_of_object_type(p, source)
+    let source_properties = c.exclude_properties(p, all_source_properties, excluded_properties)
+    let all_target_properties = c.get_properties_of_object_type(p, target)
+    let target_properties = c.exclude_properties(p, all_target_properties, excluded_properties)
+    if source_properties.len() != target_properties.len() { return TERNARY_FALSE }
+    let result = TERNARY_TRUE
+    for i in 0..source_properties.len() {
+        let source_prop = source_properties.at(c, i)
+        let target_prop = c.get_property_of_object_type(p, target, c.sym_name(p, source_prop))
+        if target_prop.id == 0 { return TERNARY_FALSE }
+        let related = c.compare_properties(p, source_prop, target_prop, .Relater(r))
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4583 Relater.signaturesRelatedTo
 pub fn Checker.relater_signatures_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, kind: SignatureKind, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.signaturesRelatedTo")
+    let relation = c.relaters[r.id.to_u64()].relation
+    if relation == RelationKind.Identity { return c.relater_signatures_identical_to(p, r, source, target, kind) }
+    // With respect to signatures, the any_function_type wildcard is a subtype of every other function type.
+    if source == c.any_function_type { return TERNARY_TRUE }
+    if target == c.any_function_type { return TERNARY_FALSE }
+    let source_signatures = c.get_signatures_of_type(p, source, kind)
+    let target_signatures = c.get_signatures_of_type(p, target, kind)
+    if kind == SignatureKind.Construct && source_signatures.len() != 0 && target_signatures.len() != 0 {
+        let s = source_signatures.at(c, 0)
+        let t = target_signatures.at(c, 0)
+        if (c.signature(s).flags & ast.SIG_ABSTRACT) != 0 && (c.signature(t).flags & ast.SIG_ABSTRACT) == 0 {
+            // An abstract constructor type is not assignable to a non-abstract constructor type
+            // as it would otherwise be possible to new an abstract class. Note that the assignability
+            // check we perform for an extends clause excludes construct signatures from the target,
+            // so this check never proceeds.
+            if report_errors { c.relater_report_error(p, r, diag.CANNOT_ASSIGN_AN_ABSTRACT_CONSTRUCTOR_TYPE_TO_A_NON_ABSTRACT_CONSTRUCTOR_TYPE, []) }
+            return TERNARY_FALSE
+        }
+        if !c.relater_constructor_visibilities_are_compatible(p, r, s, t, report_errors) { return TERNARY_FALSE }
+    }
+    let result = TERNARY_TRUE
+    let source_object_flags = c.object_flags(source)
+    let target_object_flags = c.object_flags(target)
+    if (source_object_flags & target_object_flags & ast.OF_INSTANTIATED) != 0 && c.type_symbol(source) == c.type_symbol(target)
+        || (source_object_flags & target_object_flags & ast.OF_REFERENCE) != 0 && c.target(source) == c.target(target) {
+        // We have instantiations of the same anonymous type (which typically will be the type of a
+        // method). Simply do a pairwise comparison of the signatures in the two signature lists instead
+        // of the much more expensive N * M comparison matrix we explore below. We erase type parameters
+        // as they are known to always be the same.
+        for i in 0..target_signatures.len() {
+            let related = c.relater_signature_related_to(p, r, source_signatures.at(c, i), target_signatures.at(c, i), true, report_errors, intersection_state)
+            if related.is_false() { return TERNARY_FALSE }
+            result = result.and(related)
+        }
+        return result
+    }
+    if source_signatures.len() == 1 && target_signatures.len() == 1 {
+        // For simple functions (functions with a single signature) we only erase type parameters for
+        // the comparable relation. Otherwise, if the source signature is generic, we instantiate it
+        // in the context of the target signature before checking the relationship. Ideally we'd do
+        // this regardless of the number of signatures, but the potential costs are prohibitive due
+        // to the quadratic nature of the logic below.
+        let erase_generics = relation == RelationKind.Comparable
+        return c.relater_signature_related_to(p, r, source_signatures.at(c, 0), target_signatures.at(c, 0), erase_generics, report_errors, intersection_state)
+    }
+    for i in 0..target_signatures.len() {
+        let t = target_signatures.at(c, i)
+        let save_error_state = c.relater_get_error_state(p, r)
+        // Only elaborate errors from the first failure
+        let should_elaborate_errors = report_errors
+        let found = false
+        for j in 0..source_signatures.len() {
+            let related = c.relater_signature_related_to(p, r, source_signatures.at(c, j), t, true, should_elaborate_errors, intersection_state)
+            if !related.is_false() {
+                result = result.and(related)
+                c.relater_restore_error_state(p, r, save_error_state)
+                found = true
+                break
+            }
+            should_elaborate_errors = false
+        }
+        if found { continue }
+        if should_elaborate_errors {
+            let source_text = c.type_to_string(p, source, ast.Node {})
+            let signature_text = c.signature_to_string(p, t)
+            c.relater_report_error(p, r, diag.TYPE_0_PROVIDES_NO_MATCH_FOR_THE_SIGNATURE_1, [.Text(source_text), .Text(signature_text)])
+        }
+        return TERNARY_FALSE
+    }
+    result
 }
 
 // relater.go:4660 Relater.constructorVisibilitiesAreCompatible
 pub fn Checker.relater_constructor_visibilities_are_compatible(mut c: Checker, p: ast.Program, move r: Relater, move source_signature: ast.Sig, move target_signature: ast.Sig, report_errors: bool) -> bool {
-    base.todo("check: Relater.constructorVisibilitiesAreCompatible")
+    let source_declaration = c.signature(source_signature).declaration
+    let target_declaration = c.signature(target_signature).declaration
+    if source_declaration.id == 0 || target_declaration.id == 0 { return true }
+    let source_accessibility = c.read(p).modifier_flags(source_declaration) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER
+    let target_accessibility = c.read(p).modifier_flags(target_declaration) & ast.MF_NON_PUBLIC_ACCESSIBILITY_MODIFIER
+    // A public, protected and private signature is assignable to a private signature.
+    if target_accessibility == ast.MF_PRIVATE { return true }
+    // A public and protected signature is assignable to a protected signature.
+    if target_accessibility == ast.MF_PROTECTED && source_accessibility != ast.MF_PRIVATE { return true }
+    // Only a public signature is assignable to public signature.
+    if target_accessibility != ast.MF_PROTECTED && source_accessibility == 0 { return true }
+    if report_errors {
+        let source_text = c.text(std.bytes.of_str(visibility_to_string(p, source_accessibility)))
+        let target_text = c.text(std.bytes.of_str(visibility_to_string(p, target_accessibility)))
+        c.relater_report_error(p, r, diag.CANNOT_ASSIGN_A_0_CONSTRUCTOR_TYPE_TO_A_1_CONSTRUCTOR_TYPE, [.Text(source_text), .Text(target_text)])
+    }
+    false
 }
 
 // relater.go:4685 Relater.signatureRelatedTo
 pub fn Checker.relater_signature_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Sig, move target: ast.Sig, erase: bool, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.signatureRelatedTo")
+    let check_mode = match c.relaters[r.id.to_u64()].relation {
+        .Subtype => ast.SIG_MODE_STRICT_TOP_SIGNATURE,
+        .StrictSubtype => ast.SIG_MODE_STRICT_TOP_SIGNATURE | ast.SIG_MODE_STRICT_ARITY,
+        _ => ast.SIG_MODE_NONE
+    }
+    let s = if erase { c.get_erased_signature(p, source) } else { source }
+    let t = if erase { c.get_erased_signature(p, target) } else { target }
+    c.compare_signatures_related(p, s, t, check_mode, report_errors, r, .RelaterIn { relater: r, intersection_state }, c.report_unreliable_mapper)
 }
 
 // relater.go:4703 Relater.signaturesIdenticalTo
 pub fn Checker.relater_signatures_identical_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, kind: SignatureKind) -> Ternary {
-    base.todo("check: Relater.signaturesIdenticalTo")
+    let source_signatures = c.get_signatures_of_type(p, source, kind)
+    let target_signatures = c.get_signatures_of_type(p, target, kind)
+    if source_signatures.len() != target_signatures.len() { return TERNARY_FALSE }
+    let result = TERNARY_TRUE
+    for i in 0..source_signatures.len() {
+        let related = c.compare_signatures_identical(p, source_signatures.at(c, i), target_signatures.at(c, i), false, false, false, .Relater(r))
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4720 Relater.indexSignaturesRelatedTo
 pub fn Checker.relater_index_signatures_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty, source_is_primitive: bool, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.indexSignaturesRelatedTo")
+    let relation = c.relaters[r.id.to_u64()].relation
+    if relation == RelationKind.Identity { return c.relater_index_signatures_identical_to(p, r, source, target) }
+    let index_infos = c.get_index_infos_of_type(p, target)
+    let target_has_string_index = false
+    for i in 0..index_infos.len() { if c.index_info(index_infos.at(c, i)).key_type == c.string_type { target_has_string_index = true } }
+    let result = TERNARY_TRUE
+    for i in 0..index_infos.len() {
+        let target_info = index_infos.at(c, i)
+        let value_type = c.index_info(target_info).value_type
+        let related = TERNARY_TRUE
+        if !(relation != RelationKind.StrictSubtype && !source_is_primitive && target_has_string_index && (c.flags(value_type) & ast.TF_ANY) != 0) {
+            if c.is_generic_mapped_type(p, source) && target_has_string_index {
+                let template_type = c.get_template_type_from_mapped_type(p, source)
+                related = c.relater_is_related_to(p, r, template_type, value_type, ast.REC_BOTH, report_errors)
+            } else {
+                related = c.relater_type_related_to_index_info(p, r, source, target_info, report_errors, intersection_state)
+            }
+        }
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4745 Relater.typeRelatedToIndexInfo
 pub fn Checker.relater_type_related_to_index_info(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target_info: IndexInfo, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.typeRelatedToIndexInfo")
+    let key_type = c.index_info(target_info).key_type
+    let source_info = c.get_applicable_index_info(p, source, key_type)
+    if source_info.id != 0 { return c.relater_index_info_related_to(p, r, source_info, target_info, report_errors, intersection_state) }
+    // Intersection constituents are never considered to have an inferred index signature. Also, in the strict subtype relation,
+    // only fresh object literals are considered to have inferred index signatures. This ensures { [x: string]: xxx } <: {} but
+    // not vice-versa. Without this rule, those types would be mutual strict subtypes.
+    if (intersection_state & ast.ISTATE_SOURCE) == 0
+        && (c.relaters[r.id.to_u64()].relation != RelationKind.StrictSubtype || (c.object_flags(source) & ast.OF_FRESH_LITERAL) != 0)
+        && c.is_object_type_with_inferable_index(p, source) {
+        return c.relater_members_related_to_index_info(p, r, source, target_info, report_errors, intersection_state)
+    }
+    if report_errors {
+        let key_text = c.type_to_string(p, key_type, ast.Node {})
+        let source_text = c.type_to_string(p, source, ast.Node {})
+        c.relater_report_error(p, r, diag.INDEX_SIGNATURE_FOR_TYPE_0_IS_MISSING_IN_TYPE_1, [.Text(key_text), .Text(source_text)])
+    }
+    TERNARY_FALSE
 }
 
 // relater.go:4766
 pub fn Checker.is_object_type_with_inferable_index(mut c: Checker, p: ast.Program, move t: ast.Ty) -> bool {
-    base.todo("check: isObjectTypeWithInferableIndex")
+    if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(t)
+        for i in 0..types.len() { if !c.is_object_type_with_inferable_index(p, types.at(c, i)) { return false } }
+        return true
+    }
+    let symbol = c.type_symbol(t)
+    if symbol.id != 0 {
+        let flags = c.sym_flags(p, symbol)
+        if (flags & (ast.SF_OBJECT_LITERAL | ast.SF_TYPE_LITERAL | ast.SF_ENUM | ast.SF_VALUE_MODULE)) != 0 && (flags & ast.SF_CLASS) == 0
+            && !c.type_has_call_or_construct_signatures(p, t) { return true }
+    }
+    (c.object_flags(t) & (ast.OF_JS_LITERAL | ast.OF_OBJECT_REST_TYPE)) != 0
+        || (c.object_flags(t) & ast.OF_REVERSE_MAPPED) != 0 && c.is_object_type_with_inferable_index(p, c.reverse_mapped(t).source)
 }
 
 // relater.go:4776 Relater.membersRelatedToIndexInfo
 pub fn Checker.relater_members_related_to_index_info(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target_info: IndexInfo, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.membersRelatedToIndexInfo")
+    let result = TERNARY_TRUE
+    let target_rec = c.index_info(target_info)
+    let key_type = target_rec.key_type
+    let props = if (c.flags(source) & ast.TF_INTERSECTION) != 0 { c.get_properties_of_union_or_intersection_type(p, source) } else { c.get_properties_of_object_type(p, source) }
+    for i in 0..props.len() {
+        let prop = props.at(c, i)
+        // Skip over ignored JSX and symbol-named members
+        if c.is_ignored_jsx_property(p, source, prop) { continue }
+        let name_type = c.get_literal_type_from_property(p, prop, ast.TF_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false)
+        if !c.is_applicable_index_type(p, name_type, key_type) { continue }
+        let t = c.get_non_missing_type_of_symbol(p, prop)
+        if !(c.exact_optional_property_types || (c.flags(t) & ast.TF_UNDEFINED) != 0 || key_type == c.number_type || (c.sym_flags(p, prop) & ast.SF_OPTIONAL) == 0) {
+            t = c.get_type_with_facts(p, t, ast.FACT_NE_UNDEFINED)
+        }
+        let related = c.relater_is_related_to_ex(p, r, t, target_rec.value_type, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+        if related.is_false() {
+            if report_errors {
+                let prop_text = c.symbol_to_string(p, prop)
+                c.relater_report_error(p, r, diag.PROPERTY_0_IS_INCOMPATIBLE_WITH_INDEX_SIGNATURE, [.Text(prop_text)])
+            }
+            return TERNARY_FALSE
+        }
+        result = result.and(related)
+    }
+    let infos = c.get_index_infos_of_type(p, source)
+    for i in 0..infos.len() {
+        let info = infos.at(c, i)
+        if !c.is_applicable_index_type(p, c.index_info(info).key_type, key_type) { continue }
+        let related = c.relater_index_info_related_to(p, r, info, target_info, report_errors, intersection_state)
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    result
 }
 
 // relater.go:4820 Relater.indexInfoRelatedTo
 pub fn Checker.relater_index_info_related_to(mut c: Checker, p: ast.Program, move r: Relater, move source_info: IndexInfo, move target_info: IndexInfo, report_errors: bool, intersection_state: u32) -> Ternary {
-    base.todo("check: Relater.indexInfoRelatedTo")
+    let s = c.index_info(source_info)
+    let t = c.index_info(target_info)
+    let related = c.relater_is_related_to_ex(p, r, s.value_type, t.value_type, ast.REC_BOTH, report_errors, diag.Message.none(), intersection_state)
+    if related.is_false() && report_errors {
+        let source_text = c.type_to_string(p, s.key_type, ast.Node {})
+        if s.key_type == t.key_type {
+            c.relater_report_error(p, r, diag.X_0_INDEX_SIGNATURES_ARE_INCOMPATIBLE, [.Text(source_text)])
+        } else {
+            let target_text = c.type_to_string(p, t.key_type, ast.Node {})
+            c.relater_report_error(p, r, diag.X_0_AND_1_INDEX_SIGNATURES_ARE_INCOMPATIBLE, [.Text(source_text), .Text(target_text)])
+        }
+    }
+    related
 }
 
 // relater.go:4832 Relater.indexSignaturesIdenticalTo
 pub fn Checker.relater_index_signatures_identical_to(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty) -> Ternary {
-    base.todo("check: Relater.indexSignaturesIdenticalTo")
+    let source_infos = c.get_index_infos_of_type(p, source)
+    let target_infos = c.get_index_infos_of_type(p, target)
+    if source_infos.len() != target_infos.len() { return TERNARY_FALSE }
+    for i in 0..target_infos.len() {
+        let t = c.index_info(target_infos.at(c, i))
+        let source_info = c.get_index_info_of_type(p, source, t.key_type)
+        if source_info.id == 0 { return TERNARY_FALSE }
+        let s = c.index_info(source_info)
+        if c.relater_is_related_to(p, r, s.value_type, t.value_type, ast.REC_BOTH, false).is_false() || s.is_readonly != t.is_readonly { return TERNARY_FALSE }
+    }
+    TERNARY_TRUE
 }
 
 // relater.go:4847 Relater.reportErrorResults
 pub fn Checker.relater_report_error_results(mut c: Checker, p: ast.Program, move r: Relater, move original_source: ast.Ty, move original_target: ast.Ty, move source: ast.Ty, move target: ast.Ty, head_message: diag.Message) {
-    base.todo("check: Relater.reportErrorResults")
+    let at = r.id.to_u64()
+    let source_has_base = c.get_single_base_for_non_augmenting_subtype(p, original_source).id != 0
+    let target_has_base = c.get_single_base_for_non_augmenting_subtype(p, original_target).id != 0
+    let s = if c.type_alias(original_source).id != 0 || source_has_base { original_source } else { source }
+    let t = if c.type_alias(original_target).id != 0 || target_has_base { original_target } else { target }
+    let source_is_object = (c.flags(s) & ast.TF_OBJECT) != 0
+    if source_is_object && (c.flags(t) & ast.TF_OBJECT) != 0 { let _ = c.relater_try_elaborate_array_like_errors(p, r, s, t, true) }
+    if source_is_object && (c.flags(t) & ast.TF_PRIMITIVE) != 0 {
+        c.relater_try_elaborate_errors_for_primitives_and_objects(p, r, s, t)
+    } else if c.type_symbol(s).id != 0 && source_is_object && c.global_object_type == s {
+        c.relater_report_error(p, r, diag.THE_OBJECT_TYPE_IS_ASSIGNABLE_TO_VERY_FEW_OTHER_TYPES_DID_YOU_MEAN_TO_USE_THE_ANY_TYPE_INSTEAD, [])
+    } else if (c.object_flags(s) & ast.OF_JSX_ATTRIBUTES) != 0 && (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+        let error_node = c.relaters[at].error_node
+        let target_types = c.types_of(t)
+        let attributes_name = c.atom(p, std.bytes.of_str("IntrinsicAttributes"))
+        let class_attributes_name = c.atom(p, std.bytes.of_str("IntrinsicClassAttributes"))
+        let intrinsic_attributes = c.get_jsx_type(p, attributes_name, error_node)
+        let intrinsic_class_attributes = c.get_jsx_type(p, class_attributes_name, error_node)
+        if !c.is_error_type(p, intrinsic_attributes) && !c.is_error_type(p, intrinsic_class_attributes)
+            && (target_types.contains(c, intrinsic_attributes) || target_types.contains(c, intrinsic_class_attributes)) { return }
+    } else if (c.flags(original_target) & ast.TF_INTERSECTION) != 0 && (c.object_flags(original_target) & ast.OF_IS_NEVER_INTERSECTION) != 0 {
+        let properties = c.get_properties_of_union_or_intersection_type(p, original_target)
+        let message = diag.THE_INTERSECTION_0_WAS_REDUCED_TO_NEVER_BECAUSE_PROPERTY_1_HAS_CONFLICTING_TYPES_IN_SOME_CONSTITUENTS
+        let prop = ast.Sym {}
+        for i in 0..properties.len() { if c.is_discriminant_with_never_type(p, properties.at(c, i)) { prop = properties.at(c, i); break } }
+        if prop.id == 0 {
+            message = diag.THE_INTERSECTION_0_WAS_REDUCED_TO_NEVER_BECAUSE_PROPERTY_1_EXISTS_IN_MULTIPLE_CONSTITUENTS_AND_IS_PRIVATE_IN_SOME
+            for i in 0..properties.len() { if c.is_conflicting_private_property(p, properties.at(c, i)) { prop = properties.at(c, i); break } }
+        }
+        if prop.id != 0 {
+            let target_text = c.type_to_string_ex(p, original_target, ast.Node {}, ast.TFF_NO_TYPE_REDUCTION)
+            let prop_text = c.symbol_to_string(p, prop)
+            c.relater_report_error(p, r, message, [.Text(target_text), .Text(prop_text)])
+        }
+    }
+    c.relater_report_relation_error(p, r, head_message, s, t)
+    let symbol = c.type_symbol(s)
+    if (c.flags(s) & ast.TF_TYPE_PARAMETER) == 0 || symbol.id == 0 { return }
+    let declarations = c.sym_declarations(p, symbol)
+    if declarations.len() == 0 || c.get_constraint_of_type(p, s).id != 0 { return }
+    let synthetic_param = c.clone_type_parameter(p, s)
+    let mapper = c.new_simple_type_mapper(s, synthetic_param)
+    let constraint = c.instantiate_type(p, t, mapper)
+    c.type_parameters[c.as_type_parameter(synthetic_param)].constraint = constraint
+    if c.has_non_circular_base_constraint(p, synthetic_param) {
+        let target_constraint_string = c.type_to_string(p, t, ast.Node {})
+        let related = c.new_diagnostic_for_node(p, declarations.at(c, p, 0), diag.THIS_TYPE_PARAMETER_MIGHT_NEED_AN_EXTENDS_0_CONSTRAINT, [.Text(target_constraint_string)])
+        c.relaters[at].related_info = c.append_diagnostics(c.relaters[at].related_info, related)
+    }
 }
 
 // relater.go:4893 Relater.reportRelationError
 pub fn Checker.relater_report_relation_error(mut c: Checker, p: ast.Program, move r: Relater, message: diag.Message, move source: ast.Ty, move target: ast.Ty) {
-    base.todo("check: Relater.reportRelationError")
+    let at = r.id.to_u64()
+    let s = c.flags(source)
+    let t = c.flags(target)
+    let (source_type, target_type) = c.get_type_names_for_error_display(p, source, target)
+    let generalized_source = source
+    let generalized_source_type = source_type
+    // Don't generalize on 'never' - we really want the original type
+    // to be displayed for use-cases like 'assertNever'.
+    if (t & ast.TF_NEVER) == 0 && c.is_literal_type(p, source) && !c.type_could_have_top_level_singleton_types(p, target) {
+        generalized_source = c.get_base_type_of_literal_type(p, source)
+        generalized_source_type = c.get_type_name_for_error_display(p, generalized_source)
+    }
+    // If `target` is of indexed access type (and `source` it is not), we use the object type of `target` for better error reporting
+    let target_flags = if (t & ast.TF_INDEXED_ACCESS) != 0 && (s & ast.TF_INDEXED_ACCESS) == 0 { c.flags(c.indexed_access(target).object_type) } else { t }
+    if (target_flags & ast.TF_TYPE_PARAMETER) != 0 && target != c.marker_super_type_for_check && target != c.marker_sub_type_for_check {
+        let constraint = c.get_base_constraint_of_type(p, target)
+        if c.is_distributed_type_parameter(p, target) && c.is_type_assignable_to(p, generalized_source, c.type_parameter(target).constraint) {
+            c.relater_report_error(p, r, diag.X_0_IS_ONLY_ASSIGNABLE_TO_THE_NON_DISTRIBUTED_1_BUT_1_HAS_BEEN_DISTRIBUTED_HERE, [.Text(generalized_source_type), .Text(target_type)])
+        } else if constraint.id != 0 && c.is_type_assignable_to(p, generalized_source, constraint) {
+            let constraint_text = c.type_to_string(p, constraint, ast.Node {})
+            c.relater_report_error(p, r, diag.X_0_IS_ASSIGNABLE_TO_THE_CONSTRAINT_OF_TYPE_1_BUT_1_COULD_BE_INSTANTIATED_WITH_A_DIFFERENT_SUBTYPE_OF_CONSTRAINT_2, [.Text(generalized_source_type), .Text(target_type), .Text(constraint_text)])
+        } else if constraint.id != 0 && c.is_type_assignable_to(p, source, constraint) {
+            let constraint_text = c.type_to_string(p, constraint, ast.Node {})
+            c.relater_report_error(p, r, diag.X_0_IS_ASSIGNABLE_TO_THE_CONSTRAINT_OF_TYPE_1_BUT_1_COULD_BE_INSTANTIATED_WITH_A_DIFFERENT_SUBTYPE_OF_CONSTRAINT_2, [.Text(source_type), .Text(target_type), .Text(constraint_text)])
+        } else {
+            c.relaters[at].error_chain = 0 // Only report this error once
+            c.relater_report_error(p, r, diag.X_0_COULD_BE_INSTANTIATED_WITH_AN_ARBITRARY_TYPE_WHICH_COULD_BE_UNRELATED_TO_1, [.Text(target_type), .Text(generalized_source_type)])
+        }
+    }
+    let reported = message
+    if message.is_none() {
+        if c.relaters[at].relation == RelationKind.Comparable {
+            reported = diag.TYPE_0_IS_NOT_COMPARABLE_TO_TYPE_1
+        } else if source_type.view_of(c).eq(target_type.view_of(c)) {
+            reported = diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_TWO_DIFFERENT_TYPES_WITH_THIS_NAME_EXIST_BUT_THEY_ARE_UNRELATED
+        } else if c.exact_optional_property_types && c.get_exact_optional_unassignable_properties(p, source, target).len() != 0 {
+            reported = diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_WITH_EXACTOPTIONALPROPERTYTYPES_COLON_TRUE_CONSIDER_ADDING_UNDEFINED_TO_THE_TYPES_O_f28570250
+        } else {
+            if (s & ast.TF_STRING_LITERAL) != 0 && (t & ast.TF_UNION) != 0 {
+                let suggested_type = c.get_suggested_type_for_nonexistent_string_literal_type(p, source, target)
+                if suggested_type.id != 0 {
+                    let suggested_text = c.type_to_string(p, suggested_type, ast.Node {})
+                    c.relater_report_error(p, r, diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_DID_YOU_MEAN_2, [.Text(generalized_source_type), .Text(target_type), .Text(suggested_text)])
+                    return
+                }
+            }
+            reported = diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1
+        }
+    } else if message == diag.ARGUMENT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_PARAMETER_OF_TYPE_1 && c.exact_optional_property_types
+        && c.get_exact_optional_unassignable_properties(p, source, target).len() > 0 {
+        reported = diag.ARGUMENT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_PARAMETER_OF_TYPE_1_WITH_EXACTOPTIONALPROPERTYTYPES_COLON_TRUE_CONSIDER_ADDING_3b4246565
+    }
+    let next = c.relater_get_chain_message(p, r, 0)
+    // Suppress if next message is an excess property error
+    if is_excess_property_message(next) { return }
+    if next == diag.EXCESSIVE_COMPLEXITY_COMPARING_TYPES_0_AND_1 || next == diag.THE_TYPE_0_IS_READONLY_AND_CANNOT_BE_ASSIGNED_TO_THE_MUTABLE_TYPE_1 {
+        // Suppress if next message is an excessive complexity/stack depth message for source and target or a readonly
+        // vs. mutable error for source and target
+        if c.relater_chain_args_match(p, r, 0, [.Text(generalized_source_type), .Text(target_type)]) { return }
+    } else if next == diag.PROPERTY_0_IS_MISSING_IN_TYPE_1_BUT_REQUIRED_IN_TYPE_2 {
+        // Suppress if next message is a missing property message for source and target and we're not
+        // reporting on conversion or interface implementation
+        if !is_conversion_or_interface_implementation_message(p, reported) && c.relater_chain_args_match(p, r, 1, [.Text(generalized_source_type), .Text(target_type)]) { return }
+    } else if next == diag.TYPE_0_IS_MISSING_THE_FOLLOWING_PROPERTIES_FROM_TYPE_1_COLON_2_AND_3_MORE || next == diag.TYPE_0_IS_MISSING_THE_FOLLOWING_PROPERTIES_FROM_TYPE_1_COLON_2 {
+        if !is_conversion_or_interface_implementation_message(p, reported) && c.relater_chain_args_match(p, r, 0, [.Text(generalized_source_type), .Text(target_type)]) { return }
+    }
+    c.relater_report_error(p, r, reported, [.Text(generalized_source_type), .Text(target_type)])
 }
 
 // relater.go:4974 Relater.reportError
 pub fn Checker.relater_report_error(mut c: Checker, p: ast.Program, move r: Relater, message: diag.Message, args: [Arg]) {
-    base.todo("check: Relater.reportError")
+    let at = r.id.to_u64()
+    if message != diag.TYPES_OF_PROPERTY_0_ARE_INCOMPATIBLE {
+        c.relater_push_error(r, message, args)
+        return
+    }
+    // Suppress if next message is an excess property error
+    if is_excess_property_message(c.relater_get_chain_message(p, r, 0)) { return }
+    // Transform a property incompatibility message for property 'x' followed by some elaboration message
+    // followed by a signature return type incompatibility message into a single return type incompatibility
+    // message for 'x()' or 'x(...)'
+    let head = c.get_property_name_arg(p, args[0])
+    let reported = message
+    let next = c.relater_get_chain_message(p, r, 1)
+    let is_new = next == diag.CONSTRUCT_SIGNATURES_WITH_NO_ARGUMENTS_HAVE_INCOMPATIBLE_RETURN_TYPES_0_AND_1 || next == diag.CONSTRUCT_SIGNATURE_RETURN_TYPES_0_AND_1_ARE_INCOMPATIBLE
+    let is_empty = next == diag.CALL_SIGNATURES_WITH_NO_ARGUMENTS_HAVE_INCOMPATIBLE_RETURN_TYPES_0_AND_1 || next == diag.CONSTRUCT_SIGNATURES_WITH_NO_ARGUMENTS_HAVE_INCOMPATIBLE_RETURN_TYPES_0_AND_1
+    if is_new || is_empty || next == diag.CALL_SIGNATURE_RETURN_TYPES_0_AND_1_ARE_INCOMPATIBLE {
+        let b = std.bytes.Bytes.new()
+        if is_new { b.push_str("new ") }
+        b.push_bytes(head)
+        b.push_str(if is_empty { "()" } else { "(...)" })
+        head = std.bytes.Bytes.into_vec(move b)
+        reported = diag.THE_TYPES_RETURNED_BY_0_ARE_INCOMPATIBLE_BETWEEN_THESE_TYPES
+        c.relater_drop_two_errors(r)
+    }
+    // Transform a property incompatibility message for property 'x' followed by some elaboration message
+    // followed by a property incompatibility message for property 'y' into a single property incompatibility
+    // message for 'x.y'
+    next = c.relater_get_chain_message(p, r, 1)
+    if next == diag.TYPES_OF_PROPERTY_0_ARE_INCOMPATIBLE || next == diag.THE_TYPES_OF_0_ARE_INCOMPATIBLE_BETWEEN_THESE_TYPES
+        || next == diag.THE_TYPES_RETURNED_BY_0_ARE_INCOMPATIBLE_BETWEEN_THESE_TYPES {
+        let second = c.error_chains[c.error_chains[c.relaters[at].error_chain.to_u64()].next.to_u64()]
+        let tail = c.get_property_name_arg(p, second.args.at(c, 0))
+        // Go wraps the head once more if it starts with a quote; after the change above it doesn't.
+        let joined = c.text(add_to_dotted_name(p, head, tail))
+        c.relater_drop_two_errors(r)
+        if reported == diag.TYPES_OF_PROPERTY_0_ARE_INCOMPATIBLE { reported = diag.THE_TYPES_OF_0_ARE_INCOMPATIBLE_BETWEEN_THESE_TYPES }
+        c.relater_push_error(r, reported, [.Text(joined)])
+        return
+    }
+    if reported == message {
+        c.relater_push_error(r, message, args)
+    } else {
+        let text = c.text(head)
+        c.relater_push_error(r, reported, [.Text(text)])
+    }
 }
 
 // relater.go:5022
 pub fn add_to_dotted_name(p: ast.Program, head: [u8], tail: [u8]) -> Vec<u8> {
-    base.todo("check: addToDottedName")
+    let b = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while true {
+        if starts_with_str(tail, pos, "(") { pos += 1 } else if starts_with_str(tail, pos, "new ") { pos += 4 } else { break }
+    }
+    b.push_bytes(tail[0..pos])
+    let is_new = starts_with_str(head, 0, "new ")
+    if is_new { b.push_str("(") }
+    b.push_bytes(head)
+    if is_new { b.push_str(")") }
+    if !starts_with_str(tail, pos, "[") { b.push_str(".") }
+    b.push_bytes(tail[pos..tail.len()])
+    std.bytes.Bytes.into_vec(move b)
 }
 
 // relater.go:5044 Relater.getChainMessage
 pub fn Checker.relater_get_chain_message(c: Checker, p: ast.Program, r: Relater, index: u32) -> diag.Message {
-    base.todo("check: Relater.getChainMessage")
+    let e = c.relaters[r.id.to_u64()].error_chain
+    let left = index
+    while e != 0 {
+        if left == 0 { return c.error_chains[e.to_u64()].message }
+        e = c.error_chains[e.to_u64()].next
+        left -= 1
+    }
+    diag.Message.none()
 }
 
 // relater.go:5060 Relater.chainArgsMatch
-pub fn Checker.relater_chain_args_match(c: Checker, p: ast.Program, r: Relater, args: [Arg]) -> bool {
-    base.todo("check: Relater.chainArgsMatch")
+pub fn Checker.relater_chain_args_match(c: Checker, p: ast.Program, r: Relater, skip: u32, args: [Arg]) -> bool {
+    let chain = c.error_chains[c.relaters[r.id.to_u64()].error_chain.to_u64()].args
+    for i in 0..args.len() { if !c.same_arg(p, args[i], chain.at(c, i.to_u32() + skip)) { return false } }
+    true
 }
 
 // relater.go:5069
-pub fn Checker.get_property_name_arg(mut c: Checker, p: ast.Program, arg: Value) -> ast.Atom {
-    base.todo("check: getPropertyNameArg")
+pub fn Checker.get_property_name_arg(c: Checker, p: ast.Program, arg: Arg) -> Vec<u8> {
+    let s = c.arg_bytes(p, arg)
+    if s.len() == 0 || !(s[0] == '"' || s[0] == '\'' || s[0] == '`') { return s.to_vec() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    b.push_bytes(s)
+    b.push_str("]")
+    std.bytes.Bytes.into_vec(move b)
 }
 
 // relater.go:5077
 pub fn is_conversion_or_interface_implementation_message(p: ast.Program, message: diag.Message) -> bool {
-    base.todo("check: isConversionOrInterfaceImplementationMessage")
+    message == diag.CLASS_0_INCORRECTLY_IMPLEMENTS_INTERFACE_1
+        || message == diag.CLASS_0_INCORRECTLY_IMPLEMENTS_CLASS_1_DID_YOU_MEAN_TO_EXTEND_1_AND_INHERIT_ITS_MEMBERS_AS_A_SUBCLASS
+        || message == diag.CONVERSION_OF_TYPE_0_TO_TYPE_1_MAY_BE_A_MISTAKE_BECAUSE_NEITHER_TYPE_SUFFICIENTLY_OVERLAPS_WITH_THE_OTHER_IF_THIS_WAS__7f8edd5a9
+        || message == diag.ITS_INSTANCE_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT
+        || message == diag.ITS_RETURN_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT
+        || message == diag.ITS_ELEMENT_TYPE_0_IS_NOT_A_VALID_JSX_ELEMENT
 }
 
 // relater.go:5086
 pub fn Checker.chain_depth(c: Checker, p: ast.Program, chain: u32) -> u32 {
-    base.todo("check: chainDepth")
+    let depth: u32 = 0
+    let at = chain
+    while at != 0 {
+        depth += 1
+        at = c.error_chains[at.to_u64()].next
+    }
+    depth
 }
 
 // relater.go:5105
 pub fn Checker.is_type_derived_from(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty) -> bool {
-    base.todo("check: isTypeDerivedFrom")
+    let s = c.flags(source)
+    if (s & ast.TF_UNION) != 0 {
+        let types = c.types_of(source)
+        for i in 0..types.len() { if !c.is_type_derived_from(p, types.at(c, i), target) { return false } }
+        return true
+    }
+    if (c.flags(target) & ast.TF_UNION) != 0 {
+        let types = c.types_of(target)
+        for i in 0..types.len() { if c.is_type_derived_from(p, source, types.at(c, i)) { return true } }
+        return false
+    }
+    if (s & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(source)
+        for i in 0..types.len() { if c.is_type_derived_from(p, types.at(c, i), target) { return true } }
+        return false
+    }
+    if (s & ast.TF_INSTANTIABLE_NON_PRIMITIVE) != 0 {
+        let constraint = c.get_base_constraint_of_type(p, source)
+        return c.is_type_derived_from(p, if constraint.id != 0 { constraint } else { c.unknown_type }, target)
+    }
+    if c.is_empty_anonymous_object_type(p, target) { return (s & (ast.TF_OBJECT | ast.TF_NON_PRIMITIVE)) != 0 }
+    if target == c.global_object_type { return (s & (ast.TF_OBJECT | ast.TF_NON_PRIMITIVE)) != 0 && !c.is_empty_anonymous_object_type(p, source) }
+    if target == c.global_function_type { return (s & ast.TF_OBJECT) != 0 && c.is_function_object_type(p, source) }
+    c.has_base_type(p, source, c.get_target_type(p, target))
+        || c.is_array_type(p, target) && !c.is_readonly_array_type(p, target) && c.is_type_derived_from(p, source, c.global_readonly_array_type)
 }
 
 // relater.go:5136
 pub fn Checker.is_distribution_dependent(mut c: Checker, p: ast.Program, move root: ConditionalRoot) -> bool {
-    base.todo("check: isDistributionDependent")
+    let rec = c.conditional_root(root)
+    rec.is_distributive && (c.is_type_parameter_possibly_referenced(p, rec.check_type, p.conditional_type_true_type(rec.node))
+        || c.is_type_parameter_possibly_referenced(p, rec.check_type, p.conditional_type_false_type(rec.node)))
 }
 
 // relater.go:5140 Relater.traceUnionsOrIntersectionsTooLarge
 pub fn Checker.relater_trace_unions_or_intersections_too_large(mut c: Checker, p: ast.Program, move r: Relater, move source: ast.Ty, move target: ast.Ty) {
-    base.todo("check: Relater.traceUnionsOrIntersectionsTooLarge")
+    // Only writes to Go's tracer.
+}
+
+fn is_excess_property_message(message: diag.Message) -> bool {
+    message == diag.OBJECT_LITERAL_MAY_ONLY_SPECIFY_KNOWN_PROPERTIES_AND_0_DOES_NOT_EXIST_IN_TYPE_1
+        || message == diag.OBJECT_LITERAL_MAY_ONLY_SPECIFY_KNOWN_PROPERTIES_BUT_0_DOES_NOT_EXIST_IN_TYPE_1_DID_YOU_MEAN_TO_WRITE_2
+}
+
+/// Go: `r.errorChain = &ErrorChain{next: r.errorChain, message: message, args: args}`
+fn Checker.relater_push_error(mut c: Checker, move r: Relater, message: diag.Message, args: [Arg]) {
+    let at = r.id.to_u64()
+    let next = c.relaters[at].error_chain
+    let kept = c.args(args)
+    c.relaters[at].error_chain = c.error_chains.len().to_u32()
+    c.error_chains.push(ErrorChainRec { next, message, args: kept })
+}
+
+/// Go: `r.errorChain = r.errorChain.next.next`
+fn Checker.relater_drop_two_errors(mut c: Checker, move r: Relater) {
+    let at = r.id.to_u64()
+    let first = c.error_chains[c.relaters[at].error_chain.to_u64()]
+    c.relaters[at].error_chain = c.error_chains[first.next.to_u64()].next
+}
+
+/// The string of an argument. The callers never have a number.
+fn Checker.arg_bytes(c: Checker, p: ast.Program, arg: Arg) -> [u8] from { c, p } {
+    match arg {
+        .Text(x) => x.view_of(c),
+        .Atom(x) => c.atom_text(p, x),
+        .Int(_) => { assert false; [] }
+    }
+}
+
+/// Go's `==` on two `any`.
+fn Checker.same_arg(c: Checker, p: ast.Program, a: Arg, b: Arg) -> bool {
+    match a {
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        _ => !(b is .Int(_)) && c.arg_bytes(p, a).eq(c.arg_bytes(p, b))
+    }
+}
+
+/// Go: `strings.HasPrefix(s[from:], prefix)`
+fn starts_with_str(s: [u8], from: u64, prefix: str) -> bool {
+    if from + prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() { if s[from + i] != prefix.byte(i) { return false } }
+    true
 }
