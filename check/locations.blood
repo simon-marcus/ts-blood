@@ -3,22 +3,406 @@ namespace check
 
 // checker.go:32764
 pub fn Checker.get_symbol_at_location(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Sym {
-    c.get_symbol_at_location_ex(p, p.get_reparsed_node_for_node(node), true)
+    let at = if c.is_made(node) { node } else { p.get_reparsed_node_for_node(node) }
+    c.get_symbol_at_location_ex(p, at, true)
 }
 
 // checker.go:32777 Checker.getSymbolAtLocation
 pub fn Checker.get_symbol_at_location_ex(mut c: Checker, p: ast.Program, node: ast.Node, ignore_errors: bool) -> ast.Sym {
-    base.todo("check: getSymbolAtLocation")
+    if c.read(p).kind(node) == .SourceFile {
+        if p.file_of(node).is_external_or_common_js_module() {
+            return c.get_merged_symbol(p, c.read(p).symbol(node))
+        }
+        return ast.Sym {}
+    }
+    let parent = c.parent_of(p, node)
+    let grand_parent = c.parent_of(p, parent)
+    if (c.read(p).flags(node) & ast.NF_IN_WITH_STATEMENT) != 0 { return ast.Sym {} }
+    if c.read(p).is_declaration_name_or_import_property_name(node) {
+        let parent_symbol = c.get_symbol_of_declaration(p, parent)
+        if c.read(p).is_import_or_export_specifier(parent) && c.read(p).property_name(parent) == node {
+            return c.get_immediate_aliased_symbol(p, parent_symbol)
+        }
+        return parent_symbol
+    } else if c.read(p).is_literal_computed_property_declaration_name(node) {
+        return c.get_symbol_of_declaration(p, grand_parent)
+    }
+    if c.read(p).is_identifier(node) {
+        if is_in_right_side_of_import_or_export_assignment(p, node) {
+            return c.get_symbol_of_name_or_property_access_expression(p, node)
+        } else if c.read(p).is_binding_element(parent) && c.read(p).is_object_binding_pattern(grand_parent) &&
+            node == c.read(p).property_name(parent) {
+            let type_of_pattern = c.get_type_of_node(p, grand_parent)
+            let text = c.read(p).text(node)
+            let property_declaration = c.get_property_of_type(p, type_of_pattern, text)
+            if property_declaration.id != 0 { return property_declaration }
+        } else if c.read(p).is_meta_property(parent) && c.read(p).name(parent) == node {
+            let keyword_token = c.read(p).meta_property_keyword_token(parent)
+            let node_text = c.read(p).text(node)
+            if keyword_token == .NewKeyword && std.bytes.eq(c.atom_text(p, node_text), "target") {
+                let t = c.check_new_target_meta_property(p, parent)
+                return c.type_symbol(t)
+            }
+            if keyword_token == .ImportKeyword && std.bytes.eq(c.atom_text(p, node_text), "meta") {
+                let t = c.get_global_import_meta_expression_type(p)
+                return c.structured_get_member(p, t, c.atom(p, "meta"))
+            }
+            return ast.Sym {}
+        } else if c.read(p).is_jsdoc_parameter_tag(parent) && c.read(p).name(parent) == node {
+            let source_file = c.read(p).get_source_file_of_node(node)
+            if source_file.id != 0 {
+                let pos = c.read(p).span(node).pos
+                let function_node = p.tree.get_node_at_position(p.file_of(source_file), pos, false)
+                if function_node.id != 0 && c.read(p).is_function_like(function_node) {
+                    let parameters = c.read(p).parameters(function_node)
+                    let count = p.list_len(parameters)
+                    for i in 0..count {
+                        let param = p.list_at(parameters, i)
+                        let param_name = c.read(p).name(param)
+                        if c.read(p).is_identifier(param_name) && c.read(p).text(param_name) == c.read(p).text(node) {
+                            return c.get_symbol_of_node(p, param)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let kind = c.read(p).kind(node)
+    if kind is .Identifier | .PrivateIdentifier | .PropertyAccessExpression | .QualifiedName {
+        if !c.read(p).is_this_in_type_query(node) {
+            return c.get_symbol_of_name_or_property_access_expression(p, node)
+        }
+        // `this` in a type query: fallthrough of Go's switch to ThisKeyword.
+        return c.get_symbol_of_this_or_this_type(p, node, true)
+    }
+    if kind == .ThisKeyword { return c.get_symbol_of_this_or_this_type(p, node, false) }
+    if kind == .ThisType {
+        let t = c.get_type_from_this_type_node(p, node)
+        return c.type_symbol(t)
+    }
+    if kind == .SuperKeyword {
+        let t = c.check_expression(p, node)
+        return c.type_symbol(t)
+    }
+    if kind == .ConstructorKeyword {
+        if parent.id != 0 && c.read(p).kind(parent) == .Constructor {
+            let container = c.parent_of(p, parent)
+            return c.read(p).symbol(container)
+        }
+        return ast.Sym {}
+    }
+    if kind is .StringLiteral | .NoSubstitutionTemplateLiteral {
+        if p.tree.is_external_module_import_equals_declaration(grand_parent) &&
+            p.tree.get_external_module_import_equals_declaration_expression(grand_parent) == node {
+            let import_attributes_type = c.get_import_attributes_type_for_module_specifier(p, node)
+            return c.resolve_external_module_name(p, node, node, ignore_errors, import_attributes_type)
+        }
+        let parent_kind = p.kind(parent)
+        if (parent_kind is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration) &&
+            p.tree.get_external_module_name(parent) == node {
+            let import_attributes_type = c.get_import_attributes_type_for_module_specifier(p, node)
+            return c.resolve_external_module_name(p, node, node, ignore_errors, import_attributes_type)
+        }
+        if p.tree.is_variable_declaration_initialized_to_require(grand_parent) ||
+            p.tree.is_import_call(parent) ||
+            (p.tree.is_literal_type_node(parent) && p.tree.is_literal_import_type_node(grand_parent) &&
+                p.import_type_argument(grand_parent) == parent) {
+            let import_attributes_type = c.get_import_attributes_type_for_module_specifier(p, node)
+            return c.resolve_external_module_name(p, node, node, ignore_errors, import_attributes_type)
+        }
+        if p.tree.is_call_expression(parent) && p.tree.is_bindable_object_define_property_call(parent) {
+            let args = p.arguments(parent)
+            if p.list_len(args) > 1 && p.list_at(args, 1) == node {
+                return c.get_symbol_of_declaration(p, parent)
+            }
+        }
+    }
+    if kind is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral {
+        // index access
+        let object_type = ast.Ty {}
+        if p.tree.is_element_access_expression(parent) {
+            if p.element_access_expression_argument_expression(parent) == node {
+                object_type = c.get_type_of_expression(p, p.expression(parent))
+            }
+        } else if p.tree.is_literal_type_node(parent) && p.tree.is_indexed_access_type_node(grand_parent) {
+            object_type = c.get_type_from_type_node(p, p.indexed_access_type_object_type(grand_parent))
+        }
+        if object_type.id != 0 {
+            return c.get_property_of_type(p, object_type, c.read(p).text(node))
+        }
+        return ast.Sym {}
+    }
+    if kind is .DefaultKeyword | .FunctionKeyword | .EqualsGreaterThanToken | .ClassKeyword {
+        return c.get_symbol_of_node(p, parent)
+    }
+    if kind == .ImportType {
+        if p.tree.is_literal_import_type_node(node) {
+            let argument = p.import_type_argument(node)
+            let literal = p.literal_type_literal(argument)
+            return c.get_symbol_at_location_ex(p, literal, ignore_errors)
+        }
+        return ast.Sym {}
+    }
+    if kind == .ExportKeyword {
+        if p.tree.is_export_assignment(parent) {
+            let symbol = p.symbol(parent)
+            assert symbol.id != 0
+            return symbol
+        }
+        return ast.Sym {}
+    }
+    if kind == .ImportKeyword {
+        if p.tree.is_import_phase_meta_property(parent) { return ast.Sym {} }
+        if p.tree.is_meta_property(parent) {
+            let t = c.check_meta_property_keyword(p, parent)
+            return c.type_symbol(t)
+        }
+        return ast.Sym {}
+    }
+    if kind == .NewKeyword {
+        if p.tree.is_meta_property(parent) {
+            let t = c.check_meta_property_keyword(p, parent)
+            return c.type_symbol(t)
+        }
+        return ast.Sym {}
+    }
+    if kind == .InstanceOfKeyword {
+        if p.tree.is_binary_expression(parent) {
+            let right = p.binary_expression_right(parent)
+            let t = c.get_type_of_expression(p, right)
+            let has_instance_method_type = c.get_symbol_has_instance_method_of_object_type(p, t)
+            if has_instance_method_type.id != 0 && c.type_symbol(has_instance_method_type).id != 0 {
+                return c.type_symbol(has_instance_method_type)
+            }
+            return c.type_symbol(t)
+        }
+        return ast.Sym {}
+    }
+    if kind == .MetaProperty {
+        let t = c.check_expression(p, node)
+        return c.type_symbol(t)
+    }
+    if kind == .JsxNamespacedName {
+        if p.tree.is_jsx_tag_name(node) && is_jsx_intrinsic_tag_name(p, node) {
+            let symbol = c.get_intrinsic_tag_symbol(p, parent)
+            if symbol == c.unknown_symbol { return ast.Sym {} }
+            return symbol
+        }
+        return ast.Sym {}
+    }
+    ast.Sym {}
+}
+
+/// The `this` case of getSymbolAtLocation, also reached from `this` in a type query and from `this` types.
+priv fn Checker.get_symbol_of_this_or_this_type(mut c: Checker, p: ast.Program, node: ast.Node, from_type_query: bool) -> ast.Sym {
+    if !from_type_query {
+        let container = c.get_this_container(p, node, false, false)
+        if c.read(p).is_function_like(container) {
+            let sig = c.get_signature_from_declaration(p, container)
+            let this_parameter = c.sig_this_parameter(sig)
+            if this_parameter.id != 0 { return this_parameter }
+        }
+        if c.read(p).is_in_expression_context(node) {
+            let t = c.check_expression(p, node)
+            return c.type_symbol(t)
+        }
+    }
+    let t = c.get_type_from_this_type_node(p, node)
+    c.type_symbol(t)
 }
 
 // checker.go:32963
-pub fn Checker.get_symbol_of_name_or_property_access_expression(mut c: Checker, p: ast.Program, name: ast.Node) -> ast.Sym {
-    base.todo("check: getSymbolOfNameOrPropertyAccessExpression")
+pub fn Checker.get_symbol_of_name_or_property_access_expression(mut c: Checker, p: ast.Program, name_in: ast.Node) -> ast.Sym {
+    let name = name_in
+    if c.read(p).is_declaration_name(name) {
+        return c.get_symbol_of_node(p, c.parent_of(p, name))
+    }
+    if c.read(p).kind(c.parent_of(p, name)) == .ExportAssignment && c.read(p).is_entity_name_expression(name) {
+        // Even an entity name expression that doesn't resolve as an entityname may still typecheck as a property access expression
+        let success = c.resolve_entity_name(p, name, ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE | ast.SF_ALIAS, true, false, ast.Node {})
+        if success.id != 0 && success != c.unknown_symbol { return success }
+    } else if c.read(p).is_entity_name(name) && is_in_right_side_of_import_or_export_assignment(p, name) {
+        // Since we already checked for ExportAssignment, this really could only be an Import
+        let import_equals_declaration = c.read(p).find_ancestor_kind(name, .ImportEqualsDeclaration)
+        assert import_equals_declaration.id != 0
+        return c.get_symbol_of_part_of_right_hand_side_of_import_equals(p, name)
+    }
+    if c.read(p).is_entity_name(name) {
+        let possible_import_node = is_import_type_qualifier_part(p, name)
+        if possible_import_node.id != 0 {
+            let _ = c.get_type_from_type_node(p, possible_import_node)
+            let sym = c.get_resolved_symbol_or_nil(p, name)
+            return if sym == c.unknown_symbol { ast.Sym {} } else { sym }
+        }
+    }
+    while c.read(p).is_right_side_of_qualified_name_or_property_access(name) {
+        name = c.parent_of(p, name)
+    }
+    if is_in_name_of_expression_with_type_arguments_or_heritage_type_reference(p, name) {
+        let meaning = ast.SF_NONE
+        let parent = c.parent_of(p, name)
+        if c.read(p).kind(parent) is .ExpressionWithTypeArguments | .TypeReference {
+            // A heritage element name may appear in type space, value space, or both;
+            // ensure the meaning matches its context.
+            meaning = if c.read(p).is_part_of_type_node(name) { ast.SF_TYPE } else { ast.SF_VALUE }
+            // In a class 'extends' clause we are also looking for a value.
+            if p.tree.is_expression_with_type_arguments_in_class_extends_clause(parent) {
+                meaning = meaning | ast.SF_VALUE
+            }
+        } else {
+            meaning = ast.SF_NAMESPACE
+        }
+        meaning = meaning | ast.SF_ALIAS
+        let entity_name_symbol = ast.Sym {}
+        if c.read(p).is_entity_name_expression(name) {
+            entity_name_symbol = c.resolve_entity_name(p, name, meaning, true, false, ast.Node {})
+        }
+        if entity_name_symbol.id != 0 { return entity_name_symbol }
+    }
+    if c.read(p).is_expression_node(name) {
+        if p.tree.node_is_missing(name) { return ast.Sym {} }
+        let is_jsdoc = p.tree.is_jsdoc_name_reference_context(name)
+        if c.read(p).is_identifier(name) {
+            if c.read(p).is_jsx_tag_name(name) && is_jsx_intrinsic_tag_name(p, name) {
+                let symbol = c.get_intrinsic_tag_symbol(p, c.parent_of(p, name))
+                return if symbol == c.unknown_symbol { ast.Sym {} } else { symbol }
+            }
+            let meaning = if is_jsdoc { ast.SF_VALUE | ast.SF_TYPE | ast.SF_NAMESPACE } else { ast.SF_VALUE }
+            let location = if is_jsdoc { c.read(p).get_host_signature_from_jsdoc(name) } else { ast.Node {} }
+            let result = c.resolve_entity_name(p, name, meaning, true, true, location)
+            if result.id == 0 && is_jsdoc {
+                let container = c.read(p).find_ancestor(name) { n => p.tree.is_class_or_interface_like(n) }
+                if container.id != 0 {
+                    let symbol = c.get_symbol_of_declaration(p, container)
+                    // Handle unqualified references to class static members and class or interface instance members
+                    let exports = c.get_exports_of_symbol(p, symbol)
+                    let name_text = c.read(p).text(name)
+                    let found = c.get_symbol(p, exports, name_text, meaning)
+                    let merged = c.get_merged_symbol(p, found)
+                    if merged.id != 0 { return merged }
+                    let declared = c.get_declared_type_of_symbol(p, symbol)
+                    return c.get_property_of_type(p, declared, name_text)
+                }
+            }
+            return result
+        } else if c.read(p).is_private_identifier(name) {
+            return c.get_symbol_for_private_identifier_expression(p, name)
+        } else if c.read(p).is_property_access_expression(name) || c.read(p).is_qualified_name(name) {
+            let resolved = c.symbol_node_links.get(name.id)
+            if resolved.id != 0 { return resolved }
+            if c.read(p).is_property_access_expression(name) {
+                let _ = c.check_property_access_expression(p, name, ast.MODE_NORMAL, false)
+                if c.symbol_node_links.get(name.id).id == 0 && !c.read(p).is_private_identifier(c.read(p).name(name)) {
+                    let expression = c.read(p).expression(name)
+                    let expression_type = c.check_expression_cached(p, expression)
+                    let name_node = c.read(p).name(name)
+                    let name_type = c.get_literal_type_from_property_name(p, name_node)
+                    let index_symbol = c.get_applicable_index_symbol(p, expression_type, name_type)
+                    c.symbol_node_links.set(name.id, index_symbol)
+                }
+            } else {
+                let _ = c.check_qualified_name(p, name, ast.MODE_NORMAL)
+            }
+            let resolved_after = c.symbol_node_links.get(name.id)
+            if resolved_after.id == 0 && is_jsdoc && c.read(p).is_qualified_name(name) {
+                return c.resolve_jsdoc_member_name(p, name)
+            }
+            return resolved_after
+        }
+    } else if c.read(p).is_entity_name(name) && is_type_reference_identifier(p, name) {
+        let parent = c.parent_of(p, name)
+        let meaning = if c.read(p).kind(parent) == .TypeReference { ast.SF_TYPE } else { ast.SF_NAMESPACE }
+        let symbol = c.resolve_entity_name(p, name, meaning, true, true, ast.Node {})
+        if symbol.id != 0 && symbol != c.unknown_symbol { return symbol }
+        if c.read(p).is_name_of_heritage_clause_type_reference(name) { return ast.Sym {} }
+        return c.get_unresolved_symbol_for_entity_name(p, name)
+    }
+    if c.read(p).kind(c.parent_of(p, name)) == .TypePredicate {
+        return c.resolve_entity_name(p, name, ast.SF_FUNCTION_SCOPED_VARIABLE, true, false, ast.Node {})
+    }
+    ast.Sym {}
 }
 
 // checker.go:33113
 pub fn Checker.get_type_of_node(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getTypeOfNode")
+    if c.read(p).is_source_file(node) && !p.file_of(node).is_external_or_common_js_module() {
+        return c.error_type
+    }
+    if (c.read(p).flags(node) & ast.NF_IN_WITH_STATEMENT) != 0 { return c.error_type }
+    let (class_decl, is_implements) = c.read(p).try_get_class_implementing_or_extending_heritage_clause_element(node)
+    let class_type = ast.Ty {}
+    if class_decl.id != 0 {
+        let class_symbol = c.get_symbol_of_declaration(p, class_decl)
+        class_type = c.get_declared_type_of_class_or_interface(p, class_symbol)
+    }
+    if c.read(p).is_part_of_type_node(node) {
+        let type_from_type_node = c.get_type_from_type_node(p, node)
+        if class_type.id != 0 {
+            let this_type = c.interface(class_type).this_type
+            return c.get_type_with_this_argument(p, type_from_type_node, this_type, false)
+        }
+        return type_from_type_node
+    }
+    if c.read(p).is_expression_node(node) { return c.get_regular_type_of_expression(p, node) }
+    if class_type.id != 0 && !is_implements {
+        // A SyntaxKind.ExpressionWithTypeArguments is considered a type node, except when it occurs in the
+        // extends clause of a class. We handle that case here.
+        let base_types = c.get_base_types(p, class_type)
+        if base_types.len() != 0 {
+            let base_type = base_types.at(c, 0)
+            let this_type = c.interface(class_type).this_type
+            return c.get_type_with_this_argument(p, base_type, this_type, false)
+        }
+        return c.error_type
+    }
+    if c.read(p).is_type_declaration(node) {
+        // In this case, we call getSymbolOfDeclaration instead of getSymbolAtLocation because it is a declaration
+        let symbol = c.get_symbol_of_declaration(p, node)
+        return c.get_declared_type_of_symbol(p, symbol)
+    }
+    if c.read(p).is_type_declaration_name(node) {
+        let symbol = c.get_symbol_at_location_ex(p, node, false)
+        if symbol.id != 0 { return c.get_declared_type_of_symbol(p, symbol) }
+        return c.error_type
+    }
+    if c.read(p).is_binding_element(node) {
+        let t = c.get_type_for_variable_like_declaration(p, node, true, ast.MODE_NORMAL)
+        if t.id != 0 { return t }
+        return c.error_type
+    }
+    if c.read(p).is_declaration(node) {
+        // In this case, we call getSymbolOfDeclaration instead of getSymbolAtLocation because it is a declaration
+        let symbol = c.get_symbol_of_declaration(p, node)
+        if symbol.id != 0 { return c.get_type_of_symbol(p, symbol) }
+        return c.error_type
+    }
+    if c.read(p).is_declaration_name_or_import_property_name(node) {
+        let symbol = c.get_symbol_at_location_ex(p, node, false)
+        if symbol.id != 0 { return c.get_type_of_symbol(p, symbol) }
+        return c.error_type
+    }
+    if c.read(p).is_binding_pattern(node) {
+        let parent = c.parent_of(p, node)
+        let t = c.get_type_for_variable_like_declaration(p, parent, true, ast.MODE_NORMAL)
+        if t.id != 0 { return t }
+        return c.error_type
+    }
+    if is_in_right_side_of_import_or_export_assignment(p, node) {
+        let symbol = c.get_symbol_at_location_ex(p, node, false)
+        if symbol.id != 0 {
+            let declared_type = c.get_declared_type_of_symbol(p, symbol)
+            if !c.is_error_type(p, declared_type) { return declared_type }
+            return c.get_type_of_symbol(p, symbol)
+        }
+    }
+    let parent = c.parent_of(p, node)
+    if c.read(p).is_meta_property(parent) && c.read(p).meta_property_keyword_token(parent) == c.read(p).kind(node) {
+        return c.check_meta_property_keyword(p, parent)
+    }
+    if c.read(p).is_import_attributes(node) {
+        return c.check_import_attributes_expression(p, node)
+    }
+    c.error_type
 }
 
 // checker.go:33225
@@ -28,23 +412,27 @@ pub fn Checker.get_this_type_of_object_literal_from_contextual_type(mut c: Check
     while t.id != 0 {
         let this_type = c.get_this_type_from_contextual_type(p, t)
         if this_type.id != 0 { return this_type }
-        if p.kind(p.parent(literal)) != .PropertyAssignment { break }
-        literal = p.parent(p.parent(literal))
-        t = c.get_apparent_type_of_contextual_type(p, literal, 0)
+        let parent = c.parent_of(p, literal)
+        if c.read(p).kind(parent) != .PropertyAssignment { break }
+        literal = c.parent_of(p, parent)
+        t = c.get_apparent_type_of_contextual_type(p, literal, ast.CTX_NONE)
     }
     ast.Ty {}
 }
 
 // checker.go:33242
 pub fn Checker.get_this_type_from_contextual_type(mut c: Checker, p: ast.Program, t: ast.Ty) -> ast.Ty {
-    c.map_type(p, t, { c, p, u =>
-        if (c.flags(u) & ast.TF_INTERSECTION) == 0 { return c.get_this_type_argument(p, u) }
-        let types = c.types_of(u)
-        for i in 0..types.len() {
-            let arg = c.get_this_type_argument(p, types.at(c, i))
-            if arg.id != 0 { return arg }
+    c.map_type(p, t, { c, p, t =>
+        if (c.flags(t) & ast.TF_INTERSECTION) != 0 {
+            let types = c.types_of(t)
+            for i in 0..types.len() {
+                let type_arg = c.get_this_type_argument(p, types.at(c, i))
+                if type_arg.id != 0 { return type_arg }
+            }
+            ast.Ty {}
+        } else {
+            c.get_this_type_argument(p, t)
         }
-        ast.Ty {}
     })
 }
 
@@ -59,36 +447,100 @@ pub fn Checker.get_this_type_argument(mut c: Checker, p: ast.Program, t: ast.Ty)
 // checker.go:33265
 pub fn Checker.get_applicable_index_infos(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty) -> IndexInfos {
     let infos = c.get_index_infos_of_type(p, t)
-    let result = IndexInfos {}
+    if infos.len() == 0 { return infos }
+    let result: Vec<IndexInfo> = []
     for i in 0..infos.len() {
         let info = infos.at(c, i)
-        if c.is_applicable_index_type(p, key_type, c.index_info(info).key_type) { result = c.append_index_infos(result, info) }
+        let info_key_type = c.index_info(info).key_type
+        if c.is_applicable_index_type(p, key_type, info_key_type) { result.push(info) }
     }
-    result
+    c.index_infos(result)
 }
 
 // checker.go:33269
 pub fn Checker.get_applicable_index_symbol(mut c: Checker, p: ast.Program, t: ast.Ty, key_type: ast.Ty) -> ast.Sym {
-    base.todo("check: getApplicableIndexSymbol")
+    let info = c.get_applicable_index_info(p, t, key_type)
+    if info.id != 0 && info != c.any_base_type_index_info {
+        if c.index_info(info).index_symbol.id == 0 {
+            let declarations: Vec<ast.Node> = []
+            let declaration = c.index_info(info).declaration
+            if declaration.id != 0 {
+                declarations.push(declaration)
+            } else {
+                let infos = c.get_index_infos_of_type(p, t)
+                for i in 0..infos.len() {
+                    let other_info = c.index_info(infos.at(c, i))
+                    if other_info.declaration.id != 0 && c.is_applicable_index_type(p, key_type, other_info.key_type) {
+                        declarations.push(other_info.declaration)
+                    }
+                }
+            }
+            if declarations.len() != 0 {
+                let symbol = c.new_symbol(ast.SF_PROPERTY, ast.ATOM_INTERNAL_INDEX)
+                let check_flags = c.sym_check_flags(symbol)
+                c.set_sym_check_flags(symbol, check_flags | ast.CF_INDEX_SYMBOL)
+                c.set_sym_declarations(symbol, c.nodes(declarations))
+                c.set_sym_value_declaration(symbol, declarations[0])
+                c.set_sym_parent(symbol, c.type_symbol(t))
+                let at = c.value_symbol_links.place(symbol.id)
+                c.value_symbol_links.rows[at].resolved_type = c.index_info(info).value_type
+                c.index_info_records[info.id.to_u64()].index_symbol = symbol
+            }
+        }
+        return c.index_info(info).index_symbol
+    }
+    ast.Sym {}
 }
 
 // checker.go:33298
-pub fn Checker.get_regular_type_of_expression(mut c: Checker, p: ast.Program, expr: ast.Node) -> ast.Ty {
-    let n = if p.tree.is_right_side_of_qualified_name_or_property_access(expr) { p.parent(expr) } else { expr }
-    c.get_regular_type_of_literal_type(p, c.get_type_of_expression(p, n))
+pub fn Checker.get_regular_type_of_expression(mut c: Checker, p: ast.Program, expr_in: ast.Node) -> ast.Ty {
+    let expr = expr_in
+    if c.read(p).is_right_side_of_qualified_name_or_property_access(expr) { expr = c.parent_of(p, expr) }
+    let t = c.get_type_of_expression(p, expr)
+    c.get_regular_type_of_literal_type(p, t)
 }
 
 // checker.go:33305
 pub fn Checker.contains_arguments_reference(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
-    base.todo("check: containsArgumentsReference")
+    let body = c.read(p).body(node)
+    if body.id == 0 { return false }
+    let key = id_key(node.id)
+    if c.cached_arguments_referenced.has(key) { return c.cached_arguments_referenced.get(key) }
+    let contains_arguments = c.contains_arguments_in_node(p, body)
+    c.cached_arguments_referenced.set(key, contains_arguments)
+    contains_arguments
+}
+priv fn Checker.contains_arguments_in_node(mut c: Checker, p: ast.Program, node: ast.Node) -> bool {
+    if node.id == 0 { return false }
+    let kind = c.read(p).kind(node)
+    if kind == .Identifier {
+        let args_name = c.sym_name(p, c.arguments_symbol)
+        return c.read(p).text(node) == args_name && c.is_arguments_symbol(p, c.get_resolved_symbol(p, node))
+    }
+    if kind is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor {
+        let name = c.read(p).name(node)
+        if c.read(p).is_computed_property_name(name) { return c.contains_arguments_in_node(p, name) }
+    } else if kind is .PropertyAccessExpression | .ElementAccessExpression {
+        return c.contains_arguments_in_node(p, c.read(p).expression(node))
+    } else if kind == .PropertyAssignment {
+        return c.contains_arguments_in_node(p, c.read(p).initializer(node))
+    }
+    if node_starts_new_lexical_environment(p, node) || c.read(p).is_part_of_type_node(node) { return false }
+    let children = c.read(p).children(node)
+    loop {
+        let child = c.read(p).next_child(mut children)
+        if child.id == 0 { return false }
+        if c.contains_arguments_in_node(p, child) { return true }
+    }
 }
 
 // checker.go:33342
 pub fn Checker.get_type_at_location(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    c.get_type_of_node(p, p.get_reparsed_node_for_node(node))
+    let at = if c.is_made(node) { node } else { p.get_reparsed_node_for_node(node) }
+    c.get_type_of_node(p, at)
 }
 
 // checker.go:33350
 pub fn Checker.get_aliased_symbol(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Sym {
-    base.todo("check: GetAliasedSymbol")
+    c.resolve_alias(p, symbol)
 }
