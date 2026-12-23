@@ -3,275 +3,1193 @@ namespace check
 
 // relater.go:1341
 pub fn Checker.get_variances(mut c: Checker, p: ast.Program, move t: ast.Ty) -> Variances {
-    base.todo("check: getVariances")
+    // Arrays and tuples are known to be covariant, no need to spend time computing this.
+    if t == c.global_array_type || t == c.global_readonly_array_type || (c.object_flags(t) & ast.OF_TUPLE) != 0 { return c.array_variances() }
+    c.get_variances_worker(p, c.type_symbol(t), c.interface_type_parameters(t))
 }
 
 // relater.go:1349
 pub fn Checker.get_alias_variances(mut c: Checker, p: ast.Program, move symbol: ast.Sym) -> Variances {
-    base.todo("check: getAliasVariances")
+    c.get_variances_worker(p, symbol, c.type_alias_links.get(symbol.id).type_parameters)
 }
 
 // relater.go:1358
 pub fn Checker.get_variances_worker(mut c: Checker, p: ast.Program, move symbol: ast.Sym, move type_parameters: Tys) -> Variances {
-    base.todo("check: getVariancesWorker")
+    let links = c.variance_links.place(symbol.id)
+    if c.variance_links.rows[links].first == 0 {
+        let stack_index = c.get_variance_stack_index(p, symbol)
+        if stack_index < 0 {
+            let save_resolution_start = c.resolution_start
+            if c.variance_stack.len() == 0 { c.resolution_start = c.type_resolutions.len().to_u32() }
+            c.variance_stack.push(VarianceStackEntry { symbol, type_parameters })
+            let variances: Vec<u32> = Vec.with_capacity(type_parameters.len().to_u64())
+            for i in 0..type_parameters.len() {
+                let tp = type_parameters.at(c, i)
+                let modifiers = c.get_type_parameter_modifiers(p, tp)
+                let variance: u32 = 0
+                if (modifiers & ast.MF_OUT) != 0 {
+                    variance = if (modifiers & ast.MF_IN) != 0 { ast.VAR_INVARIANT } else { ast.VAR_COVARIANT }
+                } else if (modifiers & ast.MF_IN) != 0 {
+                    variance = ast.VAR_CONTRAVARIANT
+                } else {
+                    let save_reliability_flags = c.reliability_flags
+                    c.reliability_flags = 0
+                    // We first compare instantiations where the type parameter is replaced with
+                    // marker types that have a known subtype relationship. From this we can infer
+                    // invariance, covariance, contravariance or bivariance.
+                    let type_with_super = c.create_marker_type(p, symbol, tp, c.marker_super_type)
+                    let type_with_sub = c.create_marker_type(p, symbol, tp, c.marker_sub_type)
+                    if c.is_type_assignable_to(p, type_with_sub, type_with_super) { variance = ast.VAR_COVARIANT }
+                    if c.is_type_assignable_to(p, type_with_super, type_with_sub) { variance |= ast.VAR_CONTRAVARIANT }
+                    // If the instantiations appear to be related bivariantly it may be because the
+                    // type parameter is independent (i.e. it isn't witnessed anywhere in the generic
+                    // type). To determine this we compare instantiations where the type parameter is
+                    // replaced with marker types that are known to be unrelated.
+                    if variance == ast.VAR_BIVARIANT {
+                        let type_with_other = c.create_marker_type(p, symbol, tp, c.marker_other_type)
+                        if c.is_type_assignable_to(p, type_with_other, type_with_super) { variance = ast.VAR_INDEPENDENT }
+                    }
+                    if (c.reliability_flags & ast.REL_REPORTS_UNMEASURABLE) != 0 { variance |= ast.VAR_UNMEASURABLE }
+                    if (c.reliability_flags & ast.REL_REPORTS_UNRELIABLE) != 0 { variance |= ast.VAR_UNRELIABLE }
+                    c.reliability_flags = save_reliability_flags
+                }
+                // If variance computation was restarted due to a circularity we may have already
+                // computed variances for this generic type. If so, we exit early.
+                if c.variance_links.rows[links].count != 0 { break }
+                variances.push(variance)
+            }
+            // Store the results unless a restarted computation has already stored them.
+            if c.variance_links.rows[links].count == 0 {
+                let first = c.variances.len().to_u32()
+                for v in variances { c.variances.push(v) }
+                c.variance_links.rows[links] = Variances { first, count: variances.len().to_u32() }
+            }
+            c.variance_stack.truncate(c.variance_stack.len() - 1)
+            if c.variance_stack.len() == 0 { c.resolution_start = save_resolution_start }
+        } else {
+            // We've detected a circularity. Since we may compute different variances depending on where
+            // we enter a circularity, we find the generic type with the "smallest" symbol in the circular
+            // region of the variance stack and restart the computation from there if necessary. This
+            // ensures stable results for circular generic types.
+            let start = stack_index.to_u64()
+            let min_index = start
+            for i in start + 1..c.variance_stack.len() {
+                if c.compare_symbols(p, c.variance_stack[i].symbol, c.variance_stack[min_index].symbol) == Ordering.Less { min_index = i }
+            }
+            if min_index > start {
+                let entry = c.variance_stack[min_index]
+                let save_variance_stack = std.mem.replace(mut c.variance_stack, [])
+                let _ = c.get_variances_worker(p, entry.symbol, entry.type_parameters)
+                c.variance_stack = move save_variance_stack
+            }
+            // Store an empty list to mark that we can't compute variances for this type. We treat type
+            // parameters as co-variant in this case.
+            if c.variance_links.rows[links].count == 0 { c.variance_links.rows[links] = Variances { first: 1, count: 0 } }
+        }
+    }
+    c.variance_links.rows[links]
 }
 
 // relater.go:1461
 pub fn Checker.get_variance_stack_index(c: Checker, p: ast.Program, symbol: ast.Sym) -> i32 {
-    base.todo("check: getVarianceStackIndex")
+    for i in 0..c.variance_stack.len() { if c.variance_stack[i].symbol == symbol { return i.to_i32() } }
+    -1
 }
 
 // relater.go:1470
 pub fn Checker.create_marker_type(mut c: Checker, p: ast.Program, move symbol: ast.Sym, move source: ast.Ty, move target: ast.Ty) -> ast.Ty {
-    base.todo("check: createMarkerType")
+    let mapper = c.new_simple_type_mapper(source, target)
+    let t = c.get_declared_type_of_symbol(p, symbol)
+    if c.is_error_type(p, t) { return t }
+    let result = ast.Ty {}
+    if (c.sym_flags(p, symbol) & ast.SF_TYPE_ALIAS) != 0 {
+        let arguments = c.instantiate_types(p, c.type_alias_links.get(symbol.id).type_parameters, mapper)
+        result = c.get_type_alias_instantiation(p, symbol, arguments, TypeAlias {})
+    } else {
+        let arguments = c.instantiate_types(p, c.interface_type_parameters(t), mapper)
+        result = c.create_type_reference(t, arguments)
+    }
+    c.marker_types.add(id_key(result.id))
+    result
 }
 
 // relater.go:1486
 pub fn Checker.is_marker_type(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: isMarkerType")
+    c.marker_types.has(id_key(t.id))
 }
 
 // relater.go:1490
 pub fn Checker.get_type_parameter_modifiers(c: Checker, p: ast.Program, tp: ast.Ty) -> u32 {
-    base.todo("check: getTypeParameterModifiers")
+    let flags: u32 = 0
+    let symbol = c.type_symbol(tp)
+    if symbol.id != 0 {
+        let declarations = c.sym_declarations(p, symbol)
+        for i in 0..declarations.len() { flags |= c.read(p).modifier_flags(declarations.at(c, p, i)) }
+    }
+    flags & (ast.MF_IN | ast.MF_OUT | ast.MF_CONST)
 }
 
 // relater.go:1502
 pub fn Checker.has_covariant_void_argument(c: Checker, p: ast.Program, type_arguments: Tys, variances: Variances) -> bool {
-    base.todo("check: hasCovariantVoidArgument")
+    for i in 0..variances.count {
+        if (variances.at(c, i) & ast.VAR_VARIANCE_MASK) == ast.VAR_COVARIANT && (c.flags(type_arguments.at(c, i)) & ast.TF_VOID) != 0 { return true }
+    }
+    false
 }
 
 // relater.go:1511
 pub fn Checker.is_signature_assignable_to(mut c: Checker, p: ast.Program, move source: ast.Sig, move target: ast.Sig, ignore_return_types: bool) -> bool {
-    base.todo("check: isSignatureAssignableTo")
+    let check_mode = if ignore_return_types { ast.SIG_MODE_IGNORE_RETURN_TYPES } else { ast.SIG_MODE_NONE }
+    !c.compare_signatures_related(p, source, target, check_mode, false, Relater {}, .Assignable, ast.Mapper {}).is_false()
 }
 
 // relater.go:1515
 pub fn Checker.compare_signatures_related(mut c: Checker, p: ast.Program, move source: ast.Sig, move target: ast.Sig, check_mode: u32, report_errors: bool, move error_reporter: Relater, compare_types: TypeComparer, move report_unreliable_markers: ast.Mapper) -> Ternary {
-    base.todo("check: compareSignaturesRelated")
+    if source == target { return TERNARY_TRUE }
+    if !((check_mode & ast.SIG_MODE_STRICT_TOP_SIGNATURE) != 0 && c.is_top_signature(p, source)) && c.is_top_signature(p, target) { return TERNARY_TRUE }
+    if (check_mode & ast.SIG_MODE_STRICT_TOP_SIGNATURE) != 0 && c.is_top_signature(p, source) && !c.is_top_signature(p, target) { return TERNARY_FALSE }
+    let target_count = c.get_parameter_count(p, target).to_i32()
+    let source_has_more_parameters = false
+    if !c.has_effective_rest_parameter(p, target) {
+        source_has_more_parameters = if (check_mode & ast.SIG_MODE_STRICT_ARITY) != 0 {
+            c.has_effective_rest_parameter(p, source) || c.get_parameter_count(p, source).to_i32() > target_count
+        } else {
+            c.get_min_argument_count(p, source) > target_count
+        }
+    }
+    if source_has_more_parameters {
+        if report_errors && (check_mode & ast.SIG_MODE_STRICT_ARITY) == 0 {
+            // the second condition should be redundant, because there is no error reporting when comparing signatures by strict arity
+            // since it is only done for subtype reduction
+            let min_argument_count = c.get_min_argument_count(p, source)
+            c.relater_report_error(p, error_reporter, diag.TARGET_SIGNATURE_PROVIDES_TOO_FEW_ARGUMENTS_EXPECTED_0_OR_MORE_BUT_GOT_1, [.Int(min_argument_count.to_i64()), .Int(target_count.to_i64())])
+        }
+        return TERNARY_FALSE
+    }
+    let s = source
+    let t = target
+    let type_parameters = c.sig_type_parameters(s)
+    if type_parameters.len() != 0 && type_parameters != c.sig_type_parameters(t) {
+        t = c.get_canonical_signature(p, t)
+        s = c.instantiate_signature_in_context_of(p, s, t, InferenceContext {}, compare_types)
+    }
+    let source_count = c.get_parameter_count(p, s).to_i32()
+    let source_rest_type = c.get_non_array_rest_type(p, s)
+    let target_rest_type = c.get_non_array_rest_type(p, t)
+    let has_rest_type = source_rest_type.id != 0 || target_rest_type.id != 0
+    if has_rest_type { let _ = c.instantiate_type(p, if source_rest_type.id != 0 { source_rest_type } else { target_rest_type }, report_unreliable_markers) }
+    let declaration = c.signature(t).declaration
+    let kind = if declaration.id != 0 { c.read(p).kind(declaration) } else { ast.Kind.Unknown }
+    let strict_variance = (check_mode & ast.SIG_MODE_CALLBACK) == 0 && c.strict_function_types && !(kind is .MethodDeclaration | .MethodSignature | .Constructor)
+    let result = TERNARY_TRUE
+    let source_this_type = c.get_this_type_of_signature(p, s)
+    if source_this_type.id != 0 && source_this_type != c.void_type {
+        let target_this_type = c.get_this_type_of_signature(p, t)
+        if target_this_type.id != 0 {
+            // void sources are assignable to anything.
+            let related = TERNARY_FALSE
+            if !strict_variance { related = c.apply_type_comparer(p, compare_types, source_this_type, target_this_type, false) }
+            if related.is_false() { related = c.apply_type_comparer(p, compare_types, target_this_type, source_this_type, report_errors) }
+            if related.is_false() {
+                if report_errors { c.relater_report_error(p, error_reporter, diag.THE_THIS_TYPES_OF_EACH_SIGNATURE_ARE_INCOMPATIBLE, []) }
+                return TERNARY_FALSE
+            }
+            result = result.and(related)
+        }
+    }
+    let param_count = if has_rest_type == (source_count < target_count) { source_count } else { target_count }
+    let rest_index = if has_rest_type { param_count - 1 } else { -1 }
+    for i in 0..param_count {
+        let source_type = if i == rest_index { c.get_rest_or_any_type_at_position(p, s, i) } else { c.try_get_type_at_position(p, s, i) }
+        let target_type = if i == rest_index { c.get_rest_or_any_type_at_position(p, t, i) } else { c.try_get_type_at_position(p, t, i) }
+        if source_type.id == 0 || target_type.id == 0 || source_type == target_type && (check_mode & ast.SIG_MODE_STRICT_ARITY) == 0 { continue }
+        // In order to ensure that any generic type Foo<T> is at least co-variant with respect to T no matter
+        // how Foo uses T, we need to relate parameters bi-variantly (given that parameters are input positions,
+        // they naturally relate only contra-variantly). However, if the source and target parameters both have
+        // function types with a single call signature, we know we are relating two callback parameters. In
+        // that case it is sufficient to only relate the parameters of the signatures co-variantly because,
+        // similar to return values, callback parameters are output positions. This means that a Promise<T>,
+        // where T is used only in callback parameter positions, will be co-variant (as opposed to bi-variant)
+        // with respect to T.
+        let source_sig = ast.Sig {}
+        let target_sig = ast.Sig {}
+        if (check_mode & ast.SIG_MODE_CALLBACK) == 0 && !c.is_instantiated_generic_parameter(p, s, i) {
+            let non_nullable = c.get_non_nullable_type(p, source_type)
+            source_sig = c.get_single_call_signature(p, non_nullable)
+        }
+        if (check_mode & ast.SIG_MODE_CALLBACK) == 0 && !c.is_instantiated_generic_parameter(p, t, i) {
+            let non_nullable = c.get_non_nullable_type(p, target_type)
+            target_sig = c.get_single_call_signature(p, non_nullable)
+        }
+        let callbacks = source_sig.id != 0 && target_sig.id != 0 && c.get_type_predicate_of_signature(p, source_sig).id == 0
+            && c.get_type_predicate_of_signature(p, target_sig).id == 0
+            && c.get_type_facts(p, source_type, ast.FACT_IS_UNDEFINED_OR_NULL) == c.get_type_facts(p, target_type, ast.FACT_IS_UNDEFINED_OR_NULL)
+        let related = TERNARY_FALSE
+        if callbacks {
+            let mode = check_mode & ast.SIG_MODE_STRICT_ARITY | (if strict_variance { ast.SIG_MODE_STRICT_CALLBACK } else { ast.SIG_MODE_BIVARIANT_CALLBACK })
+            related = c.compare_signatures_related(p, target_sig, source_sig, mode, report_errors, error_reporter, compare_types, report_unreliable_markers)
+        } else {
+            if (check_mode & ast.SIG_MODE_CALLBACK) == 0 && !strict_variance { related = c.apply_type_comparer(p, compare_types, source_type, target_type, false) }
+            if related.is_false() { related = c.apply_type_comparer(p, compare_types, target_type, source_type, report_errors) }
+        }
+        // With strict arity, (x: number | undefined) => void is a subtype of (x?: number | undefined) => void
+        if !related.is_false() && (check_mode & ast.SIG_MODE_STRICT_ARITY) != 0 && i >= c.get_min_argument_count(p, s) && i < c.get_min_argument_count(p, t)
+            && !c.apply_type_comparer(p, compare_types, source_type, target_type, false).is_false() { related = TERNARY_FALSE }
+        if related.is_false() {
+            if report_errors {
+                let source_name = c.get_parameter_name_at_position(p, s, i)
+                let target_name = c.get_parameter_name_at_position(p, t, i)
+                c.relater_report_error(p, error_reporter, diag.TYPES_OF_PARAMETERS_0_AND_1_ARE_INCOMPATIBLE, [.Atom(source_name), .Atom(target_name)])
+            }
+            return TERNARY_FALSE
+        }
+        result = result.and(related)
+    }
+    if (check_mode & ast.SIG_MODE_IGNORE_RETURN_TYPES) != 0 { return result }
+    // If a signature resolution is already in-flight, skip issuing a circularity error
+    // here and just use the `any` type directly
+    let target_return_type = c.get_non_circular_return_type_of_signature(p, t)
+    if target_return_type == c.void_type || target_return_type == c.any_type { return result }
+    let source_return_type = c.get_non_circular_return_type_of_signature(p, s)
+    // The following block preserves behavior forbidding boolean returning functions from being assignable to type guard returning functions
+    let target_type_predicate = c.get_type_predicate_of_signature(p, t)
+    if target_type_predicate.id != 0 {
+        let source_type_predicate = c.get_type_predicate_of_signature(p, s)
+        if source_type_predicate.id != 0 {
+            return result.and(c.compare_type_predicate_related_to(p, source_type_predicate, target_type_predicate, report_errors, error_reporter, compare_types))
+        }
+        if c.type_predicate(target_type_predicate).kind is .Identifier | .This {
+            if report_errors {
+                let text = c.signature_to_string(p, s)
+                c.relater_report_error(p, error_reporter, diag.SIGNATURE_0_MUST_BE_A_TYPE_PREDICATE, [.Text(text)])
+            }
+            return TERNARY_FALSE
+        }
+        return result
+    }
+    // When relating callback signatures, we still need to relate return types bi-variantly as otherwise
+    // the containing type wouldn't be co-variant. For example, interface Foo<T> { add(cb: () => T): void }
+    // wouldn't be co-variant for T without this rule.
+    let related = TERNARY_FALSE
+    if (check_mode & ast.SIG_MODE_BIVARIANT_CALLBACK) != 0 { related = c.apply_type_comparer(p, compare_types, target_return_type, source_return_type, false) }
+    if related.is_false() { related = c.apply_type_comparer(p, compare_types, source_return_type, target_return_type, report_errors) }
+    result = result.and(related)
+    if result.is_false() && report_errors {
+        // The errors reported here serve as markers that trigger error chain reduction in relater_report_error.
+        // The markers are elided in the final diagnostic chain and never actually reported.
+        let is_construct = (c.signature(s).flags & ast.SIG_CONSTRUCT) != 0
+        let message = if c.signature(s).parameters.len() == 0 && c.signature(t).parameters.len() == 0 {
+            if is_construct { diag.CONSTRUCT_SIGNATURES_WITH_NO_ARGUMENTS_HAVE_INCOMPATIBLE_RETURN_TYPES_0_AND_1 } else { diag.CALL_SIGNATURES_WITH_NO_ARGUMENTS_HAVE_INCOMPATIBLE_RETURN_TYPES_0_AND_1 }
+        } else if is_construct { diag.CONSTRUCT_SIGNATURE_RETURN_TYPES_0_AND_1_ARE_INCOMPATIBLE } else { diag.CALL_SIGNATURE_RETURN_TYPES_0_AND_1_ARE_INCOMPATIBLE }
+        let source_text = c.type_to_string(p, source_return_type, ast.Node {})
+        let target_text = c.type_to_string(p, target_return_type, ast.Node {})
+        c.relater_report_error(p, error_reporter, message, [.Text(source_text), .Text(target_text)])
+    }
+    result
 }
 
 // relater.go:1699
 pub fn Checker.compare_type_predicate_related_to(mut c: Checker, p: ast.Program, move source: TypePredicate, move target: TypePredicate, report_errors: bool, move error_reporter: Relater, compare_types: TypeComparer) -> Ternary {
-    base.todo("check: compareTypePredicateRelatedTo")
+    let a = c.type_predicate(source)
+    let b = c.type_predicate(target)
+    if a.kind != b.kind {
+        if report_errors {
+            c.relater_report_error(p, error_reporter, diag.A_THIS_BASED_TYPE_GUARD_IS_NOT_COMPATIBLE_WITH_A_PARAMETER_BASED_TYPE_GUARD, [])
+            c.report_type_predicate_error(p, error_reporter, source, target)
+        }
+        return TERNARY_FALSE
+    }
+    if a.kind is .Identifier | .AssertsIdentifier && a.parameter_index != b.parameter_index {
+        if report_errors {
+            c.relater_report_error(p, error_reporter, diag.PARAMETER_0_IS_NOT_IN_THE_SAME_POSITION_AS_PARAMETER_1, [.Atom(a.parameter_name), .Atom(b.parameter_name)])
+            c.report_type_predicate_error(p, error_reporter, source, target)
+        }
+        return TERNARY_FALSE
+    }
+    let related = if a.t == b.t { TERNARY_TRUE } else if a.t.id != 0 && b.t.id != 0 { c.apply_type_comparer(p, compare_types, a.t, b.t, report_errors) } else { TERNARY_FALSE }
+    if related.is_false() && report_errors { c.report_type_predicate_error(p, error_reporter, source, target) }
+    related
 }
 
 // relater.go:1732
 pub fn Checker.is_top_signature(mut c: Checker, p: ast.Program, move s: ast.Sig) -> bool {
-    base.todo("check: isTopSignature")
+    let extra = c.sig_extra(s)
+    let parameters = c.signature(s).parameters
+    if extra.type_parameters.len() != 0 || parameters.len() != 1 || !c.signature_has_rest_parameter(p, s) { return false }
+    if extra.this_parameter.id != 0 {
+        let this_type = c.get_type_of_parameter(p, extra.this_parameter)
+        if !c.is_type_any(p, this_type) { return false }
+    }
+    let param_type = c.get_type_of_parameter(p, parameters.at(c, 0))
+    let rest_type = if c.is_array_type(p, param_type) { c.get_type_arguments(p, param_type).at(c, 0) } else { param_type }
+    if (c.flags(rest_type) & (ast.TF_ANY | ast.TF_NEVER)) == 0 { return false }
+    let return_type = c.get_return_type_of_signature(p, s)
+    (c.flags(return_type) & ast.TF_ANY_OR_UNKNOWN) != 0
 }
 
 // relater.go:1750
 pub fn Checker.get_parameter_count(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> u32 {
-    base.todo("check: getParameterCount")
+    let parameters = c.signature(signature).parameters
+    let length = parameters.len()
+    if c.signature_has_rest_parameter(p, signature) {
+        let rest_type = c.get_type_of_symbol(p, parameters.at(c, length - 1))
+        if c.is_tuple_type(p, rest_type) {
+            let tuple = c.target_tuple(rest_type)
+            return length + tuple.fixed_length - (if (tuple.combined_flags & ast.EF_VARIABLE) != 0 { 0 } else { 1 })
+        }
+    }
+    length
 }
 
 // relater.go:1761
 pub fn Checker.get_min_argument_count(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> i32 {
-    base.todo("check: getMinArgumentCount")
+    c.get_min_argument_count_ex(p, signature, ast.MAC_NONE)
 }
 
 // relater.go:1765
 pub fn Checker.get_min_argument_count_ex(mut c: Checker, p: ast.Program, move signature: ast.Sig, flags: u32) -> i32 {
-    base.todo("check: getMinArgumentCountEx")
+    let strong_arity_for_untyped_js = (flags & ast.MAC_STRONG_ARITY_FOR_UNTYPED_JS) != 0
+    let void_is_non_optional = (flags & ast.MAC_VOID_IS_NON_OPTIONAL) != 0
+    let sig = c.signature(signature)
+    if !void_is_non_optional && sig.resolved_min_argument_count != -1 { return sig.resolved_min_argument_count }
+    let min_argument_count: i32 = -1
+    if c.signature_has_rest_parameter(p, signature) {
+        let rest_type = c.get_type_of_symbol(p, sig.parameters.at(c, sig.parameters.len() - 1))
+        if c.is_tuple_type(p, rest_type) {
+            let tuple = c.target_tuple(rest_type)
+            let required_count = tuple.fixed_length
+            for i in 0..tuple.element_count {
+                if (c.tuple_element_info(tuple, i).flags & ast.EF_REQUIRED) == 0 { required_count = i; break }
+            }
+            if required_count > 0 { min_argument_count = (sig.parameters.len() - 1 + required_count).to_i32() }
+        }
+    }
+    if min_argument_count == -1 {
+        if !strong_arity_for_untyped_js && (sig.flags & ast.SIG_IS_UNTYPED_SIGNATURE_IN_JS_FILE) != 0 { return 0 }
+        min_argument_count = sig.min_argument_count
+    }
+    if void_is_non_optional { return min_argument_count }
+    let i = min_argument_count - 1
+    while i >= 0 {
+        let t = c.get_type_at_position(p, signature, i)
+        if !(c.some_type(p, t, { c, _, t => (c.flags(t) & ast.TF_VOID) != 0 })) { break }
+        min_argument_count = i
+        i -= 1
+    }
+    c.signatures[signature.id.to_u64()].resolved_min_argument_count = min_argument_count
+    min_argument_count
 }
 
 // relater.go:1806
 pub fn Checker.has_effective_rest_parameter(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> bool {
-    base.todo("check: hasEffectiveRestParameter")
+    if !c.signature_has_rest_parameter(p, signature) { return false }
+    let parameters = c.signature(signature).parameters
+    let rest_type = c.get_type_of_symbol(p, parameters.at(c, parameters.len() - 1))
+    !c.is_tuple_type(p, rest_type) || (c.target_tuple(rest_type).combined_flags & ast.EF_VARIABLE) != 0
 }
 
 // relater.go:1814
 pub fn Checker.get_type_at_position(mut c: Checker, p: ast.Program, move signature: ast.Sig, pos: i32) -> ast.Ty {
-    base.todo("check: getTypeAtPosition")
+    let t = c.try_get_type_at_position(p, signature, pos)
+    if t.id != 0 { t } else { c.any_type }
 }
 
 // relater.go:1822
 pub fn Checker.try_get_type_at_position(mut c: Checker, p: ast.Program, move signature: ast.Sig, pos: i32) -> ast.Ty {
-    base.todo("check: tryGetTypeAtPosition")
+    let parameters = c.signature(signature).parameters
+    let has_rest = c.signature_has_rest_parameter(p, signature)
+    let param_count = parameters.len().to_i32() - (if has_rest { 1 } else { 0 })
+    if pos < param_count { return c.get_type_of_parameter(p, parameters.at(c, pos.to_u32())) }
+    if has_rest {
+        // We want to return the value undefined for an out of bounds parameter position,
+        // so we need to check bounds here before calling get_indexed_access_type (which
+        // otherwise would return the type 'undefined').
+        let rest_type = c.get_type_of_symbol(p, parameters.at(c, param_count.to_u32()))
+        let index = pos - param_count
+        if !c.is_tuple_type(p, rest_type) || (c.target_tuple(rest_type).combined_flags & ast.EF_VARIABLE) != 0 || index < c.target_tuple(rest_type).fixed_length.to_i32() {
+            let index_type = c.get_number_literal_type(index.to_f64())
+            return c.get_indexed_access_type(p, rest_type, index_type)
+        }
+    }
+    ast.Ty {}
 }
 
 // relater.go:1843
 pub fn Checker.get_rest_or_any_type_at_position(mut c: Checker, p: ast.Program, move source: ast.Sig, pos: i32) -> ast.Ty {
-    base.todo("check: getRestOrAnyTypeAtPosition")
+    let rest_type = c.get_rest_type_at_position(p, source, pos, false)
+    if rest_type.id != 0 {
+        let element_type = c.get_element_type_of_array_type(p, rest_type)
+        if element_type.id != 0 && c.is_type_any(p, element_type) { return c.any_type }
+    }
+    rest_type
 }
 
 // relater.go:1853
 pub fn Checker.get_rest_type_at_position(mut c: Checker, p: ast.Program, move source: ast.Sig, pos: i32, readonly: bool) -> ast.Ty {
-    base.todo("check: getRestTypeAtPosition")
+    let parameter_count = c.get_parameter_count(p, source).to_i32()
+    let min_argument_count = c.get_min_argument_count(p, source)
+    let rest_type = c.get_effective_rest_type(p, source)
+    if rest_type.id != 0 && pos >= parameter_count - 1 {
+        if pos == parameter_count - 1 { return rest_type }
+        let element_type = c.get_indexed_access_type(p, rest_type, c.number_type)
+        return c.create_array_type(p, element_type)
+    }
+    let length = parameter_count - pos
+    if length <= 0 { return c.create_tuple_type_ex(p, Tys {}, [], readonly) }
+    let types: Vec<ast.Ty> = Vec.with_capacity(length.to_u64())
+    let infos: Vec<TupleElementInfo> = Vec.with_capacity(length.to_u64())
+    for i in 0..length {
+        let flags = ast.EF_VARIADIC
+        if rest_type.id == 0 || i < length - 1 {
+            types.push(c.get_type_at_position(p, source, i + pos))
+            flags = if i + pos < min_argument_count { ast.EF_REQUIRED } else { ast.EF_OPTIONAL }
+        } else {
+            types.push(rest_type)
+        }
+        infos.push(TupleElementInfo { flags, labeled_declaration: c.get_nameable_declaration_at_position(p, source, (i + pos).to_u32()) })
+    }
+    let list = c.tys(types)
+    c.create_tuple_type_ex(p, list, infos, readonly)
 }
 
 // relater.go:1884
 pub fn Checker.get_nameable_declaration_at_position(mut c: Checker, p: ast.Program, move signature: ast.Sig, pos: u32) -> ast.Node {
-    base.todo("check: getNameableDeclarationAtPosition")
+    let parameters = c.signature(signature).parameters
+    let has_rest = c.signature_has_rest_parameter(p, signature)
+    let param_count = parameters.len() - (if has_rest { 1 } else { 0 })
+    if pos < param_count {
+        let decl = c.sym_value_declaration(p, parameters.at(c, pos))
+        return if decl.id != 0 && c.is_valid_declaration_for_tuple_label(p, decl) { decl } else { ast.Node {} }
+    }
+    if has_rest {
+        let rest_parameter = parameters.at(c, param_count)
+        let rest_type = c.get_type_of_symbol(p, rest_parameter)
+        if c.is_tuple_type(p, rest_type) {
+            let tuple = c.target_tuple(rest_type)
+            let index = pos - param_count
+            return if index < tuple.element_count { c.tuple_element_info(tuple, index).labeled_declaration } else { ast.Node {} }
+        }
+        let decl = c.sym_value_declaration(p, rest_parameter)
+        if decl.id != 0 && c.is_valid_declaration_for_tuple_label(p, decl) { return decl }
+    }
+    ast.Node {}
 }
 
 // relater.go:1911
 pub fn Checker.is_valid_declaration_for_tuple_label(c: Checker, p: ast.Program, d: ast.Node) -> bool {
-    base.todo("check: isValidDeclarationForTupleLabel")
+    let r = c.read(p)
+    r.is_named_tuple_member(d) || r.is_parameter_declaration(d) && r.name(d).id != 0 && r.is_identifier(r.name(d))
 }
 
 // relater.go:1915
 pub fn Checker.get_non_array_rest_type(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> ast.Ty {
-    base.todo("check: getNonArrayRestType")
+    let rest_type = c.get_effective_rest_type(p, signature)
+    if rest_type.id != 0 && !c.is_array_type(p, rest_type) && !c.is_type_any(p, rest_type) { rest_type } else { ast.Ty {} }
 }
 
 // relater.go:1923
 pub fn Checker.get_effective_rest_type(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> ast.Ty {
-    base.todo("check: getEffectiveRestType")
+    if c.signature_has_rest_parameter(p, signature) {
+        let parameters = c.signature(signature).parameters
+        let rest_type = c.get_type_of_symbol(p, parameters.at(c, parameters.len() - 1))
+        if !c.is_tuple_type(p, rest_type) { return if c.is_type_any(p, rest_type) { c.any_array_type } else { rest_type } }
+        let tuple = c.target_tuple(rest_type)
+        if (tuple.combined_flags & ast.EF_VARIABLE) != 0 { return c.slice_tuple_type(p, rest_type, tuple.fixed_length, 0) }
+    }
+    ast.Ty {}
 }
 
 // relater.go:1939
 pub fn Checker.slice_tuple_type(mut c: Checker, p: ast.Program, move t: ast.Ty, index: u32, end_skip_count: u32) -> ast.Ty {
-    base.todo("check: sliceTupleType")
+    let target = c.target_tuple(t)
+    let arity = c.get_type_reference_arity(p, t)
+    if index > target.fixed_length {
+        let rest_array_type = c.get_rest_array_type_of_tuple_type(p, t)
+        return if rest_array_type.id != 0 { rest_array_type } else { c.create_tuple_type(p, Tys {}) }
+    }
+    if index + end_skip_count >= arity { return c.create_tuple_type(p, Tys {}) }
+    let end_index = arity - end_skip_count
+    let infos: Vec<TupleElementInfo> = Vec.with_capacity((end_index - index).to_u64())
+    for i in index..end_index { infos.push(c.tuple_element_info(target, i)) }
+    let types = c.get_type_arguments(p, t).slice(index, end_index)
+    c.create_tuple_type_ex(p, types, infos, false)
 }
 
 // relater.go:1954
 pub fn Checker.get_known_keys_of_tuple_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getKnownKeysOfTupleType")
+    let tuple = c.target_tuple(t)
+    let keys: Vec<ast.Ty> = Vec.with_capacity(tuple.fixed_length.to_u64() + 1)
+    for i in 0..tuple.fixed_length {
+        let name = c.index_name(p, i)
+        keys.push(c.get_string_literal_type(name))
+    }
+    let array_type = if tuple.is_readonly { c.global_readonly_array_type } else { c.global_array_type }
+    keys.push(c.get_index_type(p, array_type))
+    c.get_union_type(p, keys)
 }
 
 // relater.go:1964
 pub fn Checker.get_rest_array_type_of_tuple_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getRestArrayTypeOfTupleType")
+    let rest_type = c.get_rest_type_of_tuple_type(p, t)
+    if rest_type.id != 0 { c.create_array_type(p, rest_type) } else { ast.Ty {} }
 }
 
 // relater.go:1971
 pub fn Checker.get_this_type_of_signature(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> ast.Ty {
-    base.todo("check: getThisTypeOfSignature")
+    let this_parameter = c.sig_this_parameter(signature)
+    if this_parameter.id != 0 { c.get_type_of_symbol(p, this_parameter) } else { ast.Ty {} }
 }
 
 // relater.go:1978
 pub fn Checker.is_instantiated_generic_parameter(mut c: Checker, p: ast.Program, move signature: ast.Sig, pos: i32) -> bool {
-    base.todo("check: isInstantiatedGenericParameter")
+    let target = c.signature(signature).target
+    if target.id == 0 { return false }
+    let t = c.try_get_type_at_position(p, target, pos)
+    t.id != 0 && c.is_generic_type(p, t)
 }
 
 // relater.go:1986
 pub fn Checker.get_parameter_name_at_position(mut c: Checker, p: ast.Program, move signature: ast.Sig, pos: i32) -> ast.Atom {
-    base.todo("check: getParameterNameAtPosition")
+    let parameters = c.signature(signature).parameters
+    let param_count = parameters.len().to_i32() - (if c.signature_has_rest_parameter(p, signature) { 1 } else { 0 })
+    if pos < param_count { return c.sym_name(p, parameters.at(c, pos.to_u32())) }
+    let rest_parameter = parameters.at(c, param_count.to_u32())
+    let rest_type = c.get_type_of_symbol(p, rest_parameter)
+    if c.is_tuple_type(p, rest_type) {
+        let index = (pos - param_count).to_u32()
+        return c.get_tuple_element_label(p, c.tuple_element_info(c.target_tuple(rest_type), index), rest_parameter, index)
+    }
+    c.sym_name(p, rest_parameter)
 }
 
 // relater.go:2000
 pub fn Checker.get_tuple_element_label(mut c: Checker, p: ast.Program, element_info: TupleElementInfo, move rest_symbol: ast.Sym, index: u32) -> ast.Atom {
-    base.todo("check: getTupleElementLabel")
+    if element_info.labeled_declaration.id != 0 {
+        let r = c.read(p)
+        return r.text(r.name(element_info.labeled_declaration))
+    }
+    if rest_symbol.id != 0 {
+        let declaration = c.sym_value_declaration(p, rest_symbol)
+        if declaration.id != 0 && c.read(p).is_parameter_declaration(declaration) {
+            return c.get_tuple_element_label_from_binding_element(p, declaration, index, element_info.flags)
+        }
+        return c.name_with_index(p, c.sym_name(p, rest_symbol), index)
+    }
+    let root = c.atom(p, "arg")
+    c.name_with_index(p, root, index)
 }
 
 // relater.go:2016
 pub fn Checker.get_tuple_element_label_from_binding_element(mut c: Checker, p: ast.Program, move node: ast.Node, index: u32, element_flags: u32) -> ast.Atom {
-    base.todo("check: getTupleElementLabelFromBindingElement")
+    let r = c.read(p)
+    let name = r.name(node)
+    if name.id != 0 {
+        let has_dots = r.dot_dot_dot_token(node).id != 0
+        if r.is_identifier(name) {
+            let text = r.text(name)
+            // given
+            //   (...[x, y, ...z]: [number, number, ...number[]]) => ...
+            // this produces
+            //   (x: number, y: number, ...z: number[]) => ...
+            // which preserves rest elements of 'z'
+
+            // given
+            //   (...[x, y, ...z]: [number, number, ...[...number[], number]]) => ...
+            // this produces
+            //   (x: number, y: number, ...z: number[], z_1: number) => ...
+            // which preserves rest elements of z but gives distinct numbers to fixed elements of 'z'
+            if has_dots { return if (element_flags & ast.EF_VARIABLE) != 0 { text } else { c.name_with_index(p, text, index) } }
+            // given
+            //   (...[x]: [number]) => ...
+            // this produces
+            //   (x: number) => ...
+            // which preserves fixed elements of 'x'
+
+            // given
+            //   (...[x]: ...number[]) => ...
+            // this produces
+            //   (x_0: number) => ...
+            // which which numbers fixed elements of 'x' whose tuple element type is variable
+            if (element_flags & ast.EF_FIXED) != 0 { return text }
+            let bytes = c.atom_text(p, text).to_vec()
+            bytes.push_bytes(std.bytes.of_str("_n"))
+            return c.atom(p, bytes)
+        }
+        if r.kind(name) is .ArrayBindingPattern && has_dots {
+            let elements = nodes_of(p, r.elements(name))
+            let last_element = if elements.len() != 0 { elements.at(c, p, elements.len() - 1) } else { ast.Node {} }
+            let last_is_rest = last_element.id != 0 && r.is_binding_element(last_element) && r.dot_dot_dot_token(last_element).id != 0
+            let element_count = elements.len() - (if last_is_rest { 1 } else { 0 })
+            if index < element_count {
+                let element = elements.at(c, p, index)
+                if r.is_binding_element(element) { return c.get_tuple_element_label_from_binding_element(p, element, index, element_flags) }
+            } else if last_is_rest {
+                return c.get_tuple_element_label_from_binding_element(p, last_element, index - element_count, element_flags)
+            }
+        }
+    }
+    let root = c.atom(p, "arg")
+    c.name_with_index(p, root, index)
 }
 
 // relater.go:2073
 pub fn Checker.get_type_predicate_of_signature(mut c: Checker, p: ast.Program, move sig: ast.Sig) -> TypePredicate {
-    base.todo("check: getTypePredicateOfSignature")
+    if c.get_resolved_type_predicate(sig).id == 0 {
+        let s = c.signature(sig)
+        let composite = c.sig_extra(sig).composite
+        if s.target.id != 0 {
+            let target_type_predicate = c.get_type_predicate_of_signature(p, s.target)
+            if target_type_predicate.id != 0 {
+                let predicate = c.instantiate_type_predicate(p, target_type_predicate, s.mapper)
+                c.set_resolved_type_predicate(sig, predicate)
+            }
+        } else if composite is .Union(signatures) {
+            let predicate = c.get_union_or_intersection_type_predicate(p, signatures, true)
+            c.set_resolved_type_predicate(sig, predicate)
+        } else if composite is .Intersection(signatures) {
+            let predicate = c.get_union_or_intersection_type_predicate(p, signatures, false)
+            c.set_resolved_type_predicate(sig, predicate)
+        } else if s.declaration.id != 0 {
+            let type_node = c.read(p).type_node(s.declaration)
+            if type_node.id != 0 {
+                if c.read(p).is_type_predicate_node(type_node) {
+                    let predicate = c.create_type_predicate_from_type_predicate_node(p, type_node, sig)
+                    c.set_resolved_type_predicate(sig, predicate)
+                }
+            } else if c.read(p).is_function_like_declaration(s.declaration) && (s.resolved_return_type.id == 0 || (c.flags(s.resolved_return_type) & ast.TF_BOOLEAN) != 0)
+                && c.get_parameter_count(p, sig) > 0 {
+                c.set_resolved_type_predicate(sig, c.no_type_predicate) // avoid infinite loop
+                let predicate = c.get_type_predicate_from_body(p, s.declaration)
+                c.set_resolved_type_predicate(sig, predicate)
+            }
+        }
+        if c.get_resolved_type_predicate(sig).id == 0 { c.set_resolved_type_predicate(sig, c.no_type_predicate) }
+    }
+    let predicate = c.get_resolved_type_predicate(sig)
+    if predicate == c.no_type_predicate { TypePredicate {} } else { predicate }
 }
 
 // relater.go:2108
 pub fn Checker.get_union_or_intersection_type_predicate(mut c: Checker, p: ast.Program, move signatures: Sigs, is_union: bool) -> TypePredicate {
-    base.todo("check: getUnionOrIntersectionTypePredicate")
+    let last = TypePredicate {}
+    let types: Vec<ast.Ty> = []
+    for i in 0..signatures.len() {
+        let sig = signatures.at(c, i)
+        let pred = c.get_type_predicate_of_signature(p, sig)
+        if pred.id != 0 {
+            let rec = c.type_predicate(pred)
+            // Constituent type predicates must all have matching kinds. We don't create composite type predicates for assertions.
+            if !(rec.kind is .This | .Identifier) || last.id != 0 && !c.type_predicate_kinds_match(p, last, pred) { return TypePredicate {} }
+            last = pred
+            types.push(rec.t)
+        } else {
+            // In composite union signatures we permit and ignore signatures with a return type `false`.
+            let return_type = if is_union { c.get_return_type_of_signature(p, sig) } else { ast.Ty {} }
+            if return_type != c.false_type && return_type != c.regular_false_type { return TypePredicate {} }
+        }
+    }
+    if last.id == 0 { return last }
+    let composite_type = c.get_union_or_intersection_type(p, types, is_union, .Literal)
+    let rec = c.type_predicate(last)
+    c.new_type_predicate(rec.kind, rec.parameter_name, rec.parameter_index, composite_type)
 }
 
 // relater.go:2138
 pub fn Checker.type_predicate_kinds_match(c: Checker, p: ast.Program, a: TypePredicate, b: TypePredicate) -> bool {
-    base.todo("check: typePredicateKindsMatch")
+    let x = c.type_predicate(a)
+    let y = c.type_predicate(b)
+    x.kind == y.kind && x.parameter_index == y.parameter_index
 }
 
 // relater.go:2142
 pub fn Checker.create_type_predicate_from_type_predicate_node(mut c: Checker, p: ast.Program, move node: ast.Node, move signature: ast.Sig) -> TypePredicate {
-    base.todo("check: createTypePredicateFromTypePredicateNode")
+    let type_node = c.read(p).type_node(node)
+    let t = if type_node.id != 0 { c.get_type_from_type_node(p, type_node) } else { ast.Ty {} }
+    let has_asserts = c.read(p).type_predicate_asserts_modifier(node).id != 0
+    let parameter_name = c.read(p).type_predicate_parameter_name(node)
+    if c.read(p).is_this_type_node(parameter_name) {
+        return c.new_type_predicate(if has_asserts { .AssertsThis } else { .This }, ast.Atom {}, 0, t)
+    }
+    let name = c.read(p).text(parameter_name)
+    let parameters = c.signature(signature).parameters
+    let index: i32 = -1
+    for i in 0..parameters.len() { if c.sym_name(p, parameters.at(c, i)) == name { index = i.to_i32(); break } }
+    c.new_type_predicate(if has_asserts { .AssertsIdentifier } else { .Identifier }, name, index, t)
 }
 
 // relater.go:2158
 pub fn Checker.instantiate_type_predicate(mut c: Checker, p: ast.Program, move predicate: TypePredicate, move mapper: ast.Mapper) -> TypePredicate {
-    base.todo("check: instantiateTypePredicate")
+    let rec = c.type_predicate(predicate)
+    let t = c.instantiate_type(p, rec.t, mapper)
+    if t == rec.t { return predicate }
+    c.new_type_predicate(rec.kind, rec.parameter_name, rec.parameter_index, t)
 }
 
 // relater.go:2170
 pub fn Checker.is_resolving_return_type_of_signature(mut c: Checker, p: ast.Program, move signature: ast.Sig) -> bool {
-    base.todo("check: isResolvingReturnTypeOfSignature")
+    let composite = c.sig_extra(signature).composite
+    let signatures = match composite { .Union(x) | .Intersection(x) => x, .None => Sigs {} }
+    for i in 0..signatures.len() { if c.is_resolving_return_type_of_signature(p, signatures.at(c, i)) { return true } }
+    c.signature(signature).resolved_return_type.id == 0 && c.find_resolution_cycle_start_index(.Signature(signature), .ResolvedReturnType) >= 0
 }
 
 // relater.go:2177
 pub fn Checker.find_matching_signatures(mut c: Checker, p: ast.Program, signature_lists: [Sigs], move signature: ast.Sig, list_index: u32) -> Sigs {
-    base.todo("check: findMatchingSignatures")
+    if c.sig_type_parameters(signature).len() != 0 {
+        // We require an exact match for generic signatures, so we only return signatures from the first
+        // signature list and only if they have exact matches in the other signature lists.
+        if list_index > 0 { return Sigs {} }
+        for i in 1..signature_lists.len() {
+            if c.find_matching_signature(p, signature_lists[i], signature, false, false, false).id == 0 { return Sigs {} }
+        }
+        return c.sigs([signature])
+    }
+    let result: Vec<ast.Sig> = []
+    for i in 0..signature_lists.len() {
+        // Allow matching non-generic signatures to have excess parameters (as a fallback if exact parameter match is not found) and different return types.
+        // Prefer matching this types if possible.
+        let match_ = signature
+        if i != list_index.to_u64() {
+            match_ = c.find_matching_signature(p, signature_lists[i], signature, false, false, true)
+            if match_.id == 0 { match_ = c.find_matching_signature(p, signature_lists[i], signature, true, false, true) }
+        }
+        if match_.id == 0 { return Sigs {} }
+        if !result.contains(match_) { result.push(match_) }
+    }
+    if result.len() == 0 { Sigs {} } else { c.sigs(result) }
 }
 
 // relater.go:2212
 pub fn Checker.find_matching_signature(mut c: Checker, p: ast.Program, move signature_list: Sigs, move signature: ast.Sig, partial_match: bool, ignore_this_types: bool, ignore_return_types: bool) -> ast.Sig {
-    base.todo("check: findMatchingSignature")
+    let compare_types: TypeComparer = if partial_match { .Subtype } else { .Identical }
+    for i in 0..signature_list.len() {
+        let s = signature_list.at(c, i)
+        if !c.compare_signatures_identical(p, s, signature, partial_match, ignore_this_types, ignore_return_types, compare_types).is_false() { return s }
+    }
+    ast.Sig {}
 }
 
 // relater.go:2225
 pub fn Checker.compare_signatures_identical(mut c: Checker, p: ast.Program, move source: ast.Sig, move target: ast.Sig, partial_match: bool, ignore_this_types: bool, ignore_return_types: bool, compare_types: TypeComparer) -> Ternary {
-    base.todo("check: compareSignaturesIdentical")
+    if source == target { return TERNARY_TRUE }
+    if !c.is_matching_signature(p, source, target, partial_match) { return TERNARY_FALSE }
+    // Check that the two signatures have the same number of type parameters.
+    let source_type_parameters = c.sig_type_parameters(source)
+    let target_type_parameters = c.sig_type_parameters(target)
+    if source_type_parameters.len() != target_type_parameters.len() { return TERNARY_FALSE }
+    let source_ = source
+    // Check that type parameter constraints and defaults match. If they do, instantiate the source
+    // signature with the type parameters of the target signature and continue the comparison.
+    if target_type_parameters.len() != 0 {
+        let mapper = c.new_type_mapper(source_type_parameters, target_type_parameters)
+        for i in 0..target_type_parameters.len() {
+            let s = source_type_parameters.at(c, i)
+            let t = target_type_parameters.at(c, i)
+            if s == t { continue }
+            let source_constraint = c.get_constraint_or_unknown_from_type_parameter(p, s)
+            let mapped_constraint = c.instantiate_type(p, source_constraint, mapper)
+            let target_constraint = c.get_constraint_or_unknown_from_type_parameter(p, t)
+            if c.apply_type_comparer(p, compare_types, mapped_constraint, target_constraint, false).is_false() { return TERNARY_FALSE }
+            let source_default = c.get_default_or_unknown_from_type_parameter(p, s)
+            let mapped_default = c.instantiate_type(p, source_default, mapper)
+            let target_default = c.get_default_or_unknown_from_type_parameter(p, t)
+            if c.apply_type_comparer(p, compare_types, mapped_default, target_default, false).is_false() { return TERNARY_FALSE }
+        }
+        source_ = c.instantiate_signature_ex(p, source_, mapper, true)
+    }
+    let result = TERNARY_TRUE
+    if !ignore_this_types {
+        let source_this_type = c.get_this_type_of_signature(p, source_)
+        if source_this_type.id != 0 {
+            let target_this_type = c.get_this_type_of_signature(p, target)
+            if target_this_type.id != 0 {
+                let related = c.apply_type_comparer(p, compare_types, source_this_type, target_this_type, false)
+                if related.is_false() { return TERNARY_FALSE }
+                result = result.and(related)
+            }
+        }
+    }
+    let count = c.get_parameter_count(p, target).to_i32()
+    for i in 0..count {
+        let s = c.get_type_at_position(p, source_, i)
+        let t = c.get_type_at_position(p, target, i)
+        let related = c.apply_type_comparer(p, compare_types, t, s, false)
+        if related.is_false() { return TERNARY_FALSE }
+        result = result.and(related)
+    }
+    if !ignore_return_types {
+        let source_type_predicate = c.get_type_predicate_of_signature(p, source_)
+        let target_type_predicate = c.get_type_predicate_of_signature(p, target)
+        if source_type_predicate.id != 0 || target_type_predicate.id != 0 {
+            result = result.and(c.compare_type_predicates_identical(p, source_type_predicate, target_type_predicate, compare_types))
+        } else {
+            let source_return_type = c.get_return_type_of_signature(p, source_)
+            let target_return_type = c.get_return_type_of_signature(p, target)
+            result = result.and(c.apply_type_comparer(p, compare_types, source_return_type, target_return_type, false))
+        }
+    }
+    result
 }
 
 // relater.go:2285
 pub fn Checker.is_matching_signature(mut c: Checker, p: ast.Program, move source: ast.Sig, move target: ast.Sig, partial_match: bool) -> bool {
-    base.todo("check: isMatchingSignature")
+    let source_parameter_count = c.get_parameter_count(p, source)
+    let target_parameter_count = c.get_parameter_count(p, target)
+    let source_min_argument_count = c.get_min_argument_count(p, source)
+    let target_min_argument_count = c.get_min_argument_count(p, target)
+    let source_has_rest_parameter = c.has_effective_rest_parameter(p, source)
+    let target_has_rest_parameter = c.has_effective_rest_parameter(p, target)
+    // A source signature matches a target signature if the two signatures have the same number of required,
+    // optional, and rest parameters.
+    if source_parameter_count == target_parameter_count && source_min_argument_count == target_min_argument_count
+        && source_has_rest_parameter == target_has_rest_parameter { return true }
+    // A source signature partially matches a target signature if the target signature has no fewer required
+    // parameters
+    partial_match && source_min_argument_count <= target_min_argument_count
 }
 
 // relater.go:2305
 pub fn Checker.compare_type_parameters_identical(mut c: Checker, p: ast.Program, move source_params: Tys, move target_params: Tys) -> bool {
-    base.todo("check: compareTypeParametersIdentical")
+    if source_params.len() != target_params.len() { return false }
+    let mapper = c.new_type_mapper(target_params, source_params)
+    for i in 0..source_params.len() {
+        let source = source_params.at(c, i)
+        let target = target_params.at(c, i)
+        if source == target { continue }
+        // We instantiate the target type parameter constraints into the source types so we can recognize `<T, U extends T>` as the same as `<A, B extends A>`
+        let source_constraint = c.get_constraint_from_type_parameter(p, source)
+        if source_constraint.id == 0 { source_constraint = c.unknown_type }
+        let target_constraint = c.get_constraint_from_type_parameter(p, target)
+        if target_constraint.id == 0 { target_constraint = c.unknown_type }
+        let mapped = c.instantiate_type(p, target_constraint, mapper)
+        if !c.is_type_identical_to(p, source_constraint, mapped) { return false }
+        // We don't compare defaults - we just use the type parameter defaults from the first signature that seems to match.
+        // It might make sense to combine these defaults in the future, but doing so intelligently requires knowing
+        // if the parameter is used covariantly or contravariantly (so we intersect if it's used like a parameter or union if used like a return type)
+        // and, since it's just an inference _default_, just picking one arbitrarily works OK.
+    }
+    true
 }
 
 // relater.go:2328
 pub fn Checker.compare_type_predicates_identical(mut c: Checker, p: ast.Program, move source: TypePredicate, move target: TypePredicate, compare_types: TypeComparer) -> Ternary {
-    base.todo("check: compareTypePredicatesIdentical")
+    if source.id == 0 || target.id == 0 || !c.type_predicate_kinds_match(p, source, target) { return TERNARY_FALSE }
+    let s = c.type_predicate(source).t
+    let t = c.type_predicate(target).t
+    if s == t { return TERNARY_TRUE }
+    if s.id != 0 && t.id != 0 { return c.apply_type_comparer(p, compare_types, s, t, false) }
+    TERNARY_FALSE
 }
 
 // relater.go:2340
 pub fn Checker.get_effective_constraint_of_intersection(mut c: Checker, p: ast.Program, move types: Tys, target_is_union: bool) -> ast.Ty {
-    base.todo("check: getEffectiveConstraintOfIntersection")
+    let constraints: Vec<ast.Ty> = []
+    let has_disjoint_domain_type = false
+    for i in 0..types.len() {
+        let t = types.at(c, i)
+        if (c.flags(t) & ast.TF_INSTANTIABLE) != 0 {
+            // We keep following constraints as long as we have an instantiable type that is known
+            // not to be circular or infinite (hence we stop on index access types).
+            let constraint = c.get_constraint_of_type(p, t)
+            while constraint.id != 0 && (c.flags(constraint) & (ast.TF_TYPE_PARAMETER | ast.TF_INDEX | ast.TF_CONDITIONAL)) != 0 {
+                constraint = c.get_constraint_of_type(p, constraint)
+            }
+            if constraint.id != 0 {
+                constraints.push(constraint)
+                if target_is_union { constraints.push(t) }
+            }
+        } else if (c.flags(t) & ast.TF_DISJOINT_DOMAINS) != 0 || c.is_empty_anonymous_object_type(p, t) {
+            has_disjoint_domain_type = true
+        }
+    }
+    // If the target is a union type or if we are intersecting with types belonging to one of the
+    // disjoint domains, we may end up producing a constraint that hasn't been examined before.
+    if constraints.len() == 0 || !(target_is_union || has_disjoint_domain_type) { return ast.Ty {} }
+    if has_disjoint_domain_type {
+        // We add any types belong to one of the disjoint domains because they might cause the final
+        // intersection operation to reduce the union constraints.
+        for i in 0..types.len() {
+            let t = types.at(c, i)
+            if (c.flags(t) & ast.TF_DISJOINT_DOMAINS) != 0 || c.is_empty_anonymous_object_type(p, t) { constraints.push(t) }
+        }
+    }
+    // The source types were normalized; ensure the result is normalized too.
+    let intersection = c.get_intersection_type_ex(p, constraints, ast.INTER_NO_CONSTRAINT_REDUCTION, TypeAlias {})
+    c.get_normalized_type(p, intersection, false)
 }
 
 // relater.go:2379
 pub fn Checker.template_literal_types_definitely_unrelated(c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty) -> bool {
-    base.todo("check: templateLiteralTypesDefinitelyUnrelated")
+    // Two template literal types with differences in their starting or ending text spans are definitely unrelated.
+    let source_texts = c.template_literal(source).texts
+    let target_texts = c.template_literal(target).texts
+    let source_start = c.atom_text(p, source_texts.at(c, 0))
+    let target_start = c.atom_text(p, target_texts.at(c, 0))
+    let source_end = c.atom_text(p, source_texts.at(c, source_texts.len() - 1))
+    let target_end = c.atom_text(p, target_texts.at(c, target_texts.len() - 1))
+    let start_len = if source_start.len() < target_start.len() { source_start.len() } else { target_start.len() }
+    let end_len = if source_end.len() < target_end.len() { source_end.len() } else { target_end.len() }
+    !source_start[0..start_len].eq(target_start[0..start_len])
+        || !source_end[source_end.len() - end_len..source_end.len()].eq(target_end[target_end.len() - end_len..target_end.len()])
 }
 
 // relater.go:2394
 pub fn Checker.is_definitely_not_related_to_template_literal(c: Checker, p: ast.Program, source: ast.Ty, target: ast.Ty, relation: RelationKind) -> bool {
-    base.todo("check: isDefinitelyNotRelatedToTemplateLiteral")
+    let target_texts = c.template_literal(target).texts
+    let last = target_texts.len() - 1
+    let target_start = c.atom_text(p, target_texts.at(c, 0))
+    let target_end = c.atom_text(p, target_texts.at(c, last))
+    if (c.flags(source) & ast.TF_STRING_LITERAL) != 0 {
+        let value = c.atom_text(p, c.string_literal_value(source))
+        if value.len() < target_start.len() + target_end.len() || !base.text.has_prefix(value, target_start, true) || !base.text.has_suffix(value, target_end, true) { return true }
+        // Each non-empty middle text span of the target must occur, in order, in the
+        // remaining source text.
+        let middle = value[target_start.len()..value.len() - target_end.len()]
+        let pos: u64 = 0
+        for i in 1..last {
+            let delim = c.atom_text(p, target_texts.at(c, i))
+            if delim.len() > 0 {
+                let d = index_of_bytes(middle, pos, delim)
+                if d < 0 { return true }
+                pos = d.to_u64() + delim.len()
+            }
+        }
+        return false
+    }
+    if (c.flags(source) & ast.TF_TEMPLATE_LITERAL) != 0 {
+        if relation == RelationKind.Comparable { return c.template_literal_types_definitely_unrelated(p, source, target) }
+        let s = c.template_literal(source)
+        let source_start = c.atom_text(p, s.texts.at(c, 0))
+        let source_end = c.atom_text(p, s.texts.at(c, s.texts.len() - 1))
+        if base.text.has_prefix(source_start, target_start, true) && base.text.has_suffix(source_end, target_end, true) { return false }
+        // Only reject concrete sources; placeholders that are type variables or other
+        // instantiable types can relate through other paths.
+        for i in 0..s.types.len() {
+            let f = c.flags(s.types.at(c, i))
+            if (f & ast.TF_PRIMITIVE) == 0 || (f & ast.TF_INSTANTIABLE) != 0 { return false }
+        }
+        return true
+    }
+    false
 }
 
 // relater.go:2438
 pub fn Checker.is_type_matched_by_template_literal_type(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty, compare_types: TypeComparer) -> bool {
-    base.todo("check: isTypeMatchedByTemplateLiteralType")
+    let inferences = c.infer_types_from_template_literal_type(p, source, target, compare_types)
+    if inferences.is_nil() { return false }
+    for i in 0..inferences.len() {
+        if !c.is_valid_type_for_template_literal_placeholder(p, inferences.at(c, i), c.template_literal(target).types.at(c, i), compare_types) { return false }
+    }
+    true
 }
 
 // relater.go:2451
 pub fn Checker.infer_types_from_template_literal_type(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty, compare_types: TypeComparer) -> Tys {
-    base.todo("check: inferTypesFromTemplateLiteralType")
+    if (c.flags(source) & ast.TF_STRING_LITERAL) != 0 {
+        let texts = c.atoms([c.string_literal_value(source)])
+        return c.infer_from_literal_parts_to_template_literal(p, texts, Tys {}, target)
+    }
+    if (c.flags(source) & ast.TF_TEMPLATE_LITERAL) == 0 { return Tys {} }
+    let s = c.template_literal(source)
+    let t = c.template_literal(target)
+    let same_texts = s.texts.len() == t.texts.len()
+    if same_texts { for i in 0..s.texts.len() { if s.texts.at(c, i) != t.texts.at(c, i) { same_texts = false; break } } }
+    if !same_texts { return c.infer_from_literal_parts_to_template_literal(p, s.texts, s.types, target) }
+    let result: Vec<ast.Ty> = Vec.with_capacity(s.types.len().to_u64())
+    for i in 0..s.types.len() {
+        let x = s.types.at(c, i)
+        let source_constraint = c.get_base_constraint_or_type(p, x)
+        let target_constraint = c.get_base_constraint_or_type(p, t.types.at(c, i))
+        if c.apply_type_comparer(p, compare_types, source_constraint, target_constraint, false).is_false() { x = c.get_string_like_type_for_type(p, x) }
+        result.push(x)
+    }
+    c.tys(result)
 }
 
 // relater.go:2491
 pub fn Checker.infer_from_literal_parts_to_template_literal(mut c: Checker, p: ast.Program, move source_texts: Atoms, move source_types: Tys, move target: ast.Ty) -> Tys {
-    base.todo("check: inferFromLiteralPartsToTemplateLiteral")
+    let last_source_index = source_texts.len() - 1
+    let target_texts = c.template_literal(target).texts
+    let last_target_index = target_texts.len() - 1
+    let target_start_len = c.atom_text(p, target_texts.at(c, 0)).len()
+    let target_end_len = c.atom_text(p, target_texts.at(c, last_target_index)).len()
+    {
+        let source_start_text = c.atom_text(p, source_texts.at(c, 0))
+        let source_end_text = c.atom_text(p, source_texts.at(c, last_source_index))
+        if last_source_index == 0 && source_start_text.len() < target_start_len + target_end_len
+            || !base.text.has_prefix(source_start_text, c.atom_text(p, target_texts.at(c, 0)), true)
+            || !base.text.has_suffix(source_end_text, c.atom_text(p, target_texts.at(c, last_target_index)), true) { return Tys {} }
+    }
+    let m = TemplateMatch { source_texts, source_types, target_end_len, seg: 0, pos: target_start_len, matches: [] }
+    for i in 1..last_target_index {
+        let delim = c.atom_text(p, target_texts.at(c, i))
+        let delim_len = delim.len()
+        if delim_len > 0 {
+            let s = m.seg
+            let at = m.pos
+            while true {
+                let d = index_of_bytes(c.template_source_text(p, m, s), at, delim)
+                if d >= 0 {
+                    at = d.to_u64()
+                    break
+                }
+                s += 1
+                if s == source_texts.len() { return Tys {} }
+                at = 0
+            }
+            c.add_template_match(p, mut m, s, at)
+            m.pos += delim_len
+        } else if m.pos < c.template_source_text(p, m, m.seg).len() {
+            // Consume one code point at a time, matching the string iterator
+            // (`[x, ..._] = s`) rather than UTF-16 code-unit indexing (`s[0]`).
+            // A lone surrogate is stored as three bytes of WTF-8: decode_js_string_rune
+            // takes them as one code point. This intentionally diverges from Strada, which
+            // advances one UTF-16 code unit at a time.
+            let size = base.text.decode_js_string_rune(c.template_source_text(p, m, m.seg), m.pos).size
+            c.add_template_match(p, mut m, m.seg, m.pos + size)
+        } else if m.seg < last_source_index {
+            c.add_template_match(p, mut m, m.seg + 1, 0)
+        } else {
+            return Tys {}
+        }
+    }
+    let end = c.template_source_text(p, m, last_source_index).len()
+    c.add_template_match(p, mut m, last_source_index, end)
+    c.tys(m.matches)
 }
 
 // relater.go:2575
 pub fn Checker.get_string_like_type_for_type(mut c: Checker, p: ast.Program, move t: ast.Ty) -> ast.Ty {
-    base.todo("check: getStringLikeTypeForType")
+    if (c.flags(t) & (ast.TF_ANY | ast.TF_STRING_LIKE)) != 0 { return t }
+    let empty = c.atom(p, [])
+    c.get_template_literal_type(p, [empty, empty], [t])
 }
 
 // relater.go:2582
 pub fn Checker.is_valid_type_for_template_literal_placeholder(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty, compare_types: TypeComparer) -> bool {
-    base.todo("check: isValidTypeForTemplateLiteralPlaceholder")
+    let t = c.flags(target)
+    let s = c.flags(source)
+    if (t & ast.TF_INTERSECTION) != 0 {
+        let types = c.types_of(target)
+        for i in 0..types.len() {
+            let x = types.at(c, i)
+            if x != c.empty_type_literal_type && !c.is_valid_type_for_template_literal_placeholder(p, source, x, compare_types) { return false }
+        }
+        return true
+    }
+    if (t & ast.TF_STRING) != 0 || !c.apply_type_comparer(p, compare_types, source, target, false).is_false() { return true }
+    if (s & ast.TF_STRING_LITERAL) != 0 {
+        let value = c.string_literal_value(source)
+        if (t & ast.TF_NUMBER) != 0 && is_valid_number_string(p, c.atom_text(p, value), false) { return true }
+        if (t & ast.TF_BIG_INT) != 0 {
+            let bytes = c.atom_text(p, value).to_vec()
+            if c.is_valid_big_int_string(p, bytes, false) { return true }
+        }
+        return (t & (ast.TF_BOOLEAN_LITERAL | ast.TF_NULLABLE)) != 0 && value == c.intrinsic_name(target)
+            || (t & ast.TF_STRING_MAPPING) != 0 && c.is_member_of_string_mapping(p, source, target)
+            || (t & ast.TF_TEMPLATE_LITERAL) != 0 && c.is_type_matched_by_template_literal_type(p, source, target, compare_types)
+    }
+    if (s & ast.TF_TEMPLATE_LITERAL) != 0 {
+        let x = c.template_literal(source)
+        return x.texts.len() == 2 && c.atom_text(p, x.texts.at(c, 0)).len() == 0 && c.atom_text(p, x.texts.at(c, 1)).len() == 0
+            && !c.apply_type_comparer(p, compare_types, x.types.at(c, 0), target, false).is_false()
+    }
+    false
 }
 
 // relater.go:2604
 pub fn Checker.is_member_of_string_mapping(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty) -> bool {
-    base.todo("check: isMemberOfStringMapping")
+    let t = c.flags(target)
+    if (t & ast.TF_ANY) != 0 { return true }
+    if (t & (ast.TF_STRING | ast.TF_TEMPLATE_LITERAL)) != 0 { return c.is_type_assignable_to(p, source, target) }
+    if (t & ast.TF_STRING_MAPPING) != 0 {
+        // We need to see whether applying the same mappings of the target
+        // onto the source would produce an identical type *and* that
+        // it's compatible with the inner-most non-string-mapped type.
+        //
+        // The intuition here is that if same mappings don't affect the source at all,
+        // and the source is compatible with the unmapped target, then they must
+        // still reside in the same domain.
+        let (mapped, inner) = c.apply_target_string_mapping_to_source(p, source, target)
+        return mapped == source && c.is_member_of_string_mapping(p, source, inner)
+    }
+    false
 }
 
 // relater.go:2624
 pub fn Checker.apply_target_string_mapping_to_source(mut c: Checker, p: ast.Program, move source: ast.Ty, move target: ast.Ty) -> (ast.Ty, ast.Ty) {
-    base.todo("check: applyTargetStringMappingToSource")
+    let inner = c.string_mapping(target).target
+    let mapped = source
+    if (c.flags(inner) & ast.TF_STRING_MAPPING) != 0 {
+        let (s, i) = c.apply_target_string_mapping_to_source(p, source, inner)
+        mapped = s
+        inner = i
+    }
+    (c.get_string_mapping_type(p, c.type_symbol(target), mapped), inner)
 }
 
 // relater.go:2632
 pub fn visibility_to_string(p: ast.Program, flags: u32) -> str {
-    base.todo("check: visibilityToString")
+    if flags == ast.MF_PRIVATE { "private" } else if flags == ast.MF_PROTECTED { "protected" } else { "public" }
+}
+
+/// Go's `name + "_" + strconv.Itoa(index)`
+fn Checker.name_with_index(mut c: Checker, p: ast.Program, name: ast.Atom, index: u32) -> ast.Atom {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(c.atom_text(p, name))
+    b.push_str("_")
+    b.push_i64(index.to_i64())
+    c.atom(p, std.bytes.Bytes.into_vec(move b))
+}
+
+fn Checker.report_type_predicate_error(mut c: Checker, p: ast.Program, move error_reporter: Relater, move source: TypePredicate, move target: TypePredicate) {
+    let source_text = c.type_predicate_to_string(p, source)
+    let target_text = c.type_predicate_to_string(p, target)
+    c.relater_report_error(p, error_reporter, diag.TYPE_PREDICATE_0_IS_NOT_ASSIGNABLE_TO_1, [.Text(source_text), .Text(target_text)])
+}
+
+/// Go: getStringLiteralValue
+pub fn Checker.string_literal_value(c: Checker, t: ast.Ty) -> ast.Atom {
+    match c.literal(t).value { .Str(x) => x, _ => { assert false; ast.Atom {} } }
+}
+
+/// Go's `strings.Index(s[from:], sep)`, from the start of `s`: -1 if there is none.
+fn index_of_bytes(s: [u8], from: u64, sep: [u8]) -> i64 {
+    let i = from
+    while i + sep.len() <= s.len() {
+        if s[i] == sep[0] && s[i..i + sep.len()].eq(sep) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// What inferFromLiteralPartsToTemplateLiteral's closures have in common: `seg` is the index of the current text of the
+/// source, `pos` the place in it.
+struct TemplateMatch { source_texts: Atoms, source_types: Tys, target_end_len: u64, seg: u32, pos: u64, matches: Vec<ast.Ty> }
+
+/// The text of the source at an index, the last one without what matches the end of the target.
+fn Checker.template_source_text(c: Checker, p: ast.Program, m: TemplateMatch, index: u32) -> [u8] from { c, p } {
+    let text = c.atom_text(p, m.source_texts.at(c, index))
+    if index < m.source_texts.len() - 1 { return text }
+    text[0..text.len() - m.target_end_len]
+}
+
+fn Checker.add_template_match(mut c: Checker, p: ast.Program, mut m: TemplateMatch, s: u32, at: u64) {
+    if s == m.seg {
+        let bytes = base.text.combine_surrogate_pairs(c.template_source_text(p, m, s)[m.pos..at])
+        let name = c.atom(p, bytes)
+        m.matches.push(c.get_string_literal_type(name))
+    } else {
+        let texts: Vec<ast.Atom> = Vec.with_capacity((s - m.seg + 1).to_u64())
+        let whole = c.atom_text(p, m.source_texts.at(c, m.seg))
+        let first = whole[m.pos..whole.len()].to_vec()
+        texts.push(c.atom(p, first))
+        for i in m.seg + 1..s { texts.push(m.source_texts.at(c, i)) }
+        let last = c.template_source_text(p, m, s)[0..at].to_vec()
+        texts.push(c.atom(p, last))
+        let types = m.source_types.slice(m.seg, s).to_vec(c)
+        m.matches.push(c.get_template_literal_type(p, texts, types))
+    }
+    m.seg = s
+    m.pos = at
 }
