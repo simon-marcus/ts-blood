@@ -1,0 +1,100 @@
+namespace frz
+
+@derive(Copy)
+pub struct Rec { pub kind: u16, pub roles: u16, pub flags: u32, pub parent: u32, pub data: u32 }
+pub struct File { pub nodes: Vec<Rec>, pub extra: Vec<u32> }
+pub struct Prog { pub nodes: Vec<Rec>, pub extra: Vec<u32>, pub base: Vec<u32>, pub ebase: Vec<u32> }
+pub struct Files { pub files: Vec<File> }
+
+priv fn tree(depth: u64, mut f: File, kind: u16) -> u32 {
+    if depth == 0 {
+        f.nodes.push(Rec { kind: 0, roles: 0, flags: 0, parent: 0, data: 0 })
+        return (f.nodes.len() - 1).to_u32()
+    }
+    let a = tree(depth - 1, mut f, 1)
+    let b = tree(depth - 1, mut f, 2)
+    let e = f.extra.len()
+    f.extra.push(a)
+    f.extra.push(b)
+    f.nodes.push(Rec { kind, roles: 0, flags: 0, parent: 0, data: e.to_u32() })
+    let me = (f.nodes.len() - 1).to_u32()
+    f.nodes[a.to_u64()].parent = me
+    f.nodes[b.to_u64()].parent = me
+    me
+}
+
+priv fn reloc(fs: Files, base: Vec<u32>, eb: Vec<u32>, start: u64, mut out: [Rec]) {
+    // last file whose base is <= start
+    let fi: u64 = 0
+    while fi + 1 < base.len() && base[fi + 1].to_u64() <= start { fi += 1 }
+    let done: u64 = 0
+    while done < out.len() {
+        let f = fs.files[fi]
+        let b = base[fi]
+        let e = eb[fi]
+        let from = start + done - b.to_u64()
+        let src: [Rec] = f.nodes.view_of()[from..]
+        let k = std.num.min(src.len(), out.len() - done)
+        for i in 0..k {
+            let r = src[i]
+            out[done + i] = Rec { parent: if r.parent == 0 { 0 } else { r.parent + b }, data: if r.kind == 0 { r.data } else { r.data + e }, ..r }
+        }
+        done += k
+        fi += 1
+    }
+}
+
+priv fn reloc_extra(f: File, mut out: [u32], base: u32) {
+    for i in 0..f.extra.len() { out[i] = f.extra[i] + base }
+}
+
+pub fn walk_two(fs: Files, file: u32, n: u32) -> u64 {
+    let r = fs.files[file.to_u64()].nodes[n.to_u64()]
+    if r.kind == 0 { return 1 }
+    let a = fs.files[file.to_u64()].extra[r.data.to_u64()]
+    let b = fs.files[file.to_u64()].extra[r.data.to_u64() + 1]
+    walk_two(fs, file, a) + walk_two(fs, file, b) + r.kind.to_u64()
+}
+pub fn walk_one(p: Prog, n: u32) -> u64 {
+    let r = p.nodes[n.to_u64()]
+    if r.kind == 0 { return 1 }
+    let a = p.extra[r.data.to_u64()]
+    let b = p.extra[r.data.to_u64() + 1]
+    walk_one(p, a) + walk_one(p, b) + r.kind.to_u64()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let fs = Files { files: [] }
+    for _ in 0u64..64 {
+        let f = File { nodes: [], extra: [] }
+        f.nodes.push(Rec { kind: 0, roles: 0, flags: 0, parent: 0, data: 0 })
+        let _ = tree(15, mut f, 3)
+        fs.files.push(move f)
+    }
+    let base: Vec<u32> = []
+    let eb: Vec<u32> = []
+    let n: u32 = 0
+    let e: u32 = 0
+    for f in fs.files { base.push(n); eb.push(e); n += f.nodes.len().to_u32(); e += f.extra.len().to_u32() }
+    let t0 = std.perf.now_ns()
+    let nodes: Vec<Rec> = [Rec { kind: 0, roles: 0, flags: 0, parent: 0, data: 0 } for _ in 0u64..n.to_u64()]
+    let t1 = std.perf.now_ns()
+    provide { std.tasks.PoolTasks } { std.tasks.par_for_chunks_mut(mut nodes, 65536) { i, mut ch => reloc(fs, base, eb, i * 65536, mut ch) } }
+    let t2 = std.perf.now_ns()
+    let extra: Vec<u32> = [0u32 for _ in 0u64..e.to_u64()]
+    let at: u64 = 0
+    for i in 0u64..64 {
+        let k = fs.files[i].extra.len()
+        reloc_extra(fs.files[i], mut extra[at..at + k], base[i])
+        at += k
+    }
+    let p = Prog { nodes: move nodes, extra: move extra, base: move base, ebase: move eb }
+    let t3 = std.perf.now_ns()
+    let a: u64 = 0
+    for f in 0u64..64 { a += walk_two(fs, f.to_u32(), (fs.files[f].nodes.len() - 1).to_u32()) }
+    let t4 = std.perf.now_ns()
+    let b: u64 = 0
+    for f in 0u64..64 { b += walk_one(p, p.base[f] + (fs.files[f].nodes.len() - 1).to_u32()) }
+    let t5 = std.perf.now_ns()
+    std.sys.Stdio.write_out("nodes=$n alloc=${(t1 - t0) / 1000}us par-reloc=${(t2 - t1) / 1000}us extra-serial=${(t3 - t2) / 1000}us walk {file,id}=${(t4 - t3) / 1000}us walk global=${(t5 - t4) / 1000}us same=${a == b}\n")?
+}
