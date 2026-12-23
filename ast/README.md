@@ -32,3 +32,9 @@ Kind-specific getters assume the right kind. Use `kind(n)` to discriminate first
 `names.lookup(bytes)` returns a zero Atom on a miss. `names.text(name)` borrows
 the bytes. `ATOM_THIS`, `ATOM_GLOBAL_ARRAY`, `ATOM_INTERNAL_CALL` etc. are fixed.
 After syntax edits call `t.aggregate_subtree_facts(root)` to refresh cached facts.
+
+Build a file with `File.new(FileRec.new(file_name, path_key, move bytes))`.
+Use its `tree`, `atoms`, `symbols`, `flows` and set `info.root`. A file owns its
+atom table. `Program.freeze(move files)` needs `std.tasks.Tasks` and consumes
+a `Vec<File>` in program order. Use `p.file_of(n)`, `p.atoms.lookup("value")`,
+`p.symbols.get(p.locals(n), key)`. Frozen ids start at 1, file indices at 0.

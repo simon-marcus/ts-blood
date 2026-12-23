@@ -1,0 +1,72 @@
+namespace ast
+
+priv fn fixture(path: str, pad: u32) -> File {
+    let info = FileRec.new(path.clone(), path.clone(), std.bytes.of_str("foo\r\nbar"))
+    let f = File.new(move info)
+    let first = f.atoms.intern(path)
+    let x = f.atoms.intern("shared")
+    let table = f.symbols.new_table()
+    let sym = f.symbols.new_symbol(x, SF_FUNCTION)
+    for i in 0..32 {
+        let key = f.atoms.intern("item$i")
+        f.symbols.set(table, key, sym)
+    }
+    let name = f.tree.new_identifier(x)
+    let arg = f.tree.new_string_literal(first, TOK_SINGLE_QUOTE)
+    let args = f.tree.new_list([arg], Span { pos: 1, end: 6 }, true)
+    let call = f.tree.new_call_expression(name, Node {}, args, args, NF_OPTIONAL_CHAIN)
+    f.tree.set_symbol(call, sym)
+    f.symbols.add_declaration(sym, call)
+    let start = f.flows.add(FlowRec { flags: FF_START, node: name })
+    let label = f.flows.add(FlowRec { flags: FF_LOOP_LABEL, node: call })
+    f.flows.add_antecedent(label, start)
+    f.tree.set_flow_node(name, label)
+    for _ in 0..pad { let _ = f.tree.new_token(.CommaToken) }
+    let stmts = f.tree.new_node_list([call])
+    let eof = f.tree.new_token(.EndOfFile)
+    let root = f.tree.new_source_file(stmts, eof)
+    f.tree.set_locals(root, table)
+    f.tree.set_parent_recursive(root)
+    let _ = f.tree.aggregate_subtree_facts(root)
+    f.info.root = root
+    f.info.imports.push(arg)
+    f.info.external_module_indicator = root
+    f.info.global_exports = table
+    f
+}
+
+test "parallel freeze translates shared lists once, symbols, parents, atoms and cycles" {
+    let files: Vec<File> = [fixture("one", 32767), fixture("two", 0), fixture("three", 260)]
+    let p = provide { std.tasks.PoolTasks } { Program.freeze(move files) }
+    for i in 0..p.files.len() {
+        let file = p.files[i]
+        let root = file.root
+        assert p.file_index(root).to_u64() == i
+        assert p.file_of(root).line_starts[1] == 5
+        assert p.file_of(root).external_module_indicator == root
+        let call = p.list_at(p.source_file_statements(root), 0)
+        let name = p.call_expression_expression(call)
+        assert p.file_index(name).to_u64() == i
+        assert p.parent(call) == root && p.parent(name) == call
+        let l = p.call_expression_arguments(call)
+        assert p.call_expression_type_arguments(call) == l && p.has_trailing_comma(l)
+        let arg = p.list_at(l, 0)
+        assert file.imports[0] == arg
+        assert p.string_literal_text(arg) == p.atoms.lookup(file.file_name)
+        assert p.identifier_text(name) == p.atoms.lookup("shared")
+        assert p.string_literal_token_flags(arg) == TOK_SINGLE_QUOTE
+        assert p.locals(root) == file.global_exports
+        let sym = p.symbols.get(p.locals(root), p.atoms.lookup("item29"))
+        assert sym.id != 0 && p.symbol(call) == sym
+        assert p.symbols.declaration_at(sym, 0) == call
+        let flow = p.flows.record(p.flow_node(name))
+        assert flow.node == call
+        assert p.flows.record(p.flows.list_at(flow.extra, 0)).node == name
+        assert p.subtree_facts(root) == (SUB_CONTAINS_IDENTIFIER | SUB_CONTAINS_TYPE_SCRIPT)
+    }
+}
+
+test "zero files and no slots" {
+    let p = provide { std.tasks.PoolTasks } { Program.freeze([]) }
+    assert p.files.len() == 0 && p.tree.nodes.len() == 1
+}
