@@ -473,47 +473,201 @@ pub fn Checker.get_declared_type_of_type_alias(mut c: Checker, p: ast.Program, s
 
 // checker.go:24877
 pub fn Checker.get_declared_type_of_enum(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfEnum")
+    let at = c.declared_type_links.place(symbol.id)
+    if c.declared_type_links.rows[at].declared_type.id == 0 {
+        let types: Vec<ast.Ty> = []
+        let ds = c.sym_declarations(p, symbol)
+        for i in 0..ds.len() {
+            let d = ds.at(c, p, i)
+            if p.kind(d) != .EnumDeclaration { continue }
+            let members = p.tree.members(d)
+            for j in 0..p.list_len(members) {
+                let member = p.list_at(members, j)
+                if p.tree.has_dynamic_name(member) { continue }
+                let s = c.get_symbol_of_declaration(p, member)
+                let value = c.get_enum_member_value(p, member).value
+                let t = if value is .None { c.create_computed_enum_type(p, s) } else { c.get_enum_literal_type(p, value, symbol, s) }
+                let index = c.declared_type_links.place(s.id)
+                c.declared_type_links.rows[index].declared_type = c.get_fresh_type_of_literal_type(p, t)
+                types.push(t)
+            }
+        }
+        let t = if types.is_empty() { c.create_computed_enum_type(p, symbol) }
+            else { c.get_union_type_ex(p, types, .Literal, c.new_type_alias(symbol, Tys {}), ast.Ty {}) }
+        if (c.flags(t) & ast.TF_UNION) != 0 {
+            c.types[t.id.to_u64()].flags |= ast.TF_ENUM_LITERAL
+            c.set_type_symbol(t, symbol)
+        }
+        c.declared_type_links.rows[at].declared_type = t
+    }
+    c.declared_type_links.rows[at].declared_type
 }
 
 // checker.go:24914
 pub fn Checker.get_enum_member_value(mut c: Checker, p: ast.Program, node: ast.Node) -> EvalResult {
-    base.todo("check: getEnumMemberValue")
+    c.compute_enum_member_values(p, p.parent(node))
+    c.enum_member_links.get(node.id)
 }
 
 // checker.go:24919
 pub fn Checker.create_computed_enum_type(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: createComputedEnumType")
+    let regular = c.new_literal_type(ast.TF_ENUM, .None, ast.Ty {})
+    c.set_type_symbol(regular, symbol)
+    let fresh = c.new_literal_type(ast.TF_ENUM, .None, regular)
+    c.set_type_symbol(fresh, symbol)
+    c.literals[c.as_literal(regular)].fresh_type = fresh
+    c.literals[c.as_literal(fresh)].fresh_type = fresh
+    regular
 }
 
 // checker.go:24929
 pub fn Checker.get_declared_type_of_enum_member(mut c: Checker, p: ast.Program, symbol: ast.Sym) -> ast.Ty {
-    base.todo("check: getDeclaredTypeOfEnumMember")
+    let at = c.declared_type_links.place(symbol.id)
+    if c.declared_type_links.rows[at].declared_type.id == 0 {
+        let t = c.get_declared_type_of_enum(p, c.get_parent_of_symbol(p, symbol))
+        if c.declared_type_links.rows[at].declared_type.id == 0 { c.declared_type_links.rows[at].declared_type = t }
+    }
+    c.declared_type_links.rows[at].declared_type
 }
 
 // checker.go:24940
 pub fn Checker.compute_enum_member_values(mut c: Checker, p: ast.Program, node: ast.Node) {
-    base.todo("check: computeEnumMemberValues")
+    let at = c.node_links.place(node.id)
+    if (c.node_links.rows[at].flags & ast.NCF_ENUM_VALUES_COMPUTED) != 0 { return }
+    c.node_links.rows[at].flags |= ast.NCF_ENUM_VALUES_COMPUTED
+    let auto_value: Option<f64> = .Some(0.0)
+    let previous = ast.Node {}
+    let members = p.tree.members(node)
+    for i in 0..p.list_len(members) {
+        let member = p.list_at(members, i)
+        let result = c.compute_enum_member_value(p, member, auto_value, previous)
+        c.enum_member_links.rows[c.enum_member_links.place(member.id)] = result
+        auto_value = match result.value { .Num(n) => .Some(n + 1.0), _ => .None }
+        previous = member
+    }
 }
 
 // checker.go:24960
 pub fn Checker.compute_enum_member_value(mut c: Checker, p: ast.Program, member: ast.Node, auto_value: Option<f64>, previous: ast.Node) -> EvalResult {
-    base.todo("check: computeEnumMemberValue")
+    let name = p.tree.name(member)
+    if p.tree.is_computed_non_literal_name(name) {
+        let _ = c.error(p, name, diag.COMPUTED_PROPERTY_NAMES_ARE_NOT_ALLOWED_IN_ENUMS, [])
+    } else if p.kind(name) == .BigIntLiteral {
+        let _ = c.error(p, name, diag.AN_ENUM_MEMBER_CANNOT_HAVE_A_NUMERIC_NAME, [])
+    } else {
+        let text = p.tree.get_text_of_property_name(name, p.atoms)
+        if base.jsnum.is_numeric_literal_name(text) && !infinity_or_nan(text) {
+            let _ = c.error(p, name, diag.AN_ENUM_MEMBER_CANNOT_HAVE_A_NUMERIC_NAME, [])
+        }
+    }
+    if p.tree.initializer(member).id != 0 { return c.compute_constant_enum_member_value(p, member) }
+    let parent = p.parent(member)
+    if (p.flags(parent) & ast.NF_AMBIENT) != 0 && !p.tree.is_enum_const(parent) { return EvalResult {} }
+    let .Some(n) = auto_value else {
+        let _ = c.error(p, name, diag.ENUM_MEMBER_MUST_HAVE_INITIALIZER, [])
+        return EvalResult {}
+    }
+    if c.options.isolated_modules_or_verbatim && previous.id != 0 && p.tree.initializer(previous).id != 0 {
+        let prev = c.get_enum_member_value(p, previous)
+        if !(prev.value is .Num(_)) || prev.resolved_other_files {
+            let _ = c.error(p, name, diag.ENUM_MEMBER_FOLLOWING_A_NON_LITERAL_NUMERIC_MEMBER_MUST_HAVE_AN_INITIALIZER_WHEN_ISOLATEDMODULES_IS_ENABLED, [])
+        }
+    }
+    EvalResult { value: .Num(n) }
 }
 
 // checker.go:24997
 pub fn Checker.compute_constant_enum_member_value(mut c: Checker, p: ast.Program, member: ast.Node) -> EvalResult {
-    base.todo("check: computeConstantEnumMemberValue")
+    let parent = p.parent(member)
+    let constant = p.tree.is_enum_const(parent)
+    let init = p.tree.initializer(member)
+    let result = c.evaluate(p, init, member)
+    if !(result.value is .None) {
+        if constant {
+            if result.value is .Num(value) {
+                let num = base.jsnum.Number.new(value)
+                if num.is_inf() || num.is_nan() {
+                    let msg = if num.is_nan() { diag.X_CONST_ENUM_MEMBER_INITIALIZER_WAS_EVALUATED_TO_DISALLOWED_VALUE_NAN }
+                        else { diag.X_CONST_ENUM_MEMBER_INITIALIZER_WAS_EVALUATED_TO_A_NON_FINITE_VALUE }
+                    let _ = c.error(p, init, msg, [])
+                }
+            }
+        }
+        if c.options.isolated_modules_or_verbatim && (result.value is .Str(_)) && !result.is_syntactically_string {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(p.atoms.text(p.tree.text(p.tree.name(parent))))
+            b.push_byte('.')
+            b.push_bytes(p.atoms.text(p.tree.text(p.tree.name(member))))
+            let _ = c.error(p, init, diag.X_0_HAS_A_STRING_TYPE_BUT_MUST_HAVE_SYNTACTICALLY_RECOGNIZABLE_STRING_SYNTAX_WHEN_ISOLATEDMODULES_IS_ENABLED, [.Text(c.text(b.view_of()))])
+        }
+    } else if constant {
+        let _ = c.error(p, init, diag.X_CONST_ENUM_MEMBER_INITIALIZERS_MUST_BE_CONSTANT_EXPRESSIONS, [])
+    } else if (p.flags(parent) & ast.NF_AMBIENT) != 0 {
+        let _ = c.error(p, init, diag.IN_AMBIENT_ENUM_DECLARATIONS_MEMBER_INITIALIZER_MUST_BE_CONSTANT_EXPRESSION, [])
+    } else {
+        let _ = c.check_type_assignable_to(p, c.check_expression(p, init), c.number_type, init, diag.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_AS_REQUIRED_FOR_COMPUTED_ENUM_MEMBER_VALUES)
+    }
+    result
 }
 
 // checker.go:25026
 pub fn Checker.evaluate_entity(mut c: Checker, p: ast.Program, expr: ast.Node, location: ast.Node) -> EvalResult {
-    base.todo("check: evaluateEntity")
+    if p.kind(expr) is .Identifier | .PropertyAccessExpression {
+        let s = c.resolve_entity_name(p, expr, ast.SF_VALUE, true, false, ast.Node {})
+        if s.id == 0 { return EvalResult {} }
+        if p.kind(expr) == .Identifier {
+            let text = p.tree.text(expr)
+            if infinity_or_nan(p.atoms.text(text)) && s == c.get_global_symbol(p, text, ast.SF_VALUE, diag.Message.none()) {
+                return EvalResult { value: .Num(base.jsnum.from_string(p.atoms.text(text)).value) }
+            }
+        }
+        if (c.sym_flags(p, s) & ast.SF_ENUM_MEMBER) != 0 {
+            if location.id != 0 { return c.evaluate_enum_member(p, expr, s, location) }
+            return c.get_enum_member_value(p, c.sym_value_declaration(p, s))
+        }
+        if c.is_constant_variable(p, s) {
+            let d = c.sym_value_declaration(p, s)
+            if d.id != 0 && p.kind(d) == .VariableDeclaration && p.tree.type_node(d).id == 0 && p.tree.initializer(d).id != 0 &&
+                (location.id == 0 || (d != location && c.is_block_scoped_name_declared_before_use(p, d, location))) {
+                let result = c.evaluate(p, p.tree.initializer(d), d)
+                if location.id != 0 && p.get_source_file_of_node(location) != p.get_source_file_of_node(d) {
+                    return c.new_result(p, result.value, false, true, true)
+                }
+                return c.new_result(p, result.value, result.is_syntactically_string, result.resolved_other_files, true)
+            }
+        }
+        return EvalResult {}
+    }
+    assert p.kind(expr) == .ElementAccessExpression
+    let root = p.tree.expression(expr)
+    let arg = p.element_access_expression_argument_expression(expr)
+    if p.tree.is_entity_name_expression(root) && p.tree.is_string_literal_like(arg) {
+        let s = c.resolve_entity_name(p, root, ast.SF_VALUE, true, false, ast.Node {})
+        if s.id != 0 && (c.sym_flags(p, s) & ast.SF_ENUM) != 0 {
+            let member = c.table_get(p, c.sym_exports(p, s), p.tree.text(arg))
+            if member.id != 0 && (c.sym_flags(p, member) & ast.SF_ENUM_MEMBER) != 0 {
+                if location.id != 0 { return c.evaluate_enum_member(p, expr, member, location) }
+                return c.get_enum_member_value(p, c.sym_value_declaration(p, member))
+            }
+        }
+    }
+    EvalResult {}
 }
 
 // checker.go:25079
 pub fn Checker.evaluate_enum_member(mut c: Checker, p: ast.Program, expr: ast.Node, symbol: ast.Sym, location: ast.Node) -> EvalResult {
-    base.todo("check: evaluateEnumMember")
+    let d = c.sym_value_declaration(p, symbol)
+    if d.id == 0 || d == location {
+        let _ = c.error(p, expr, diag.PROPERTY_0_IS_USED_BEFORE_BEING_ASSIGNED, [.Text(c.symbol_to_string(p, symbol))])
+        return EvalResult {}
+    }
+    if !c.is_block_scoped_name_declared_before_use(p, d, location) {
+        let _ = c.error(p, expr, diag.A_MEMBER_INITIALIZER_IN_A_ENUM_DECLARATION_CANNOT_REFERENCE_MEMBERS_DECLARED_AFTER_IT_INCLUDING_MEMBERS_DEFINED_IN_OTHER_ENUMS, [])
+        return EvalResult { value: .Num(0.0) }
+    }
+    let value = c.get_enum_member_value(p, d)
+    if p.parent(location) != p.parent(d) { value.has_external_references = true }
+    value
 }
 
 // checker.go:25096
@@ -527,7 +681,7 @@ pub fn Checker.get_declared_type_of_alias(mut c: Checker, p: ast.Program, symbol
 
 // evaluator/evaluator.go:18
 pub fn Checker.new_result(c: Checker, p: ast.Program, value: Value, is_syntactically_string: bool, resolved_other_files: bool, has_external_references: bool) -> EvalResult {
-    base.todo("check: evaluator.NewResult")
+    EvalResult { value, is_syntactically_string, resolved_other_files, has_external_references }
 }
 
 // evaluator/evaluator.go:24
@@ -535,18 +689,24 @@ pub fn Checker.new_result(c: Checker, p: ast.Program, value: Value, is_syntactic
 pub struct Evaluator { pub outer_expressions_to_skip: u32 }
 
 pub fn Checker.new_evaluator(c: Checker, p: ast.Program, outer_expressions_to_skip: u32) -> Evaluator {
-    base.todo("check: evaluator.NewEvaluator")
+    Evaluator { outer_expressions_to_skip: outer_expressions_to_skip | ast.OEK_PARENTHESES }
 }
 
 // evaluator/evaluator.go:124
 pub fn Checker.evaluate_template_expression(mut c: Checker, p: ast.Program, expr: ast.Node, location: ast.Node) -> EvalResult {
-    base.todo("check: evaluator.evaluateTemplateExpression")
+    let evaluator = c.new_evaluator(p, ast.OEK_PARENTHESES)
+    evaluator.template(mut c, p, expr, location)
 }
 
 // evaluator/evaluator.go:142
 /// Go: evaluator.AnyToString.
 pub fn Checker.any_to_string(c: Checker, p: ast.Program, v: Value) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16)
+    append_constant(c, p, mut out, v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_constant(c: Checker, p: ast.Program, mut out: std.bytes.Bytes, v: Value) {
     match v {
         .Str(a) => out.push_bytes(c.atom_text(p, a)),
         .Num(n) => base.jsnum.push_number_str(mut out, base.jsnum.Number.new(n)),
@@ -559,14 +719,19 @@ pub fn Checker.any_to_string(c: Checker, p: ast.Program, v: Value) -> Vec<u8> {
                 out.push_bytes(text)
             }
         }
-        .None => base.todo<()>("check: Unhandled case in AnyToString")
+        .None => { assert false }
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 // evaluator/evaluator.go:156
 pub fn Checker.is_truthy(c: Checker, p: ast.Program, v: Value) -> bool {
-    base.todo("check: evaluator.IsTruthy")
+    match v {
+        .Str(a) => c.atom_text(p, a).len() != 0,
+        .Num(n) => n != 0.0 && !base.jsnum.Number.new(n).is_nan(),
+        .Bool(b) => b,
+        .BigInt { negative, digits } => negative || c.atom_text(p, digits).len() != 0,
+        .None => { assert false; false }
+    }
 }
 
 pub fn Checker.concat_outer_parameters(mut c: Checker, outer: Tys, inner: Tys) -> Tys {
@@ -591,4 +756,97 @@ priv fn Checker.has_base_type_worker(mut c: Checker, p: ast.Program, t: ast.Ty, 
         if c.has_base_type_worker(p, bases.at(c, i), check_base, mut visited) { return true }
     }
     false
+}
+
+priv fn infinity_or_nan(text: [u8]) -> bool {
+    text.eq("Infinity") || text.eq("-Infinity") || text.eq("NaN")
+}
+
+/// The checker skips parentheses only. In particular, a type assertion stops constant evaluation.
+pub fn Checker.evaluate(mut c: Checker, p: ast.Program, expr: ast.Node, location: ast.Node) -> EvalResult {
+    let evaluator = c.new_evaluator(p, ast.OEK_PARENTHESES)
+    evaluator.evaluate(mut c, p, expr, location)
+}
+
+pub fn Evaluator.evaluate(e: Evaluator, mut c: Checker, p: ast.Program, expr: ast.Node, location: ast.Node) -> EvalResult {
+    let n = p.tree.skip_outer_expressions(expr, e.outer_expressions_to_skip)
+    let result = EvalResult {}
+    match p.kind(n) {
+        .PrefixUnaryExpression => {
+            let operand = e.evaluate(mut c, p, p.prefix_unary_expression_operand(n), location)
+            result.resolved_other_files = operand.resolved_other_files
+            result.has_external_references = operand.has_external_references
+            if operand.value is .Num(x) {
+                result.value = match p.prefix_unary_expression_operator(n) {
+                    .PlusToken => .Num(x),
+                    .MinusToken => .Num(-x),
+                    .TildeToken => .Num(base.jsnum.Number.new(x).bitwise_not().value),
+                    _ => .None
+                }
+            }
+        },
+        .BinaryExpression => {
+            let left = e.evaluate(mut c, p, p.binary_expression_left(n), location)
+            let right = e.evaluate(mut c, p, p.binary_expression_right(n), location)
+            let op = p.kind(p.binary_expression_operator_token(n))
+            result.is_syntactically_string = (left.is_syntactically_string || right.is_syntactically_string) && op == .PlusToken
+            result.resolved_other_files = left.resolved_other_files || right.resolved_other_files
+            result.has_external_references = left.has_external_references || right.has_external_references
+            if left.value is .Num(x) {
+                if right.value is .Num(y) {
+                    let a = base.jsnum.Number.new(x)
+                    let b = base.jsnum.Number.new(y)
+                    result.value = match op {
+                        .BarToken => .Num(a.bitwise_or(b).value),
+                        .AmpersandToken => .Num(a.bitwise_and(b).value),
+                        .GreaterThanGreaterThanToken => .Num(a.signed_right_shift(b).value),
+                        .GreaterThanGreaterThanGreaterThanToken => .Num(a.unsigned_right_shift(b).value),
+                        .LessThanLessThanToken => .Num(a.left_shift(b).value),
+                        .CaretToken => .Num(a.bitwise_xor(b).value),
+                        .AsteriskToken => .Num(x * y),
+                        .SlashToken => .Num(x / y),
+                        .PlusToken => .Num(x + y),
+                        .MinusToken => .Num(x - y),
+                        .PercentToken => .Num(a.remainder(b).value),
+                        .AsteriskAsteriskToken => .Num(a.exponentiate(b).value),
+                        _ => .None
+                    }
+                    return result
+                }
+            }
+            if op == .PlusToken && (left.value is .Num(_) | .Str(_)) && (right.value is .Num(_) | .Str(_)) {
+                let b = std.bytes.Bytes.new()
+                append_constant(c, p, mut b, left.value)
+                append_constant(c, p, mut b, right.value)
+                result.value = .Str(c.atom(p, b.view_of()))
+            }
+        },
+        .StringLiteral | .NoSubstitutionTemplateLiteral => return EvalResult { value: .Str(p.tree.text(n)), is_syntactically_string: true },
+        .TemplateExpression => return e.template(mut c, p, n, location),
+        .NumericLiteral => return EvalResult { value: .Num(base.jsnum.from_string(p.atoms.text(p.tree.text(n))).value) },
+        .Identifier => return c.evaluate_entity(p, n, location),
+        .ElementAccessExpression | .PropertyAccessExpression => {
+            if p.tree.is_entity_name_expression(p.tree.expression(n)) { return c.evaluate_entity(p, n, location) }
+        },
+        _ => {}
+    }
+    result
+}
+
+priv fn Evaluator.template(e: Evaluator, mut c: Checker, p: ast.Program, expr: ast.Node, location: ast.Node) -> EvalResult {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p.atoms.text(p.tree.text(p.template_expression_head(expr))))
+    let result = EvalResult { is_syntactically_string: true }
+    let spans = p.template_expression_template_spans(expr)
+    for i in 0..p.list_len(spans) {
+        let span = p.list_at(spans, i)
+        let part = e.evaluate(mut c, p, p.tree.expression(span), location)
+        if part.value is .None { return EvalResult { is_syntactically_string: true } }
+        append_constant(c, p, mut b, part.value)
+        b.push_bytes(p.atoms.text(p.tree.text(p.template_span_literal(span))))
+        result.resolved_other_files = result.resolved_other_files || part.resolved_other_files
+        result.has_external_references = result.has_external_references || part.has_external_references
+    }
+    result.value = .Str(c.atom(p, b.view_of()))
+    result
 }
