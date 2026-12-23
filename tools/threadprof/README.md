@@ -12,6 +12,8 @@ neither root nor Xcode, and it reads Go's binaries as well as Blood's, so that t
   function against the sum: what more threads or a better balance could give).
 - `ab.py [-n RUNS] [-C DIR] PROGRAM... -- ARGS` runs programs in turn and prints medians. Use it for before and after:
   instructions repeat to about 1 % even on a busy machine, cycles to about 5 %, wall time doesn't repeat.
+- `against.py BLOOD.txt GO.txt` puts the functions of the checker beside Go's, by the instructions that Blood takes more.
+  That finds work that Go doesn't do: it showed that sorting the constituents of unions took three times as much.
 
 What to know:
 
