@@ -257,55 +257,201 @@ pub fn Checker.choose_overload(mut c: Checker, p: ast.Program, mut s: CallState,
 
 // checker.go:9370
 pub fn Checker.has_correct_arity(mut c: Checker, p: ast.Program, node: ast.Node, args: Nodes, signature: ast.Sig, signature_help_trailing_comma: bool) -> bool {
-    base.todo("check: hasCorrectArity")
+    let kind = p.kind(node)
+    if kind == .JsxOpeningFragment { return true }
+    let count = args.len().to_i32()
+    let incomplete = false
+    let parameters = c.get_parameter_count(p, signature).to_i32()
+    let minimum = c.get_min_argument_count(p, signature)
+    if kind == .TaggedTemplateExpression {
+        let template = p.tagged_template_expression_template(node)
+        if p.kind(template) == .TemplateExpression {
+            let spans = p.template_expression_template_spans(template)
+            let literal = p.template_span_literal(p.list_at(spans, p.list_len(spans) - 1))
+            incomplete = p.tree.node_is_missing(literal) || p.tree.is_unterminated_literal(literal)
+        } else { incomplete = p.tree.is_unterminated_literal(template) }
+    } else if kind == .Decorator {
+        count = c.get_decorator_argument_count(p, node, signature).to_i32()
+    } else if kind == .BinaryExpression {
+        count = 1
+    } else if p.tree.is_jsx_opening_like_element(node) {
+        if p.span(p.attributes(node)).end == p.span(node).end { return true }
+        if minimum != 0 { count = 1 }
+        if args.len() != 0 { parameters = 1 }
+        minimum = std.num.min(minimum, 1)
+    } else if kind == .NewExpression && p.arguments(node).id == 0 {
+        return c.get_min_argument_count(p, signature) == 0
+    } else {
+        if signature_help_trailing_comma { count += 1 }
+        incomplete = p.list_span(p.arguments(node)).end == p.span(node).end
+        let spread = c.get_spread_argument_index(p, args)
+        if spread >= 0 {
+            return spread >= c.get_min_argument_count(p, signature) && (c.has_effective_rest_parameter(p, signature) || spread < c.get_parameter_count(p, signature).to_i32())
+        }
+    }
+    if !c.has_effective_rest_parameter(p, signature) && count > parameters { return false }
+    if incomplete || count >= minimum { return true }
+    for i in count..minimum {
+        let t = c.get_type_at_position(p, signature, i)
+        let filtered = c.filter_type(p, t, { c, p, u => c.accepts_void(p, u) })
+        if (c.flags(filtered) & ast.TF_NEVER) != 0 { return false }
+    }
+    true
 }
 
 // checker.go:9442
 pub fn Checker.accepts_void(c: Checker, p: ast.Program, t: ast.Ty) -> bool {
-    base.todo("check: acceptsVoid")
+    (c.flags(t) & ast.TF_VOID) != 0
 }
 
 // checker.go:9446
 pub fn Checker.get_decorator_argument_count(mut c: Checker, p: ast.Program, node: ast.Node, signature: ast.Sig) -> u32 {
-    base.todo("check: getDecoratorArgumentCount")
+    if c.legacy_decorators { return c.get_legacy_decorator_argument_count(p, node, signature) }
+    std.num.min(std.num.max(c.get_parameter_count(p, signature), 1), 2)
 }
 
 // checker.go:9456
 pub fn Checker.get_legacy_decorator_argument_count(mut c: Checker, p: ast.Program, node: ast.Node, signature: ast.Sig) -> u32 {
-    base.todo("check: getLegacyDecoratorArgumentCount")
+    let parent = p.parent(node)
+    match p.kind(parent) {
+        .ClassDeclaration | .ClassExpression => 1,
+        .PropertyDeclaration => if p.tree.has_accessor_modifier(parent) { 3 } else { 2 },
+        .MethodDeclaration | .GetAccessor | .SetAccessor => if c.get_parameter_count(p, signature) <= 2 { 2 } else { 3 },
+        .Parameter => 3,
+        _ => { assert false; 0 }
+    }
 }
 
 // checker.go:9477
 pub fn Checker.has_correct_type_argument_arity(c: Checker, p: ast.Program, signature: ast.Sig, type_arguments: Nodes) -> bool {
-    base.todo("check: hasCorrectTypeArgumentArity")
+    let parameters = c.sig_type_parameters(signature)
+    let min_count = c.get_min_type_argument_count(p, parameters)
+    type_arguments.len() == 0 || (type_arguments.len() >= min_count && type_arguments.len() <= parameters.len())
 }
 
 // checker.go:9485
 pub fn Checker.check_type_arguments(mut c: Checker, p: ast.Program, signature: ast.Sig, type_argument_nodes: Nodes, report_errors: bool, head_message: diag.Message) -> Tys {
-    base.todo("check: checkTypeArguments")
+    let js = c.read(p).is_in_js_file(c.signature(signature).declaration)
+    let parameters = c.sig_type_parameters(signature)
+    let types: Vec<ast.Ty> = []
+    for i in 0..type_argument_nodes.len() { types.push(c.get_type_from_type_node(p, type_argument_nodes.at(c, p, i))) }
+    let arguments = c.fill_missing_type_arguments(p, c.tys(types), parameters, c.get_min_type_argument_count(p, parameters), js)
+    let mapper = ast.Mapper {}
+    for i in 0..type_argument_nodes.len() {
+        let tp = parameters.at(c, i)
+        assert tp.id != 0
+        let constraint = c.get_constraint_of_type_parameter(p, tp)
+        if constraint.id == 0 { continue }
+        let head = if head_message.is_none() { diag.TYPE_0_DOES_NOT_SATISFY_THE_CONSTRAINT_1 } else { head_message }
+        if mapper.id == 0 { mapper = c.new_type_mapper(parameters, arguments) }
+        let arg = arguments.at(c, i)
+        let node = if report_errors { type_argument_nodes.at(c, p, i) } else { ast.Node {} }
+        let instantiated = c.get_type_with_this_argument(p, c.instantiate_type(p, constraint, mapper), arg, false)
+        let output = c.open_output()
+        let ok = c.check_type_assignable_to_ex(p, arg, instantiated, node, head, output)
+        let diags = c.close_output(output)
+        if !ok {
+            if diags.len() != 0 {
+                let d = diags[0]
+                if !head_message.is_none() {
+                    let a = c.type_to_string(p, arg, ast.Node {})
+                    let b = c.type_to_string(p, instantiated, ast.Node {})
+                    d = c.new_diagnostic_chain(d, diag.TYPE_0_DOES_NOT_SATISFY_THE_CONSTRAINT_1, [.Text(a), .Text(b)])
+                }
+                let _ = c.add_diagnostic(p, d)
+            }
+            return Tys {}
+        }
+    }
+    arguments
 }
 
 // checker.go:9520
 pub fn Checker.is_signature_applicable(mut c: Checker, p: ast.Program, node: ast.Node, args: Nodes, signature: ast.Sig, relation: RelationKind, check_mode: u32, report_errors: bool, diagnostic_output: DiagnosticOutput) -> bool {
-    base.todo("check: isSignatureApplicable")
+    if p.tree.is_jsx_call_like(node) { return c.check_applicable_signature_for_jsx_call_like_element(p, node, signature, relation, check_mode, report_errors, diagnostic_output) }
+    let this_type = c.get_this_type_of_signature(p, signature)
+    if this_type.id != 0 && this_type != c.void_type && !(p.kind(node) == .NewExpression || (p.kind(node) == .CallExpression && p.tree.is_super_property(p.expression(node)))) {
+        let arg = c.get_this_argument_of_call(p, node)
+        let t = c.get_this_argument_type(p, arg)
+        let error_node = if !report_errors { ast.Node {} } else if arg.id != 0 { arg } else { node }
+        let head = diag.THE_THIS_CONTEXT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_METHOD_S_THIS_OF_TYPE_1
+        if !c.check_type_related_to_ex(p, t, this_type, relation, error_node, head, diagnostic_output) { return false }
+    }
+    let head = diag.ARGUMENT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_PARAMETER_OF_TYPE_1
+    let rest = c.get_non_array_rest_type(p, signature)
+    let count = if rest.id != 0 { std.num.min(c.get_parameter_count(p, signature) - 1, args.len()) } else { args.len() }
+    for i in 0..count {
+        let arg = args.at(c, p, i)
+        if c.read(p).kind(arg) == .OmittedExpression { continue }
+        let param = c.get_type_at_position(p, signature, i.to_i32())
+        let t = c.check_expression_with_contextual_type(p, arg, param, InferenceContext {}, check_mode)
+        let checked = if (check_mode & ast.MODE_SKIP_CONTEXT_SENSITIVE) != 0 { c.get_regular_type_of_object_literal(p, t) } else { t }
+        let expr = c.get_effective_check_node(p, arg)
+        if !c.check_type_related_to_and_optionally_elaborate(p, checked, param, relation, if report_errors { expr } else { ast.Node {} }, expr, head, diagnostic_output) {
+            c.maybe_add_missing_await_info(p, arg, checked, param, relation, report_errors, diagnostic_output)
+            return false
+        }
+    }
+    if rest.id != 0 {
+        let spread = c.get_spread_argument_type(p, args, count.to_i32(), args.len().to_i32(), rest, InferenceContext {}, check_mode)
+        let error_node = ast.Node {}
+        if report_errors {
+            let remaining = args.len() - count
+            if remaining == 0 { error_node = node }
+            else if remaining == 1 { error_node = c.get_effective_check_node(p, args.at(c, p, count)) }
+            else {
+                error_node = c.create_synthetic_expression(p, node, spread, false, ast.Node {})
+                let pos = c.read(p).span(args.at(c, p, count)).pos
+                let end = c.read(p).span(args.at(c, p, args.len() - 1)).end
+                c.made_nodes.set_span(error_node, ast.Span { pos, end })
+            }
+        }
+        if !c.check_type_related_to_ex(p, spread, rest, relation, error_node, head, diagnostic_output) {
+            c.maybe_add_missing_await_info(p, error_node, spread, rest, relation, report_errors, diagnostic_output)
+            return false
+        }
+    }
+    true
 }
 
 // checker.go:9595
 pub fn Checker.maybe_add_missing_await_info(mut c: Checker, p: ast.Program, error_node: ast.Node, source: ast.Ty, target: ast.Ty, relation: RelationKind, report_errors: bool, diagnostic_output: DiagnosticOutput) {
-    base.todo("check: maybeAddMissingAwaitInfo")
+    if error_node.id == 0 || !report_errors || diagnostic_output.is_none() || c.diagnostic_outputs[diagnostic_output.id.to_u64()].len() == 0 { return }
+    if c.get_awaited_type_of_promise(p, target).id != 0 { return }
+    let awaited = c.get_awaited_type_of_promise(p, source)
+    if awaited.id != 0 && c.is_type_related_to(p, awaited, target, relation) {
+        let d = c.diagnostic_outputs[diagnostic_output.id.to_u64()][0]
+        c.add_related_info(d, c.new_diagnostic_for_node(p, error_node, diag.DID_YOU_FORGET_TO_USE_AWAIT, []))
+    }
 }
 
 // checker.go:9609
 pub fn Checker.get_this_argument_of_call(c: Checker, p: ast.Program, node: ast.Node) -> ast.Node {
-    base.todo("check: getThisArgumentOfCall")
+    let kind = p.kind(node)
+    if kind == .BinaryExpression { return p.binary_expression_right(node) }
+    let expr = ast.Node {}
+    if kind == .CallExpression { expr = p.expression(node) }
+    else if kind == .TaggedTemplateExpression { expr = p.tagged_template_expression_tag(node) }
+    else if kind == .Decorator && !c.legacy_decorators { expr = p.expression(node) }
+    if expr.id != 0 {
+        let callee = p.tree.skip_outer_expressions(expr, ast.OEK_ALL)
+        if p.tree.is_access_expression(callee) { return p.expression(callee) }
+    }
+    ast.Node {}
 }
 
 // checker.go:9631
 pub fn Checker.get_this_argument_type(mut c: Checker, p: ast.Program, node: ast.Node) -> ast.Ty {
-    base.todo("check: getThisArgumentType")
+    if node.id == 0 { return c.void_type }
+    let t = c.check_expression(p, node)
+    if p.tree.is_optional_chain_root(p.parent(node)) { return c.get_non_nullable_type(p, t) }
+    if p.tree.is_optional_chain(p.parent(node)) { return c.remove_optional_type_marker(p, t) }
+    t
 }
 
 // checker.go:9645
 pub fn Checker.get_effective_check_node(c: Checker, p: ast.Program, argument: ast.Node) -> ast.Node {
-    base.todo("check: getEffectiveCheckNode")
+    let flags = ast.OEK_PARENTHESES | ast.OEK_SATISFIES
+    if c.read(p).is_in_js_file(argument) { flags |= ast.OEK_EXCLUDE_JSDOC_TYPE_ASSERTION }
+    c.read(p).skip_outer_expressions(argument, flags)
 }
