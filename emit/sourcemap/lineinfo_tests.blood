@@ -1,0 +1,69 @@
+/// Unit tests for ECMALineInfo, TryGetSourceMappingURL, base64 and generator allocation.
+namespace emit.sourcemap
+
+test "EcmaLineInfo line starts and line text" {
+    let info = EcmaLineInfo.from_str("a\r\nb\rc\u{2028}d\u{2029}e")
+    assert info.line_count() == 5
+    assert (std.text.from_utf8_slice(info.line_text(0)) ?? "") == "a\r\n"
+    assert (std.text.from_utf8_slice(info.line_text(1)) ?? "") == "b\r"
+    assert (std.text.from_utf8_slice(info.line_text(2)) ?? "") == "c\u{2028}"
+    assert (std.text.from_utf8_slice(info.line_text(3)) ?? "") == "d\u{2029}"
+    assert (std.text.from_utf8_slice(info.line_text(4)) ?? "") == "e"
+    let empty = EcmaLineInfo.from_str("")
+    assert empty.line_count() == 1
+    assert (std.text.from_utf8_slice(empty.line_text(0)) ?? "") == ""
+}
+
+test "TryGetSourceMappingURL matches Go trimming and comment rules" {
+    let cases: [str] = [
+        "code\n//# sourceMappingURL=a.map\n",
+        "code\n//@ sourceMappingURL=b.map",
+        "  \t//# sourceMappingURL=c.map \u{00A0} \n",
+        "//# sourceMappingURL=d.map\r\n\r\n\n",
+        "//# sourceMappingURL=e.map\n// a normal comment\n",
+        "//# sourceMappingURL=f.map\nnot a comment\n",
+        "//#  sourceMappingURL=no.map",
+        "not a comment\n//# sourceMappingURL=g.map",
+    ]
+    let expected: [str] = ["a.map", "b.map", "c.map", "d.map", "", "", "", "g.map"]
+    for i in 0..cases.len() {
+        let info = EcmaLineInfo.from_str(cases[i])
+        assert try_get_source_mapping_url(info) == expected[i]
+    }
+}
+
+test "TryGetSourceMappingURL breaks on a non-mapping comment line" {
+    let info = EcmaLineInfo.from_str("//# sourceMappingURL=x.map\n// trailing\n\n")
+    assert try_get_source_mapping_url(info) == ""
+}
+
+test "base64_decode matches Go StdEncoding" {
+    assert base64_decode("aGVsbG8=") == .Some(std.bytes.of_str("hello"))
+    assert base64_decode("aGVs\nbG8=") == .Some(std.bytes.of_str("hello"))
+    assert base64_decode("AB==") == .Some([0u8])
+    assert base64_decode("e31=") == .Some(std.bytes.of_str("{}"))
+    assert base64_decode("/w==") == .Some([0xFFu8])
+    assert base64_decode("/+8=") == .Some([0xFFu8, 0xEFu8])
+    assert base64_decode("") == .Some(Vec.new<u8>())
+    assert base64_decode("aGVsbG8").is_none()
+    assert base64_decode("A===").is_none()
+    assert base64_decode("AA=A").is_none()
+    assert base64_decode("AA").is_none()
+    assert base64_decode("====").is_none()
+    assert base64_decode("!!==").is_none()
+}
+
+test "SourceMapGenerator appends mappings without per-mapping heap allocation" {
+    let gen = Generator.new("main.js", "/", "/", base.path.CaseSensitivity.CaseInsensitive)
+    let source_index = gen.add_source("/main.ts")
+    for i in 0..1000 {
+        gen.add_source_mapping(0, i.to_i64(), source_index, 0, i.to_i64())?
+    }
+    let before = std.perf.heap_allocs()
+    for i in 0..10000 {
+        gen.add_source_mapping(0, (1000 + i).to_i64(), source_index, 0, i.to_i64())?
+    }
+    let after = std.perf.heap_allocs()
+    assert after - before < 100u64
+    assert gen.raw_source_map().mappings.len() > 10000
+}
