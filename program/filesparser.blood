@@ -145,7 +145,10 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
     // The initial outstanding task discovers roots. It contributes one to
     // pending until all root, library and automatic type jobs are enqueued.
     q.seed()
-    let width = if cfg.single_threaded { 1u64 } else { std.tasks.Tasks.width() }
+    // Traces expose which lookup populated the shared package.json cache.
+    // Use Go's serial work order while tracing, leaving the checkers alone.
+    let serial = cfg.single_threaded || cfg.resolution.trace_resolution.is_true()
+    let width = if serial { 1u64 } else { std.tasks.Tasks.width() }
     let failures = [std.sync.Atomic.new(0u32) for _ in 0..cfg.mapper_names.len()]
     let workers: Vec<Worker> = [Worker {} for _ in 0..width]
     std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut row =>
@@ -155,7 +158,7 @@ priv fn process_files<H: MapperHost + std.Shareable>(host: H, cache: LibraryCach
         // This affects mapper failures, which are capped per project.
         let ready: Vec<Work> = []
         loop {
-            let job = if cfg.single_threaded {
+            let job = if serial {
                 while ready.len() < q.pending.load(.Acquire) {
                     ready.push(q.jobs.recv() ?? base.todo("file queue closed before its last job"))
                 }
@@ -294,10 +297,8 @@ priv fn Collection.take_meta(mut c: Collection, j: u64, move left: Metadata) -> 
 }
 
 priv fn note_replacements(mut found: Map<str, Replacement>, edges: [Edge]) {
-    let i = edges.len()
-    while i > 0 {
-        i -= 1
-        if edges[i].replacement is .Some(rep) && !found.contains(rep.meta.key) { found.insert(rep.meta.key.clone(), rep.clone()) }
+    for edge in edges {
+        if edge.replacement is .Some(rep) && !found.contains(rep.meta.key) { found.insert(rep.meta.key.clone(), rep.clone()) }
     }
 }
 
@@ -350,7 +351,14 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, numbers:
         automatic: Metadata { name: "", key: "" }
     }
     let automatic = NONE
-    let replaces = cfg.resolution.lib_replacement.is_true()
+    // Go retains the first lookup per library, then emits those traces in
+    // sorted key order. Loading order can differ from the source walk below.
+    if cfg.resolution.lib_replacement.is_true() {
+        note_replacements(mut c.replacements, c.roots.view_of())
+        for worker in c.workers {
+            for file in worker.files { note_replacements(mut c.replacements, file.task.children.view_of()) }
+        }
+    }
     c.stack.push(Frame { task: ROOTS })
     while !c.stack.is_empty() {
         let top = c.stack.len()-1
@@ -361,13 +369,6 @@ priv fn collect_files(move workers: Vec<Worker>, move roots: Vec<Edge>, numbers:
             let j = from.task.to_u64()
             if c.task(j).task.meta.library { c.libs.push(j) } else { c.sources.push(j) }
             continue
-        }
-        if from.next == 0 && replaces {
-            if from.task == ROOTS { note_replacements(mut c.replacements, c.roots.view_of()) }
-            else {
-                let at = c.tasks[from.task.to_u64()]
-                note_replacements(mut c.replacements, c.workers[at.worker.to_u64()].files[at.file.to_u64()].task.children.view_of())
-            }
         }
         c.stack[top].next += 1
         let target = c.target(from)
