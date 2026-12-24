@@ -6,8 +6,10 @@ and caches the TypeScript checkout, reference binary and Go-generated packs on L
 The jobs run independently. `baselines` and `execute` run twice, with the ordinary build and `guided`: built with a profile
 as below, since other optimisation can bring out a hidden mistake. There [cases.py](../tools/pgo/cases.py) also runs every fourth
 of TypeScript's cases through the finished compiler's command line and compares with Go's (all 13,240 take 23 minutes).
-Any mismatch, trap or timeout fails its job, except the known cases that need an editor's requests (`--known` in the
-workflow) and the six that `cases.py` names, which differ in the ordinary build as well.
+The CLI comparison has no known exceptions. For cases that request resolution traces, it runs both compilers with
+`--singleThreaded`. Go prints traces in source order, but concurrent lookups can change which file reports a
+`package.json` cache hit. Blood uses Go's serial file loading order whenever tracing is on.
+Any mismatch, trap or timeout fails its job, except the baseline cases that need an editor's requests (`--known` in the workflow).
 
 To reproduce on a case-sensitive filesystem with Blood, Clang 16+, Go and Python 3 installed:
 
