@@ -48,48 +48,49 @@ The missing cases (18 in the first three rows, 5 of them again in the fourth) ne
 
 ## Speed
 
-On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `dd6b2df`.
-Both print the same errors. On average (geometric mean) ts-blood is 1.62 times as fast as Go's `tsc` 7.1.2.
+On Linux x86-64 (GitHub's 4-core runners), checking with `--noEmit`: median of 10 runs each, alternating, at `35ce97c`.
+Both print the same errors. On average (geometric mean) ts-blood is 1.98 times as fast as Go's `tsc` 7.1.2.
 
 | Project | Go `tsc` | ts-blood | Times as fast | Memory, Go | Memory, ts-blood |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tRPC server | 0.61 s | 0.35 s | 1.74 | 215 MiB | 178 MiB |
-| Excalidraw | 1.83 s | 1.07 s | 1.71 | 827 MiB | 576 MiB |
-| T3 Code, mobile | 11.86 s | 7.17 s | 1.66 | 2,419 MiB | 1,687 MiB |
-| T3 Code, server | 25.75 s | 15.54 s | 1.66 | 4,502 MiB | 3,342 MiB |
-| tRPC | 4.27 s | 2.59 s | 1.65 | 1,241 MiB | 1,110 MiB |
-| T3 Code, client runtime | 7.84 s | 4.74 s | 1.65 | 1,615 MiB | 1,105 MiB |
-| T3 Code, shared | 2.62 s | 1.62 s | 1.61 | 655 MiB | 525 MiB |
-| T3 Code, web | 15.85 s | 9.95 s | 1.59 | 3,138 MiB | 2,297 MiB |
-| TypeORM | 1.46 s | 0.93 s | 1.58 | 460 MiB | 421 MiB |
-| Playwright | 1.57 s | 1.01 s | 1.55 | 654 MiB | 522 MiB |
-| VS Code | 28.54 s | 18.78 s | 1.52 | 7,563 MiB | 6,622 MiB |
-| Sentry | 14.31 s | 9.56 s | 1.50 | 3,326 MiB | 2,918 MiB |
+| T3 Code, client runtime | 8.03 s | 3.77 s | 2.13 | 1,635 MiB | 1,110 MiB |
+| T3 Code, shared | 2.69 s | 1.27 s | 2.12 | 659 MiB | 523 MiB |
+| T3 Code, server | 25.31 s | 12.04 s | 2.10 | 4,617 MiB | 3,365 MiB |
+| T3 Code, mobile | 11.48 s | 5.54 s | 2.07 | 2,375 MiB | 1,685 MiB |
+| T3 Code, web | 15.89 s | 7.68 s | 2.07 | 3,120 MiB | 2,307 MiB |
+| Excalidraw | 1.92 s | 0.93 s | 2.06 | 829 MiB | 582 MiB |
+| TypeORM | 1.84 s | 0.93 s | 1.99 | 481 MiB | 425 MiB |
+| Sentry | 17.35 s | 8.81 s | 1.97 | 3,348 MiB | 2,906 MiB |
+| VS Code | 24.60 s | 13.23 s | 1.86 | 7,611 MiB | 6,648 MiB |
+| tRPC | 2.42 s | 1.32 s | 1.84 | 1,243 MiB | 1,119 MiB |
+| Playwright | 1.48 s | 0.82 s | 1.81 | 647 MiB | 526 MiB |
+| tRPC server | 0.34 s | 0.19 s | 1.78 | 216 MiB | 179 MiB |
 
 Measure it yourself with the [bench workflow](.github/workflows/bench.yml), described in [docs/LINUX.md](docs/LINUX.md).
 
 ### Against other type checkers
 
-ts-blood is faster than Go's `tsc` everywhere. The others are faster than ts-blood, but for `bun check` on Sentry; ts-rust by about three times.
-Same kind of machine, at `e1be3f1`, median of 10 alternating rounds, in seconds:
+ts-blood is faster than Go's `tsc` everywhere. The others are faster than ts-blood, but for `bun check` on Sentry and the tRPC server; ts-rust by
+2.4 times on average.
+Same kind of machine, at `86a80b2`, median of 10 alternating rounds, in seconds:
 
 | Project | Go `tsc` 7.1.2 | ts-blood | `bun check` 1.5.0 | tsrs 7.1.0 | tsrs `--fast` | ts-rust 0.9.0 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| VS Code | 28.76 | 19.50 | 12.28 | 8.76 | 8.33 | 5.63 |
-| Sentry | 14.22 | 9.67 | 15.32 | 4.75 | 4.17 | 3.33 |
-| Excalidraw | 1.75 | 1.07 | 0.70 | 0.57 | 0.52 | 0.38 |
-| Playwright | 2.12 | 1.40 | 0.94 | 0.65 | 0.62 | 0.46 |
-| TypeORM | 1.08 | 0.70 | 0.48 | 0.39 | 0.38 | 0.26 |
-| tRPC server | 0.34 | 0.22 | 0.19 | 0.13 | 0.13 | 0.10 |
-| tRPC | 2.40 | 1.57 | 1.12 | 0.76 | 0.68 | 0.59 |
-| T3 Code, shared | 2.19 | 1.57 | 0.86 | 0.63 | 0.60 | 0.47 |
-| T3 Code, client runtime | 6.74 | 4.48 | 2.17 | 2.17 | 2.07 | 1.49 |
-| T3 Code, mobile | 9.65 | 6.54 | 3.09 | 3.21 | 3.19 | 2.24 |
-| T3 Code, web | 13.38 | 9.03 | 4.23 | 4.52 | 4.33 | 3.06 |
-| T3 Code, server | 21.32 | 14.03 | 7.79 | 7.14 | 6.59 | 4.82 |
-| **Times as fast as Go** | 1.00 | 1.50 | 2.31 | 3.05 | 3.22 | 4.35 |
-| **Go's CPU time / its own** | 1.00 | 1.63 | 2.27 | 3.20 | 3.20 | 4.49 |
-| **Go's memory / its own** | 1.00 | 1.21 | 3.19 | 2.28 | 2.41 | 1.94 |
+| VS Code | 27.75 | 15.47 | 11.91 | 9.14 | 8.76 | 6.34 |
+| Sentry | 12.98 | 6.84 | 13.36 | 4.11 | 3.58 | 2.77 |
+| Excalidraw | 2.21 | 1.11 | 0.93 | 0.71 | 0.65 | 0.45 |
+| Playwright | 1.53 | 0.79 | 0.66 | 0.48 | 0.46 | 0.34 |
+| TypeORM | 1.12 | 0.59 | 0.49 | 0.41 | 0.39 | 0.27 |
+| tRPC server | 0.41 | 0.23 | 0.24 | 0.15 | 0.16 | 0.11 |
+| tRPC | 2.96 | 1.63 | 1.48 | 0.96 | 0.86 | 0.72 |
+| T3 Code, shared | 2.58 | 1.22 | 1.07 | 0.67 | 0.63 | 0.48 |
+| T3 Code, client runtime | 7.75 | 3.65 | 2.59 | 2.23 | 2.10 | 1.50 |
+| T3 Code, mobile | 11.56 | 5.53 | 3.69 | 3.32 | 3.29 | 2.26 |
+| T3 Code, web | 15.74 | 7.59 | 4.99 | 4.61 | 4.42 | 3.05 |
+| T3 Code, server | 25.20 | 12.18 | 9.36 | 7.44 | 6.96 | 4.87 |
+| **Times as fast as Go** | 1.00 | 1.96 | 2.27 | 3.20 | 3.39 | 4.66 |
+| **Go's CPU time / its own** | 1.00 | 2.14 | 2.21 | 3.34 | 3.35 | 4.73 |
+| **Go's memory / its own** | 1.00 | 1.26 | 3.17 | 2.27 | 2.39 | 1.93 |
 
 ts-rust's `--fast` does the same as its default on four cores. ts-rust follows TypeScript 7.2.0-dev and reports two more errors in the
 T3 Code client runtime; `bun check` leaves out the TS6305 errors in Sentry; else all report the same errors. ts-rattle, a port of ts-rust,
