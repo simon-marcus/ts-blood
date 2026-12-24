@@ -21,11 +21,7 @@ DIRECTIVE = re.compile(rb"^//\s*@(\w+)\s*:\s*([^\r\n]*)")
 # For Go's test program, not for tsc.
 HARNESS = {"allownontsextensions", "baselinefile", "checkorder", "currentdirectory", "filename", "fullemitpaths", "includebuiltfile",
            "libfiles", "link", "noerrortruncation", "noimplicitreferences", "notypesandsymbols", "runexternalcode", "suppressoutputpathcheck",
-           "symlink", "traceresolution", "typescriptversion", "usecasesensitivefilenames", "contentmapper"}
-# Differ in every build, not only in one with a profile. To be corrected.
-KNOWN = {"compiler/contentMapperModuleFormat.ts", "compiler/contentMapperProjectReferenceSharedExtension.ts",
-         "compiler/contentMapperProjectReferenceUnbuiltOutput.ts", "compiler/defaultRootDirInheritedInclude.ts",
-         "compiler/pathsValidation1.ts", "conformance/typings/typingsLookup3.ts"}
+           "symlink", "typescriptversion", "usecasesensitivefilenames", "contentmapper"}
 SOURCE = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 
 
@@ -61,7 +57,13 @@ def compile_case(program, cwd, options, files):
         for name, text in files.items():
             (cwd / name).parent.mkdir(parents=True, exist_ok=True)
             (cwd / name).write_bytes(text)
-        line = [str(program), "--pretty", "false", "--traceResolution", "false"]  # a trace says which of two threads looked first
+        line = [str(program), "--pretty", "false"]
+        # Go prints tasks in source order, but concurrent package.json probes
+        # race to populate the cache. Compare the serial traces byte for byte.
+        if options.get("traceresolution", "").lower() == "true" or any(
+            name.endswith(".json") and b'"traceresolution"' in text.lower() for name, text in files.items()
+        ):
+            line += ["--singleThreaded", "true"]
         for key, value in options.items():
             if key not in HARNESS and key != "pretty" and value:
                 line += [f"--{key}", value.lstrip("/") or "."]  # nothing is written outside of the folder
@@ -110,8 +112,6 @@ def main():
     counts, written = {}, 0
     with ThreadPoolExecutor(args.j) as pool:
         for path, (state, detail) in zip(paths, pool.map(lambda p: compare(args.program, p), paths)):
-            if state == "different" and str(path.relative_to(CASES)) in KNOWN:
-                state, detail = "different as known", ""  # GitHub would show the text as an error
             counts[state] = counts.get(state, 0) + 1
             if state.startswith("with"):
                 written += detail
