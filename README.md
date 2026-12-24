@@ -40,6 +40,7 @@ Compared byte for byte with the reference output of TypeScript 7.1.2, on Decembe
 | JavaScript and declaration files | 12,536 | 12,541 |
 | Source maps | 153 | 153 |
 | Command line, `--build`, `--watch` | 775 | 775 |
+| All cases run as a command, against Go's `tsc` | 13,240 | 13,240 |
 
 The missing cases (18 in the first three rows, 5 of them again in the fourth) need an editor's requests. [Details](docs/STATUS.md).
 
